@@ -57,6 +57,9 @@ import {
   type MapRuntimeBinding,
   type NodeErrorRecords,
   type OwnedCell,
+  type DiscriminantCase,
+  type DiscriminantDispatch,
+  type DiscriminantSharedGroup,
   type OwnedConstructor,
   type OwnedEnvironmentPlan,
   type OwnedHoistedFunction,
@@ -2111,6 +2114,71 @@ export function encodePreparedLoweringEntry(
         }
       }
     }
+
+    const discExprIds: number[] = [];
+    const discValues: DiscriminantDispatch[] = [];
+    const discMap = records.discriminants;
+    if (discMap !== undefined) {
+      discMap.forEach((d: DiscriminantDispatch, expr: Expression): void => {
+        if (!recValid) return;
+        const eid = exprIds.get(expr);
+        if (eid === undefined) {
+          recValid = false;
+          return;
+        }
+        discExprIds.push(eid);
+        discValues.push(d);
+      });
+    }
+    if (!recValid) return false;
+    writeUnsigned(body, discExprIds.length);
+    for (let i = 0; i < discExprIds.length; i++) {
+      const val = discValues[i];
+      if (val === undefined) return false;
+      writeUnsigned(body, discExprIds[i] ?? 0);
+      writeByte(body, val.complete ? 1 : 0);
+      writeUnsigned(body, val.cases.length);
+      for (const c of val.cases) {
+        if (c === undefined) return false;
+        const cv = c.value;
+        if (typeof cv === "string") {
+          writeByte(body, 1);
+          writeUnsigned(body, intern(cv));
+        } else if (typeof cv === "number") {
+          writeByte(body, 2);
+          writeFloat64(body, cv);
+        } else {
+          writeByte(body, 3);
+          writeByte(body, cv ? 1 : 0);
+        }
+        writeUnsigned(body, c.records.length);
+        for (let j = 0; j < c.records.length; j++) {
+          writeUnsigned(body, c.records[j] ?? 0);
+          writeUnsigned(body, c.fields[j] ?? 0);
+        }
+      }
+      writeUnsigned(body, val.shared.length);
+      for (const g of val.shared) {
+        if (g === undefined) return false;
+        writeUnsigned(body, g.record);
+        writeUnsigned(body, g.field);
+        writeScalarType(body, g.type);
+        writeUnsigned(body, g.values.length);
+        for (const gv of g.values) {
+          if (gv === undefined) return false;
+          if (typeof gv === "string") {
+            writeByte(body, 1);
+            writeUnsigned(body, intern(gv));
+          } else if (typeof gv === "number") {
+            writeByte(body, 2);
+            writeFloat64(body, gv);
+          } else {
+            writeByte(body, 3);
+            writeByte(body, gv ? 1 : 0);
+          }
+        }
+      }
+    }
   }
   if (body.length > maxBytes) return false;
 
@@ -3095,10 +3163,59 @@ export function decodePreparedLoweringEntry(
         spreads.set(expr, rows);
       }
     }
+    const discCount = readUnsigned(reader);
+    let discriminants: KeyIndex<Expression, DiscriminantDispatch> | undefined;
+    if (discCount > 0) {
+      discriminants = createKeyIndex<Expression, DiscriminantDispatch>(
+        syntaxHash,
+      );
+      for (let i = 0; i < discCount; i++) {
+        const expr = exprs[readUnsigned(reader)];
+        if (expr === undefined) throw "prepared lowering discriminant expr";
+        const complete = readByte(reader) === 1;
+        const caseCount = readUnsigned(reader);
+        const cases: DiscriminantCase[] = [];
+        for (let j = 0; j < caseCount; j++) {
+          const tag = readByte(reader);
+          let value: string | number | boolean;
+          if (tag === 1) value = str();
+          else if (tag === 2) value = readFloat64(reader);
+          else if (tag === 3) value = readByte(reader) === 1;
+          else throw "prepared lowering discriminant tag";
+          const recCount = readUnsigned(reader);
+          const recs: number[] = [];
+          const flds: number[] = [];
+          for (let k = 0; k < recCount; k++) {
+            recs.push(readUnsigned(reader));
+            flds.push(readUnsigned(reader));
+          }
+          cases.push({ value, records: recs, fields: flds });
+        }
+        const sharedCount = readUnsigned(reader);
+        const shared: DiscriminantSharedGroup[] = [];
+        for (let j = 0; j < sharedCount; j++) {
+          const rec = readUnsigned(reader);
+          const fld = readUnsigned(reader);
+          const type = readScalarType(reader);
+          const valCount = readUnsigned(reader);
+          const values: (string | number | boolean)[] = [];
+          for (let k = 0; k < valCount; k++) {
+            const tag = readByte(reader);
+            if (tag === 1) values.push(str());
+            else if (tag === 2) values.push(readFloat64(reader));
+            else if (tag === 3) values.push(readByte(reader) === 1);
+            else throw "prepared lowering discriminant shared tag";
+          }
+          shared.push({ record: rec, field: fld, type, values });
+        }
+        discriminants.set(expr, { cases, shared, complete });
+      }
+    }
     records = {
       constructions,
       accesses,
       ...(spreads === undefined ? {} : { spreads }),
+      ...(discriminants === undefined ? {} : { discriminants }),
     };
   }
 

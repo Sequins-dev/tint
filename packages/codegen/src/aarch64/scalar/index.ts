@@ -89,6 +89,8 @@ import {
   recordDispatchChains,
   type RecordDispatchChain,
   type RecordDispatchGroup,
+  type RecordSwitchCase,
+  type RecordSwitchDispatch,
 } from "./record-dispatch.ts";
 import {
   deadSlotClearPlan,
@@ -13186,6 +13188,241 @@ function emitModuleForms(
             });
           }
         }
+        /** Multi-way or single-case descriptor dispatch for a fused `record-has`
+         * branch chain: 1-4 cases compare descriptors directly; 5+ local cases
+         * use the descriptor's prefix record index with a dense inline jump table
+         * (O(1)) or binary search (O(log N)) when sparse. */
+        function dispatchRecordSwitch(
+          pointer: number,
+          sw: RecordSwitchDispatch,
+          nonNullKnown: boolean,
+          nextBlock: number | undefined,
+        ): void {
+          if (!nonNullKnown)
+            branch({ op: "cbz", width: 64, rt: pointer }, fn.id, sw.failure);
+          emit({ op: "ldr", width: 64, rt: 10, rn: pointer, offset: 0 });
+          if (sw.cases.length === 1) {
+            const single = sw.cases[0];
+            if (single === undefined) throw "record switch invariant";
+            descriptorPointer(single.record);
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            if (single.target === nextBlock)
+              branch({ op: "b.cond", condition: "ne" }, fn.id, sw.failure);
+            else {
+              branch({ op: "b.cond", condition: "eq" }, fn.id, single.target);
+              if (sw.failure !== nextBlock)
+                branch({ op: "b" }, fn.id, sw.failure);
+            }
+            return;
+          }
+          const allLocal =
+            sw.cases.length >= 5 &&
+            sw.cases.every(
+              (entry) =>
+                entry !== undefined &&
+                !recordImports.has(entry.record) &&
+                !(entry.record === functionRecord && brandImport !== undefined),
+            );
+          if (!allLocal) {
+            for (const entry of sw.cases) {
+              if (entry === undefined) throw "record switch invariant";
+              descriptorPointer(entry.record);
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+              branch({ op: "b.cond", condition: "eq" }, fn.id, entry.target);
+            }
+            if (sw.failure !== nextBlock)
+              branch({ op: "b" }, fn.id, sw.failure);
+            return;
+          }
+          // Bounds-check x10 against the module's local descriptor region,
+          // then load the record index stored at [descriptor - 8].
+          function switchBound(key: string, condition: "cc" | "hi"): void {
+            dispatchFixups.push({ offset: instructions.length * 4, key });
+            localPointer(11);
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            branch({ op: "b.cond", condition }, fn.id, sw.failure);
+          }
+          switchBound("start", "cc");
+          switchBound("end", "hi");
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: 12,
+            rn: 10,
+            immediate: 8,
+            shift: 0,
+            setFlags: false,
+          });
+          emit({ op: "ldr", width: 64, rt: 12, rn: 12, offset: 0 });
+          const span = sw.maxRecord - sw.minRecord + 1;
+          if (
+            span <= Math.max(256, sw.cases.length * 4) &&
+            !forms.longBranches.has(fn.id)
+          ) {
+            if (sw.minRecord > 0) {
+              if (sw.minRecord <= 4095)
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: 12,
+                  rn: 12,
+                  immediate: sw.minRecord,
+                  shift: 0,
+                  setFlags: false,
+                });
+              else {
+                imm(13, sw.minRecord);
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: 12,
+                  rn: 12,
+                  rm: 13,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: false,
+                });
+              }
+            }
+            const limit = span - 1;
+            if (limit <= 4095)
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 12,
+                immediate: limit,
+                shift: 0,
+                setFlags: true,
+              });
+            else {
+              imm(13, limit);
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 12,
+                rm: 13,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+            }
+            branch({ op: "b.cond", condition: "hi" }, fn.id, sw.failure);
+            const targets = new Int32Array(span);
+            for (let i = 0; i < span; i++) targets[i] = sw.failure;
+            for (const entry of sw.cases) {
+              if (entry === undefined) throw "record switch invariant";
+              targets[entry.record - sw.minRecord] = entry.target;
+            }
+            clearWordCaches();
+            emit({ op: "adr", rd: 11, displacement: 12 });
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: 11,
+              rn: 11,
+              rm: 12,
+              shift: "lsl",
+              amount: 2,
+              setFlags: false,
+            });
+            emit({ op: "br", rn: 11 });
+            for (let i = 0; i < span; i++) {
+              const before = instructions.length;
+              branch({ op: "b" }, fn.id, targets[i] ?? sw.failure);
+              if (instructions.length !== before + 1)
+                throw "record switch jump table entry invariant";
+            }
+            return;
+          }
+          // Sparse union: O(log N) binary search on the loaded record index x12.
+          const ordered = sw.cases.slice().sort((a, b) => a.record - b.record);
+          function compareIndex(value: number): void {
+            if (value <= 4095)
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 12,
+                immediate: value,
+                shift: 0,
+                setFlags: true,
+              });
+            else {
+              imm(13, value);
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 12,
+                rm: 13,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+            }
+          }
+          function search(
+            items: readonly RecordSwitchCase[],
+            lo: number,
+            hi: number,
+          ): void {
+            if (hi - lo <= 3) {
+              for (let i = lo; i < hi; i++) {
+                const entry = items[i];
+                if (entry === undefined) throw "record switch search invariant";
+                compareIndex(entry.record);
+                branch({ op: "b.cond", condition: "eq" }, fn.id, entry.target);
+              }
+              branch({ op: "b" }, fn.id, sw.failure);
+              return;
+            }
+            const mid = (lo + hi) >>> 1;
+            const pivot = items[mid];
+            if (pivot === undefined) throw "record switch pivot invariant";
+            compareIndex(pivot.record);
+            branch({ op: "b.cond", condition: "eq" }, fn.id, pivot.target);
+            const rightJump = instructions.length;
+            emit({ op: "b.cond", condition: "hi", displacement: 0 });
+            search(items, lo, mid);
+            patchInstruction(rightJump, {
+              op: "b.cond",
+              condition: "hi",
+              displacement: (instructions.length - rightJump) * 4,
+            });
+            clearWordCaches();
+            search(items, mid + 1, hi);
+          }
+          search(ordered, 0, ordered.length);
+        }
         /** Emit a branch with a byte displacement (0 for a later patch). */
         function emitBranch(op: Branch, displacement: number): void {
           if (op.op === "b.cond")
@@ -15670,6 +15907,14 @@ function emitModuleForms(
           if (head < 0) continue;
           forwardable.delete(diamond.join);
         }
+        if (dispatch !== undefined) {
+          for (const [, sw] of dispatch.switches) {
+            if (sw.cases.length <= 1) continue;
+            forwardable.delete(sw.failure);
+            for (const entry of sw.cases)
+              if (entry !== undefined) forwardable.delete(entry.target);
+          }
+        }
         // Operation ranges (analysis tooling): each IR operation owns the
         // words emitted from its start to the next operation, terminator or
         // block boundary. Representations are read after emission, once
@@ -17314,6 +17559,7 @@ function emitModuleForms(
           discardResultTargets,
           dispatch,
           dispatchDescriptor,
+          dispatchRecordSwitch,
           edgeBranches,
           edgeNurseryBase,
           edgeShapePayload,

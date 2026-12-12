@@ -39,6 +39,9 @@ import type {
   PrivateAccessPlan,
   PrivateBrandCheckPlan,
   CollectionElement,
+  DiscriminantCase,
+  DiscriminantDispatch,
+  DiscriminantSharedGroup,
 } from "../../scalar.ts";
 import {
   createTypeSystem,
@@ -867,6 +870,13 @@ export interface RecordContracts extends RecordOperations {
     type: ScalarType,
     write: boolean,
   ) => void;
+  /** Plan descriptor-based discriminant dispatch for `receiver.name` when every
+   * compatible layout of `receiver` carries a single-literal contract on `name`. */
+  readonly planDiscriminant: (
+    node: Expression,
+    receiver: Expression,
+    name: string,
+  ) => void;
   /** Plan `super.name` from a derived class method/constructor: walks each
    * concrete subclass layout in `receiverType`'s family up to `basePrototypeType`
    * (skipping own slots along the way) and reads `name` on that prototype chain. */
@@ -1460,7 +1470,215 @@ export function createRecordContracts(
     privateAccesses = createKeyIndex<Expression, PrivateAccessPlan>(syntaxHash),
     privateBrandChecks = createKeyIndex<Expression, PrivateBrandCheckPlan>(
       syntaxHash,
+    ),
+    discriminants = createKeyIndex<Expression, DiscriminantDispatch>(
+      syntaxHash,
     );
+  const discriminantCache = new Map<string, DiscriminantDispatch | null>();
+  function pureRecordReceiver(typeId: number): boolean {
+    if (fieldEncoding(typeId) !== "reference") return false;
+    const seen = new Set<number>();
+    let count = 0;
+    function visit(id: number): boolean {
+      if (seen.has(id)) return true;
+      seen.add(id);
+      if (hasDynamicObject(checked, id)) return false;
+      const t = checked.types[id];
+      if (t?.kind === "union") {
+        if (t.members.length === 0) return false;
+        for (const member of t.members) {
+          if (member === undefined || !visit(member)) return false;
+        }
+        return true;
+      }
+      if (
+        t?.kind === "object" &&
+        t.call === undefined &&
+        t.construct === undefined
+      ) {
+        count++;
+        return true;
+      }
+      return false;
+    }
+    return visit(typeId) && count > 0;
+  }
+  function resolveDiscriminant(
+    receiverType: number,
+    propertyName: string,
+  ): DiscriminantDispatch | undefined {
+    const key = String(receiverType) + ":" + propertyName;
+    const cached = discriminantCache.get(key);
+    if (cached !== undefined) return cached === null ? undefined : cached;
+    if (
+      !pureRecordReceiver(receiverType) ||
+      constructorReceiver(receiverType)
+    ) {
+      discriminantCache.set(key, null);
+      return undefined;
+    }
+    const candidates = compatibleShapes(receiverType);
+    if (candidates.length === 0) {
+      discriminantCache.set(key, null);
+      return undefined;
+    }
+    function finiteLiterals(
+      typeId: number,
+      seen: Set<number>,
+    ): (string | number | boolean)[] | undefined {
+      if (seen.has(typeId)) return [];
+      seen.add(typeId);
+      const t = checked.types[typeId];
+      if (t?.kind === "literal") {
+        let v = t.value;
+        if (
+          typeof v !== "string" &&
+          typeof v !== "number" &&
+          typeof v !== "boolean"
+        )
+          return undefined;
+        if (typeof v === "number") {
+          if (Number.isNaN(v)) return undefined;
+          if (v === 0) v = 0;
+        }
+        return [v];
+      }
+      if (t?.kind === "union") {
+        const out: (string | number | boolean)[] = [];
+        for (const m of t.members) {
+          if (m === undefined) return undefined;
+          const sub = finiteLiterals(m, seen);
+          if (sub === undefined) return undefined;
+          for (const v of sub)
+            if (v !== undefined && !out.includes(v)) out.push(v);
+        }
+        return out.length > 0 ? out : undefined;
+      }
+      return undefined;
+    }
+    const shapeLiterals = new Map<number, Set<string | number | boolean>>();
+    const shapeField = new Map<number, number>();
+    const shapeFieldType = new Map<number, ScalarType>();
+    const literalShapes = new Map<string | number | boolean, Set<number>>();
+    let literalKind: string | undefined;
+    for (const id of candidates) {
+      if (id === undefined) throw "discriminant candidate invariant";
+      const t = checked.types[id];
+      if (
+        t?.kind !== "object" ||
+        t.call !== undefined ||
+        t.construct !== undefined ||
+        constructorStates[id] !== undefined ||
+        constructorFamilyStates[id] !== undefined
+      ) {
+        discriminantCache.set(key, null);
+        return undefined;
+      }
+      const prop = t.properties.find(
+        (p) => p !== undefined && p.name === propertyName,
+      );
+      if (prop === undefined || prop.optional === true) {
+        discriminantCache.set(key, null);
+        return undefined;
+      }
+      const literals = finiteLiterals(prop.type, new Set<number>());
+      if (literals === undefined || literals.length === 0) {
+        discriminantCache.set(key, null);
+        return undefined;
+      }
+      for (const literal of literals) {
+        if (literal === undefined) continue;
+        if (literalKind === undefined) literalKind = typeof literal;
+        else if (literalKind !== typeof literal) {
+          discriminantCache.set(key, null);
+          return undefined;
+        }
+      }
+      const shapes = shapesForType(id);
+      for (const shape of shapes) {
+        if (shape === undefined) throw "discriminant shape invariant";
+        const field = names[shape]?.indexOf(propertyName) ?? -1;
+        const fieldInfo = records[shape]?.fields[field];
+        if (
+          field < 0 ||
+          fieldInfo === undefined ||
+          fieldInfo.presenceOffset !== undefined ||
+          fieldInfo.stateOffset !== undefined ||
+          unprovenFields.has(String(shape) + ":" + String(field))
+        ) {
+          discriminantCache.set(key, null);
+          return undefined;
+        }
+        const proto = prototypes[shape];
+        if (proto !== undefined && (proto.inherited[field] ?? -1) >= 0) {
+          discriminantCache.set(key, null);
+          return undefined;
+        }
+        let lits = shapeLiterals.get(shape);
+        if (lits === undefined) {
+          lits = new Set<string | number | boolean>();
+          shapeLiterals.set(shape, lits);
+        }
+        shapeField.set(shape, field);
+        shapeFieldType.set(shape, fieldInfo.type);
+        for (const literal of literals) {
+          if (literal === undefined) continue;
+          lits.add(literal);
+          let mapped = literalShapes.get(literal);
+          if (mapped === undefined) {
+            mapped = new Set<number>();
+            literalShapes.set(literal, mapped);
+          }
+          mapped.add(shape);
+        }
+      }
+    }
+    if (shapeLiterals.size === 0) {
+      discriminantCache.set(key, null);
+      return undefined;
+    }
+    const cases: DiscriminantCase[] = [];
+    for (const [value, shapes] of literalShapes) {
+      let unambiguous = true;
+      for (const shape of shapes) {
+        if ((shapeLiterals.get(shape)?.size ?? 0) !== 1) {
+          unambiguous = false;
+          break;
+        }
+      }
+      if (unambiguous) {
+        const ordered: number[] = [];
+        for (const shape of shapes) ordered.push(shape);
+        ordered.sort((a, b) => a - b);
+        const fields: number[] = [];
+        for (const shape of ordered) {
+          const field = shapeField.get(shape);
+          if (field === undefined) throw "discriminant field invariant";
+          fields.push(field);
+        }
+        cases.push({ value, records: ordered, fields });
+      }
+    }
+    if (cases.length === 0) {
+      discriminantCache.set(key, null);
+      return undefined;
+    }
+    const shared: DiscriminantSharedGroup[] = [];
+    for (const [shape, lits] of shapeLiterals) {
+      if (lits.size <= 1) continue;
+      const field = shapeField.get(shape),
+        fieldType = shapeFieldType.get(shape);
+      if (field === undefined || fieldType === undefined)
+        throw "discriminant shared field invariant";
+      const values: (string | number | boolean)[] = [];
+      for (const lit of lits) values.push(lit);
+      shared.push({ record: shape, field, type: fieldType, values });
+    }
+    shared.sort((a, b) => a.record - b.record);
+    const result: DiscriminantDispatch = { cases, shared, complete: true };
+    discriminantCache.set(key, result);
+    return result;
+  }
   const spreads = new Map<
     Expression,
     { name: string; access: RecordAccess; alwaysPresent: boolean }[]
@@ -2104,6 +2322,7 @@ export function createRecordContracts(
       privateAccesses.clear();
       privateBrandChecks.clear();
       accesses.clear();
+      discriminants.clear();
       spreads.clear();
     },
     testClassInstance: (node, storage) => {
@@ -2180,6 +2399,13 @@ export function createRecordContracts(
       });
     },
     accesses,
+    discriminants,
+    planDiscriminant: (node, receiver, name): void => {
+      const receiverType = checked.expressions.get(receiver);
+      if (receiverType === undefined) return;
+      const plan = resolveDiscriminant(receiverType, name);
+      if (plan !== undefined) discriminants.set(node, plan);
+    },
     finiteAccesses,
     addFiniteAccess: (node, cases): void => {
       finiteAccesses.set(node, cases);

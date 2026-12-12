@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Block, FunctionIR, ModuleIR } from "@tint/ir/scalar";
 import { emitModule } from "../src/aarch64/scalar/index.ts";
+import { emitModule as emitX64Module } from "../src/x86_64/scalar/index.ts";
 import { recordDispatchChains } from "../src/aarch64/scalar/record-dispatch.ts";
 const s = { start: 0, end: 0 };
 const field = (offset: number) => ({
@@ -840,5 +841,102 @@ test("openPreparedEmission serial fallback reuses preparation and decodes packed
   assert.deepEqual(
     fallbackInMemory,
     emitModule(module, { operationRanges: true, closedRoots: [0, 1] }),
+  );
+});
+
+test("record-has branch chains fuse into RecordSwitchDispatch for both AArch64 and x86-64", () => {
+  function buildSwitchFn(recordIds: readonly number[]): {
+    fn: FunctionIR;
+    layouts: {
+      byteLength: number;
+      fields: { offset: number; type: "number"; mutable: boolean }[];
+    }[];
+  } {
+    const maxId = Math.max(...recordIds);
+    const layouts = Array.from({ length: maxId + 1 }, () => field(8));
+    const blocks: Block[] = [];
+    const n = recordIds.length;
+    const defaultBlock = n;
+    for (let i = 0; i < n; i++) {
+      const targetBlock = n + 1 + i;
+      blocks.push({
+        id: i,
+        instructions: [
+          { kind: "load", id: i * 2, slot: 0, ...s },
+          {
+            kind: "record-has",
+            id: i * 2 + 1,
+            object: i * 2,
+            record: recordIds[i]!,
+            field: 0,
+            ...s,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: i * 2 + 1,
+          consequent: targetBlock,
+          alternate: i + 1 < n ? i + 1 : defaultBlock,
+          ...s,
+        },
+      });
+    }
+    blocks.push({
+      id: defaultBlock,
+      instructions: [{ kind: "constant", id: 1000, value: -1, ...s }],
+      terminator: { kind: "return", value: 1000, ...s },
+    });
+    for (let i = 0; i < n; i++) {
+      blocks.push({
+        id: n + 1 + i,
+        instructions: [{ kind: "constant", id: 1001 + i, value: i, ...s }],
+        terminator: { kind: "return", value: 1001 + i, ...s },
+      });
+    }
+    return {
+      fn: {
+        id: 0,
+        name: "dispatch",
+        exported: true,
+        parameters: [0],
+        slots: ["reference"],
+        returnType: "number",
+        entry: 0,
+        blocks,
+      },
+      layouts,
+    };
+  }
+
+  // Dense 6-case switch -> O(1) jump table on both AArch64 and x86-64.
+  const dense = buildSwitchFn([0, 1, 2, 3, 4, 5]);
+  const densePlan = recordDispatchChains(dense.fn, dense.layouts, () => true);
+  assert.ok(densePlan);
+  const denseSwitch = densePlan.switches.get(0);
+  assert.ok(denseSwitch);
+  assert.equal(denseSwitch.cases.length, 6);
+  assert.equal(denseSwitch.minRecord, 0);
+  assert.equal(denseSwitch.maxRecord, 5);
+  assert.equal(denseSwitch.failure, 6);
+  for (let i = 1; i < 6; i++) assert.equal(densePlan.fused[i], 1);
+  assert.ok(emitModule({ records: dense.layouts, functions: [dense.fn] }).ok);
+  assert.ok(
+    emitX64Module({ records: dense.layouts, functions: [dense.fn] }).ok,
+  );
+
+  // Sparse 6-case switch (span > 256) -> O(log N) binary search on both AArch64 and x86-64.
+  const sparse = buildSwitchFn([0, 100, 200, 300, 400, 500]);
+  const sparsePlan = recordDispatchChains(
+    sparse.fn,
+    sparse.layouts,
+    () => true,
+  );
+  assert.ok(sparsePlan);
+  const sparseSwitch = sparsePlan.switches.get(0);
+  assert.ok(sparseSwitch);
+  assert.equal(sparseSwitch.cases.length, 6);
+  assert.ok(emitModule({ records: sparse.layouts, functions: [sparse.fn] }).ok);
+  assert.ok(
+    emitX64Module({ records: sparse.layouts, functions: [sparse.fn] }).ok,
   );
 });

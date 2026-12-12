@@ -81,6 +81,8 @@ import {
 import {
   recordDispatchChains,
   type RecordDispatchGroup,
+  type RecordSwitchCase,
+  type RecordSwitchDispatch,
 } from "../../scalar/record-dispatch.ts";
 import { aliasedSlotLoads } from "../../scalar/slot-aliases.ts";
 import {
@@ -616,6 +618,8 @@ export function emitModule(
     byteLength: 16,
     fields: [{ offset: 8, type: "string", mutable: false }],
   };
+  let firstLocalRecordName: string | undefined;
+  let lastLocalRecordName: string | undefined;
   function descriptor(record: number): Memory<64> {
     const imported =
       record === functionRecord ? brand : recordImports.get(record);
@@ -642,6 +646,8 @@ export function emitModule(
       words.push(generals.length);
       for (const offset of generals)
         if (offset !== undefined) words.push(offset);
+      if (record < functionRecord)
+        poolWords("record-prefix:" + String(record), [record]);
       poolWords(name, words);
       if (
         managed !== undefined ||
@@ -10762,7 +10768,134 @@ export function emitModule(
           if (op.target !== nextBlockId)
             emit({ op: "jmp", target: label(blockLabel(fn.id, op.target)) });
           return;
-        case "branch":
+        case "branch": {
+          const blockSwitch = dispatch?.switches.get(block.id);
+          if (blockSwitch !== undefined) {
+            const failLabel = blockLabel(fn.id, blockSwitch.failure);
+            loadGpr(r9, blockSwitch.object);
+            emit({ op: "test", dst: r9, src: r9 });
+            branch(emit, "e", failLabel);
+            emit({ op: "mov", dst: r10, src: mem(9, 0) });
+            if (blockSwitch.cases.length === 1) {
+              const single = blockSwitch.cases[0];
+              if (single === undefined) throw "x86-64 record switch invariant";
+              address(scratch, descriptor(single.record));
+              emit({ op: "cmp", dst: r10, src: scratch });
+              emitBranchOnCc(
+                "e",
+                single.target,
+                blockSwitch.failure,
+                nextBlockId,
+              );
+              return;
+            }
+            const firstLocal = firstLocalRecordName,
+              lastLocal = lastLocalRecordName;
+            const allLocal =
+              blockSwitch.cases.length >= 5 &&
+              firstLocal !== undefined &&
+              lastLocal !== undefined &&
+              blockSwitch.cases.every(
+                (entry) =>
+                  entry !== undefined &&
+                  entry.record < functionRecord &&
+                  !recordImports.has(entry.record),
+              );
+            if (
+              !allLocal ||
+              firstLocal === undefined ||
+              lastLocal === undefined
+            ) {
+              for (const entry of blockSwitch.cases) {
+                if (entry === undefined) throw "x86-64 record switch invariant";
+                address(scratch, descriptor(entry.record));
+                emit({ op: "cmp", dst: r10, src: scratch });
+                branch(emit, "e", blockLabel(fn.id, entry.target));
+              }
+              if (blockSwitch.failure !== nextBlockId)
+                emit({ op: "jmp", target: label(failLabel) });
+              return;
+            }
+            address(scratch, rip(firstLocal));
+            emit({ op: "cmp", dst: r10, src: scratch });
+            branch(emit, "b", failLabel);
+            address(scratch, rip(lastLocal));
+            emit({ op: "cmp", dst: r10, src: scratch });
+            branch(emit, "a", failLabel);
+            emit({ op: "mov", dst: rax, src: mem(10, -8) });
+            const span = blockSwitch.maxRecord - blockSwitch.minRecord + 1;
+            if (span <= Math.max(256, blockSwitch.cases.length * 4)) {
+              if (blockSwitch.minRecord > 0)
+                emit({ op: "sub", dst: rax, src: imm(blockSwitch.minRecord) });
+              emit({ op: "cmp", dst: rax, src: imm(span - 1) });
+              branch(emit, "a", failLabel);
+              const targets = new Int32Array(span);
+              for (let i = 0; i < span; i++) targets[i] = blockSwitch.failure;
+              for (const entry of blockSwitch.cases) {
+                if (entry === undefined) throw "x86-64 record switch invariant";
+                targets[entry.record - blockSwitch.minRecord] = entry.target;
+              }
+              const tableLabel = fnLabel + ":rsw:" + String(block.id);
+              emit({ op: "lea", dst: scratch, src: rip(tableLabel) });
+              emit({ op: "shl", dst: rax, count: 3 });
+              emit({ op: "add", dst: scratch, src: rax });
+              emit({ op: "jmp", target: scratch });
+              emit({ op: "label", name: tableLabel });
+              for (let i = 0; i < span; i++) {
+                emit({
+                  op: "jmp",
+                  target: {
+                    kind: "label",
+                    label: blockLabel(fn.id, targets[i] ?? blockSwitch.failure),
+                    near: true,
+                  },
+                });
+                emit({ op: "nop" });
+                emit({ op: "nop" });
+                emit({ op: "nop" });
+              }
+              return;
+            }
+            const ordered = blockSwitch.cases
+              .slice()
+              .sort((a, b) => a.record - b.record);
+            let searchId = 0;
+            function searchX64(
+              items: readonly RecordSwitchCase[],
+              lo: number,
+              hi: number,
+            ): void {
+              if (hi - lo <= 3) {
+                for (let i = lo; i < hi; i++) {
+                  const entry = items[i];
+                  if (entry === undefined)
+                    throw "x86-64 record switch search invariant";
+                  emit({ op: "cmp", dst: rax, src: imm(entry.record) });
+                  branch(emit, "e", blockLabel(fn.id, entry.target));
+                }
+                emit({ op: "jmp", target: label(failLabel) });
+                return;
+              }
+              const mid = (lo + hi) >>> 1;
+              const pivot = items[mid];
+              if (pivot === undefined)
+                throw "x86-64 record switch pivot invariant";
+              const rightLabel =
+                fnLabel +
+                ":rsw:" +
+                String(block.id) +
+                ":r" +
+                String(searchId++);
+              emit({ op: "cmp", dst: rax, src: imm(pivot.record) });
+              branch(emit, "e", blockLabel(fn.id, pivot.target));
+              branch(emit, "a", rightLabel);
+              searchX64(items, lo, mid);
+              emit({ op: "label", name: rightLabel });
+              searchX64(items, mid + 1, hi);
+            }
+            searchX64(ordered, 0, ordered.length);
+            return;
+          }
           if (currentFusion !== undefined && currentFusion.test !== undefined) {
             if (currentFusion.hit !== nextBlockId)
               emit({
@@ -10805,6 +10938,7 @@ export function emitModule(
           }
           emitBranchOnCc("ne", op.consequent, op.alternate, nextBlockId);
           return;
+        }
       }
       fail("UNSUPPORTED", "unsupported terminator " + op.kind);
     }
@@ -11051,6 +11185,14 @@ export function emitModule(
           currentFusion.access !== opId
         )
           continue;
+        const blockSwitch = dispatch?.switches.get(block.id);
+        if (
+          index === lastIndex &&
+          blockSwitch !== undefined &&
+          op.kind === "record-has" &&
+          op.id === blockSwitch.condition
+        )
+          break;
         if (
           index === lastIndex &&
           term.kind === "branch" &&
@@ -11446,6 +11588,16 @@ export function emitModule(
         importedAddress(index);
     }
     const published = managed;
+    const moduleRecords = module.records;
+    if (moduleRecords !== undefined) {
+      for (let record = 0; record < moduleRecords.length; record++) {
+        if (recordImports.has(record)) continue;
+        descriptor(record);
+        const name = "record:" + String(record);
+        if (firstLocalRecordName === undefined) firstLocalRecordName = name;
+        lastLocalRecordName = name;
+      }
+    }
     if (published !== undefined) {
       descriptor(functionRecord);
       for (const record of published.records)

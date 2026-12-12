@@ -17,9 +17,29 @@ export interface RecordDispatchChain {
   /** Taken when no candidate matches, including a null object. */
   readonly failure: number;
 }
+export interface RecordSwitchCase {
+  readonly record: number;
+  readonly target: number;
+}
+export interface RecordSwitchDispatch {
+  /** The `record-has` instruction in the head block whose result drives the
+   * branch chain; its emission is skipped in favor of the fused dispatch. */
+  readonly condition: number;
+  /** The object SSA value tested at the head block. */
+  readonly object: number;
+  /** Distinct (record -> target) mappings in first-match order. */
+  readonly cases: readonly RecordSwitchCase[];
+  /** Minimum and maximum record indices across `cases`. */
+  readonly minRecord: number;
+  readonly maxRecord: number;
+  /** Taken when the object is null, foreign, or matches no case. */
+  readonly failure: number;
+}
 export interface RecordDispatchPlan {
-  /** Head block id to its fused chain. */
+  /** Head block id to its fused field-read chain. */
   readonly chains: ReadonlyMap<number, RecordDispatchChain>;
+  /** Head block id to its fused `record-has` branch switch. */
+  readonly switches: ReadonlyMap<number, RecordSwitchDispatch>;
   /** 1 for continuation blocks folded into a head; never emitted. */
   readonly fused: Uint8Array;
 }
@@ -166,7 +186,106 @@ export function recordDispatchChains(
     if (candidates.length > 1)
       chains.set(block.id, { records: candidates, groups, failure });
   }
-  return { chains, fused };
+  const switches = new Map<number, RecordSwitchDispatch>();
+  for (const block of fn.blocks) {
+    if (block === undefined || fused[block.id] === 1 || chains.has(block.id))
+      continue;
+    const term = block.terminator;
+    if (term.kind !== "branch") continue;
+    const last = block.instructions[block.instructions.length - 1];
+    if (
+      last === undefined ||
+      last.kind !== "record-has" ||
+      last.id !== term.condition
+    )
+      continue;
+    const headField = records?.[last.record]?.fields[last.field];
+    if (headField === undefined || headField.presenceOffset !== undefined)
+      continue;
+    const cases: RecordSwitchCase[] = [
+      { record: last.record, target: term.consequent },
+    ];
+    const seen = new Set<number>([last.record]);
+    let minRecord = last.record,
+      maxRecord = last.record,
+      failure = term.alternate;
+    const sources = reloadedSlots(block, last.object);
+    if (sources.length > 0) {
+      while (true) {
+        const next = fn.blocks[failure];
+        if (
+          next === undefined ||
+          next.id === fn.entry ||
+          next.id === block.id ||
+          fused[next.id] === 1 ||
+          chains.has(next.id) ||
+          predecessors[next.id] !== 1 ||
+          next.exception?.target !== block.exception?.target ||
+          next.exception?.slot !== block.exception?.slot ||
+          next.instructions.length < 2 ||
+          next.instructions.length > 3
+        )
+          break;
+        const nextTerm = next.terminator;
+        if (nextTerm.kind !== "branch") break;
+        const load = next.instructions[0];
+        const unwrap =
+          next.instructions.length === 3 ? next.instructions[1] : undefined;
+        const has = next.instructions[next.instructions.length - 1];
+        if (
+          load === undefined ||
+          load.kind !== "load" ||
+          !sources.includes(load.slot) ||
+          has === undefined ||
+          has.kind !== "record-has" ||
+          has.id !== nextTerm.condition ||
+          has.object !==
+            (unwrap === undefined
+              ? load.id
+              : unwrap.kind === "reference-value" && unwrap.value === load.id
+                ? unwrap.id
+                : -1)
+        )
+          break;
+        const field = records?.[has.record]?.fields[has.field];
+        if (field === undefined || field.presenceOffset !== undefined) break;
+        const absorbed = switches.get(next.id);
+        if (absorbed !== undefined) {
+          switches.delete(next.id);
+          fused[next.id] = 1;
+          for (const entry of absorbed.cases) {
+            if (entry === undefined || seen.has(entry.record)) continue;
+            seen.add(entry.record);
+            cases.push(entry);
+            if (entry.record < minRecord) minRecord = entry.record;
+            if (entry.record > maxRecord) maxRecord = entry.record;
+          }
+          failure = absorbed.failure;
+          break;
+        }
+        if (!seen.has(has.record)) {
+          seen.add(has.record);
+          cases.push({
+            record: has.record,
+            target: nextTerm.consequent,
+          });
+          if (has.record < minRecord) minRecord = has.record;
+          if (has.record > maxRecord) maxRecord = has.record;
+        }
+        fused[next.id] = 1;
+        failure = nextTerm.alternate;
+      }
+    }
+    switches.set(block.id, {
+      condition: last.id,
+      object: last.object,
+      cases,
+      minRecord,
+      maxRecord,
+      failure,
+    });
+  }
+  return { chains, switches, fused };
 }
 /** Slots whose current contents are `object` at the terminator, or the
  * optional reference it unwraps: the slot it was loaded from and slots it
