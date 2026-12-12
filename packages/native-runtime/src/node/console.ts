@@ -1,4 +1,5 @@
 import { invalidArgument, outOfRange } from "./coded-errors.ts";
+import { channel, type Channel } from "./diagnostics-channel.ts";
 import { processId } from "./process-host.ts";
 import { schedulingFunction } from "./scheduling.ts";
 import {
@@ -268,6 +269,29 @@ function emitWarningMessage(message: string): void {
   errorLine("(node:" + String(processId()) + ") Warning: " + message);
 }
 
+let consoleLogChannel: Channel | undefined = undefined;
+let consoleInfoChannel: Channel | undefined = undefined;
+let consoleDebugChannel: Channel | undefined = undefined;
+let consoleWarnChannel: Channel | undefined = undefined;
+let consoleErrorChannel: Channel | undefined = undefined;
+
+function getConsoleChannel(
+  name: "log" | "info" | "debug" | "warn" | "error",
+): Channel {
+  switch (name) {
+    case "log":
+      return (consoleLogChannel ??= channel("console.log"));
+    case "info":
+      return (consoleInfoChannel ??= channel("console.info"));
+    case "debug":
+      return (consoleDebugChannel ??= channel("console.debug"));
+    case "warn":
+      return (consoleWarnChannel ??= channel("console.warn"));
+    case "error":
+      return (consoleErrorChannel ??= channel("console.error"));
+  }
+}
+
 export class Console {
   readonly #stdout: Writer;
   readonly #stderr: Writer;
@@ -380,21 +404,40 @@ export class Console {
   }
 
   log(...args: unknown[]): void {
+    const ch = getConsoleChannel("log");
+    if (ch.hasSubscribers) ch.publish(args);
     this.#write(
       this.#stdout,
       formatWithOptions(this.#options(this.#stdout), ...args),
     );
   }
   info(...args: unknown[]): void {
-    this.log(...args);
+    const ch = getConsoleChannel("info");
+    if (ch.hasSubscribers) ch.publish(args);
+    this.#write(
+      this.#stdout,
+      formatWithOptions(this.#options(this.#stdout), ...args),
+    );
   }
   debug(...args: unknown[]): void {
-    this.log(...args);
+    const ch = getConsoleChannel("debug");
+    if (ch.hasSubscribers) ch.publish(args);
+    this.#write(
+      this.#stdout,
+      formatWithOptions(this.#options(this.#stdout), ...args),
+    );
   }
   warn(...args: unknown[]): void {
-    this.error(...args);
+    const ch = getConsoleChannel("warn");
+    if (ch.hasSubscribers) ch.publish(args);
+    this.#write(
+      this.#stderr,
+      formatWithOptions(this.#options(this.#stderr), ...args),
+    );
   }
   error(...args: unknown[]): void {
+    const ch = getConsoleChannel("error");
+    if (ch.hasSubscribers) ch.publish(args);
     this.#write(
       this.#stderr,
       formatWithOptions(this.#options(this.#stderr), ...args),

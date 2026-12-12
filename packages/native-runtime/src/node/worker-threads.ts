@@ -43,6 +43,7 @@ import type {
   NativeWorkerThreadHost,
   NativeWorkerTurnControl,
 } from "../worker-lifecycle.ts";
+import { workerThreadsChannelPublish } from "./scheduling.ts";
 import type { NativeSharedMemoryHost } from "../shared-memory-host.ts";
 import type { NativeWaiterParkingHost } from "../shared-waiters.ts";
 import type { NativePacketMemory } from "../packet-memory.ts";
@@ -1118,6 +1119,14 @@ export function createNodeWorkerThreads(
       closePort(endpoint, false);
       complete();
     });
+    const publishWorker = workerThreadsChannelPublish();
+    if (publishWorker !== undefined)
+      callObjectValue(
+        publishWorker,
+        undefined,
+        [object],
+        realm.objectPrototype,
+      );
     return object;
   }
   const Worker = createConstructorObject<ScriptPropertyKey, unknown>(

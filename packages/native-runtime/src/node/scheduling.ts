@@ -20,10 +20,20 @@ interface NodeScheduling {
 let scheduling: NodeScheduling | undefined = undefined;
 let warningEmitter: unknown = undefined;
 let warningDispatch: unknown = undefined;
+let workerThreadsPublish: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
   warningEmitter = undefined;
+  workerThreadsPublish = undefined;
+}
+
+export function setWorkerThreadsChannelPublish(publish: unknown): void {
+  workerThreadsPublish = publish;
+}
+
+export function workerThreadsChannelPublish(): unknown {
+  return workerThreadsPublish;
 }
 
 export function setProcessWarningEmitter(emitter: unknown): void {

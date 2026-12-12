@@ -1,5 +1,8 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter, addAbortListener } from "./events.ts";
+import { channel } from "./diagnostics-channel.ts";
+
+const onUdpSocket = channel("udp.socket");
 import { invalidArgument, outOfRange } from "./coded-errors.ts";
 import {
   readReady,
@@ -172,6 +175,7 @@ export class Socket extends EventEmitter {
         });
       }
     }
+    if (onUdpSocket.hasSubscribers) onUdpSocket.publish({ socket: this });
   }
   #check(): void {
     if (this.#closed)

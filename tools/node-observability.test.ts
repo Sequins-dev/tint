@@ -8,6 +8,10 @@ import {
   m2p3ObservabilitySource,
   runNodeCoreSuiteCase,
 } from "./node-core-suite.ts";
+import {
+  m4p4DiagnosticsChannelsSource,
+  runNodeNetSuiteCase,
+} from "./node-net-suite.ts";
 
 interface PerfHooksSurface {
   performance: {
@@ -320,4 +324,23 @@ test("observability semantics match Node", () => {
 
 test("observability modules share context across native scheduler boundaries", () => {
   runNodeCoreSuiteCase("m2p3-node-observability");
+});
+
+test("built-in diagnostics channels match Node", () => {
+  const result = spawnSync(
+    process.env.NODE26 ?? process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      stripTypeScriptTypes(m4p4DiagnosticsChannelsSource) +
+        "\nconsole.log('fixture=' + await run());",
+    ],
+    { encoding: "utf8", timeout: 15000 },
+  );
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /fixture=42/);
+});
+
+test("built-in diagnostics channels publish natively", () => {
+  runNodeNetSuiteCase("m4p4-diagnostics-channels");
 });

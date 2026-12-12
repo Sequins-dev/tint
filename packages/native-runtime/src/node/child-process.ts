@@ -8,6 +8,10 @@ import {
   outOfRange,
 } from "./coded-errors.ts";
 import { EventEmitter, addAbortListener } from "./events.ts";
+import { channel, tracingChannel } from "./diagnostics-channel.ts";
+
+const onChildProcess = channel("child_process");
+const childProcessSpawnTrace = tracingChannel("child_process.spawn");
 import { c, call, constants, pathArgument, systemError } from "./fs-common.ts";
 import {
   isDarwinTarget,
@@ -981,6 +985,8 @@ export class ChildProcess extends EventEmitter {
     this.spawnfile = task.program;
     this.spawnargs = [task.argv0, ...task.arguments];
     this.connected = false;
+    if (onChildProcess.hasSubscribers)
+      onChildProcess.publish({ process: this });
     const streams: (InputPipe | OutputPipe | null)[] = [];
     for (let i = 0; i < fds.length; i++) {
       if (fds[i] === -1) {
@@ -996,7 +1002,12 @@ export class ChildProcess extends EventEmitter {
     this.stdin = s0 instanceof InputPipe ? s0 : null;
     this.stdout = s1 instanceof OutputPipe ? s1 : null;
     this.stderr = s2 instanceof OutputPipe ? s2 : null;
-    const values = start(task, fds);
+    const values = childProcessSpawnTrace.hasSubscribers
+      ? childProcessSpawnTrace.traceSync(() => start(task, fds), {
+          process: this,
+          options: task.options,
+        })
+      : start(task, fds);
     const pid = values[0] ?? -1;
     if (pid < 0) {
       setTimeout(() => {

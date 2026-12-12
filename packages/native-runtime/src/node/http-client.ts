@@ -16,6 +16,12 @@ import {
   validateHeaderName,
   type HeaderInput,
 } from "./http-message.ts";
+import { channel } from "./diagnostics-channel.ts";
+
+const onClientRequestCreated = channel("http.client.request.created");
+const onClientRequestStart = channel("http.client.request.start");
+const onClientRequestError = channel("http.client.request.error");
+const onClientResponseFinish = channel("http.client.response.finish");
 
 export interface AgentOptions {
   keepAlive?: boolean;
@@ -44,6 +50,7 @@ export interface RequestOptions {
   setHost?: boolean;
   auth?: string;
   _defaultAgent?: Agent;
+  _diagnostics?: boolean;
 }
 type ResponseListener = (message: IncomingMessage) => void;
 export interface Endpoint {
@@ -466,6 +473,8 @@ export class ClientRequest extends OutgoingMessage {
         });
       }
     }
+    if (config._diagnostics !== false && onClientRequestCreated.hasSubscribers)
+      onClientRequestCreated.publish({ request: this });
     queueMicrotask(() => {
       if (this.destroyed) return;
       try {
@@ -480,6 +489,16 @@ export class ClientRequest extends OutgoingMessage {
         this.destroy(error instanceof Error ? error : new Error(String(error)));
       }
     });
+  }
+  override _seal(): void {
+    const alreadySent = this.headersSent;
+    if (
+      !alreadySent &&
+      this.#options._diagnostics !== false &&
+      onClientRequestStart.hasSubscribers
+    )
+      onClientRequestStart.publish({ request: this });
+    super._seal();
   }
   override _startLine(): string {
     return this.method + " " + this.path + " HTTP/1.1";
@@ -542,6 +561,14 @@ export class ClientRequest extends OutgoingMessage {
           this.#head = head;
           this.#current = message;
           this.res = message;
+          if (
+            this.#options._diagnostics !== false &&
+            onClientResponseFinish.hasSubscribers
+          )
+            onClientResponseFinish.publish({
+              request: this,
+              response: message,
+            });
           if (!this.emit("response", message)) message.resume();
           return this.method === "HEAD" || status === 204 || status === 304
             ? "empty"
@@ -648,6 +675,12 @@ export class ClientRequest extends OutgoingMessage {
     const cause =
       error ??
       (this.res === null && !this.aborted ? reset("socket hang up") : null);
+    if (
+      cause !== null &&
+      this.#options._diagnostics !== false &&
+      onClientRequestError.hasSubscribers
+    )
+      onClientRequestError.publish({ request: this, error: cause });
     done(cause);
   }
 }

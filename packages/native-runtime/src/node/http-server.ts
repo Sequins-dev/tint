@@ -17,6 +17,11 @@ import {
   type HeaderMap,
 } from "./http-message.ts";
 import type { Completion } from "./stream.ts";
+import { channel } from "./diagnostics-channel.ts";
+
+const onServerRequestStart = channel("http.server.request.start");
+const onServerResponseCreated = channel("http.server.response.created");
+const onServerResponseFinish = channel("http.server.response.finish");
 
 export const STATUS_CODES: Record<number, string> = {
   100: "Continue",
@@ -504,6 +509,8 @@ export class Server extends NetServer {
           const response = new Response(message);
           connection.response = response;
           response._setSocket(socket, true);
+          if (onServerResponseCreated.hasSubscribers)
+            onServerResponseCreated.publish({ request: message, response });
           responseDone = false;
           count++;
           response.shouldKeepAlive =
@@ -516,6 +523,13 @@ export class Server extends NetServer {
             socket.destroy();
           });
           response.once("finish", () => {
+            if (onServerResponseFinish.hasSubscribers)
+              onServerResponseFinish.publish({
+                request: message,
+                response,
+                socket,
+                server: this,
+              });
             response._detachSocket();
             responseDone = true;
             if (
@@ -527,6 +541,13 @@ export class Server extends NetServer {
             advance();
             response._closeClean();
           });
+          if (onServerRequestStart.hasSubscribers)
+            onServerRequestStart.publish({
+              request: message,
+              response,
+              socket,
+              server: this,
+            });
           const rawExpect = head.headers.expect;
           if (rawExpect !== undefined && head.version === "1.1") {
             const expect = String(rawExpect).toLowerCase();

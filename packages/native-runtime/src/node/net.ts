@@ -1,5 +1,10 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "./events.ts";
+import { channel, tracingChannel } from "./diagnostics-channel.ts";
+
+const onClientSocket = channel("net.client.socket");
+const onServerSocket = channel("net.server.socket");
+const serverListenTrace = tracingChannel("net.server.listen");
 import {
   Duplex,
   type DuplexOptions,
@@ -471,6 +476,7 @@ export class Socket extends Duplex {
     const callback = listener(third) ?? listener(second);
     if (callback !== undefined) this.once("connect", callback);
     this.connecting = true;
+    if (onClientSocket.hasSubscribers) onClientSocket.publish({ socket: this });
     const host = config.host ?? "localhost";
     const needsLookup = config.path === undefined && isIP(host) === 0;
     const completeLookup = (error: unknown, entries: LookupAddress[]): void => {
@@ -1274,6 +1280,8 @@ export class Server extends EventEmitter {
       listener(first);
     if (callback !== undefined) this.once("listening", callback);
     this.#starting = config;
+    if (serverListenTrace.asyncStart.hasSubscribers)
+      serverListenTrace.asyncStart.publish({ server: this, options: config });
     netTurn(() => {
       if (this.#starting === config)
         resolveEndpoint(config, true, (error, entries) => {
@@ -1344,9 +1352,13 @@ export class Server extends EventEmitter {
       if (fd >= 0) socketClose(fd);
       if (bound) removeSocketPath(config.path);
       if (callback !== undefined) this.off("listening", callback);
+      if (serverListenTrace.error.hasSubscribers)
+        serverListenTrace.error.publish({ server: this, error });
       this.emit("error", error);
       return;
     }
+    if (serverListenTrace.asyncEnd.hasSubscribers)
+      serverListenTrace.asyncEnd.publish({ server: this });
     this.emit("listening");
   }
   #accept(): void {
@@ -1387,6 +1399,7 @@ export class Server extends EventEmitter {
         continue;
       }
       this.#connections.add(socket);
+      if (onServerSocket.hasSubscribers) onServerSocket.publish({ socket });
       socket.once("close", () => {
         this.#connections.delete(socket);
         this.#finishClose();

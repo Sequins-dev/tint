@@ -1,5 +1,8 @@
 import { invalidArgument } from "./coded-errors.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import {
+  schedulingFunction,
+  setWorkerThreadsChannelPublish,
+} from "./scheduling.ts";
 
 type Name = string | symbol;
 type Subscriber = (message: unknown, name: Name) => void;
@@ -9,6 +12,7 @@ interface Binding {
   readonly enter: (data: unknown) => Disposable;
 }
 interface TraceContext {
+  [key: string]: unknown;
   result?: unknown;
   error?: unknown;
 }
@@ -29,8 +33,8 @@ const events: readonly TraceEvent[] = [
   "error",
 ];
 
-const nextTick = schedulingFunction("nextTick");
 function reportException(error: unknown): void {
+  const nextTick = schedulingFunction("nextTick");
   if (typeof nextTick !== "function") throw error;
   nextTick(() => {
     throw error;
@@ -42,6 +46,15 @@ const activeChannels = new Map<Name, Channel>();
 const cleanup = new FinalizationRegistry<Name>((name) => {
   if (channels.get(name)?.deref() === undefined) channels.delete(name);
 });
+
+const noopDisposable: Disposable = {
+  [Symbol.dispose](): void {},
+};
+
+function disposeScopes(scopes: readonly Disposable[]): void {
+  for (let index = scopes.length - 1; index >= 0; index--)
+    scopes[index]?.[Symbol.dispose]();
+}
 
 export class Channel {
   #subscribers: Subscriber[] = [];
@@ -123,20 +136,40 @@ export class Channel {
     return true;
   }
 
+  withStoreScope(data?: unknown): Disposable {
+    if (this.#stores.length === 0) {
+      if (this.#subscribers.length !== 0) this.publish(data);
+      return noopDisposable;
+    }
+    const scopes: Disposable[] = [];
+    try {
+      for (const binding of this.#stores) scopes.push(binding.enter(data));
+      this.publish(data);
+    } catch (error) {
+      disposeScopes(scopes);
+      throw error;
+    }
+    let disposed = false;
+    return {
+      [Symbol.dispose](): void {
+        if (disposed) return;
+        disposed = true;
+        disposeScopes(scopes);
+      },
+    };
+  }
+
   runStores<Args extends unknown[], Result>(
     data: unknown,
     fn: Callback<Args, Result>,
     receiver?: unknown,
     ...args: Args
   ): Result {
-    const scopes: Disposable[] = [];
+    const scope = this.withStoreScope(data);
     try {
-      for (const binding of this.#stores) scopes.push(binding.enter(data));
-      this.publish(data);
       return Reflect.apply(fn, receiver, args);
     } finally {
-      for (let index = scopes.length - 1; index >= 0; index--)
-        scopes[index]?.[Symbol.dispose]();
+      scope[Symbol.dispose]();
     }
   }
 }
@@ -155,6 +188,94 @@ export function unsubscribe(name: Name, subscription: Subscriber): boolean {
   return target?.unsubscribe(subscription) ?? false;
 }
 
+type BoundedEvent = "start" | "end";
+interface BoundedChannels {
+  readonly start: Channel;
+  readonly end: Channel;
+}
+type BoundedHandlers = Partial<Record<BoundedEvent, Subscriber>>;
+
+function boundedChannelMember(
+  source: string | BoundedChannels,
+  event: BoundedEvent,
+): Channel {
+  if (typeof source === "string")
+    return channel("tracing:" + source + ":" + event);
+  if (typeof source !== "object" || source === null)
+    throw invalidArgument("nameOrChannels", "a string or an object", source);
+  const value = source[event];
+  if (!(value instanceof Channel))
+    throw invalidArgument("nameOrChannels." + event, "a Channel", value);
+  return value;
+}
+
+export class BoundedChannel implements BoundedChannels {
+  readonly start: Channel;
+  readonly end: Channel;
+
+  constructor(nameOrChannels: string | BoundedChannels) {
+    this.start = boundedChannelMember(nameOrChannels, "start");
+    this.end = boundedChannelMember(nameOrChannels, "end");
+  }
+
+  get hasSubscribers(): boolean {
+    return this.start.hasSubscribers || this.end.hasSubscribers;
+  }
+
+  subscribe(handlers: BoundedHandlers): void {
+    if (handlers.start) this.start.subscribe(handlers.start);
+    if (handlers.end) this.end.subscribe(handlers.end);
+  }
+
+  unsubscribe(handlers: BoundedHandlers): boolean {
+    let removed = true;
+    if (handlers.start && !this.start.unsubscribe(handlers.start))
+      removed = false;
+    if (handlers.end && !this.end.unsubscribe(handlers.end)) removed = false;
+    return removed;
+  }
+
+  withScope(data: unknown = Object.create(null)): Disposable {
+    if (!this.hasSubscribers) return noopDisposable;
+    const storeScope = this.start.withStoreScope(data);
+    const endChannel = this.end;
+    let disposed = false;
+    return {
+      [Symbol.dispose](): void {
+        if (disposed) return;
+        disposed = true;
+        try {
+          endChannel.publish(data);
+        } finally {
+          storeScope[Symbol.dispose]();
+        }
+      },
+    };
+  }
+
+  run<Args extends unknown[], Result>(
+    data: unknown,
+    fn: Callback<Args, Result>,
+    receiver?: unknown,
+    ...args: Args
+  ): Result {
+    if (!this.hasSubscribers) return Reflect.apply(fn, receiver, args);
+    const context = data === undefined ? Object.create(null) : data;
+    const scope = this.withScope(context);
+    try {
+      return Reflect.apply(fn, receiver, args);
+    } finally {
+      scope[Symbol.dispose]();
+    }
+  }
+}
+
+export function boundedChannel(
+  nameOrChannels: string | BoundedChannels,
+): BoundedChannel {
+  return new BoundedChannel(nameOrChannels);
+}
+
 function traceChannel(source: string | Channels, event: TraceEvent): Channel {
   if (typeof source === "string")
     return channel("tracing:" + source + ":" + event);
@@ -170,6 +291,8 @@ class TracingChannel implements Channels {
   readonly asyncStart: Channel;
   readonly asyncEnd: Channel;
   readonly error: Channel;
+  readonly #syncBounds: BoundedChannel;
+  readonly #asyncBounds: BoundedChannel;
 
   constructor(source: string | Channels) {
     this.start = traceChannel(source, "start");
@@ -177,9 +300,23 @@ class TracingChannel implements Channels {
     this.asyncStart = traceChannel(source, "asyncStart");
     this.asyncEnd = traceChannel(source, "asyncEnd");
     this.error = traceChannel(source, "error");
+    this.#syncBounds = new BoundedChannel({
+      start: this.start,
+      end: this.end,
+    });
+    this.#asyncBounds = new BoundedChannel({
+      start: this.asyncStart,
+      end: this.asyncEnd,
+    });
   }
   get hasSubscribers(): boolean {
-    return events.some((event) => this[event].hasSubscribers);
+    return (
+      this.start.hasSubscribers ||
+      this.end.hasSubscribers ||
+      this.asyncStart.hasSubscribers ||
+      this.asyncEnd.hasSubscribers ||
+      this.error.hasSubscribers
+    );
   }
   subscribe(handlers: Handlers): void {
     for (const event of events) {
@@ -197,27 +334,20 @@ class TracingChannel implements Channels {
   }
 
   #call<Result>(context: TraceContext, fn: () => Result): Result {
-    return this.start.runStores(context, () => {
-      try {
-        return fn();
-      } catch (error) {
-        context.error = error;
-        this.error.publish(context);
-        throw error;
-      } finally {
-        this.end.publish(context);
-      }
-    });
+    const scope = this.#syncBounds.withScope(context);
+    try {
+      return fn();
+    } catch (error) {
+      context.error = error;
+      this.error.publish(context);
+      throw error;
+    } finally {
+      scope[Symbol.dispose]();
+    }
   }
 
   #resume<Result>(context: TraceContext, fn: () => Result): Result {
-    return this.asyncStart.runStores(context, () => {
-      try {
-        return fn();
-      } finally {
-        this.asyncEnd.publish(context);
-      }
-    });
+    return this.#asyncBounds.run(context, fn);
   }
 
   traceSync<Args extends unknown[], Result>(
@@ -319,9 +449,16 @@ export function tracingChannel(
   return new TracingChannel(nameOrChannels);
 }
 
+setWorkerThreadsChannelPublish((worker: unknown): void => {
+  const ch = channel("worker_threads");
+  if (ch.hasSubscribers) ch.publish({ worker });
+});
+
 export default {
   Channel,
+  BoundedChannel,
   channel,
+  boundedChannel,
   hasSubscribers,
   subscribe,
   unsubscribe,

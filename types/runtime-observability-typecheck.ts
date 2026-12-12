@@ -8,7 +8,12 @@ import {
   triggerAsyncId,
 } from "node:async_hooks";
 import { EventEmitterAsyncResource } from "node:events";
-import { channel, tracingChannel } from "node:diagnostics_channel";
+import {
+  BoundedChannel,
+  boundedChannel,
+  channel,
+  tracingChannel,
+} from "node:diagnostics_channel";
 import hooks, {
   PerformanceObserver,
   type EventLoopUtilization,
@@ -63,6 +68,23 @@ const observed: Promise<number> = message.runStores(
   { id: 4 },
   async () => result,
 );
+const channelScope: Disposable = message.withStoreScope({ id: 5 });
+channelScope[Symbol.dispose]();
+const bounded: BoundedChannel<{ id: number }> = boundedChannel<{ id: number }>(
+  "window",
+);
+bounded.subscribe({
+  start: ({ id }) => {
+    void id;
+  },
+  end: ({ id }) => {
+    void id;
+  },
+});
+const boundedScope: Disposable = bounded.withScope({ id: 6 });
+boundedScope[Symbol.dispose]();
+const boundedResult: number = bounded.run({ id: 7 }, () => result);
+void boundedResult;
 const trace = tracingChannel<{ id: number }>("work");
 trace.subscribe({
   end: ({ id, result }) => {
