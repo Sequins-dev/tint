@@ -33,14 +33,26 @@ test("constant property keys skip ToPropertyKey and reads return values", () => 
 });
 
 for (const [source, printed, completion] of [
-  ["var o=null;o.x;", [], "TypeError"],
-  ["var o;o.x;", [], "TypeError"],
+  [
+    "var o=null;o.x;",
+    [],
+    "TypeError: Cannot read properties of null (reading 'x')",
+  ],
+  [
+    "var o;o.x;",
+    [],
+    "TypeError: Cannot read properties of undefined (reading 'x')",
+  ],
   [
     "var o=null;function f(){print('rhs');return 1}o.x=f();",
     ["rhs"],
     "TypeError",
   ],
-  ["var o=null;o.x+=1;", [], "TypeError"],
+  [
+    "var o=null;o.x+=1;",
+    [],
+    "TypeError: Cannot read properties of null (reading 'x')",
+  ],
   ["print('ab'.length+','+(1.25).toFixed(1));", ["2,1.3"], "none"],
   [
     "Object.defineProperty(Number.prototype,'me',{get(){'use strict';return typeof this},configurable:true});print((1).me);",

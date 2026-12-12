@@ -3996,7 +3996,15 @@ function lowerScriptEntry(
       value: result,
     });
   }
-  function check(error: Expression, span: Span): void {
+  function check(
+    error: Expression,
+    span: Span,
+    message: string | undefined = undefined,
+  ): void {
+    const errorArgs: Expression[] =
+      message === undefined
+        ? [id("$errors"), error]
+        : [id("$errors"), error, text(message, span)];
     if (compactResults) {
       // One out-of-line call: inlining both string checks at every result
       // multiplies native entry size (see throwIfRuntimeError).
@@ -4004,7 +4012,7 @@ function lowerScriptEntry(
         ...at(span),
         kind: "call",
         callee: id("throwIfRuntimeError", span),
-        arguments: [id("$errors"), error],
+        arguments: errorArgs,
         typeArguments: [],
       });
       return;
@@ -4049,7 +4057,7 @@ function lowerScriptEntry(
           ...at(span),
           kind: "call",
           callee: id("createRuntimeError", span),
-          arguments: [id("$errors"), error],
+          arguments: errorArgs,
           typeArguments: [],
         },
       },
@@ -4241,7 +4249,7 @@ function lowerScriptEntry(
     const fixedBinding = fixedCellReferences.get(span.start);
     if (fixedBinding !== undefined) {
       const cell = fixedCell(fixedBinding, span);
-      checkBindingInitialized(member(cell, "initialized", span), span);
+      checkBindingInitialized(member(cell, "initialized", span), span, name);
       return temporary(member(cell, "value", span), true);
     }
     const args = withGlobalIdentifierCache(
@@ -4303,7 +4311,12 @@ function lowerScriptEntry(
     if (binding === undefined) return;
     const initialized = slotInitialization.get(binding);
     if (initialized === undefined) return;
-    checkBindingInitialized(initialized, span);
+    const entry = boundBindings[binding];
+    checkBindingInitialized(
+      initialized,
+      span,
+      entry === undefined ? undefined : entry.name,
+    );
   }
   function fixedCellTable(): Statement[] {
     const type: TypeNode = {
@@ -4392,7 +4405,19 @@ function lowerScriptEntry(
       alternate: undefined,
     };
   }
-  function checkBindingInitialized(initialized: Expression, span: Span): void {
+  function checkBindingInitialized(
+    initialized: Expression,
+    span: Span,
+    name: string | undefined = undefined,
+  ): void {
+    const args: Expression[] =
+      name === undefined
+        ? [id("$errors"), text("reference", span)]
+        : [
+            id("$errors"),
+            text("reference", span),
+            text("Cannot access '" + name + "' before initialization", span),
+          ];
     statements.push({
       ...at(span),
       kind: "if",
@@ -4400,11 +4425,7 @@ function lowerScriptEntry(
       consequent: {
         ...at(span),
         kind: "throw",
-        expression: call(
-          "createRuntimeError",
-          [id("$errors"), text("reference", span)],
-          span,
-        ),
+        expression: call("createRuntimeError", args, span),
       },
       alternate: undefined,
     });
@@ -6243,7 +6264,11 @@ function lowerScriptEntry(
     if (target.kind === "call") {
       // Annex B.3.9 evaluates the call, then throws before evaluating the RHS.
       temporary(value(target), true);
-      check(text("reference", target), target);
+      check(
+        text("reference", target),
+        target,
+        "Invalid left-hand side in assignment",
+      );
       return {
         ...at(target),
         base: id("undefined"),
@@ -6324,9 +6349,11 @@ function lowerScriptEntry(
       return { ...target.base, ...at(target) };
     }
     if (target.fixedBinding !== undefined) {
+      const entry = boundBindings[target.fixedBinding];
       checkBindingInitialized(
         member(target.base, "initialized", target),
         target,
+        entry === undefined ? undefined : entry.name,
       );
       return temporary(member(target.base, "value", target), true);
     }
@@ -6548,7 +6575,11 @@ function lowerScriptEntry(
       const binding = localBindingReferences.get(target.start);
       if (binding !== undefined && boundBindings[binding]?.kind === "const") {
         if (strict || !sloppySelfBindings.has(binding))
-          check(text("type", target), target);
+          check(
+            text("type", target),
+            target,
+            "Assignment to constant variable.",
+          );
       } else storeSlot(target.base, bindingWriteValue(value, target), target);
       return;
     }
@@ -6558,14 +6589,16 @@ function lowerScriptEntry(
       const binding = boundBindings[fixedBinding];
       if (binding === undefined) throw "FIXED_BINDING_CELL_INVARIANT";
       if (binding.kind === "import") {
-        check(text("type", target), target);
+        check(text("type", target), target, "Assignment to constant variable.");
         return;
       }
       checkBindingInitialized(
         member(target.base, "initialized", target),
         target,
+        binding.name,
       );
-      if (!binding.mutable) check(text("type", target), target);
+      if (!binding.mutable)
+        check(text("type", target), target, "Assignment to constant variable.");
       else
         storeSlot(
           member(target.base, "value", target),
@@ -6845,7 +6878,7 @@ function lowerScriptEntry(
     span: Span,
   ): Expression {
     if (target.superReceiver !== undefined) {
-      check(text("reference", span), span);
+      check(text("reference", span), span, "Unsupported reference to 'super'");
       return { ...at(span), kind: "boolean", value: true };
     }
     const property = target.property;
@@ -8032,7 +8065,14 @@ function lowerScriptEntry(
                     ...at(s),
                     kind: "call",
                     callee: id("createRuntimeError", s),
-                    arguments: [id("$errors"), text("reference", s)],
+                    arguments: [
+                      id("$errors"),
+                      text("reference", s),
+                      text(
+                        "Cannot access '" + name + "' before initialization",
+                        s,
+                      ),
+                    ],
                     typeArguments: [],
                   },
                 };
@@ -20360,7 +20400,16 @@ function lowerScriptEntry(
           kind: "throw",
           expression: call(
             "createRuntimeError",
-            [id("$errors"), text("syntax")],
+            [
+              id("$errors"),
+              text("syntax"),
+              text(
+                "Private field '" +
+                  name +
+                  "' must be declared in an enclosing class",
+                generated,
+              ),
+            ],
             generated,
           ),
         },

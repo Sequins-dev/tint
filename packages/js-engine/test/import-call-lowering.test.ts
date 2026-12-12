@@ -81,9 +81,9 @@ test("import-free lowering retains the caller-policy output contract", () => {
     [
       "export let a = 1; export function f(){ return a; }",
       true,
-      "3bd985f9da6c2b0e",
+      "5ae1358b27b885a5",
     ],
-    ['import {x} from "./x"; export default x;', true, "67c98bacde752d99"],
+    ['import {x} from "./x"; export default x;', true, "600981fc6b00b316"],
     ["export async function g(){ await 1; }", true, "fae4fd48798feb95"],
     ["export const o = {a(){ return this?.b; }};", true, "c71d778ab59bbf26"],
   ];

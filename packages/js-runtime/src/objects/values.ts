@@ -3,6 +3,7 @@ import { viewSymbolValue } from "./symbols.ts";
 import {
   viewBigIntValue,
   bigIntToBoolean,
+  bigIntToString,
   compareBigIntValues,
 } from "./bigints.ts";
 import { sameValue } from "./operators.ts";
@@ -49,6 +50,7 @@ import {
   objectFlagUsedAsPrototype,
   propertyAccessor,
 } from "./operations.ts";
+import { setPendingErrorMessage } from "../environments/records/index.ts";
 import { arrayElementCount, readArrayElement } from "./array-elements.ts";
 import { callObject, callObjectCore, constructObjectCore } from "./call.ts";
 import { toObjectValue } from "./boxing.ts";
@@ -62,13 +64,75 @@ import {
   type PropertyEnumeration,
 } from "./enumeration.ts";
 
+function describePrimitiveContractValueType(
+  value: unknown,
+  realm: ErrorRealm,
+): string {
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "object") {
+    if (viewBigIntValue(value) !== undefined) return "bigint";
+    if (viewSymbolValue(value) !== undefined) return "symbol";
+    const object = viewObjectValue(value, realm.objectPrototype);
+    if (object?.internalRareSlots?.internalCall !== undefined)
+      return "function";
+    return "object";
+  }
+  return kind;
+}
+
+function describePrimitiveContractMask(allowed: number): string {
+  const parts: string[] = [];
+  if ((allowed & primitiveContractBit("number")) !== 0) parts.push("number");
+  if ((allowed & primitiveContractBit("string")) !== 0) parts.push("string");
+  if ((allowed & primitiveContractBit("boolean")) !== 0) parts.push("boolean");
+  if ((allowed & primitiveContractBit("bigint")) !== 0) parts.push("bigint");
+  if ((allowed & primitiveContractBit("symbol")) !== 0) parts.push("symbol");
+  if ((allowed & primitiveContractBit("null")) !== 0) parts.push("null");
+  if ((allowed & primitiveContractBit("undefined")) !== 0)
+    parts.push("undefined");
+  if ((allowed & primitiveContractBit("never")) !== 0) parts.push("never");
+  return parts.length === 0 ? "never" : parts.join(" | ");
+}
+
+export function describeRuntimeValue(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return String(value);
+  const symbol = viewSymbolValue(value);
+  if (symbol !== undefined) {
+    const description = symbol.description;
+    return description === undefined
+      ? "Symbol()"
+      : "Symbol(" + description + ")";
+  }
+  const bigint = viewBigIntValue(value);
+  if (bigint !== undefined) return bigIntToString(bigint, 10) ?? "BigInt";
+  return "Value";
+}
+
+function propertyKeyText(key: ScriptPropertyKey): string {
+  if (typeof key === "string") return key;
+  const description = key.description;
+  return description === undefined ? "Symbol()" : "Symbol(" + description + ")";
+}
+
 export function checkPrimitiveContract(
   realm: ErrorRealm,
   value: unknown,
   allowed: number,
 ): unknown {
   if (!acceptsPrimitiveContract(value, allowed))
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(
+      realm,
+      "type",
+      "Cannot assign " +
+        describePrimitiveContractValueType(value, realm) +
+        " to contracted " +
+        describePrimitiveContractMask(allowed),
+    );
   return value;
 }
 
@@ -1483,7 +1547,12 @@ export function isArrayValue(value: unknown, realm: ErrorRealm): boolean {
     const proxy = exotic === undefined ? undefined : exotic.internalProxyData;
     if (proxy === undefined)
       return (object.internalFlags & objectFlagArrayData) !== 0;
-    if (proxy.target === undefined) throw createRuntimeError(realm, "type");
+    if (proxy.target === undefined)
+      throw createRuntimeError(
+        realm,
+        "type",
+        "Cannot perform 'IsArray' on a proxy that has been revoked",
+      );
     object = proxy.target;
   }
   return false;
@@ -1597,8 +1666,13 @@ export function callObjectValue(
   arguments_: readonly unknown[],
   witness: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): { readonly error: "none" | "type"; readonly value: unknown } {
+  const object = viewObjectValue(value, witness);
+  if (object === undefined) {
+    setPendingErrorMessage(describeRuntimeValue(value) + " is not a function");
+    return { error: "type", value: undefined };
+  }
   return callObject<ScriptPropertyKey, unknown>(
-    viewObjectValue(value, witness),
+    object,
     receiver,
     arguments_,
     undefined,
@@ -1616,7 +1690,12 @@ export function callRegisterObjectValue(
   second: unknown,
 ): unknown {
   const object = viewObjectValue(value, realm.objectPrototype);
-  if (object === undefined) throw createRuntimeError(realm, "type");
+  if (object === undefined)
+    throw createRuntimeError(
+      realm,
+      "type",
+      describeRuntimeValue(value) + " is not a function",
+    );
   const entry = object.internalRegisterCall;
   const invoke = entry?.invoke;
   const active = realm.agent.activeContext;
@@ -1637,7 +1716,12 @@ export function callRegisterObjectValue(
     args,
     undefined,
   );
-  if (result.error !== "none") throw createRuntimeError(realm, "type");
+  if (result.error !== "none")
+    throw createRuntimeError(
+      realm,
+      "type",
+      describeRuntimeValue(value) + " is not a function",
+    );
   return result.value;
 }
 
@@ -1656,7 +1740,12 @@ export function callWideRegisterObjectValue(
   sixth: unknown,
 ): unknown {
   const object = viewObjectValue(value, realm.objectPrototype);
-  if (object === undefined) throw createRuntimeError(realm, "type");
+  if (object === undefined)
+    throw createRuntimeError(
+      realm,
+      "type",
+      describeRuntimeValue(value) + " is not a function",
+    );
   const entry = object.internalRegisterCall;
   const active = realm.agent.activeContext;
   if (
@@ -1694,7 +1783,12 @@ export function callWideRegisterObjectValue(
     args,
     undefined,
   );
-  if (result.error !== "none") throw createRuntimeError(realm, "type");
+  if (result.error !== "none")
+    throw createRuntimeError(
+      realm,
+      "type",
+      describeRuntimeValue(value) + " is not a function",
+    );
   return result.value;
 }
 
@@ -1824,7 +1918,15 @@ export function readObjectValueProperty(
   realm: ErrorRealm,
 ): unknown {
   if (base === null || base === undefined)
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(
+      realm,
+      "type",
+      "Cannot read properties of " +
+        (base === null ? "null" : "undefined") +
+        " (reading '" +
+        propertyKeyText(key) +
+        "')",
+    );
   return propertyValueOf(base, key, base, hooks, realm);
 }
 
@@ -1838,7 +1940,15 @@ export function readDynamicObjectProperty(
   realm: ErrorRealm,
 ): unknown {
   if (base === null || base === undefined)
-    throw createRuntimeError(realm, "type");
+    throw createRuntimeError(
+      realm,
+      "type",
+      "Cannot read properties of " +
+        (base === null ? "null" : "undefined") +
+        " (reading '" +
+        String(key) +
+        "')",
+    );
   if (typeof key === "number") {
     const object = viewObjectValue(base, realm.objectPrototype);
     const elements =

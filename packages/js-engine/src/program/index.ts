@@ -2544,7 +2544,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     if(realm.unsupported)throw error;
     finishCustomizedDynamicImport(referrer,payload,{ok:false,error});return;
    }
-   if(target===undefined){finishCustomizedDynamicImport(referrer,payload,{ok:false,error:createRuntimeError(realm,"type")});return;}
+   if(target===undefined){finishCustomizedDynamicImport(referrer,payload,{ok:false,error:missingModuleError(request.specifier,from)});return;}
    finishCustomizedDynamicImport(referrer,payload,{ok:true,module:record(target)});return;
   }`;
   const builtinResolution =
@@ -2915,12 +2915,21 @@ ${edges}
          : "") +
        `realm.importMetaUrl=(hostDefined:unknown):string|undefined=>typeof hostDefined==="number"?${hookUrls !== undefined ? "urls" : "importMetaUrls"}[hostDefined]:undefined;`
  }
+ function missingModuleError(specifier:string,from:unknown):OrdinaryObject<ScriptPropertyKey,unknown>{
+  const metaUrl=realm.importMetaUrl;
+  const parent=metaUrl===undefined?undefined:metaUrl(from);
+  const kind=specifier.startsWith("./")||specifier.startsWith("../")||specifier.startsWith("/")||specifier.startsWith("file:")?"module":"package";
+  const message=parent===undefined?"Cannot find "+kind+" '"+specifier+"'":"Cannot find "+kind+" '"+specifier+"' imported from "+parent;
+  const err=createRuntimeError(realm,"error",message);
+  createDataProperty<ScriptPropertyKey,unknown>(err,"code","ERR_MODULE_NOT_FOUND",hooks);
+  return err;
+ }
  realm.moduleLoader=(referrer:ModuleReferrer,request:ModuleRequest,hostDefined:unknown,payload:ModuleLoadPayload):void=>{
   ${customizedImport}
   ${builtinResolution}
   const from=referrer.kind==="module"?referrer.hostDefined:undefined;
   const target=typeof from==="number"?edges.get(String(from)+"\\u0000"+request.specifier):undefined;
-  if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:createRuntimeError(realm,"type")});return;}
+  if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:missingModuleError(request.specifier,from)});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
  ${globalPreludeSource(perfIndex, performanceGlobals)}

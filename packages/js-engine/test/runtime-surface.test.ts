@@ -18,12 +18,12 @@ const corpus = [
   {
     source:
       "var a=1;let b={x:a,get y(){return 1},[a]:2};for(var k in b){} delete b.x;delete missing;typeof zz;",
-    sha256: "81b268f0a51d052b2f40e54e19dc005643cd60e037792eced26f61238090b313",
+    sha256: "2aab1c72b9a0c821e4abc342a2c74144b9ed01d20eb56efc080ae55368abc28e",
   },
   {
     source:
       "class A{#p=1;static m(){return 1}get g(){return this.#p}}class B extends A{constructor(){super();this.q=super.g}}",
-    sha256: "74a37103f0f14a251e39dc392f2139849b34b19eac78a45da0954e5c6ac0148f",
+    sha256: "b4b71079c5b0ee12b0c0d51fe8026f8d06c33c337b1349cd3fedd94d5a337223",
   },
   {
     source:
@@ -52,7 +52,7 @@ const corpus = [
   },
   {
     source: "const pattern=/(?<name>x)/u;const number=1n;number+2n;",
-    sha256: "ed8b2693e7889eace8552a1fd5c4cb8e66ecd9038ac8861e0ba53876ac3c53dc",
+    sha256: "acfa0a9466af93f259a729c901be8ccb1395431f09d027dfb4af5180a2681bd6",
   },
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {

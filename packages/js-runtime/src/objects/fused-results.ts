@@ -1,5 +1,4 @@
-import { viewSymbolValue, type ScriptPropertyKey } from "./symbols.ts";
-import { bigIntToString, viewBigIntValue } from "./bigints.ts";
+import type { ScriptPropertyKey } from "./symbols.ts";
 import type { ObjectHooks, OrdinaryObject } from "./operations.ts";
 import { throwIfRuntimeError, type ErrorRealm } from "./errors.ts";
 import {
@@ -9,6 +8,7 @@ import {
 import { objectPropertyKey, stringValue } from "./coercion.ts";
 import {
   callObjectValue,
+  describeRuntimeValue,
   getObjectValueProperty,
   getObjectValuePropertyWithReceiver,
   setObjectValueProperty,
@@ -81,24 +81,6 @@ function propertyKeyText(key: ScriptPropertyKey): string {
   if (typeof key === "string") return key;
   const description = key.description;
   return description === undefined ? "Symbol()" : "Symbol(" + description + ")";
-}
-
-function describeRuntimeValue(value: unknown): string {
-  if (value === undefined) return "undefined";
-  if (value === null) return "null";
-  if (typeof value === "string") return value;
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "number") return String(value);
-  const symbol = viewSymbolValue(value);
-  if (symbol !== undefined) {
-    const description = symbol.description;
-    return description === undefined
-      ? "Symbol()"
-      : "Symbol(" + description + ")";
-  }
-  const bigint = viewBigIntValue(value);
-  if (bigint !== undefined) return bigIntToString(bigint, 10) ?? "BigInt";
-  return "Value";
 }
 
 export function getObjectValuePropertyOrThrow(
