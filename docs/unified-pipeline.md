@@ -192,6 +192,55 @@ a passing value keeps its identity. Types without a run-time test yet (lists,
 functions, object types with several layouts) are rejected at compile time.
 Other `as` assertions keep their compile-time meaning (upcasts).
 
+**Structural assignability, provenance, and intrinsic classes.** General-path
+contracts match TypeScript 6.0.3 structural assignability while preserving
+declared-type provenance:
+
+- **Per-reference declared-type provenance:** explicitly annotated object and
+  result-checked callable bindings carry a transparent contract view
+  (`objectFlagContractView`) referencing the underlying JS object alongside the
+  declared contract schema. ECMAScript `===`, `Object.is`, `Map`/`Set`, and
+  `WeakMap`/`WeakSet` key identity unwrap the view so the underlying object
+  identity is preserved and open aliases (such as `const record = { x: 1 }`)
+  are never contaminated. Unannotated forwarding (`const forwarded = alias`),
+  untyped helpers, and dynamic object storage preserve the declared-type view.
+  When a contract-typed reference enters another contract, admission checks
+  TypeScript assignability from the declared source type (for example, an
+  `interface` or `class` without an explicit string index signature is rejected
+  by `{ [k: string]: T }` like TS2345, whereas an open object or object type
+  literal with compatible fields passes).
+- **Callable and method members:** method signatures and function-typed
+  properties validate callability on admission and check their declared return
+  types at the call boundary when invoked through a contract-typed view. Call
+  and construct signatures combined with properties, number index signatures,
+  and computed keys preserve enforcement of all representable members instead
+  of dropping the enclosing contract.
+- **User classes:** classes with no `private`, `protected`, or `#private`
+  instance members (own or inherited) and no nominal builtin base lower to a
+  structural object contract over their public instance shape (unannotated
+  fields remain open). Classes with `private`, `protected`, or `#private`
+  members or a nominal base keep a nominal prototype-chain check.
+- **Intrinsic classes:** `Error`, `TypeError`, `RangeError`, `ReferenceError`,
+  `SyntaxError`, `URIError`, and `EvalError` use the structural error shape
+  (`name: string`, `message: string`, optional `stack?: string`, optional
+  `cause?: unknown`); `AggregateError` additionally requires
+  `errors: unknown[]`. Internal-slot builtins use `builtin-instance` nominal
+  prototype checks: `Date`, `RegExp`, `Promise`, `ArrayBuffer`,
+  `SharedArrayBuffer`, `DataView`, `Int8Array`, `Uint8Array`,
+  `Uint8ClampedArray`, `Int16Array`, `Uint16Array`, `Int32Array`,
+  `Uint32Array`, `Float16Array`, `Float32Array`, `Float64Array`,
+  `BigInt64Array`, `BigUint64Array`, `WeakMap`, `WeakSet`, `WeakRef`, and
+  `FinalizationRegistry` (`Map`/`ReadonlyMap` and `Set`/`ReadonlySet` use
+  dedicated collection contracts).
+- **Unenrollable values and deliberate contract TypeErrors:** validation is
+  separated from enrollment so immutable primitives (`"abc"` for
+  `{ length: number }`, `1.5` for `{ toFixed(d: number): string }`) and exotic
+  objects (arrays, functions, typed arrays) satisfy structural object contracts
+  without spurious TypeErrors, while writes through a contract view remain
+  checked. Mutating a `readonly T[]` / `ReadonlyArray<T>` through an `as T[]`
+  cast and redefining a contracted property slot as an accessor via
+  `Object.defineProperty(p, "x", { get })` deliberately throw `TypeError`.
+
 Today's typed checker does the opposite for open slots: it treats the
 inferred type as a contract and rejects the program, which sends the module
 to the general fallback. Probed on 2026-11-17: `let y = 1; y = ...` ("value

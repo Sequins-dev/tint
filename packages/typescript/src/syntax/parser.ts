@@ -700,7 +700,8 @@ function parseSource(
         fail("parameter decorators are not supported", "UNSUPPORTED_SYNTAX");
       // Constructor parameter properties: `private readonly x: T`.
       let property = false,
-        propReadonly = false;
+        propReadonly = false,
+        propAccessibility: "private" | "protected" | undefined;
       while (
         properties !== undefined &&
         (at("public") ||
@@ -717,6 +718,8 @@ function parseSource(
       ) {
         typescriptSyntax();
         if (at("readonly")) propReadonly = true;
+        else if (at("private")) propAccessibility = "private";
+        else if (at("protected")) propAccessibility = "protected";
         take();
         property = true;
       }
@@ -802,6 +805,9 @@ function parseSource(
         initializer,
         ...(property ? { parameterProperty: p.value } : {}),
         ...(propReadonly ? { parameterReadonly: true } : {}),
+        ...(propAccessibility !== undefined
+          ? { parameterAccessibility: propAccessibility }
+          : {}),
         start: p.start,
         end: end(),
       });
@@ -1923,7 +1929,8 @@ function parseSource(
         // `declare` and `abstract` members contribute contracts without
         // emitting runtime properties, initializers, or prototype slots.
         let ambient: "abstract" | "declare" | undefined,
-          readonlyField = false;
+          readonlyField = false,
+          accessibility: "private" | "protected" | undefined;
         const memberModifiers = (): void => {
           while (
             language !== "javascript" &&
@@ -1941,6 +1948,8 @@ function parseSource(
           ) {
             if (at("abstract")) ambient = "abstract";
             else if (at("declare")) ambient = "declare";
+            else if (at("private")) accessibility = "private";
+            else if (at("protected")) accessibility = "protected";
             if (at("readonly")) readonlyField = true;
             take();
           }
@@ -2173,6 +2182,7 @@ function parseSource(
               async,
               key,
               ...(privateName ? { private: true } : {}),
+              ...(accessibility !== undefined ? { accessibility } : {}),
               computed,
               static: isStatic,
               ambient,
@@ -2258,6 +2268,7 @@ function parseSource(
             async,
             key,
             ...(privateName ? { private: true } : {}),
+            ...(accessibility !== undefined ? { accessibility } : {}),
             computed,
             static: isStatic,
             ...genericSyntax(generics),
@@ -2321,6 +2332,7 @@ function parseSource(
             accessor,
             key,
             ...(privateName ? { private: true } : {}),
+            ...(accessibility !== undefined ? { accessibility } : {}),
             ...(readonlyField ? { readonly: true } : {}),
             ...(optional ? { optional: true } : {}),
             ...(definite ? { definite: true } : {}),

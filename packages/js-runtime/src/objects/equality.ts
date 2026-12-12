@@ -1,5 +1,5 @@
 import { viewSymbolValue } from "./symbols.ts";
-import { viewObjectValue } from "./values.ts";
+import { scriptStrictEqual, viewObjectValue } from "./values.ts";
 import { throwIfRuntimeError, type ErrorRealm } from "./errors.ts";
 import type { ObjectHooks } from "./operations.ts";
 import { primitiveValue } from "./coercion.ts";
@@ -125,7 +125,7 @@ export function looselyEqual(
       return { error: "none", value: true };
   }
   if (typeof left === typeof right)
-    return { error: "none", value: left === right };
+    return { error: "none", value: scriptStrictEqual(left, right) };
   if (
     (left === null && right === undefined) ||
     (left === undefined && right === null)

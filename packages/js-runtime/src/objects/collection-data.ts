@@ -5,6 +5,9 @@ import {
   compareBigIntValues,
   type BigIntValue,
 } from "./bigints.ts";
+import { objectFlagContractView, unwrapContractView } from "./operations.ts";
+import type { ScriptPropertyKey } from "./symbols.ts";
+import { viewObjectValue } from "./values.ts";
 
 function hashMapString(value: string): number {
   let hash = 0;
@@ -19,6 +22,26 @@ function hashBigIntValue(value: BigIntValue): number {
 
 function sameOtherKey(left: unknown, right: unknown): boolean {
   if (left === right) return true;
+  if (
+    typeof left === "object" &&
+    left !== null &&
+    typeof right === "object" &&
+    right !== null
+  ) {
+    const lo = viewObjectValue(left);
+    if (lo !== undefined) {
+      const ro = viewObjectValue(right);
+      if (ro !== undefined) {
+        return (
+          ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
+            0 &&
+          unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
+            unwrapContractView<ScriptPropertyKey, unknown>(ro)
+        );
+      }
+      return false;
+    }
+  }
   const a = viewBigIntValue(left);
   if (a === undefined) return false;
   const b = viewBigIntValue(right);

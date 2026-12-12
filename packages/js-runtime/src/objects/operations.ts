@@ -122,6 +122,20 @@ export const objectFlagContractObserved = 64;
 /** Set on objects reached as descendants during non-enrolling validation so
  * mutating them bumps `contractObservationEpoch` and invalidates ancestors. */
 export const objectFlagContractObservedChild = 128;
+/** Set on transparent per-reference contract views (Option 3 provenance). */
+export const objectFlagContractView = 256;
+
+export interface ContractViewData<Key, Value> {
+  readonly target: OrdinaryObject<Key, Value>;
+  readonly schema: ObjectShapeContract;
+}
+
+export function unwrapContractView<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+): OrdinaryObject<Key, Value> {
+  if ((object.internalFlags & objectFlagContractView) === 0) return object;
+  return object.internalRareSlots?.internalContractView?.target ?? object;
+}
 export const contractObservationEpoch = { value: 1 };
 export const objectFlagsPackedArray =
   objectFlagExtensible | objectFlagDictionary | objectFlagArrayData;
@@ -195,6 +209,7 @@ export interface OrdinaryRareSlots<Key, Value> {
   /** Lazy numeric-key view of own descriptor storage. Null is an empty view. */
   internalIndexedProperties: IndexedPropertyLayout<Value> | null | undefined;
   internalPropertyContract: PropertyWriteContract<Key, Value> | undefined;
+  internalContractView: ContractViewData<Key, Value> | undefined;
   /** Packed elements retained read-only after attaching a property contract.
    * Moving elements out of `internalArrayElements` forces every inline element
    * store to miss to the contract-checked path while preserving O(1) reads and
@@ -866,6 +881,7 @@ export function ensureRareSlots<Key, Value>(
     internalArgumentsData: false,
     internalIndexedProperties: undefined,
     internalPropertyContract: undefined,
+    internalContractView: undefined,
     internalContractedElements: undefined,
     internalValidatedEpoch: 0,
     internalValidatedSchema0: 0,
@@ -1212,6 +1228,59 @@ export function createConstructorObject<Key, Value>(
     context,
   );
 }
+export function createContractViewObject<Key, Value>(
+  target: OrdinaryObject<Key, Value>,
+  schema: ObjectShapeContract,
+  methods: ObjectInternalMethods<Key, Value>,
+  internalCall: ObjectCall<Value> | undefined,
+  internalConstruct: ObjectConstruct<Value> | undefined,
+): OrdinaryObject<Key, Value> {
+  return {
+    internalShape: undefined,
+    prototype: target.prototype,
+    internalFlags:
+      objectFlagExtensible | objectFlagDictionary | objectFlagContractView,
+    internalPropertyEpoch: 0,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: methods,
+    internalRareSlots: {
+      properties: undefined,
+      internalChildShape: undefined,
+      internalCall,
+      internalConstruct,
+      internalExoticSlots: undefined,
+      internalImmutablePrototype: false,
+      internalArgumentsData: false,
+      internalIndexedProperties: undefined,
+      internalPropertyContract: undefined,
+      internalContractView: { target, schema },
+      internalContractedElements: undefined,
+      internalValidatedEpoch: 0,
+      internalValidatedSchema0: 0,
+      internalValidatedSchema1: 0,
+      internalPrivateElements: undefined,
+      internalTailDispatch: undefined,
+      internalBoundTarget: undefined,
+      internalHomeObject: undefined,
+      internalDataAliases: undefined,
+      internalArrayChildShape: undefined,
+      internalCryptoDigest: undefined,
+      internalTimerId: 0,
+      internalFiredTimer: undefined,
+      internalExecutionContext: undefined,
+    },
+    internalValue0: undefined,
+    internalValue1: undefined,
+    internalValue2: undefined,
+    internalValue3: undefined,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
 export function createExoticObject<Key, Value>(
   prototype: OrdinaryObject<Key, Value> | undefined,
   methods: ObjectInternalMethods<Key, Value>,
@@ -1262,6 +1331,7 @@ function allocateObject<Key, Value>(
           internalArgumentsData: false,
           internalIndexedProperties: undefined,
           internalPropertyContract: undefined,
+          internalContractView: undefined,
           internalContractedElements: undefined,
           internalValidatedEpoch: 0,
           internalValidatedSchema0: 0,
@@ -3764,6 +3834,12 @@ export function lookupCachedScriptProperty(
   global: ScriptPropertyStubCache,
   slotWord: number,
 ): ScriptObject | undefined {
+  if ((object.internalFlags & objectFlagContractView) !== 0) {
+    const cv = object.internalRareSlots?.internalContractView;
+    if (cv === undefined || cv.schema.hasResultCheckedFields === true)
+      return undefined;
+    object = cv.target;
+  }
   const shape = cacheableShape(object, key);
   if (shape === undefined) return undefined;
   const stubIndex = ((shape.hash ^ cache.nameHash) >>> 0) & 255;
@@ -4233,6 +4309,26 @@ export function getProperty<Key, Value>(
   hooks: ObjectHooks<Value>,
 ): Value {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
+  if ((cursor.internalFlags & objectFlagContractView) !== 0) {
+    const cv = cursor.internalRareSlots?.internalContractView;
+    if (cv !== undefined && cv.schema.hasResultCheckedFields !== true) {
+      const target = cv.target;
+      if (
+        target.internalMethods === undefined &&
+        (target.internalFlags & objectFlagDictionary) === 0
+      ) {
+        const shape = target.internalShape;
+        const index =
+          shape === undefined ? -1 : shapeKeyIndex<Key, Value>(shape, key);
+        if (
+          shape !== undefined &&
+          index >= 0 &&
+          ((shape.kinds[index] ?? 0) & propertyAccessor) === 0
+        )
+          return fastValue<Key, Value>(target, shape, index);
+      }
+    }
+  }
   while (cursor !== undefined) {
     const method = cursor.internalMethods?.get;
     if (method !== undefined) return method(cursor, key, receiver, hooks);
