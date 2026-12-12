@@ -53,6 +53,52 @@ test(
   },
 );
 
+test(
+  "an uncaught stack overflow prints RangeError and a symbolicated throw-site trace",
+  {
+    skip:
+      nativeFixtureTarget().arch === "x86_64" &&
+      "linux-x86_64 does not yet support stackTraces diagnostics",
+  },
+  () => {
+    const overflowFixture = `function recurse(n: number): number {
+  if (n < 0) return 0;
+  return recurse(n + 1) + 1;
+}
+export function run(): number {
+  return recurse(1);
+}
+`;
+    const image = verifyHostedFixture(
+      overflowFixture,
+      "stack-overflow-trace-test",
+      [],
+      [],
+      [],
+      [],
+      {
+        requireTyped: true,
+        managedBytes: 4194304,
+        allocationCapacity: 65536,
+        stackBytes: 262144,
+        stackTraces: true,
+      },
+    );
+    try {
+      const run = runCapturingStandardError(image);
+      assert.equal(run.status, 1, run.session);
+      assert.match(
+        run.stderr,
+        /^Uncaught RangeError: stack overflow or impossible allocation\n/,
+      );
+      assert.match(run.stderr, /\n {4}at fixture:recurse \(/);
+      assert.match(run.stderr, /\n {4}at fixture:recurse \(fixture:3:10\)/);
+    } finally {
+      rmSync(dirname(image), { recursive: true, force: true });
+    }
+  },
+);
+
 test("default images report uncaught throws to stderr and exit 1", () => {
   const image = verifyHostedFixture(
     typedStackTraceFixture,

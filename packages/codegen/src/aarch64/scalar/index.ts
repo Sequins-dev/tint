@@ -9353,7 +9353,7 @@ function emitModuleForms(
               }
             }
           }
-          const temporaryPlan = planTemporarySlots(fn, classes, work(1000000));
+          const temporaryPlan = planTemporarySlots(fn, classes, work(40000000));
           let referenceCount = 0,
             generalCount = 0,
             registerReferenceCount = 0;
@@ -9431,46 +9431,137 @@ function emitModuleForms(
           for (let i = 0; i < generalCount; i++)
             temporaryGenerals.push(generalOffset + i * 16);
           maximumCursor = scalarOffset;
+          const scalarLastUse = new Uint32Array(values.length),
+            scalarPool = new Uint8Array(values.length);
+          let scalarStamp = 0;
+          const scalarUseStamp = new Uint32Array(values.length),
+            freeScalarInt8: number[] = [],
+            freeScalarFloat8: number[] = [],
+            freeScalar16: number[] = [];
           for (const block of fn.blocks) {
             if (block === undefined) throw "block invariant";
+            scalarStamp++;
+            freeScalarInt8.length = 0;
+            freeScalarFloat8.length = 0;
+            freeScalar16.length = 0;
+            for (let index = 0; index < block.instructions.length; index++) {
+              const op = block.instructions[index];
+              if (op === undefined) throw "instruction invariant";
+              visitInstructionOperands(op, (operand) => {
+                const compact = valueIds.intern(operand);
+                scalarUseStamp[compact] = scalarStamp;
+                scalarLastUse[compact] = index + 1;
+              });
+            }
+            visitTerminatorOperands(block.terminator, (operand) => {
+              const compact = valueIds.intern(operand);
+              scalarUseStamp[compact] = scalarStamp;
+              scalarLastUse[compact] = block.instructions.length + 1;
+            });
             let referenceCursor = valuesOffset,
               generalCursor = generalOffset;
             cursor = scalarOffset;
-            for (const op of block.instructions) {
+            for (
+              let operationIndex = 0;
+              operationIndex < block.instructions.length;
+              operationIndex++
+            ) {
+              const op = block.instructions[operationIndex];
               if (op === undefined) throw "instruction invariant";
               const id = instructionResult(op);
               // Aliased loads keep their slot word as home.
-              if (id === undefined || aliasedLoad(id)) continue;
-              const type = value(id).type,
-                register = referenceTemporary(id);
-              if (register !== 0) {
-                values[valueIds.intern(id)] = {
-                  type,
-                  offset:
-                    registerReferenceOffset +
-                    ((referenceHomes[register - 36] ?? 0) - 1) * 8,
-                };
-              } else if (isManagedValue(id, type)) {
-                values[valueIds.intern(id)] = {
-                  type,
-                  offset:
-                    temporaryPlan === undefined
-                      ? referenceCursor
-                      : valuesOffset + (temporaryPlan.slots[id] ?? 0) * 8,
-                };
-                referenceCursor += 8;
-              } else if (type === "general") {
-                values[valueIds.intern(id)] = {
-                  type,
-                  offset:
-                    temporaryPlan === undefined
-                      ? generalCursor
-                      : generalOffset + (temporaryPlan.slots[id] ?? 0) * 16,
-                };
-                generalCursor += 16;
-              } else {
-                values[valueIds.intern(id)] = { type, offset: cursor };
-                cursor += scalarByteLength(type);
+              if (id !== undefined && !aliasedLoad(id)) {
+                const compact = valueIds.intern(id),
+                  type = value(id).type,
+                  register = referenceTemporary(id);
+                if (register !== 0) {
+                  values[compact] = {
+                    type,
+                    offset:
+                      registerReferenceOffset +
+                      ((referenceHomes[register - 36] ?? 0) - 1) * 8,
+                  };
+                  scalarPool[compact] = 0;
+                } else if (isManagedValue(id, type)) {
+                  values[compact] = {
+                    type,
+                    offset:
+                      temporaryPlan === undefined
+                        ? referenceCursor
+                        : valuesOffset + (temporaryPlan.slots[id] ?? 0) * 8,
+                  };
+                  referenceCursor += 8;
+                  scalarPool[compact] = 0;
+                } else if (type === "general") {
+                  values[compact] = {
+                    type,
+                    offset:
+                      temporaryPlan === undefined
+                        ? generalCursor
+                        : generalOffset + (temporaryPlan.slots[id] ?? 0) * 16,
+                  };
+                  generalCursor += 16;
+                  scalarPool[compact] = 0;
+                } else {
+                  const bytes = scalarByteLength(type);
+                  const transientReg = transientRegisters?.[compact] ?? 0;
+                  const canReuse = !leafRegisters && transientReg === 0;
+                  const poolId = !canReuse
+                    ? 0
+                    : bytes === 16
+                      ? 3
+                      : type === "boolean" ||
+                          type === "word64" ||
+                          lengthOnlySlices[compact] === 1 ||
+                          (type === "number" && integerUses[compact] === 1)
+                        ? 1
+                        : 2;
+                  const pool =
+                    poolId === 3
+                      ? freeScalar16
+                      : poolId === 1
+                        ? freeScalarInt8
+                        : freeScalarFloat8;
+                  const reused = canReuse ? pool.pop() : undefined;
+                  if (reused !== undefined) {
+                    values[compact] = { type, offset: reused };
+                  } else {
+                    values[compact] = { type, offset: cursor };
+                    cursor += bytes;
+                  }
+                  scalarPool[compact] = poolId;
+                }
+              }
+              const position = operationIndex + 1;
+              visitInstructionOperands(op, (operand) => {
+                const compact = valueIds.intern(operand);
+                const poolId = scalarPool[compact] ?? 0;
+                if (
+                  poolId !== 0 &&
+                  scalarUseStamp[compact] === scalarStamp &&
+                  scalarLastUse[compact] === position
+                ) {
+                  scalarPool[compact] = 0;
+                  const entry = values[compact];
+                  if (entry !== undefined) {
+                    if (poolId === 3) freeScalar16.push(entry.offset);
+                    else if (poolId === 1) freeScalarInt8.push(entry.offset);
+                    else freeScalarFloat8.push(entry.offset);
+                  }
+                }
+              });
+              if (id !== undefined) {
+                const compact = valueIds.intern(id),
+                  poolId = scalarPool[compact] ?? 0;
+                if (poolId !== 0 && scalarUseStamp[compact] !== scalarStamp) {
+                  scalarPool[compact] = 0;
+                  const entry = values[compact];
+                  if (entry !== undefined) {
+                    if (poolId === 3) freeScalar16.push(entry.offset);
+                    else if (poolId === 1) freeScalarInt8.push(entry.offset);
+                    else freeScalarFloat8.push(entry.offset);
+                  }
+                }
               }
             }
             maximumCursor = Math.max(maximumCursor, cursor);
@@ -10275,6 +10366,13 @@ function emitModuleForms(
           // then returns exceptionally to its caller.
           callHelper("stack-overflow");
           adjust("add-imm", frameBytes);
+          if (throwTraces) {
+            // SP is back at the caller's frame (headroom intact) and x29 still
+            // links this overflowing function's frame record to its caller.
+            emit({ op: "movz", width: 64, rd: 16, immediate: 0, shift: 0 });
+            emit({ op: "ldr", width: 64, rt: 17, rn: 3, offset: 24 });
+            startupCall("trace-capture");
+          }
           emit({
             op: "ldp",
             width: 64,

@@ -330,3 +330,18 @@ test("string extents above the maximum length clamp instead of trapping", () => 
     }),
   );
 });
+
+test("throwTraces emits a trace-capture startup call on the stack-overflow path", () => {
+  const emitted = emitModule(
+    { functions: [leaf(0), caller(1, 0)] },
+    { throwTraces: true },
+  );
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const captureSites = (emitted.value.startupCalls ?? []).filter(
+    (site) => site.target === "trace-capture",
+  );
+  assert.ok(
+    captureSites.length >= 1,
+    "expected stack-overflow prologue to emit a trace-capture startup call",
+  );
+});

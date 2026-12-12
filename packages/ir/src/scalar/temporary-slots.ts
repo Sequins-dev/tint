@@ -21,34 +21,66 @@ export function planTemporarySlots(
     position = 0;
   if (work > maxWork) return undefined;
   const slots = new Uint32Array(lifetimes.ends.length),
-    referenceEnds = new Uint32Array(lifetimes.ends.length),
-    generalEnds = new Uint32Array(lifetimes.ends.length),
     references = new Uint32Array(fn.blocks.length),
     generals = new Uint32Array(fn.blocks.length);
+  let expireHead = new Int32Array(0),
+    expireNext = new Int32Array(0),
+    expireSlot = new Uint32Array(0),
+    expireKind = new Uint8Array(0);
+  const freeRef: number[] = [],
+    freeGen: number[] = [];
   for (const block of fn.blocks) {
     if (block === undefined) throw "temporary slot block invariant";
+    const blockLength = block.instructions.length,
+      blockStart = position;
+    if (expireHead.length < blockLength + 1)
+      expireHead = new Int32Array(blockLength + 1);
+    expireHead.fill(-1, 0, blockLength + 1);
+    if (expireNext.length < blockLength) {
+      expireNext = new Int32Array(blockLength);
+      expireSlot = new Uint32Array(blockLength);
+      expireKind = new Uint8Array(blockLength);
+    }
+    freeRef.length = 0;
+    freeGen.length = 0;
     let referenceCount = 0,
-      generalCount = 0;
-    for (const op of block.instructions) {
+      generalCount = 0,
+      activeCount = 0;
+    for (let i = 0; i < blockLength; i++) {
+      const op = block.instructions[i];
       if (op === undefined) throw "temporary slot instruction invariant";
       position++;
       if (++work > maxWork) return undefined;
+      for (
+        let node = expireHead[i] ?? -1;
+        node >= 0;
+        node = expireNext[node] ?? -1
+      ) {
+        const freed = expireSlot[node] ?? 0;
+        if (expireKind[node] === 1) freeRef.push(freed);
+        else freeGen.push(freed);
+      }
       const id = instructionResult(op);
       if (id === undefined) continue;
       const kind = classes[id];
       if (kind !== 1 && kind !== 2) continue;
-      const ends = kind === 1 ? referenceEnds : generalEnds,
-        count = kind === 1 ? referenceCount : generalCount;
-      let slot = 0;
-      for (; slot < count; slot++) {
-        if (++work > maxWork) return undefined;
-        if ((ends[slot] ?? 0) < position) break;
+      let slot: number;
+      if (kind === 1) {
+        const reused = freeRef.pop();
+        slot = reused !== undefined ? reused : referenceCount++;
+      } else {
+        const reused = freeGen.pop();
+        slot = reused !== undefined ? reused : generalCount++;
       }
       slots[id] = slot;
-      ends[slot] = lifetimes.ends[id] ?? position;
-      if (slot === count) {
-        if (kind === 1) referenceCount++;
-        else generalCount++;
+      const localEnd = (lifetimes.ends[id] ?? position) - blockStart;
+      if (localEnd < blockLength) {
+        const bucket = localEnd > i ? localEnd : i + 1;
+        const node = activeCount++;
+        expireSlot[node] = slot;
+        expireKind[node] = kind;
+        expireNext[node] = expireHead[bucket] ?? -1;
+        expireHead[bucket] = node;
       }
     }
     position++;
