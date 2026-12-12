@@ -30,8 +30,10 @@ interface Hook {
 interface Outcome {
   readonly error: unknown;
   readonly failed: boolean;
+  readonly cancelled: boolean;
   readonly skip: boolean | string;
   readonly todo: boolean | string;
+  readonly durationMs: number;
 }
 interface Registration {
   readonly name: string;
@@ -85,6 +87,9 @@ function validateTime(options: TimeOptions): void {
   if (timeout !== undefined && timeout !== Infinity)
     validateDelay("options.timeout", timeout);
 }
+const CANCELLED_BY_PARENT_MESSAGE =
+  "test did not finish before its parent and was cancelled";
+
 function testFailure(
   message: string,
   failureType: string,
@@ -94,6 +99,36 @@ function testFailure(
     codedError(new Error(message, { cause }), "ERR_TEST_FAILURE"),
     { failureType },
   );
+}
+function isObjectLike(value: unknown): value is object {
+  return (
+    value !== null && (typeof value === "object" || typeof value === "function")
+  );
+}
+function getFailureType(error: unknown): string {
+  if (isObjectLike(error)) {
+    const value: unknown = Reflect.get(error, "failureType");
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return "testCodeFailure";
+}
+function isCancelledFailure(error: unknown): boolean {
+  const failureType = getFailureType(error);
+  return (
+    failureType === "testTimeoutFailure" ||
+    failureType === "testAborted" ||
+    failureType === "cancelledByParent"
+  );
+}
+function wrapHookFailure(cause: unknown): unknown {
+  if (
+    isObjectLike(cause) &&
+    typeof Reflect.get(cause, "failureType") === "string"
+  ) {
+    return cause;
+  }
+  const message = cause instanceof Error ? cause.message : String(cause);
+  return testFailure(message, "hookFailed", cause);
 }
 function schedule(callback: () => void): void {
   if (typeof nextTick === "function") nextTick(callback);
@@ -234,8 +269,14 @@ async function runHooks(
 ): Promise<void> {
   for (const hook of hooks) {
     if (signal?.aborted) throw signal.reason;
-    if (hook !== undefined)
-      await activeScope.run(scope, () => runHook(hook, context));
+    if (hook !== undefined) {
+      try {
+        await activeScope.run(scope, () => runHook(hook, context));
+      } catch (cause) {
+        if (signal?.aborted) throw signal.reason;
+        throw wrapHookFailure(cause);
+      }
+    }
   }
 }
 class TestCase {
@@ -269,6 +310,8 @@ const root = new Scope();
 const activeScope = new AsyncLocalStorage<Scope>();
 let rootIndex = 0;
 let pumping = false;
+let tapHeaderPrinted = false;
+let rootStartTime: number | undefined;
 const onlyMode = process.argv.includes("--test-only");
 
 function parseNamePatterns(argv: readonly string[]): readonly RegExp[] {
@@ -412,8 +455,15 @@ class TestContext {
   diagnostic(message: string): void {
     this.#node.diagnostics.push(String(message));
   }
-  markers(error: unknown, failed: boolean): Outcome {
-    return { error, failed, skip: this.#skip, todo: this.#todo };
+  markers(error: unknown, failed: boolean, durationMs: number): Outcome {
+    return {
+      error,
+      failed,
+      cancelled: failed && isCancelledFailure(error),
+      skip: this.#skip,
+      todo: this.#todo,
+      durationMs,
+    };
   }
   count(): void {
     this.#actual++;
@@ -506,16 +556,7 @@ class TestContext {
         const child = this.children.children[this.#childIndex++];
         if (child === undefined) continue;
         if (this.#ended) {
-          child.outcome = {
-            failed: true,
-            error: testFailure(
-              "test did not finish before its parent",
-              "cancelledByParent",
-            ),
-            skip: false,
-            todo: false,
-          };
-          child.complete();
+          markCancelledByParent(child);
         } else await runCase(child);
       }
     } finally {
@@ -527,12 +568,12 @@ class TestContext {
     for (const child of this.children.children)
       if (child !== undefined && child.outcome === undefined)
         child.cancel(
-          testFailure(
-            "test did not finish before its parent",
-            "cancelledByParent",
-          ),
+          testFailure(CANCELLED_BY_PARENT_MESSAGE, "cancelledByParent"),
         );
     await this.#draining;
+    for (const child of this.children.children)
+      if (child !== undefined && child.outcome === undefined)
+        markCancelledByParent(child);
   }
 }
 
@@ -588,6 +629,25 @@ function selected(node: TestCase): boolean {
   }
   return false;
 }
+function markCancelledByParent(node: TestCase): void {
+  if (node.outcome !== undefined) return;
+  const children = node.context?.children.children;
+  if (children !== undefined) {
+    for (const child of children) {
+      if (child !== undefined) markCancelledByParent(child);
+    }
+  }
+  node.outcome = {
+    error: testFailure(CANCELLED_BY_PARENT_MESSAGE, "cancelledByParent"),
+    failed: true,
+    cancelled: true,
+    skip: false,
+    todo: false,
+    durationMs: 0,
+  };
+  if (!node.controller.signal.aborted) node.controller.abort();
+  node.complete();
+}
 async function runCase(node: TestCase): Promise<void> {
   const config = node.details.options;
   const excludedByOnly = !selected(node);
@@ -595,6 +655,7 @@ async function runCase(node: TestCase): Promise<void> {
   if (config.skip || excludedByOnly || excludedByPattern) {
     node.outcome = {
       failed: false,
+      cancelled: false,
       error: undefined,
       skip:
         config.skip ||
@@ -602,10 +663,12 @@ async function runCase(node: TestCase): Promise<void> {
           ? "only option not set"
           : "test name does not match pattern"),
       todo: config.todo ?? false,
+      durationMs: 0,
     };
     node.complete();
     return;
   }
+  const start = Date.now();
   const context = node.context ?? new TestContext(node);
   node.context = context;
   const ancestors = lineage(node.parent);
@@ -613,7 +676,12 @@ async function runCase(node: TestCase): Promise<void> {
   const external = config.signal;
   let subscription: Record<symbol, () => void> | undefined;
   if (external !== undefined) {
-    const abort = (): void => node.cancel(abortError(external.reason));
+    const abort = (): void =>
+      node.cancel(
+        Object.assign(abortError(external.reason), {
+          failureType: "testAborted",
+        }),
+      );
     if (external.aborted) abort();
     else subscription = addAbortListener(external, abort);
   }
@@ -683,20 +751,174 @@ async function runCase(node: TestCase): Promise<void> {
       failed = true;
       error = testFailure("subtests failed", "subtestsFailed");
     }
-    node.outcome = context.markers(error, failed);
+    node.outcome = context.markers(
+      error,
+      failed,
+      Math.max(0, Date.now() - start),
+    );
     if (node.parent === root && failed && !node.outcome.todo)
       process.exitCode = 1;
     if (!context.signal.aborted) node.controller.abort();
     node.complete();
   }
 }
+function tapEscape(input: string): string {
+  let out = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === "\\") out += "\\\\";
+    else if (ch === "#") out += "\\#";
+    else if (ch === "\n") out += "\\n";
+    else if (ch === "\r") out += "\\r";
+    else if (ch === "\t") out += "\\t";
+    else if (ch === "\b") out += "\\b";
+    else if (ch === "\f") out += "\\f";
+    else if (ch === "\v") out += "\\v";
+    else out += ch;
+  }
+  return out;
+}
+function hasControlChars(text: string, allowNewlines: boolean): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (allowNewlines && (code === 10 || code === 13)) continue;
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+function formatYamlEntry(
+  key: string,
+  value: unknown,
+  yamlIndent: string,
+): string[] {
+  if (typeof value === "number") {
+    if (Number.isFinite(value))
+      return [yamlIndent + key + ": " + String(value)];
+    return [yamlIndent + key + ": '" + String(value) + "'"];
+  }
+  if (typeof value === "boolean") {
+    return [yamlIndent + key + ": " + String(value)];
+  }
+  if (value === null) {
+    return [yamlIndent + key + ": null"];
+  }
+  if (typeof value === "bigint") {
+    return [yamlIndent + key + ": '" + value.toString() + "n'"];
+  }
+  let text: string;
+  if (typeof value === "string") {
+    text = value;
+  } else if (typeof value === "object") {
+    try {
+      const serialized = JSON.stringify(value);
+      text = serialized === undefined ? String(value) : serialized;
+    } catch {
+      text = String(value);
+    }
+  } else {
+    text = String(value);
+  }
+  if (text.includes("\n") || text.includes("\r")) {
+    if (hasControlChars(text, true)) {
+      return [yamlIndent + key + ": " + JSON.stringify(text)];
+    }
+    const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = normalized.split("\n");
+    const firstLine = lines[0] ?? "";
+    const indicator =
+      firstLine.startsWith(" ") || firstLine.startsWith("\t") ? "|2-" : "|-";
+    const out: string[] = [yamlIndent + key + ": " + indicator];
+    const blockIndent = yamlIndent + "  ";
+    for (const line of lines) out.push(blockIndent + line);
+    return out;
+  }
+  if (hasControlChars(text, false)) {
+    return [yamlIndent + key + ": " + JSON.stringify(text)];
+  }
+  return [yamlIndent + key + ": '" + text.replace(/'/g, "''") + "'"];
+}
+function formatErrorYaml(error: unknown, yamlIndent: string): string[] {
+  const failureType = getFailureType(error);
+  const errorObj = isObjectLike(error) ? error : undefined;
+  const cause: unknown =
+    errorObj !== undefined && failureType === "hookFailed"
+      ? Reflect.get(errorObj, "cause")
+      : undefined;
+  const source: unknown = isObjectLike(cause) ? cause : error;
+  const sourceObj = isObjectLike(source) ? source : undefined;
+  let message: string;
+  if (source instanceof Error) {
+    message = source.message || source.name;
+  } else if (error instanceof Error) {
+    message = error.message || error.name;
+  } else {
+    message = String(error);
+  }
+  const rawCode: unknown =
+    sourceObj !== undefined ? Reflect.get(sourceObj, "code") : undefined;
+  const fallbackCode: unknown =
+    errorObj !== undefined ? Reflect.get(errorObj, "code") : undefined;
+  const code =
+    typeof rawCode === "string" || typeof rawCode === "number"
+      ? rawCode
+      : typeof fallbackCode === "string" || typeof fallbackCode === "number"
+        ? fallbackCode
+        : "ERR_TEST_FAILURE";
+  const lines: string[] = [];
+  lines.push(...formatYamlEntry("failureType", failureType, yamlIndent));
+  lines.push(...formatYamlEntry("error", message, yamlIndent));
+  lines.push(...formatYamlEntry("code", code, yamlIndent));
+  if (sourceObj !== undefined) {
+    const rawName: unknown = Reflect.get(sourceObj, "name");
+    if (
+      typeof rawName === "string" &&
+      rawName.length > 0 &&
+      rawName !== "Error"
+    ) {
+      lines.push(...formatYamlEntry("name", rawName, yamlIndent));
+    }
+    if (Reflect.has(sourceObj, "expected")) {
+      const expected: unknown = Reflect.get(sourceObj, "expected");
+      if (expected !== undefined) {
+        lines.push(...formatYamlEntry("expected", expected, yamlIndent));
+      }
+    }
+    if (Reflect.has(sourceObj, "actual")) {
+      const actual: unknown = Reflect.get(sourceObj, "actual");
+      if (actual !== undefined) {
+        lines.push(...formatYamlEntry("actual", actual, yamlIndent));
+      }
+    }
+    const rawOperator: unknown = Reflect.get(sourceObj, "operator");
+    if (typeof rawOperator === "string" && rawOperator.length > 0) {
+      lines.push(...formatYamlEntry("operator", rawOperator, yamlIndent));
+    }
+    const rawStack: unknown = Reflect.get(sourceObj, "stack");
+    if (typeof rawStack === "string" && rawStack.length > 0) {
+      lines.push(...formatYamlEntry("stack", rawStack, yamlIndent));
+    }
+  }
+  return lines;
+}
+function ensureTapHeader(): void {
+  if (!tapHeaderPrinted) {
+    tapHeaderPrinted = true;
+    console.log("TAP version 13");
+  }
+}
+function printComment(depth: number, message: string): void {
+  const prefix = "    ".repeat(depth) + "# ";
+  const lines = message.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  for (const line of lines) console.log(prefix + line);
+}
 function printResult(node: TestCase, index: number, depth: number): void {
   const result = node.outcome;
   if (result === undefined) return;
   const indent = "    ".repeat(depth);
+  const escapedName = tapEscape(node.details.name);
   const children = node.context?.children.children ?? [];
+  console.log(indent + "# Subtest: " + escapedName);
   if (children.length > 0 && !result.skip) {
-    console.log(indent + "# Subtest: " + node.details.name);
     for (let i = 0; i < children.length; i++) {
       const child = children[i];
       if (child !== undefined) printResult(child, i + 1, depth + 1);
@@ -705,28 +927,38 @@ function printResult(node: TestCase, index: number, depth: number): void {
   }
   const flag = result.skip ? " # SKIP" : result.todo ? " # TODO" : "";
   const marker = result.skip || result.todo;
-  const reason = typeof marker === "string" ? " " + marker : "";
+  const reason = typeof marker === "string" ? " " + tapEscape(marker) : "";
   console.log(
     indent +
       (result.failed ? "not ok " : "ok ") +
       index +
       " - " +
-      node.details.name +
+      escapedName +
       flag +
       reason,
   );
-  for (const message of node.diagnostics)
-    if (message !== undefined)
-      console.log(
-        indent + "# " + message.split("\n").join("\n" + indent + "# "),
-      );
-  if (result.failed) console.log(indent + "# " + String(result.error));
+  const yamlIndent = indent + "  ";
+  console.log(yamlIndent + "---");
+  console.log(yamlIndent + "duration_ms: " + result.durationMs);
+  console.log(yamlIndent + "type: '" + (node.suite ? "suite" : "test") + "'");
+  if (result.failed) {
+    for (const line of formatErrorYaml(result.error, yamlIndent)) {
+      console.log(line);
+    }
+  }
+  console.log(yamlIndent + "...");
+  for (const message of node.diagnostics) {
+    if (message !== undefined) {
+      console.log(indent + "# " + tapEscape(message));
+    }
+  }
 }
 interface SummaryCounts {
   tests: number;
   suites: number;
   pass: number;
   fail: number;
+  cancelled: number;
   skipped: number;
   todo: number;
 }
@@ -736,8 +968,10 @@ function collectSummary(node: TestCase, counts: SummaryCounts): void {
   const children = node.context?.children.children ?? [];
   if (node.suite) {
     counts.suites++;
-    for (const child of children) {
-      if (child !== undefined) collectSummary(child, counts);
+    if (!result.skip) {
+      for (const child of children) {
+        if (child !== undefined) collectSummary(child, counts);
+      }
     }
     return;
   }
@@ -749,6 +983,7 @@ function collectSummary(node: TestCase, counts: SummaryCounts): void {
   counts.tests++;
   if (result.skip) counts.skipped++;
   else if (result.todo) counts.todo++;
+  else if (result.cancelled) counts.cancelled++;
   else if (result.failed) counts.fail++;
   else counts.pass++;
 }
@@ -759,20 +994,24 @@ function printSummary(): void {
     suites: 0,
     pass: 0,
     fail: 0,
+    cancelled: 0,
     skipped: 0,
     todo: 0,
   };
   for (const child of root.children) {
     if (child !== undefined) collectSummary(child, counts);
   }
+  const durationMs =
+    rootStartTime === undefined ? 0 : Math.max(0, Date.now() - rootStartTime);
   console.log("1.." + root.children.length);
   console.log("# tests " + counts.tests);
   console.log("# suites " + counts.suites);
   console.log("# pass " + counts.pass);
   console.log("# fail " + counts.fail);
-  console.log("# cancelled 0");
+  console.log("# cancelled " + counts.cancelled);
   console.log("# skipped " + counts.skipped);
   console.log("# todo " + counts.todo);
+  console.log("# duration_ms " + durationMs);
 }
 function currentScope(): Scope {
   return activeScope.getStore() ?? root;
@@ -784,6 +1023,7 @@ function ensureRootContext(): TestContext {
 }
 async function drainRoot(): Promise<void> {
   const context = ensureRootContext();
+  if (rootStartTime === undefined) rootStartTime = Date.now();
   try {
     do {
       while (rootIndex < root.children.length) {
@@ -792,16 +1032,25 @@ async function drainRoot(): Promise<void> {
         if (node.outcome === undefined) await runCase(node);
         else if (node.outcome.failed && !node.outcome.todo)
           process.exitCode = 1;
+        ensureTapHeader();
         printResult(node, rootIndex, 0);
       }
-      if (root.after.length > 0)
-        await runHooks(root.after.splice(0), context, root);
+      if (root.after.length > 0) {
+        try {
+          await runHooks(root.after.splice(0), context, root);
+        } catch (error) {
+          process.exitCode = 1;
+          ensureTapHeader();
+          printComment(0, String(error));
+        }
+      }
     } while (rootIndex < root.children.length);
-    printSummary();
   } catch (error) {
     process.exitCode = 1;
-    console.log("# " + String(error));
+    ensureTapHeader();
+    printComment(0, String(error));
   } finally {
+    printSummary();
     pumping = false;
   }
 }
@@ -817,12 +1066,14 @@ function enqueueOnRoot(node: TestCase): void {
 function failParentAlreadyFinished(node: TestCase): void {
   node.outcome = {
     failed: true,
+    cancelled: false,
     error: testFailure(
       "test could not be started because its parent finished",
       "parentAlreadyFinished",
     ),
     skip: false,
     todo: false,
+    durationMs: 0,
   };
   process.exitCode = 1;
   node.complete();

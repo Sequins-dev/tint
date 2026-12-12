@@ -30,6 +30,10 @@ import { m3p4SqliteSurfaceSource } from "./node-sqlite-surface-fixture.ts";
 import { m1p8StreamCoverageParitySource } from "./node-stream-coverage-parity-fixture.ts";
 import { m1p8StreamsEventsParitySource } from "./node-streams-events-parity-fixture.ts";
 import { m1p4UrlPathUtilParitySource } from "./node-url-path-util-parity-fixture.ts";
+import {
+  m2p1NodeTestCancellationTapSource,
+  m2p1NodeTestRootAfterFailsSource,
+} from "./node-test-tap-fixtures.ts";
 
 export {
   m1p8StreamCoverageParitySource,
@@ -3366,6 +3370,8 @@ export type NodeCoreSuiteCaseName =
   | "m1p8-streams-readable"
   | "m2p1-node-test"
   | "m2p1-node-test-parent-finished"
+  | "m2p1-node-test-cancellation-tap"
+  | "m2p1-node-test-root-after-fails"
   | "m2p3-node-observability"
   | "m2p4-node-module"
   | "m3p1-fs-cloexec-fcntl"
@@ -3587,6 +3593,24 @@ const coreCases: readonly {
       ["node:timers", runtime + "timers.ts"],
       ["node:timers/promises", runtime + "timers-promises.ts"],
     ],
+  },
+  {
+    name: "m2p1-node-test-cancellation-tap",
+    specifier: "./m2p1-node-test-cancellation-tap.ts",
+    id: "fixture:m2p1-node-test-cancellation-tap",
+    text: m2p1NodeTestCancellationTapSource,
+    deps: [
+      ["node:test", runtime + "test.ts"],
+      ["node:assert/strict", runtime + "assert-strict.ts"],
+      ["node:timers", runtime + "timers.ts"],
+    ],
+  },
+  {
+    name: "m2p1-node-test-root-after-fails",
+    specifier: "./m2p1-node-test-root-after-fails.ts",
+    id: "fixture:m2p1-node-test-root-after-fails",
+    text: m2p1NodeTestRootAfterFailsSource,
+    deps: [["node:test", runtime + "test.ts"]],
   },
   {
     name: "m2p3-node-observability",
