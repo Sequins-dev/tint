@@ -1,6 +1,17 @@
 import type { ModuleIR } from "@tint/ir/scalar";
 const span = { start: 0, end: 0 };
 export function largeFrameFixture(): ModuleIR {
+  const count = 4500;
+  const recordId = count;
+  const additions = Array.from({ length: count - 1 }, (_, index) => ({
+    kind: "binary" as const,
+    id: recordId + 1 + index,
+    operator: "+" as const,
+    left: index === 0 ? 0 : recordId + index,
+    right: index + 1,
+    ...span,
+  }));
+  const finalValue = recordId + count - 1;
   return {
     records: [
       {
@@ -21,21 +32,22 @@ export function largeFrameFixture(): ModuleIR {
           {
             id: 0,
             instructions: [
-              ...Array.from({ length: 5000 }, (_, id) => ({
+              ...Array.from({ length: count }, (_, id) => ({
                 kind: "constant" as const,
                 id,
-                value: id === 4999 ? 42 : 0,
+                value: id === count - 1 ? 42 : 0,
                 ...span,
               })),
               {
                 kind: "record-new",
-                id: 5000,
+                id: recordId,
                 record: 0,
-                arguments: [4999],
+                arguments: [count - 1],
                 ...span,
               },
+              ...additions,
             ],
-            terminator: { kind: "return", value: 4999, ...span },
+            terminator: { kind: "return", value: finalValue, ...span },
           },
         ],
       },
