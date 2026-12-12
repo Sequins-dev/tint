@@ -134,6 +134,7 @@ import {
 import type {
   RecordDispatchGroup,
   RecordDispatchPlan,
+  RecordSwitchDispatch,
 } from "./record-dispatch.ts";
 import type { LocalSignatureBinding } from "./signature-groups.ts";
 import {
@@ -287,6 +288,12 @@ export interface BlockEmitContext {
     chain: { readonly records: readonly number[]; readonly failure: number },
     nonNullKnown: boolean,
     local?: LocalBranch[],
+  ) => void;
+  readonly dispatchRecordSwitch: (
+    pointer: number,
+    sw: RecordSwitchDispatch,
+    nonNullKnown: boolean,
+    nextBlock: number | undefined,
   ) => void;
   readonly edgeBranches: Map<number, number>;
   readonly edgeNurseryBase: Map<number, boolean>;
@@ -640,6 +647,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     discardResultTargets,
     dispatch,
     dispatchDescriptor,
+    dispatchRecordSwitch,
     edgeBranches,
     edgeNurseryBase,
     edgeShapePayload,
@@ -5522,6 +5530,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         }
         case "record-has": {
+          const blockSwitch = !selects.diamonds.has(b.id)
+            ? dispatch?.switches.get(b.id)
+            : undefined;
+          if (blockSwitch !== undefined && blockSwitch.condition === op.id)
+            break;
           const field = module.records?.[op.record]?.fields[op.field];
           if (field === undefined) throw "record presence invariant";
           // Record flow may prove the object is always this layout
@@ -6497,8 +6510,27 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       if (fusion.hit !== nextBlock) branch({ op: "b" }, fn.id, fusion.hit);
     } else if (t.kind === "branch") {
       const diamond = selects.diamonds.get(b.id);
+      const blockSwitch =
+        diamond === undefined ? dispatch?.switches.get(b.id) : undefined;
       if (comparisonBranch === "emitted") {
         // The final comparison already branched to consequent/alternate.
+      } else if (blockSwitch !== undefined) {
+        const lastOp = b.instructions[b.instructions.length - 1];
+        if (
+          blockSwitch.cases.length === 1 &&
+          lastOp !== undefined &&
+          lastOp.kind === "record-has" &&
+          (provenListHeader(lastOp.object, lastOp.record) === 2 ||
+            provenPresence.has(lastOp))
+        ) {
+          const target = blockSwitch.cases[0]?.target ?? t.consequent;
+          if (target !== nextBlock) branch({ op: "b" }, fn.id, target);
+        } else {
+          const nonNull =
+            nonNullValues[valueIds.intern(blockSwitch.object)] === 1;
+          rawValue(9, blockSwitch.object);
+          dispatchRecordSwitch(9, blockSwitch, nonNull, nextBlock);
+        }
       } else if (
         diamond === undefined &&
         (knownTrueBool.has(t.condition) || knownFalseBool.has(t.condition))

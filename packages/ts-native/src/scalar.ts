@@ -530,6 +530,28 @@ export interface PrivateBrandCheckPlan {
   readonly brandRecords?:
     readonly { readonly record: number; readonly field: number }[] | undefined;
 }
+export interface DiscriminantCase {
+  readonly value: string | number | boolean;
+  readonly records: readonly number[];
+  /** Own, always-present, initialized field index per record for `record-has`. */
+  readonly fields: readonly number[];
+}
+export interface DiscriminantSharedGroup {
+  readonly record: number;
+  readonly field: number;
+  /** Scalar representation of the discriminant field on `record`. */
+  readonly type: ScalarType;
+  /** The finite set of literal values that `record` can hold. */
+  readonly values: readonly (string | number | boolean)[];
+}
+export interface DiscriminantDispatch {
+  /** Unambiguous single-literal discriminant cases (each record appears in at most one case). */
+  readonly cases: readonly DiscriminantCase[];
+  /** Record layouts that can hold multiple literals (shared layouts or multi-literal union members). */
+  readonly shared: readonly DiscriminantSharedGroup[];
+  /** True when every compatible layout has a finite literal contract and at least one unambiguous case exists. */
+  readonly complete: boolean;
+}
 export interface RecordOperations {
   readonly constructors?: ReadonlyKeyIndex<Expression, ConstructorCall>;
   readonly classInstanceTests?: ReadonlyKeyIndex<Expression, ClassInstanceTest>;
@@ -552,6 +574,7 @@ export interface RecordOperations {
     Expression,
     readonly FiniteRecordAccess[]
   >;
+  readonly discriminants?: ReadonlyKeyIndex<Expression, DiscriminantDispatch>;
 }
 export interface OwnedHoistedFunction {
   readonly local: number;
@@ -2635,6 +2658,115 @@ export function lowerFunction(
     const checked = info(node);
     return checked.local === undefined && checked.realmGlobal === undefined;
   }
+  function constantDiscriminantLiteral(
+    node: Expression,
+  ): string | number | boolean | undefined {
+    const expr = ungroup(node);
+    if (expr.kind === "string" || expr.kind === "boolean") return expr.value;
+    if (expr.kind === "number") {
+      if (Number.isNaN(expr.value)) return undefined;
+      return expr.value === 0 ? 0 : expr.value;
+    }
+    if (expr.kind === "unary" && expr.operator === "-") {
+      const operand = expr.operand;
+      if (operand.kind === "number") {
+        const value = -operand.value;
+        if (Number.isNaN(value)) return undefined;
+        return value === 0 ? 0 : value;
+      }
+    }
+    return undefined;
+  }
+  function matchDiscriminantEquality(node: Expression):
+    | {
+        readonly member: Expression & { readonly kind: "member" };
+        readonly entry: DiscriminantCase | undefined;
+        readonly negated: boolean;
+      }
+    | undefined {
+    if (
+      node.kind !== "binary" ||
+      (node.operator !== "===" && node.operator !== "!==")
+    )
+      return undefined;
+    const left = ungroup(node.left),
+      right = ungroup(node.right);
+    let member: (Expression & { readonly kind: "member" }) | undefined;
+    let literal: string | number | boolean | undefined;
+    if (left.kind === "member" && !left.optional) {
+      literal = constantDiscriminantLiteral(right);
+      if (literal !== undefined) member = left;
+    }
+    if (member === undefined && right.kind === "member" && !right.optional) {
+      literal = constantDiscriminantLiteral(left);
+      if (literal !== undefined) member = right;
+    }
+    if (member === undefined || literal === undefined) return undefined;
+    const dispatch = records?.discriminants?.get(member);
+    if (dispatch === undefined) return undefined;
+    if (info(member.object).type !== "reference") return undefined;
+    const entry = dispatch.cases.find(
+      (c) => c !== undefined && c.value === literal,
+    );
+    if (entry === undefined) {
+      if (!dispatch.complete) return undefined;
+      for (const group of dispatch.shared) {
+        if (group !== undefined && group.values.includes(literal))
+          return undefined;
+      }
+    }
+    return { member, entry, negated: node.operator === "!==" };
+  }
+  function chooseDiscriminantRecords(
+    objSlot: number,
+    entry: DiscriminantCase,
+    matchTarget: Builder,
+    missTarget: Builder,
+    member: IRSpan,
+    span: IRSpan,
+  ): void {
+    for (let i = 0; i < entry.records.length; i++) {
+      const rec = entry.records[i],
+        field = entry.fields[i];
+      if (rec === undefined || field === undefined)
+        throw "discriminant record invariant";
+      const id = nextValue++;
+      emit({
+        kind: "record-has",
+        id,
+        object: load(objSlot, member),
+        record: rec,
+        field,
+        start: span.start,
+        end: span.end,
+      });
+      if (i === entry.records.length - 1)
+        choose(id, matchTarget, missTarget, span);
+      else {
+        const next = block();
+        choose(id, matchTarget, next, span);
+        current = next;
+      }
+    }
+  }
+  function discriminantObjectSlot(expr: Expression): number {
+    const target = ungroup(expr);
+    if (target.kind === "identifier") {
+      const meta = info(target);
+      const local = meta.local;
+      if (
+        local !== undefined &&
+        meta.builtin === undefined &&
+        meta.realmGlobal === undefined &&
+        meta.speculative !== true &&
+        meta.nonNullTarget === undefined &&
+        slots[local] === "reference" &&
+        !ownedCells.some((c) => c !== undefined && c.local === local)
+      )
+        return local;
+    }
+    return value(expr);
+  }
   function chooseExpression(test: Expression, yes: Builder, no: Builder): void {
     // A condition needs only truthiness, not the selected operand value. Keep
     // short-circuit evaluation in the CFG without a result slot and merge.
@@ -2644,6 +2776,26 @@ export function lowerFunction(
     }
     if (test.kind === "unary" && test.operator === "!") {
       chooseExpression(test.operand, no, yes);
+      return;
+    }
+    const discEq = matchDiscriminantEquality(test);
+    if (discEq !== undefined) {
+      const obj = discriminantObjectSlot(discEq.member.object);
+      const matchTarget = discEq.negated ? no : yes;
+      const missTarget = discEq.negated ? yes : no;
+      const entry = discEq.entry;
+      if (entry === undefined || entry.records.length === 0) {
+        jump(missTarget.id, test);
+        return;
+      }
+      chooseDiscriminantRecords(
+        obj,
+        entry,
+        matchTarget,
+        missTarget,
+        discEq.member,
+        test,
+      );
       return;
     }
     if (generalObjectViews && test.kind === "conditional") {
@@ -12030,6 +12182,61 @@ export function lowerFunction(
           );
         }
 
+        const discEq = matchDiscriminantEquality(node);
+        if (discEq !== undefined) {
+          const obj = discriminantObjectSlot(discEq.member.object);
+          const entry = discEq.entry;
+          if (entry === undefined || entry.records.length === 0)
+            return booleanSlot(discEq.negated, node);
+          if (entry.records.length === 1) {
+            const rec = entry.records[0],
+              field = entry.fields[0];
+            if (rec === undefined || field === undefined)
+              throw "discriminant record invariant";
+            const id = nextValue++;
+            emit({
+              kind: "record-has",
+              id,
+              object: load(obj, discEq.member),
+              record: rec,
+              field,
+              start: node.start,
+              end: node.end,
+            });
+            if (!discEq.negated) return save(id, "boolean", node);
+            const inverted = nextValue++;
+            emit({
+              kind: "unary",
+              operator: "!",
+              id: inverted,
+              operand: id,
+              start: node.start,
+              end: node.end,
+            });
+            return save(inverted, "boolean", node);
+          }
+          const result = slots.length;
+          slots.push("boolean");
+          const yes = block(),
+            no = block(),
+            merge = block();
+          chooseDiscriminantRecords(
+            obj,
+            entry,
+            discEq.negated ? no : yes,
+            discEq.negated ? yes : no,
+            discEq.member,
+            node,
+          );
+          current = yes;
+          store(result, load(booleanSlot(true, node), node), node);
+          jump(merge.id, node);
+          current = no;
+          store(result, load(booleanSlot(false, node), node), node);
+          jump(merge.id, node);
+          current = merge;
+          return result;
+        }
         const classTest = records?.classInstanceTests?.get(node);
         if (classTest !== undefined) return classInstanceOf(node, classTest);
         const metadata = info(node);
@@ -17913,58 +18120,254 @@ export function lowerFunction(
         break;
       }
       case "switch": {
-        const input = value(node.expression),
-          exit = block(),
-          bodies = node.clauses.map(() => block());
-        allocateCells(node);
-        hoistFunctions(node);
-        let fallback = exit;
-        for (let i = 0; i < node.clauses.length; i++) {
-          const clause = node.clauses[i],
-            body = bodies[i];
-          if (clause === undefined || body === undefined)
-            throw "switch lowering invariant";
-          if (clause.test === undefined) {
-            fallback = body;
-            continue;
+        const discExpr = ungroup(node.expression),
+          discDispatch =
+            discExpr.kind === "member" && !discExpr.optional
+              ? records?.discriminants?.get(discExpr)
+              : undefined;
+        let useDiscriminant =
+          discDispatch !== undefined &&
+          discDispatch.complete &&
+          discExpr.kind === "member" &&
+          info(discExpr.object).type === "reference";
+        if (useDiscriminant) {
+          for (const clause of node.clauses) {
+            if (clause === undefined) throw "switch lowering invariant";
+            if (
+              clause.test !== undefined &&
+              constantDiscriminantLiteral(clause.test) === undefined
+            ) {
+              useDiscriminant = false;
+              break;
+            }
           }
-          const test = value(clause.test),
-            id = nextValue++,
-            a = coerce(
-              load(input, node),
-              slots[test] === "optional-number"
-                ? "optional-number"
-                : slots[input],
-              node,
-            ),
-            b = coerce(
-              load(test, node),
-              slots[input] === "optional-number"
-                ? "optional-number"
-                : slots[test],
-              node,
-            );
-          emit({
-            kind: "binary",
-            operator: "===",
-            id,
-            left: a,
-            right: b,
-            start: clause.start,
-            end: clause.end,
-          });
-          const next = block();
-          choose(id, body, next, clause);
-          current = next;
         }
-        const exhaustiveSwitches = fn.exhaustiveSwitches;
+        const exit = block(),
+          bodies = node.clauses.map(() => block());
         if (
-          fallback === exit &&
-          exhaustiveSwitches !== undefined &&
-          exhaustiveSwitches.has(node)
-        )
-          finish({ kind: "trap", start: node.start, end: node.end });
-        else jump(fallback.id, node);
+          useDiscriminant &&
+          discExpr.kind === "member" &&
+          discDispatch !== undefined
+        ) {
+          const obj = discriminantObjectSlot(discExpr.object);
+          allocateCells(node);
+          hoistFunctions(node);
+          let fallback = exit;
+          const seenLiterals = new Set<string | number | boolean>();
+          const clauseByLiteral = new Map<
+            string | number | boolean,
+            {
+              readonly test: Expression;
+              readonly start: number;
+              readonly end: number;
+              readonly body: Builder;
+            }
+          >();
+          for (let i = 0; i < node.clauses.length; i++) {
+            const clause = node.clauses[i],
+              body = bodies[i];
+            if (clause === undefined || body === undefined)
+              throw "switch lowering invariant";
+            const clauseTest = clause.test;
+            if (clauseTest === undefined) {
+              fallback = body;
+              continue;
+            }
+            const literal = constantDiscriminantLiteral(clauseTest);
+            if (literal === undefined) throw "switch discriminant invariant";
+            if (seenLiterals.has(literal)) continue;
+            seenLiterals.add(literal);
+            clauseByLiteral.set(literal, {
+              test: clauseTest,
+              start: clause.start,
+              end: clause.end,
+              body,
+            });
+            const entry = discDispatch.cases.find(
+              (c) => c !== undefined && c.value === literal,
+            );
+            if (entry === undefined || entry.records.length === 0) continue;
+            for (let j = 0; j < entry.records.length; j++) {
+              const rec = entry.records[j],
+                field = entry.fields[j];
+              if (rec === undefined || field === undefined)
+                throw "switch discriminant record invariant";
+              const id = nextValue++;
+              emit({
+                kind: "record-has",
+                id,
+                object: load(obj, discExpr),
+                record: rec,
+                field,
+                start: clause.start,
+                end: clause.end,
+              });
+              const next = block();
+              choose(id, body, next, clause);
+              current = next;
+            }
+          }
+          const sharedDispatches: {
+            readonly entryBlock: Builder;
+            readonly group: DiscriminantSharedGroup;
+            readonly targets: readonly {
+              readonly test: Expression;
+              readonly start: number;
+              readonly end: number;
+              readonly body: Builder;
+            }[];
+          }[] = [];
+          for (const group of discDispatch.shared) {
+            if (group === undefined) continue;
+            const targets: {
+              readonly test: Expression;
+              readonly start: number;
+              readonly end: number;
+              readonly body: Builder;
+            }[] = [];
+            for (const literal of group.values) {
+              if (literal === undefined) continue;
+              const matched = clauseByLiteral.get(literal);
+              if (matched !== undefined) targets.push(matched);
+            }
+            if (targets.length === 0) continue;
+            const entryBlock = block();
+            const id = nextValue++;
+            emit({
+              kind: "record-has",
+              id,
+              object: load(obj, discExpr),
+              record: group.record,
+              field: group.field,
+              start: node.start,
+              end: node.end,
+            });
+            const next = block();
+            choose(id, entryBlock, next, node);
+            current = next;
+            sharedDispatches.push({ entryBlock, group, targets });
+          }
+          const exhaustiveSwitches = fn.exhaustiveSwitches;
+          if (
+            fallback === exit &&
+            exhaustiveSwitches !== undefined &&
+            exhaustiveSwitches.has(node)
+          )
+            finish({ kind: "trap", start: node.start, end: node.end });
+          else jump(fallback.id, node);
+          for (const shared of sharedDispatches) {
+            if (shared === undefined) continue;
+            current = shared.entryBlock;
+            const transfer = slots.length;
+            slots.push(shared.group.type);
+            const afterRead = block(),
+              readFail = block();
+            finish({
+              kind: "record",
+              object: load(obj, discExpr),
+              record: shared.group.record,
+              field: shared.group.field,
+              operation: "read",
+              slot: transfer,
+              consequent: afterRead.id,
+              alternate: readFail.id,
+              start: discExpr.start,
+              end: discExpr.end,
+            });
+            current = readFail;
+            finish({ kind: "trap", start: discExpr.start, end: discExpr.end });
+            current = afterRead;
+            for (const item of shared.targets) {
+              if (item === undefined) continue;
+              const test = value(item.test),
+                id = nextValue++,
+                a = coerce(
+                  load(transfer, node),
+                  slots[test] === "optional-number"
+                    ? "optional-number"
+                    : slots[transfer],
+                  node,
+                ),
+                b = coerce(
+                  load(test, node),
+                  slots[transfer] === "optional-number"
+                    ? "optional-number"
+                    : slots[test],
+                  node,
+                );
+              emit({
+                kind: "binary",
+                operator: "===",
+                id,
+                left: a,
+                right: b,
+                start: item.start,
+                end: item.end,
+              });
+              const next = block();
+              choose(id, item.body, next, item);
+              current = next;
+            }
+            if (
+              fallback === exit &&
+              exhaustiveSwitches !== undefined &&
+              exhaustiveSwitches.has(node)
+            )
+              finish({ kind: "trap", start: node.start, end: node.end });
+            else jump(fallback.id, node);
+          }
+        } else {
+          const input = value(node.expression);
+          allocateCells(node);
+          hoistFunctions(node);
+          let fallback = exit;
+          for (let i = 0; i < node.clauses.length; i++) {
+            const clause = node.clauses[i],
+              body = bodies[i];
+            if (clause === undefined || body === undefined)
+              throw "switch lowering invariant";
+            if (clause.test === undefined) {
+              fallback = body;
+              continue;
+            }
+            const test = value(clause.test),
+              id = nextValue++,
+              a = coerce(
+                load(input, node),
+                slots[test] === "optional-number"
+                  ? "optional-number"
+                  : slots[input],
+                node,
+              ),
+              b = coerce(
+                load(test, node),
+                slots[input] === "optional-number"
+                  ? "optional-number"
+                  : slots[test],
+                node,
+              );
+            emit({
+              kind: "binary",
+              operator: "===",
+              id,
+              left: a,
+              right: b,
+              start: clause.start,
+              end: clause.end,
+            });
+            const next = block();
+            choose(id, body, next, clause);
+            current = next;
+          }
+          const exhaustiveSwitches = fn.exhaustiveSwitches;
+          if (
+            fallback === exit &&
+            exhaustiveSwitches !== undefined &&
+            exhaustiveSwitches.has(node)
+          )
+            finish({ kind: "trap", start: node.start, end: node.end });
+          else jump(fallback.id, node);
+        }
         for (let i = 0; i < node.clauses.length; i++) {
           const clause = node.clauses[i],
             body = bodies[i];

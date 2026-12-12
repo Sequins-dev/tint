@@ -763,6 +763,7 @@
       "packages/ts-native/test/closure-string-lists.test.ts",
       "packages/ts-native/test/closure-value-captures.test.ts",
       "packages/ts-native/test/closure-word-captures.test.ts",
+      "packages/ts-native/test/discriminant-dispatch.test.ts",
       "packages/ts-native/test/hir-pipelines.test.ts",
       "packages/ts-native/test/modules-checked-specialization.test.ts",
       "packages/ts-native/test/modules-classes.test.ts",

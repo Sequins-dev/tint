@@ -3488,6 +3488,48 @@ function lowerEntries(
                 );
               expr(node.left);
               expr(node.right);
+              if (
+                recordContracts !== undefined &&
+                (node.operator === "===" || node.operator === "!==")
+              ) {
+                let left = node.left,
+                  right = node.right;
+                while (left.kind === "group" || left.kind === "satisfies")
+                  left = left.expression;
+                while (right.kind === "group" || right.kind === "satisfies")
+                  right = right.expression;
+                const isLit = (e: Expression): boolean => {
+                  if (
+                    e.kind === "string" ||
+                    e.kind === "boolean" ||
+                    (e.kind === "number" && !Number.isNaN(e.value))
+                  )
+                    return true;
+                  if (e.kind === "unary" && e.operator === "-") {
+                    const operand = e.operand;
+                    return (
+                      operand.kind === "number" && !Number.isNaN(operand.value)
+                    );
+                  }
+                  return false;
+                };
+                if (left.kind === "member" && !left.optional && isLit(right))
+                  recordContracts.planDiscriminant(
+                    left,
+                    left.object,
+                    left.property,
+                  );
+                else if (
+                  right.kind === "member" &&
+                  !right.optional &&
+                  isLit(left)
+                )
+                  recordContracts.planDiscriminant(
+                    right,
+                    right.object,
+                    right.property,
+                  );
+              }
               break;
             }
             case "conditional":
@@ -4942,6 +4984,48 @@ function lowerEntries(
             break;
           case "switch":
             expr(node.expression);
+            if (recordContracts !== undefined) {
+              let disc = node.expression;
+              while (disc.kind === "group" || disc.kind === "satisfies")
+                disc = disc.expression;
+              if (disc.kind === "member" && !disc.optional) {
+                let allLiterals = true;
+                for (const clause of node.clauses) {
+                  if (clause === undefined) fail("switch clause invariant");
+                  if (clause.test === undefined) continue;
+                  let testExpr = clause.test;
+                  while (
+                    testExpr.kind === "group" ||
+                    testExpr.kind === "satisfies"
+                  )
+                    testExpr = testExpr.expression;
+                  let lit =
+                    testExpr.kind === "string" ||
+                    testExpr.kind === "boolean" ||
+                    (testExpr.kind === "number" &&
+                      !Number.isNaN(testExpr.value));
+                  if (
+                    !lit &&
+                    testExpr.kind === "unary" &&
+                    testExpr.operator === "-"
+                  ) {
+                    const operand = testExpr.operand;
+                    lit =
+                      operand.kind === "number" && !Number.isNaN(operand.value);
+                  }
+                  if (!lit) {
+                    allLiterals = false;
+                    break;
+                  }
+                }
+                if (allLiterals)
+                  recordContracts.planDiscriminant(
+                    disc,
+                    disc.object,
+                    disc.property,
+                  );
+              }
+            }
             for (const clause of node.clauses) {
               if (clause === undefined) fail("switch clause invariant");
               const test = clause.test;
