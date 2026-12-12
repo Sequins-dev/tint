@@ -1655,24 +1655,24 @@ export function scriptBoolean(
 export function scriptStrictEqual(left: unknown, right: unknown): boolean {
   if (left === right) return true;
   if (
-    typeof left === "object" &&
-    left !== null &&
-    typeof right === "object" &&
-    right !== null
-  ) {
-    const lo = viewObjectValue(left);
-    if (lo !== undefined) {
-      const ro = viewObjectValue(right);
-      if (ro !== undefined) {
-        return (
-          ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
-            0 &&
-          unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
-            unwrapContractView<ScriptPropertyKey, unknown>(ro)
-        );
-      }
-      return false;
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  )
+    return false;
+  const lo = viewObjectValue(left);
+  if (lo !== undefined) {
+    const ro = viewObjectValue(right);
+    if (ro !== undefined) {
+      return (
+        ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
+          0 &&
+        unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
+          unwrapContractView<ScriptPropertyKey, unknown>(ro)
+      );
     }
+    return false;
   }
   const a = viewBigIntValue(left),
     b = viewBigIntValue(right);
@@ -1681,24 +1681,24 @@ export function scriptStrictEqual(left: unknown, right: unknown): boolean {
 export function scriptSameValue(left: unknown, right: unknown): boolean {
   if (sameValue(left, right)) return true;
   if (
-    typeof left === "object" &&
-    left !== null &&
-    typeof right === "object" &&
-    right !== null
-  ) {
-    const lo = viewObjectValue(left);
-    if (lo !== undefined) {
-      const ro = viewObjectValue(right);
-      if (ro !== undefined) {
-        return (
-          ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
-            0 &&
-          unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
-            unwrapContractView<ScriptPropertyKey, unknown>(ro)
-        );
-      }
-      return false;
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  )
+    return false;
+  const lo = viewObjectValue(left);
+  if (lo !== undefined) {
+    const ro = viewObjectValue(right);
+    if (ro !== undefined) {
+      return (
+        ((lo.internalFlags | ro.internalFlags) & objectFlagContractView) !==
+          0 &&
+        unwrapContractView<ScriptPropertyKey, unknown>(lo) ===
+          unwrapContractView<ScriptPropertyKey, unknown>(ro)
+      );
     }
+    return false;
   }
   const a = viewBigIntValue(left),
     b = viewBigIntValue(right);
