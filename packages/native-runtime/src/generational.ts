@@ -375,8 +375,21 @@ function createGenerationalRuntime(
     lastSoftCeilingWord = raw;
     softOldCeiling = raw > 0 ? Math.min(oldCapacity, raw) : oldCapacity;
     if (softOldCeiling < majorThreshold) {
-      const floor = lastMajorSurvivors + activeYoungCapacity * 2;
-      majorThreshold = Math.min(oldCapacity, Math.max(softOldCeiling, floor));
+      majorThreshold = fixedNursery
+        ? computeFixedSoftOldLimit(
+            lastMajorSurvivors,
+            maxYoungCapacity,
+            oldCapacity,
+            initialMajorThreshold,
+            softOldCeiling,
+          )
+        : computeDynamicSoftOldLimit(
+            lastMajorSurvivors,
+            activeYoungCapacity,
+            oldCapacity,
+            adaptiveMinGrowthFactor,
+            softOldCeiling,
+          );
     }
   }
   // Holds on the process's shared string bodies, in workspaces this runtime
