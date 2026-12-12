@@ -94,7 +94,11 @@ when cache bytes are supplied, and zeroed memory estimates).
 M2.P4 exposes `builtinModules` and `isBuiltin()` over Tint's canonical
 registry. The list includes host-supplied entries, so registry membership
 does not guarantee a particular image supplies the module. Bare names and
-private host capabilities are outside the registry.
+private host capabilities are outside the registry. This is a deliberate
+divergence from Node.js (where `builtinModules` includes unprefixed names
+and `isBuiltin("fs")` returns `true`): Tint's `builtinModules` lists only
+`node:`-prefixed specifiers and `isBuiltin()` returns `false` for bare names
+to match Tint's canonical `node:`-only specifier policy.
 
 Synchronous `registerHooks()` applies to future dynamic imports of
 captured ESM modules. Hooks can redirect to another captured module and
@@ -105,9 +109,13 @@ registration and CommonJS formats report coded errors.
 
 `SourceMap` reads supplied mapping payloads, and source-map settings are
 stored per isolate. Captured images have no source-map discovery or stack
-remapping from these settings. Filesystem discovery, including
-`findPackageJSON()`, belongs with M3. Runtime TypeScript stripping is
-deferred so this API stays independent of the dynamic compiler service.
+remapping from these settings, so `findSourceMap()` returns `undefined`.
+AOT images have no runtime compile cache, so `enableCompileCache()` validates
+its options and returns `{ status: constants.compileCacheStatus.DISABLED, message }`,
+`getCompileCacheDir()` returns `undefined`, and `flushCompileCache()` is a no-op.
+Filesystem discovery, including `findPackageJSON()`, belongs with M3. Runtime
+TypeScript stripping is deferred so this API stays independent of the dynamic
+compiler service.
 
 ## Milestone 3 · File and streaming I/O
 

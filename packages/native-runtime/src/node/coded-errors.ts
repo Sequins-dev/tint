@@ -77,7 +77,7 @@ export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   return Object.assign(error, { code });
 }
 
-function describeReceived(value: unknown): string {
+export function describeReceived(value: unknown): string {
   if (value === null || value === undefined) return String(value);
   if (typeof value === "string") return "type string ('" + value + "')";
   if (typeof value === "function") {

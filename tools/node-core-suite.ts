@@ -2133,7 +2133,19 @@ export async function run(): Promise<number> {
 `;
 
 export const m2p4NodeModuleSource = `
-import mod, { builtinModules, isBuiltin, registerHooks, SourceMap, setSourceMapsSupport, getSourceMapsSupport, constants } from "node:module";
+import mod, {
+  builtinModules,
+  isBuiltin,
+  registerHooks,
+  SourceMap,
+  findSourceMap,
+  setSourceMapsSupport,
+  getSourceMapsSupport,
+  enableCompileCache,
+  getCompileCacheDir,
+  flushCompileCache,
+  constants,
+} from "node:module";
 import { parse as parseQuery } from "node:querystring";
 
 function expect(actual, expected) {
@@ -2145,6 +2157,10 @@ export async function run(): Promise<number> {
   expect(isBuiltin("node:module"), true);
   expect(isBuiltin("node:not-a-real-module"), false);
   expect(mod.SourceMap, SourceMap);
+  expect(mod.findSourceMap, findSourceMap);
+  expect(mod.enableCompileCache, enableCompileCache);
+  expect(mod.getCompileCacheDir, getCompileCacheDir);
+  expect(mod.flushCompileCache, flushCompileCache);
   expect((await import("node:module")).registerHooks, registerHooks);
   if (tint) {
     expect(builtinModules.every(name => name.startsWith("node:")), true);
@@ -2155,14 +2171,29 @@ export async function run(): Promise<number> {
     catch (error) { expect(error.code, "ERR_METHOD_NOT_IMPLEMENTED"); }
   }
 
+  const expectedConditions = "node,import,module-sync,node-addons";
+  const asyncLoadHook = registerHooks({
+    async load() { return { format: "builtin", source: null, shortCircuit: true }; },
+  });
+  try { await import("node:string_decoder"); return 10; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected true to be returned for the "shortCircuit" from the "load" hook but got undefined.',
+    );
+  } finally { asyncLoadHook.deregister(); }
+
   const order: string[] = [];
   const first = registerHooks({
     resolve(specifier, context, nextResolve) {
       order.push("resolve:" + specifier);
+      expect(context.conditions.join(","), expectedConditions);
       return nextResolve(specifier === "example:query" ? "node:querystring" : specifier, context);
     },
     load(url, context, nextLoad) {
       order.push("load:" + url);
+      expect(context.conditions.join(","), expectedConditions);
       expect(context.format, undefined);
       const result = nextLoad(url, context);
       expect(result.format, "builtin");
@@ -2200,8 +2231,73 @@ export async function run(): Promise<number> {
   catch (error) { expect(error.code, "ERR_INVALID_ARG_TYPE"); }
   const interrupted = registerHooks({ resolve() { return { url:"node:querystring" }; } });
   try { await import("example:query"); return 3; }
-  catch (error) { expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE"); }
-  finally { interrupted.deregister(); }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected true to be returned for the "shortCircuit" from the "resolve" hook but got undefined.',
+    );
+  } finally { interrupted.deregister(); }
+
+  const asyncResolveShort = registerHooks({
+    async resolve() { return { url: "node:querystring", shortCircuit: true }; },
+  });
+  try { await import("example:query"); return 11; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected true to be returned for the "shortCircuit" from the "resolve" hook but got undefined.',
+    );
+  } finally { asyncResolveShort.deregister(); }
+
+  const asyncResolveNext = registerHooks({
+    async resolve(_specifier, context, nextResolve) { return nextResolve("node:querystring", context); },
+  });
+  try { await import("example:query"); return 12; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected a URL string to be returned for the "url" from the "resolve" hook but got undefined.',
+    );
+  } finally { asyncResolveNext.deregister(); }
+
+  const badUrl = registerHooks({
+    resolve() { return { url: 42, shortCircuit: true }; },
+  });
+  try { await import("example:query"); return 13; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected a URL string to be returned for the "url" from the "resolve" hook but got type number (42).',
+    );
+  } finally { badUrl.deregister(); }
+
+  const badFormatType = registerHooks({
+    resolve() { return { url: "node:querystring", format: 42, shortCircuit: true }; },
+  });
+  try { await import("example:query"); return 14; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected a string to be returned for the "format" from the "resolve" hook but got type number (42).',
+    );
+  } finally { badFormatType.deregister(); }
+
+  const badImportAttrs = registerHooks({
+    resolve() { return { url: "node:querystring", importAttributes: 42, shortCircuit: true }; },
+  });
+  try { await import("example:query"); return 15; }
+  catch (error) {
+    expect(error.code, "ERR_INVALID_RETURN_PROPERTY_VALUE");
+    expect(
+      error.message,
+      'Expected an object to be returned for the "importAttributes" from the "resolve" hook but got type number (42).',
+    );
+  } finally { badImportAttrs.deregister(); }
   const redirectedAgain = registerHooks({
     resolve() { return { url:"node:querystring", format:"builtin", shortCircuit:true }; },
   });
@@ -2257,13 +2353,48 @@ export async function run(): Promise<number> {
     version:3, sections:[{offset:{line:3,column:2},
       map:{version:3,sources:["part.ts"],names:[],mappings:"AAAA;AACA"}}]
   }).findEntry(4, 0).originalSource, "part.ts");
+
+  const malformed = new SourceMap({ version: 3, sources: [], mappings: "!!" });
+  const malformedEntry = malformed.findEntry(0, 0);
+  expect(malformedEntry.generatedLine, 0);
+  expect(malformedEntry.generatedColumn, 0);
+  expect(malformedEntry.originalSource, undefined);
+  expect(malformedEntry.originalLine, 0);
+  expect(malformedEntry.originalColumn, 0);
+  const incomplete = new SourceMap({ version: 3, sources: ["a.js"], mappings: "g" });
+  expect(incomplete.findEntry(0, 0).originalSource, "a.js");
+  const mixed = new SourceMap({ version: 3, sources: ["a.js"], mappings: "EAAA,!!" });
+  expect(mixed.findEntry(0, 2).generatedColumn, 2);
+  expect(mixed.findEntry(0, 2).originalSource, "a.js");
+
+  expect(findSourceMap("nonexistent.js"), undefined);
+  expect(findSourceMap(undefined), undefined);
+  expect(findSourceMap(123), undefined);
+  expect(findSourceMap(null), undefined);
+
   const initial = getSourceMapsSupport();
   setSourceMapsSupport(true, { nodeModules:true });
   expect(getSourceMapsSupport().enabled, true);
   expect(getSourceMapsSupport().nodeModules, true);
   expect(getSourceMapsSupport().generatedCode, false);
   setSourceMapsSupport(initial.enabled, initial);
+
   expect(constants.compileCacheStatus.DISABLED, 3);
+  expect(flushCompileCache(), undefined);
+  for (const bad of [null, 123, { directory: 123 }]) {
+    let threw = false;
+    try { enableCompileCache(bad); }
+    catch (error) { threw = true; expect(error.code, "ERR_INVALID_ARG_TYPE"); }
+    expect(threw, true);
+  }
+  if (tint) {
+    const cacheDefault = enableCompileCache();
+    expect(cacheDefault.status, constants.compileCacheStatus.DISABLED);
+    expect(typeof cacheDefault.message === "string" && cacheDefault.message.length > 0, true);
+    expect(enableCompileCache("/tmp/tint-cache").status, constants.compileCacheStatus.DISABLED);
+    expect(enableCompileCache({ directory: "/tmp/tint-cache", portable: true }).status, constants.compileCacheStatus.DISABLED);
+    expect(getCompileCacheDir(), undefined);
+  }
   return 42;
 }
 `;

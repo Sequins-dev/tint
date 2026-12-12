@@ -43,27 +43,26 @@ function copyDocument(payload: SourceMapDocument): SourceMapDocument {
 }
 
 /** Decode each signed base64 VLQ separately so a malformed continuation
- * cannot consume a generated-line or segment separator. */
+ * cannot consume a generated-line or segment separator. Malformed segments
+ * fall back to a degenerate zero-delta entry matching Node's tolerant parser. */
 function decodeSegment(segment: string): number[] {
   const values: number[] = [];
   let value = 0;
   let shift = 0;
   for (let i = 0; i < segment.length; i++) {
     const digit = digits.indexOf(segment.charAt(i));
-    if (digit < 0 || shift > 50)
-      throw new TypeError("Invalid source map mapping");
+    if (digit < 0 || shift > 50) return [0, 0, 0, 0];
     value += (digit % 32) * 2 ** shift;
     if (digit >= 32) shift += 5;
     else {
-      if (!Number.isSafeInteger(value))
-        throw new TypeError("Invalid source map mapping");
+      if (!Number.isSafeInteger(value)) return [0, 0, 0, 0];
       const magnitude = Math.floor(value / 2);
       values.push(value % 2 === 0 ? magnitude : -magnitude);
       shift = 0;
       value = 0;
     }
   }
-  if (shift !== 0) throw new TypeError("Incomplete source map mapping");
+  if (shift !== 0) return [0, 0, 0, 0];
   return values;
 }
 

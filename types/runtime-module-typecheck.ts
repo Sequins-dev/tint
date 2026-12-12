@@ -1,5 +1,9 @@
 import module, {
   builtinModules,
+  enableCompileCache,
+  findSourceMap,
+  flushCompileCache,
+  getCompileCacheDir,
   isBuiltin,
   registerHooks,
   SourceMap,
@@ -25,8 +29,26 @@ const map = new SourceMap({
   mappings: "AAAA",
 });
 const location: string | undefined = map.findOrigin(1, 1).fileName;
+const found: SourceMap | undefined = findSourceMap("source.ts");
+const cacheStatus: number = enableCompileCache({
+  directory: "/tmp/cache",
+  portable: true,
+}).status;
+const cacheDir: string | undefined = getCompileCacheDir();
+flushCompileCache();
 module.setSourceMapsSupport(true, { generatedCode: true });
-void [location, format, module.getSourceMapsSupport()];
+void [
+  location,
+  found,
+  cacheStatus,
+  cacheDir,
+  format,
+  module.getSourceMapsSupport(),
+  module.findSourceMap("source.ts"),
+  module.enableCompileCache("/tmp/cache"),
+  module.getCompileCacheDir(),
+  module.flushCompileCache(),
+];
 // @ts-expect-error hooks return synchronously
 registerHooks({ resolve: async (specifier) => ({ url: specifier }) });
 // @ts-expect-error Node module names are strings
