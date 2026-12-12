@@ -117,6 +117,8 @@ import { uvErrno } from "./os.ts";
 import { submitRawBlockingJob } from "./crypto-jobs.ts";
 
 const maxSocketReadSize = 65536;
+const isLinux = TINT_SOCKET_LENGTH === 0;
+const SO_LINGER = isLinux ? 13 : 0x0080;
 // Reusable native scratch buffers avoid zero-filling 64 KiB on every recv() /
 // recvfrom() (including EAGAIN/EOF) and prevent small chunks from pinning 64 KiB.
 let tcpReadScratch: Uint8Array | undefined = undefined;
@@ -187,6 +189,14 @@ export function socketOption(fd: number, name: number, value: number): number {
     default:
       return option(fd, SOL_SOCKET, SO_REUSEADDR, value);
   }
+}
+/** Configures SO_LINGER { l_onoff: 1, l_linger: 0 } so close() sends TCP RST. */
+export function socketLingerZero(fd: number): number {
+  const data = new Uint8Array(8);
+  const view = new DataView(data.buffer);
+  view.setInt32(0, 1, true);
+  view.setInt32(4, 0, true);
+  return setsockopt(fd, SOL_SOCKET, SO_LINGER, data, 8);
 }
 export function socketError(fd: number): number {
   const memory = allocate(TintSocketOption.size);
@@ -371,7 +381,6 @@ export function ipVersion(host: string): number {
   }
 }
 
-const isLinux = TINT_SOCKET_LENGTH === 0;
 const resolverSystemError = 11; // EAI_SYSTEM on Darwin and Linux.
 const resolverNameRequired = isLinux ? 8 : 4; // NI_NAMEREQD.
 

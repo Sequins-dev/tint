@@ -62,6 +62,12 @@ function requireStatus(
   if (value < 0) throw socketStatusError(value, syscall, address, port);
   return value;
 }
+function describePortValue(value: unknown): string {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === "string") return "type string ('" + value + "')";
+  if (typeof value === "object") return "an instance of Object";
+  return "type " + typeof value + " (" + String(value) + ")";
+}
 function portNumber(value: unknown, zero: boolean): number {
   const port = Number(value);
   if (
@@ -70,7 +76,16 @@ function portNumber(value: unknown, zero: boolean): number {
     port < (zero ? 0 : 1) ||
     port > 65535
   )
-    throw error("ERR_SOCKET_BAD_PORT", "Invalid port: " + String(value));
+    throw Object.assign(
+      new RangeError(
+        "Port should be " +
+          (zero ? ">= 0" : "> 0") +
+          " and < 65536. Received " +
+          describePortValue(value) +
+          ".",
+      ),
+      { code: "ERR_SOCKET_BAD_PORT" },
+    );
   return port;
 }
 function callback(value: unknown): Listener | undefined {
@@ -454,9 +469,9 @@ export class Socket extends EventEmitter {
       const message = datagramTake(size);
       this.emit("message", message, {
         address: address ?? "",
+        family: ip === "4" ? "IPv4" : "IPv6",
         port: Number(port),
         size,
-        family: ip === "4" ? "IPv4" : "IPv6",
       });
     }
   }
