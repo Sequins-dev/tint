@@ -82,24 +82,53 @@ export function dynamicMaxYoungCapacity(
   return Math.max(512, Math.min(maxYoungCapacity, cap));
 }
 
+/** Maximum active nursery that fits comfortably in the free old space left
+ * after a major collection (`oldCapacity - liveOldBytes`), reserving ~1/3 of
+ * remaining old-space headroom for minor promotions and parallel LAB slack so
+ * the collector never falls into major-on-every-nursery-fill thrashing when
+ * live occupancy sits close to `oldCapacity`. */
+export function dynamicOldHeadroomYoungCap(
+  oldCapacity: number,
+  liveOldBytes: number,
+): number {
+  if (liveOldBytes <= 0 || oldCapacity <= 512) return oldCapacity;
+  const freeOld = Math.max(0, oldCapacity - liveOldBytes);
+  if (freeOld <= 512) return 512;
+  return Math.max(512, alignDown512(Math.floor((freeOld * 2) / 3)));
+}
+
 /** Maximum active nursery allowed under dynamic policy for the current old
  * space size `oldTop`. An explicit positive `workerCapBytes` always takes
- * precedence; otherwise small heaps stay capped at 16 MiB while large live
- * heaps may scale up to `min(maxYoungCapacity, 128 MiB, oldTop / 2)` so
- * remembered-set scans stay amortized. */
+ * precedence over the default 16 MiB..128 MiB scaling; when a prior major has
+ * measured the live old-space set (`lastMajorLiveOldBytes > 0`) inside
+ * `oldCapacity`, the ceiling is also bounded by `dynamicOldHeadroomYoungCap` so
+ * minor collections can continue to evacuate into free old space instead of
+ * forcing a full major compaction on every nursery fill. */
 export function dynamicEffectiveMaxYoungCapacity(
   maxYoungCapacity: number,
   workerCapBytes: number,
   oldTop: number,
+  oldCapacity: number = 0,
+  lastMajorLiveOldBytes: number = 0,
 ): number {
-  if (workerCapBytes > 0)
-    return dynamicMaxYoungCapacity(maxYoungCapacity, workerCapBytes);
-  const scaled = oldTop > 0 ? alignDown512(oldTop / 2) : 0;
-  const cap = Math.min(
-    dynamicLargeHeapMaxYoungBytes,
-    Math.max(dynamicDefaultMaxYoungBytes, scaled),
-  );
-  return Math.max(512, Math.min(maxYoungCapacity, cap));
+  let limit: number;
+  if (workerCapBytes > 0) {
+    limit = dynamicMaxYoungCapacity(maxYoungCapacity, workerCapBytes);
+  } else {
+    const scaled = oldTop > 0 ? alignDown512(oldTop / 2) : 0;
+    const cap = Math.min(
+      dynamicLargeHeapMaxYoungBytes,
+      Math.max(dynamicDefaultMaxYoungBytes, scaled),
+    );
+    limit = Math.max(512, Math.min(maxYoungCapacity, cap));
+  }
+  if (oldCapacity > 0 && lastMajorLiveOldBytes > 0) {
+    limit = Math.min(
+      limit,
+      dynamicOldHeadroomYoungCap(oldCapacity, lastMajorLiveOldBytes),
+    );
+  }
+  return Math.max(512, limit);
 }
 
 /** Starting active nursery under dynamic policy: min(4 MiB, capacity / 32),
@@ -255,6 +284,7 @@ export function computeDynamicSoftOldLimit(
   oldCapacity: number,
   growthFactor: number,
   softOldCeiling: number = oldCapacity,
+  externalLiveBytes: number = 0,
 ): number {
   const ceiling =
     softOldCeiling > 0 ? Math.min(oldCapacity, softOldCeiling) : oldCapacity;
@@ -272,7 +302,19 @@ export function computeDynamicSoftOldLimit(
     excess * Math.max(1, growthFactor * 2 - 1),
   );
   const floor = Math.min(uncapped, minFloor + overCeilingHeadroom);
-  return Math.min(oldCapacity, Math.max(target, floor));
+  const inHeapCapped = Math.min(oldCapacity, Math.max(target, floor));
+  // Off-heap external array bytes do not occupy `oldCapacity`. When surviving
+  // in-heap + off-heap bytes already meet or exceed `inHeapCapped`, leave at
+  // least one active nursery of headroom (bounded by free in-heap space) so
+  // subsequent minors do not immediately re-trigger back-to-back majors at the
+  // same occupancy.
+  if (externalLiveBytes > 0 && survivors >= inHeapCapped) {
+    const liveInHeap = Math.max(0, survivors - externalLiveBytes);
+    const freeInHeap = Math.max(0, oldCapacity - liveInHeap);
+    const headroom = Math.min(freeInHeap, activeYoungCapacity);
+    return Math.max(inHeapCapped, survivors + headroom);
+  }
+  return inHeapCapped;
 }
 
 /** Soft old-space limit after a major collection under fixed-nursery policy.

@@ -288,3 +288,49 @@ test("AbortSignal.any falls back cleanly when weakStorage is absent", () => {
   assert.equal(f.get(composite, "reason"), "fallback");
   assert.equal(f.signalState(sig2).strongDependents?.size ?? 0, 0);
 });
+
+test("EventTarget native max-listeners hook enforces default and per-target limits without wrapping addEventListener", () => {
+  const f = setup(true);
+  const targetProto = f.realm.prototypes.get("event-target")!;
+  const origAdd = f.get(targetProto, "addEventListener");
+  const configureSym = o.registeredSymbol(
+    f.realm.symbolRegistry,
+    "tint.web.eventTargetConfigureMaxListeners",
+  );
+  const setTargetSym = o.registeredSymbol(
+    f.realm.symbolRegistry,
+    "tint.web.eventTargetSetMaxListeners",
+  );
+  const warnings: [unknown, unknown, unknown, unknown][] = [];
+  const warnFn = f.fn((args) => {
+    warnings.push([args[0], args[1], args[2], args[3]]);
+    return undefined;
+  });
+  f.call(targetProto, configureSym, [2, warnFn]);
+  assert.equal(f.get(targetProto, "addEventListener"), origAdd);
+
+  // Default limit (2): 2 listeners stay silent, 3rd warns.
+  const t1 = f.make("EventTarget");
+  f.call(t1, "addEventListener", ["ping", f.fn(() => undefined)]);
+  f.call(t1, "addEventListener", ["ping", f.fn(() => undefined)]);
+  assert.equal(warnings.length, 0);
+  f.call(t1, "addEventListener", ["ping", f.fn(() => undefined)]);
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings[0], [t1, "ping", 3, 2]);
+
+  // Per-target limit (1) overrides default limit.
+  const t2 = f.make("EventTarget");
+  f.call(t2, setTargetSym, [1]);
+  f.call(t2, "addEventListener", ["x", f.fn(() => undefined)]);
+  assert.equal(warnings.length, 1);
+  f.call(t2, "addEventListener", ["x", f.fn(() => undefined)]);
+  assert.equal(warnings.length, 2);
+  assert.deepEqual(warnings[1], [t2, "x", 2, 1]);
+
+  // Per-target limit 0 disables warnings for that target.
+  const t3 = f.make("EventTarget");
+  f.call(t3, setTargetSym, [0]);
+  for (let i = 0; i < 5; i++)
+    f.call(t3, "addEventListener", ["y", f.fn(() => undefined)]);
+  assert.equal(warnings.length, 2);
+});

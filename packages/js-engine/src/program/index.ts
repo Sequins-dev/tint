@@ -80,6 +80,46 @@ import {
   stringMap,
 } from "./format-literal.ts";
 
+const networkFetchTypeGlobals = [
+  "Headers",
+  "Request",
+  "Response",
+  "Blob",
+  "File",
+  "FormData",
+];
+const networkFetchGlobals = ["fetch"];
+const networkWebSocketGlobals = ["WebSocket"];
+const networkEventSourceGlobals = ["EventSource"];
+const networkEventGlobals = ["CloseEvent"];
+
+const networkSubmodulePaths = {
+  fetchTypes: "packages/native-runtime/src/node/web-fetch-types.ts",
+  fetch: "packages/native-runtime/src/node/web-fetch.ts",
+  webSocket: "packages/native-runtime/src/node/web-socket.ts",
+  eventSource: "packages/native-runtime/src/node/web-event-source.ts",
+  events: "packages/native-runtime/src/node/web-network-events.ts",
+  httpClient: "packages/native-runtime/src/node/http-client.ts",
+  https: "packages/native-runtime/src/node/https.ts",
+  net: "packages/native-runtime/src/node/net.ts",
+  perf: "packages/native-runtime/src/node/perf-hooks.ts",
+  dc: "packages/native-runtime/src/node/diagnostics-channel.ts",
+  decode: "packages/native-runtime/src/node/web-fetch-decode.ts",
+};
+
+interface NetworkPreludeTargets {
+  readonly fetchTypes: number;
+  readonly fetch: number;
+  readonly webSocket: number;
+  readonly eventSource: number;
+  readonly events: number;
+  readonly httpClient: number;
+  readonly https: number;
+  readonly net: number;
+  readonly perf: number;
+  readonly dc: number;
+  readonly decode: number;
+}
 /** Module IDs of the JavaScript runtime the general lowering targets. */
 export interface GeneralRuntimeModules {
   readonly objects: string;
@@ -1186,6 +1226,49 @@ function lowerGeneralProgram(
     networkModule === undefined
       ? -1
       : request.modules.findIndex((module) => module?.id === networkModule);
+  let networkTargets: NetworkPreludeTargets | undefined = undefined;
+  if (networkIndex >= 0) {
+    const findTarget = (id: string): number => {
+      const mod = request.modules.findIndex((module) => module?.id === id);
+      if (mod >= 0) return mod;
+      const boundary = request.boundaries.findIndex(
+        (module) => module?.id === id,
+      );
+      return boundary >= 0 ? request.modules.length + boundary : -1;
+    };
+    const fetchTypes = findTarget(networkSubmodulePaths.fetchTypes);
+    const fetch = findTarget(networkSubmodulePaths.fetch);
+    const webSocket = findTarget(networkSubmodulePaths.webSocket);
+    const eventSource = findTarget(networkSubmodulePaths.eventSource);
+    const events = findTarget(networkSubmodulePaths.events);
+    const httpClient = findTarget(networkSubmodulePaths.httpClient);
+    const https = findTarget(networkSubmodulePaths.https);
+    const net = findTarget(networkSubmodulePaths.net);
+    const perf = findTarget(networkSubmodulePaths.perf);
+    const dc = findTarget(networkSubmodulePaths.dc);
+    const decode = findTarget(networkSubmodulePaths.decode);
+    if (
+      fetchTypes >= 0 &&
+      fetch >= 0 &&
+      webSocket >= 0 &&
+      eventSource >= 0 &&
+      events >= 0
+    ) {
+      networkTargets = {
+        fetchTypes,
+        fetch,
+        webSocket,
+        eventSource,
+        events,
+        httpClient,
+        https,
+        net,
+        perf,
+        dc,
+        decode,
+      };
+    }
+  }
   const moduleHooks = request.modules.some(
     (source) => source?.id === nodeBuiltins.module.source,
   );
@@ -1291,6 +1374,7 @@ function lowerGeneralProgram(
     useIdleMemory,
     useGcTrace,
     closedWorldPlan,
+    networkTargets,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -2208,6 +2292,7 @@ function generalHostSource(
   useIdleMemory: boolean = false,
   useGcTrace: boolean = false,
   closedWorld?: ClosedWorldIntrinsicPlan,
+  networkTargets?: NetworkPreludeTargets,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -3066,9 +3151,9 @@ export function $tintCallUnit(${signature}):number {
     networkIndex >= 0;
   const hasNamedLazyPreludes =
     perfIndex >= 0 || streamsIndex >= 0 || networkIndex >= 0;
-  const lazyPreludeImports = hasLazyPreludes
-    ? ",defineOwnProperty,getOwnProperty"
-    : "";
+  const lazyPreludeImports =
+    (hasLazyPreludes ? ",defineOwnProperty,getOwnProperty" : "") +
+    (networkTargets !== undefined ? ",registeredSymbol" : "");
   const lazyPreludeHelper = !hasLazyPreludes
     ? ""
     : `function evaluatePreludeModule(index:number):ModuleRecord{
@@ -3335,9 +3420,33 @@ ${edges}
  };
  ${lazyPreludeHelper}
  ${consoleIndex < 0 ? "" : `installLazyConsole(${consoleIndex});`}
- ${perfIndex < 0 ? "" : `${networkIndex < 0 ? "" : "const ensurePerfPrelude="}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
+ ${perfIndex < 0 ? "" : `${networkIndex >= 0 && networkTargets === undefined ? "const ensurePerfPrelude=" : ""}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
  ${lazyGlobalPreludeSource(streamsIndex, streamGlobals)}
- ${lazyGlobalPreludeSource(networkIndex, networkGlobals, perfIndex < 0 ? undefined : "ensurePerfPrelude")}
+ ${
+   networkTargets !== undefined
+     ? [
+         `builtinProperty(object,registeredSymbol(realm.symbolRegistry,"tint.network.loadModule"),createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(_receiver:unknown,args:readonly unknown[]):unknown=>{const key=args.length>0?args[0]:undefined;let idx=-1;if(key==="http")idx=${networkTargets.httpClient};else if(key==="https")idx=${networkTargets.https};else if(key==="net")idx=${networkTargets.net};else if(key==="perf")idx=${networkTargets.perf};else if(key==="dc")idx=${networkTargets.dc};else if(key==="decode")idx=${networkTargets.decode};if(idx<0)return undefined;return getModuleNamespace(evaluatePreludeModule(idx));},realm.executionContext),false,true,hooks);`,
+         lazyGlobalPreludeSource(
+           networkTargets.fetchTypes,
+           networkFetchTypeGlobals,
+         ),
+         lazyGlobalPreludeSource(networkTargets.fetch, networkFetchGlobals),
+         lazyGlobalPreludeSource(
+           networkTargets.webSocket,
+           networkWebSocketGlobals,
+         ),
+         lazyGlobalPreludeSource(
+           networkTargets.eventSource,
+           networkEventSourceGlobals,
+         ),
+         lazyGlobalPreludeSource(networkTargets.events, networkEventGlobals),
+       ].join("\n ")
+     : lazyGlobalPreludeSource(
+         networkIndex,
+         networkGlobals,
+         perfIndex < 0 ? undefined : "ensurePerfPrelude",
+       )
+ }
  ${workers === undefined ? "" : "if(threadId!==0&&control?.stopRequested()!==true)workerHost?.notifyOnline();"}
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loadPromise=loadRequestedModules(root,hooks,undefined);

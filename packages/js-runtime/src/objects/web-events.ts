@@ -205,7 +205,7 @@ export function initWebEventTarget(
     owner: object,
     listeners: [],
     abortListeners: 0,
-    maxListeners: 10,
+    maxListeners: -1,
     onNewListener,
     onRemoveListener,
   };
@@ -917,6 +917,8 @@ export function installWebEventIntrinsics(
     }
     return undefined;
   }
+  let defaultTargetMaxListeners = 10;
+  let targetMaxListenersWarn: RealmObject | undefined = undefined;
   function add(
     state: WebEventTargetState,
     type: string,
@@ -964,6 +966,24 @@ export function installWebEventIntrinsics(
     }
     const onNew = state.onNewListener;
     if (onNew !== undefined) onNew(type, countTargetListeners(state, type));
+    if (targetMaxListenersWarn !== undefined) {
+      const limit =
+        state.maxListeners >= 0
+          ? state.maxListeners
+          : defaultTargetMaxListeners;
+      if (limit > 0 && state.listeners.length > limit) {
+        const count = countTargetListeners(state, type);
+        if (count > limit) {
+          callObjectValueOrThrow(
+            targetMaxListenersWarn,
+            undefined,
+            [state.owner, type, count, limit],
+            global,
+            realm,
+          );
+        }
+      }
+    }
     return entry;
   }
   function captureOption(value: unknown): boolean {
@@ -1046,7 +1066,7 @@ export function installWebEventIntrinsics(
         owner: object,
         listeners: [],
         abortListeners: 0,
-        maxListeners: 10,
+        maxListeners: -1,
         onNewListener: undefined,
         onRemoveListener: undefined,
       };
@@ -1144,6 +1164,47 @@ export function installWebEventIntrinsics(
     },
   );
 
+  const configureMaxListenersSymbol = registeredSymbol(
+    realm.symbolRegistry,
+    "tint.web.eventTargetConfigureMaxListeners",
+  );
+  method(
+    targetPrototype,
+    configureMaxListenersSymbol,
+    "configureEventTargetMaxListeners",
+    2,
+    (_r, a): unknown => {
+      const rawLimit = a[0];
+      if (typeof rawLimit === "number") defaultTargetMaxListeners = rawLimit;
+      const rawWarn = a[1];
+      const warnObj =
+        rawWarn === undefined || rawWarn === null
+          ? undefined
+          : objectOf(rawWarn);
+      if (
+        warnObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(warnObj)
+      )
+        targetMaxListenersWarn = warnObj;
+      return undefined;
+    },
+  );
+  const setMaxListenersSymbol = registeredSymbol(
+    realm.symbolRegistry,
+    "tint.web.eventTargetSetMaxListeners",
+  );
+  method(
+    targetPrototype,
+    setMaxListenersSymbol,
+    "setEventTargetMaxListeners",
+    1,
+    (r, a): unknown => {
+      const rawLimit = a[0];
+      if (typeof rawLimit === "number") target(r).maxListeners = rawLimit;
+      return undefined;
+    },
+  );
+
   function newSignal(composite: boolean): RealmObject {
     const object = createObject<ScriptPropertyKey, unknown>(signalPrototype);
     const slots = eventSlots(object);
@@ -1151,7 +1212,7 @@ export function installWebEventIntrinsics(
       owner: object,
       listeners: [],
       abortListeners: 0,
-      maxListeners: 10,
+      maxListeners: -1,
       onNewListener: undefined,
       onRemoveListener: undefined,
     };

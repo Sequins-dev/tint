@@ -1,3 +1,4 @@
+import { addAbortListener, type AbortSubscription } from "./abort-listener.ts";
 import { AsyncResource } from "./async-hooks.ts";
 import {
   abortError,
@@ -546,6 +547,7 @@ class EventEmitterBase<Events = unknown> {
   }
   static set defaultMaxListeners(value: number) {
     defaultLimit = checkedLimit(value, "defaultMaxListeners", 0, false);
+    syncEventTargetDefaultLimit(defaultLimit);
   }
   static get captureRejections(): boolean {
     return defaultCapture;
@@ -803,29 +805,7 @@ function validateSignal(signal: AbortSignal | undefined): void {
     throw invalidArgument("signal", "an instance of AbortSignal", signal);
 }
 
-const abortSubscription = Symbol.for("tint.web.subscribeAbort");
-
-export type AbortSubscription = Record<symbol, () => void>;
-
-export function addAbortListener(
-  signal: AbortSignal,
-  listener: (event?: Event) => unknown,
-): AbortSubscription {
-  if (signal === undefined)
-    throw invalidArgument("signal", "an instance of AbortSignal", signal);
-  validateSignal(signal);
-  if (typeof listener !== "function")
-    throw invalidArgument("listener", "of type function", listener);
-  const subscribe = methodOf(signal, abortSubscription);
-  if (subscribe === undefined)
-    throw invalidArgument("signal", "an instance of AbortSignal", signal);
-  const remove: unknown = Reflect.apply(subscribe, signal, [listener]);
-  return {
-    [dispose](): void {
-      if (typeof remove === "function") remove();
-    },
-  };
-}
+export { addAbortListener, type AbortSubscription };
 
 export function once(
   emitter: unknown,
@@ -1025,65 +1005,65 @@ export function on(
 }
 
 const targetListeners = Symbol.for("tint.web.eventTargetListeners");
+const targetConfigureMaxListeners = Symbol.for(
+  "tint.web.eventTargetConfigureMaxListeners",
+);
+const targetSetMaxListeners = Symbol.for("tint.web.eventTargetSetMaxListeners");
 const targetHookInstalled = Symbol.for("tint.events.targetMaxListenersHook");
 
-function installEventTargetMaxListenersHook(): void {
+function eventTargetPrototype(): object | undefined {
   const ctor: unknown = Reflect.get(globalThis, "EventTarget");
-  if (typeof ctor !== "function") return;
-  const proto: unknown = Reflect.get(ctor, "prototype");
-  const protoObj = objectValue(proto);
+  if (typeof ctor !== "function") return undefined;
+  return objectValue(Reflect.get(ctor, "prototype"));
+}
+
+function syncEventTargetDefaultLimit(limit: number): void {
+  const protoObj = eventTargetPrototype();
+  if (protoObj === undefined) return;
+  const configure = methodOf(protoObj, targetConfigureMaxListeners);
+  if (configure !== undefined) Reflect.apply(configure, protoObj, [limit]);
+}
+
+function handleEventTargetMaxListenersExceeded(
+  target: unknown,
+  type: unknown,
+  count: unknown,
+  limit: unknown,
+): void {
+  const obj = objectValue(target);
+  if (
+    obj === undefined ||
+    typeof count !== "number" ||
+    typeof limit !== "number"
+  )
+    return;
+  const key = String(type);
+  let warned = targetWarned.get(obj);
+  if (warned === undefined) {
+    warned = new Set<string>();
+    targetWarned.set(obj, warned);
+  }
+  if (!warned.has(key)) {
+    warned.add(key);
+    emitTargetMaxListenersWarning(obj, key, count, limit);
+  }
+}
+
+function installEventTargetMaxListenersHook(): void {
+  const protoObj = eventTargetPrototype();
   if (protoObj === undefined) return;
   if (Reflect.get(protoObj, targetHookInstalled) === true) return;
-  const origAdd = methodOf(protoObj, "addEventListener");
-  if (origAdd === undefined) return;
+  const configure = methodOf(protoObj, targetConfigureMaxListeners);
+  if (configure === undefined) return;
   Object.defineProperty(protoObj, targetHookInstalled, {
     value: true,
     configurable: true,
     enumerable: false,
   });
-  Object.defineProperty(protoObj, "addEventListener", {
-    value: function addEventListenerWithLimit(
-      this: unknown,
-      type: unknown,
-      callback: unknown,
-      options?: unknown,
-    ): unknown {
-      const result: unknown =
-        arguments.length === 0
-          ? Reflect.apply(origAdd, this, [])
-          : arguments.length === 1
-            ? Reflect.apply(origAdd, this, [type])
-            : arguments.length === 2
-              ? Reflect.apply(origAdd, this, [type, callback])
-              : Reflect.apply(origAdd, this, [type, callback, options]);
-      const obj = objectValue(this);
-      if (obj !== undefined && callback !== null && callback !== undefined) {
-        const limit = targetLimit.get(obj) ?? defaultLimit;
-        if (limit > 0) {
-          const lookup = methodOf(obj, targetListeners);
-          if (lookup !== undefined) {
-            const key = String(type);
-            const list: unknown = Reflect.apply(lookup, obj, [key]);
-            if (Array.isArray(list) && list.length > limit) {
-              let warned = targetWarned.get(obj);
-              if (warned === undefined) {
-                warned = new Set<string>();
-                targetWarned.set(obj, warned);
-              }
-              if (!warned.has(key)) {
-                warned.add(key);
-                emitTargetMaxListenersWarning(obj, key, list.length, limit);
-              }
-            }
-          }
-        }
-      }
-      return result;
-    },
-    writable: true,
-    configurable: true,
-    enumerable: true,
-  });
+  Reflect.apply(configure, protoObj, [
+    defaultLimit,
+    handleEventTargetMaxListenersExceeded,
+  ]);
 }
 
 installEventTargetMaxListenersHook();
@@ -1111,7 +1091,10 @@ export function getMaxListeners(emitter: unknown): number {
 }
 export function setMaxListeners(n = defaultLimit, ...targets: unknown[]): void {
   checkedLimit(n, "setMaxListeners", 0, false);
-  if (targets.length === 0) defaultLimit = n;
+  if (targets.length === 0) {
+    defaultLimit = n;
+    syncEventTargetDefaultLimit(n);
+  }
   for (const value of targets) {
     if (value instanceof EventEmitter) value.setMaxListeners(n);
     else {
@@ -1123,6 +1106,9 @@ export function setMaxListeners(n = defaultLimit, ...targets: unknown[]): void {
           value,
         );
       targetLimit.set(target, n);
+      const setTargetLimit = methodOf(target, targetSetMaxListeners);
+      if (setTargetLimit !== undefined)
+        Reflect.apply(setTargetLimit, target, [n]);
     }
   }
 }

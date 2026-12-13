@@ -242,6 +242,7 @@ function createGenerationalRuntime(
   let majorThreshold = initialMajorThreshold;
   let softOldCeiling = oldCapacity;
   let lastSoftCeilingWord = 0;
+  let lastMajorOldBytes = 0;
   let lastMajorSurvivors = 0;
   let oldHighWater = 0;
   let nurseryHighWater = 0;
@@ -362,7 +363,13 @@ function createGenerationalRuntime(
     );
     if (cap > 0) {
       workerYoungCapBytes = cap;
-      effectiveMaxYoung = dynamicMaxYoungCapacity(maxYoungCapacity, cap);
+      effectiveMaxYoung = dynamicEffectiveMaxYoungCapacity(
+        maxYoungCapacity,
+        cap,
+        readState64(allocation, oldTopWord),
+        oldCapacity,
+        lastMajorOldBytes,
+      );
       if (minYoungCapacity > effectiveMaxYoung)
         minYoungCapacity = effectiveMaxYoung;
     }
@@ -627,6 +634,8 @@ function createGenerationalRuntime(
           maxYoungCapacity,
           workerYoungCapBytes,
           promotedTop,
+          oldCapacity,
+          lastMajorOldBytes,
         );
         const nextActive = Math.min(
           effectiveMaxYoung,
@@ -736,7 +745,9 @@ function createGenerationalRuntime(
     holds?.finish(false);
     blockHolds.finish(false);
     externalArrays.finish(false);
-    const totalLiveBytes = bytes + externalArrays.liveBytes();
+    const externalLiveBytes = externalArrays.liveBytes();
+    const totalLiveBytes = bytes + externalLiveBytes;
+    lastMajorOldBytes = bytes;
     lastMajorSurvivors = totalLiveBytes;
     let majorEndTime = 0;
     if (fixedNursery) {
@@ -769,6 +780,8 @@ function createGenerationalRuntime(
         maxYoungCapacity,
         workerYoungCapBytes,
         bytes,
+        oldCapacity,
+        lastMajorOldBytes,
       );
       const nextActive = Math.min(
         effectiveMaxYoung,
@@ -787,6 +800,7 @@ function createGenerationalRuntime(
         oldCapacity,
         factor,
         softOldCeiling,
+        externalLiveBytes,
       );
     }
     allocation[0] = exhausted
@@ -966,7 +980,7 @@ function createGenerationalRuntime(
         exhaustionRecorded = false;
         recordHeapExhaustion(0);
       }
-      setActiveYoungCapacity(minYoungCapacity);
+      setActiveYoungCapacity(Math.min(minYoungCapacity, effectiveMaxYoung));
       const afterOldTop = readState64(allocation, oldTopWord);
       lastIdleOldTop = afterOldTop;
       lastIdleGcEpoch = allocation[nativeGcEpochWord] ?? 0;

@@ -4,7 +4,7 @@ import { request as httpRequest } from "./http-client.ts";
 import { request as httpsRequest } from "./https.ts";
 import { Socket } from "./net.ts";
 import { IncomingMessage } from "./http-message.ts";
-import { Blob } from "./web-fetch.ts";
+import { Blob } from "./web-fetch-types.ts";
 import {
   CloseEvent,
   ErrorEvent,
@@ -15,10 +15,29 @@ import {
 const protocolToken = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const maxPayload = 16 * 1024 * 1024;
 const emptyBytes = new Uint8Array(0);
-const maskScratch = new Uint8Array(4);
-const maskScratch32 = new Uint32Array(maskScratch.buffer);
-const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
-const utf8Encoder = new TextEncoder();
+let maskScratch: Uint8Array | undefined;
+let maskScratch32: Uint32Array | undefined;
+let utf8FatalDecoder: TextDecoder | undefined;
+let utf8Encoder: TextEncoder | undefined;
+function getMaskScratch(): {
+  readonly bytes: Uint8Array;
+  readonly words: Uint32Array;
+} {
+  if (maskScratch === undefined || maskScratch32 === undefined) {
+    maskScratch = new Uint8Array(4);
+    maskScratch32 = new Uint32Array(maskScratch.buffer);
+  }
+  return { bytes: maskScratch, words: maskScratch32 };
+}
+function getUtf8FatalDecoder(): TextDecoder {
+  if (utf8FatalDecoder === undefined)
+    utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+  return utf8FatalDecoder;
+}
+function getUtf8Encoder(): TextEncoder {
+  if (utf8Encoder === undefined) utf8Encoder = new TextEncoder();
+  return utf8Encoder;
+}
 type Handler<T extends Event> = ((event: T) => unknown) | null;
 type Payload = string | Blob | ArrayBuffer | ArrayBufferView;
 
@@ -39,7 +58,7 @@ class WebSocketProtocolError extends Error {
 }
 function decodeUtf8OrThrow(bytes: Uint8Array): string {
   try {
-    return utf8FatalDecoder.decode(bytes);
+    return getUtf8FatalDecoder().decode(bytes);
   } catch {
     throw new WebSocketProtocolError("Invalid UTF-8 in WebSocket frame", 1007);
   }
@@ -100,11 +119,12 @@ function maskedFrame(opcode: number, data: Uint8Array): Buffer {
     ((frame.byteOffset + headerLen) & 3) === 0
   ) {
     const words = size >>> 2;
-    maskScratch[0] = m0;
-    maskScratch[1] = m1;
-    maskScratch[2] = m2;
-    maskScratch[3] = m3;
-    const maskWord = maskScratch32[0] ?? 0;
+    const scratch = getMaskScratch();
+    scratch.bytes[0] = m0;
+    scratch.bytes[1] = m1;
+    scratch.bytes[2] = m2;
+    scratch.bytes[3] = m3;
+    const maskWord = scratch.words[0] ?? 0;
     const src32 = new Uint32Array(data.buffer, data.byteOffset, words);
     const dst32 = new Uint32Array(
       frame.buffer,
@@ -377,7 +397,9 @@ export class WebSocket extends EventTarget {
         ? new Uint8Array(data)
         : ArrayBuffer.isView(data)
           ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength)
-          : utf8Encoder.encode(typeof data === "string" ? data : String(data));
+          : getUtf8Encoder().encode(
+              typeof data === "string" ? data : String(data),
+            );
     const size = raw.byteLength;
     this.#buffered += size;
     if (this.#state !== this.OPEN) return;
@@ -408,7 +430,7 @@ export class WebSocket extends EventTarget {
   }
   close(code?: number, reason = ""): void {
     const provided = code === undefined ? undefined : toClampedUint16(code);
-    const text = utf8Encoder.encode(
+    const text = getUtf8Encoder().encode(
       typeof reason === "string" ? reason : String(reason),
     );
     if (
