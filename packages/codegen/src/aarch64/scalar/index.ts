@@ -9846,7 +9846,11 @@ function emitModuleForms(
         let tailExitBlock = -1;
         const interruptible =
           options.workerFunctions?.has(
-            fn.name.endsWith("$direct") ? fn.name.slice(0, -7) : fn.name,
+            fn.name.endsWith("$direct$ref")
+              ? fn.name.slice(0, -11)
+              : fn.name.endsWith("$direct")
+                ? fn.name.slice(0, -7)
+                : fn.name,
           ) === true;
         // Worker functions poll for stop requests at loop headers and, when
         // they call, on entry: unbounded execution passes one of them (a

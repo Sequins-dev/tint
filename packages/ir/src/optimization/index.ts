@@ -1087,6 +1087,11 @@ export interface OptimizationOptions {
    * `closedRecords` is set, only layouts outside this set are treated as closed
    * to this module. */
   readonly openRecords?: ReadonlySet<number>;
+  /** Complete list of non-exported entry-point function IDs (such as the
+   * module initializer and main/worker entrypoints) for closed-world analyses
+   * that distinguish reachable functions from dead inlined helpers. When
+   * omitted, every function in the module is treated as potentially live. */
+  readonly entryFunctions?: readonly number[];
   /** Explicit contract that the module is the whole program: no foreign,
    * service or later-compiled (live) code creates function values or calls
    * into it, so every indirect call reaches only this module's address-taken
@@ -2557,6 +2562,7 @@ export function optimizeModuleVersion(
           deadReadBudget,
           remarks,
           options.openRecords,
+          options.entryFunctions,
         ),
     );
     if (deadReads.exhausted)

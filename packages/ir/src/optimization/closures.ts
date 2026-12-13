@@ -463,7 +463,7 @@ function tailMergeCallBlockKey(block: Block): string | undefined {
       case "general-value": {
         const v = ref(op.value);
         if (v === undefined) return undefined;
-        desc = "gv:" + op.type + ":" + v;
+        desc = "gv:" + op.type + ":" + (op.unchecked === true ? "u:" : "") + v;
         break;
       }
       case "unary": {

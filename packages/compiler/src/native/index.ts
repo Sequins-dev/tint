@@ -3302,9 +3302,15 @@ function deferredModules(
       for (const id of evaluation.modules) modules.push(id);
   return modules;
 }
+function stripDirectTwinSuffix(name: string): string {
+  if (name.endsWith("$direct$ref")) return name.slice(0, -11);
+  if (name.endsWith("$direct")) return name.slice(0, -7);
+  return name;
+}
 /** Worker application functions poll for stop requests at their safepoints
- * (the emitters match a devirtualized `$direct` twin by its closure's name).
- * Inlining stays within each class so runtime helpers never gain polls. */
+ * (the emitters match a devirtualized `$direct` / `$direct$ref` twin by its
+ * closure's name). Inlining stays within each class so runtime helpers never
+ * gain polls. */
 function interruptibleInlining(
   workerFunctions: ReadonlySet<string> | undefined,
 ): { readonly interruptible?: (fn: FunctionIR) => boolean } {
@@ -3312,7 +3318,7 @@ function interruptibleInlining(
   if (names === undefined) return {};
   return {
     interruptible: (fn: FunctionIR): boolean =>
-      names.has(fn.name.endsWith("$direct") ? fn.name.slice(0, -7) : fn.name),
+      names.has(stripDirectTwinSuffix(fn.name)),
   };
 }
 function deferWorkerEvaluation(
@@ -5486,6 +5492,7 @@ export function compileX64HostedProgram(
     optimizeModuleVersion(program.ir, unboundedWork, {
       closedRecords: !managed || openRecords !== undefined,
       ...(openRecords === undefined ? {} : { openRecords }),
+      entryFunctions: programEntryRoots(program),
       closedCalls: !managed,
       devirtualizeClosures: true,
       localOnly: request.optimization === "compact",
@@ -5523,7 +5530,7 @@ export function compileX64HostedProgram(
       if (fn === undefined) throw "x64 signpost function invariant";
       // Devirtualization gives a closure a direct twin with the same source
       // and the same positional arguments, followed by its environment.
-      const name = fn.name.endsWith("$direct") ? fn.name.slice(0, -7) : fn.name;
+      const name = stripDirectTwinSuffix(fn.name);
       const source = sourceNames.names.get(name);
       if (source === undefined) continue;
       sourceNames.names.set(fn.name, source);
@@ -5877,13 +5884,12 @@ function openPreparedProgramEmission(
 
 /** Preserve all managed entry identities while removing unreachable code.
  * Published entries and service units can call the witnessed functions. */
-function pruneProgramEntries(
-  program: TypedProgram,
-  module: ModuleIR,
-): ClosedPruning | undefined {
+function programEntryRoots(program: TypedProgram): number[] {
   const foreign =
     program.surfacePlans.length !== 0 || program.serviceImports.length !== 0;
-  const roots: number[] = [program.initializer, program.invocation];
+  const roots: number[] = [];
+  if (program.initializer >= 0) roots.push(program.initializer);
+  if (program.invocation >= 0) roots.push(program.invocation);
   if (foreign) {
     for (const plan of program.identityPlans) {
       if (plan === undefined) throw "service identity plan invariant";
@@ -5899,6 +5905,15 @@ function pruneProgramEntries(
       roots.push(binding.function);
     }
   }
+  return roots;
+}
+function pruneProgramEntries(
+  program: TypedProgram,
+  module: ModuleIR,
+): ClosedPruning | undefined {
+  const foreign =
+    program.surfacePlans.length !== 0 || program.serviceImports.length !== 0;
+  const roots = programEntryRoots(program);
   const result = pruneClosedModule(module, roots, unboundedWork, foreign);
   if (result === undefined) return undefined;
   for (const plan of program.identityPlans) {
@@ -6111,6 +6126,7 @@ function prepareTypedProgram(
       localOnly: request.optimization === "compact",
       closedRecords: closedWorld || openRecords !== undefined,
       ...(openRecords === undefined ? {} : { openRecords }),
+      entryFunctions: programEntryRoots(program),
       closedCalls: closedWorld,
       ...interruptibleInlining(program.workerFunctions),
       ...(optimizationObserver === undefined

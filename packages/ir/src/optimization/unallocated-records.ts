@@ -374,6 +374,7 @@ export function pruneDeadRecordReads(
   budget: number,
   remarks?: RemarkSink,
   openRecords?: ReadonlySet<number>,
+  entryFunctions?: readonly number[],
 ): UnallocatedRecordPruning | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
   const records = module.records;
@@ -387,15 +388,9 @@ export function pruneDeadRecordReads(
       if (record !== undefined && record < records.length)
         escapedDescriptor[record] = 1;
   let anyCandidateFn = false;
-  const reachable = new Uint8Array(module.functions.length);
-  const reachQueue: number[] = [];
   for (const fn of module.functions) {
     if (fn === undefined) throw "dead record read function invariant";
     if (fn.import === true) return { module, visited, rewritten: 0 };
-    if (fn.exported === true || fn.scriptEntry !== undefined) {
-      reachable[fn.id] = 1;
-      reachQueue.push(fn.id);
-    }
     for (const block of fn.blocks) {
       if (block === undefined) throw "dead record read block invariant";
       if (++visited > budget) return undefined;
@@ -415,9 +410,23 @@ export function pruneDeadRecordReads(
     }
   }
   if (!anyCandidateFn) return { module, visited, rewritten: 0 };
-  if (reachQueue.length === 0) {
-    reachable.fill(1);
-  } else {
+  let reachable: Uint8Array | undefined;
+  if (entryFunctions !== undefined) {
+    const liveFns = new Uint8Array(module.functions.length);
+    const reachQueue: number[] = [];
+    const addRoot = (id: number): void => {
+      if (id >= 0 && id < liveFns.length && liveFns[id] === 0) {
+        liveFns[id] = 1;
+        reachQueue.push(id);
+      }
+    };
+    for (const id of entryFunctions) if (id !== undefined) addRoot(id);
+    for (const fn of module.functions)
+      if (
+        fn !== undefined &&
+        (fn.exported === true || fn.scriptEntry !== undefined)
+      )
+        addRoot(fn.id);
     for (let cursor = 0; cursor < reachQueue.length; cursor++) {
       const fnId = reachQueue[cursor];
       if (fnId === undefined) continue;
@@ -431,15 +440,16 @@ export function pruneDeadRecordReads(
             (op.kind === "call" ||
               op.kind === "function-new" ||
               op.kind === "function-address") &&
-            op.target < reachable.length &&
-            reachable[op.target] === 0
+            op.target < liveFns.length &&
+            liveFns[op.target] === 0
           ) {
-            reachable[op.target] = 1;
+            liveFns[op.target] = 1;
             reachQueue.push(op.target);
           }
         }
       }
     }
+    reachable = liveFns;
   }
 
   const layouts = records;
@@ -581,7 +591,10 @@ export function pruneDeadRecordReads(
 
   // Whole-module fixed point (typically converges in 2-3 rounds for class
   // prototype chains: prototype record -> constructor env -> instance field).
-  for (let round = 0; round < 6; round++) {
+  // Bail out conservatively if the lattice does not converge within the round
+  // cap so we never rely on an incomplete fixed point.
+  let converged = false;
+  for (let round = 0; round < 16; round++) {
     const nextFields = makeEmptyFieldLayouts();
     const nextClosureEnvs = new Int32Array(module.functions.length);
     for (let id = 0; id < module.functions.length; id++) {
@@ -596,7 +609,7 @@ export function pruneDeadRecordReads(
     };
     for (const fn of module.functions) {
       if (fn === undefined) throw "dead record read function invariant";
-      if (reachable[fn.id] !== 1) continue;
+      if (reachable !== undefined && reachable[fn.id] !== 1) continue;
       const slotLayout = computeFnSlotLayouts(fn);
       if (slotLayout === undefined) return undefined;
       for (const block of fn.blocks) {
@@ -700,8 +713,12 @@ export function pruneDeadRecordReads(
     }
     fieldLayouts = nextFields;
     closureEnvLayouts = nextClosureEnvs;
-    if (!changed) break;
+    if (!changed) {
+      converged = true;
+      break;
+    }
   }
+  if (!converged) return { module, visited, rewritten: 0 };
 
   let hasAnyProvenField = false;
   for (let r = 0; r < records.length; r++) {
@@ -1007,7 +1024,7 @@ export function threadRecordGuardsInFunction(
     const term = block.terminator;
     if (term.kind !== "record" || term.operation !== "read") continue;
     const objSlot = pureLoadedObjectSlot(block, term.object);
-    if (objSlot < 0) continue;
+    if (objSlot < 0 || term.slot === objSlot) continue;
     const knownRecord = term.record;
     if (recordReadLayouts.has(knownRecord)) continue;
     let cur = term.consequent;
@@ -1037,6 +1054,7 @@ export function threadRecordGuardsInFunction(
         // its field has no presence/initialization guard.
         const field = records[nt.record]?.fields[nt.field];
         if (
+          nt.slot !== objSlot &&
           slotRead[nt.slot] === 0 &&
           field !== undefined &&
           field.presenceOffset === undefined &&

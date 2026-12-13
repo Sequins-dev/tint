@@ -13,6 +13,7 @@ import {
   type OptimizationRemark,
 } from "@tint/ir/optimization";
 import { forwardClosureEnvironments } from "../src/optimization/closure-environments.ts";
+import { threadRecordGuardsInFunction } from "../src/optimization/unallocated-records.ts";
 
 const span = { start: 0, end: 0 };
 /** `run(n)` creates a closure over a one-field environment record holding
@@ -4037,7 +4038,13 @@ test("pruneDeadRecordReads drops dead prototype-link and method-field reads whil
   };
   assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
 
-  const pruned = pruneDeadRecordReads(mod, 100000);
+  const pruned = pruneDeadRecordReads(
+    mod,
+    100000,
+    undefined,
+    undefined,
+    [2, 3],
+  );
   assert.ok(pruned);
   assert.equal(pruned.rewritten, 2);
   assert.ok(verify(pruned.module).ok, JSON.stringify(verify(pruned.module)));
@@ -4719,4 +4726,184 @@ test("post-prune dead-read removal and inline round inlines shrunken $direct$ref
     (b) => b.terminator.kind === "record",
   );
   assert.equal(recordGuards.length, 2);
+});
+
+test("threadRecordGuardsInFunction does not thread when record read overwrites its own object slot", () => {
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "walk",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        // Overwrites slot 0 with r0.f0 (a different record, r1!) on consequent.
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 0,
+          consequent: 1,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 0, ...span }],
+        // Tests the newly loaded child in slot 0 against r1: must NOT be skipped.
+        terminator: {
+          kind: "record",
+          object: 1,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 2, slot: 1, ...span }],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "constant", id: 3, value: -1, ...span }],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [fn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const threaded = threadRecordGuardsInFunction(fn, records, 10000);
+  assert.ok(threaded !== undefined);
+  assert.equal(threaded.rewritten, 0);
+  const b0 = threaded.fn.blocks[0]!;
+  assert.equal(b0.terminator.kind, "record");
+  assert.equal(b0.terminator.consequent, 1);
+});
+
+test("pruneDeadRecordReads scans non-exported worker functions so polymorphic writes stay unknown", () => {
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+  ];
+  // Main exported function only constructs r2 with r0 in f0.
+  const mainFn: FunctionIR = {
+    id: 0,
+    name: "main",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 1, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 2, arguments: [1], ...span },
+          { kind: "load", id: 3, slot: 0, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 3,
+          record: 2,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 4, slot: 1, ...span }],
+        // If r2.f0 were wrongly proven to be r0, this dead read of r0 would be dropped.
+        terminator: {
+          kind: "record",
+          object: 4,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 2,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "constant", id: 5, value: 0, ...span }],
+        terminator: { kind: "return", value: 5, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "constant", id: 6, value: 1, ...span }],
+        terminator: { kind: "return", value: 6, ...span },
+      },
+    ],
+  };
+  // Non-exported worker entrypoint constructs r2 with r1 in f0.
+  const workerFn: FunctionIR = {
+    id: 1,
+    name: "workerEntry",
+    exported: false,
+    parameters: [],
+    slots: ["reference"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 2, ...span },
+          { kind: "record-new", id: 1, record: 1, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 2, arguments: [1], ...span },
+          { kind: "store", slot: 0, value: 2, ...span },
+        ],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [mainFn, workerFn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const pruned = pruneDeadRecordReads(mod, 100000);
+  assert.ok(pruned !== undefined);
+  assert.equal(pruned.rewritten, 0);
+  assert.equal(
+    pruned.module.functions[0]!.blocks[1]!.terminator.kind,
+    "record",
+  );
 });
