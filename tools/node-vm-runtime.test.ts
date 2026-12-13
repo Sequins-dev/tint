@@ -442,7 +442,7 @@ export async function run(): Promise<number> {
   };
   const finallyBox = { ran: false };
   const timeoutCtx = createContext({ D: Date, box: finallyBox });
-  if (!expectTimeout(() => runInContext("const s = D.now(); while (D.now() - s < 300) {} 'done'", timeoutCtx, { timeout: 50 }), 50)) return 116;
+  if (!expectTimeout(() => runInContext("const s = D.now(); while (D.now() - s < 5000) {} 'done'", timeoutCtx, { timeout: 50 }), 50)) return 116;
   if (!expectTimeout(() => runInContext("try { while (true) {} } catch { box.ran = true; } finally { box.ran = true; }", timeoutCtx, { timeout: 50 }), 50)) return 117;
   if (finallyBox.ran !== false) return 118;
   const loopScript = new Script("while (true) {}");
