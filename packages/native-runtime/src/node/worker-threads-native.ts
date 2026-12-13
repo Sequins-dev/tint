@@ -8,6 +8,7 @@ import {
   type ErrorRealm,
   type OrdinaryObject,
   type ScriptPropertyKey,
+  type SymbolValue,
 } from "@tint/js-runtime/objects";
 import type { NodeWorkerThreads } from "./worker-threads.ts";
 
@@ -22,7 +23,7 @@ export interface ResourceLimits {
 export interface WorkerOptions {
   readonly [key: string]: unknown;
   readonly argv?: readonly unknown[];
-  readonly env?: Record<string, unknown> | symbol | null;
+  readonly env?: { readonly [key: string]: unknown } | SymbolValue | null;
   readonly eval?: boolean;
   readonly execArgv?: readonly string[];
   readonly name?: string;
@@ -39,7 +40,7 @@ interface TypedWorkerHost {
   readonly realm: ErrorRealm;
 }
 let current: TypedWorkerHost | undefined = undefined;
-export const SHARE_ENV: symbol = Symbol.for("nodejs.worker_threads.SHARE_ENV");
+export let SHARE_ENV: SymbolValue | undefined = undefined;
 export let threadId: number = 0;
 export let threadName: string = "";
 export let isMainThread: boolean = true;
@@ -54,6 +55,7 @@ export function initializeWorkerThreads(
   realm: ErrorRealm,
 ): void {
   current = { bindings, realm };
+  SHARE_ENV = bindings.SHARE_ENV;
   threadId = bindings.threadId;
   threadName = bindings.threadName;
   isMainThread = bindings.isMainThread;
