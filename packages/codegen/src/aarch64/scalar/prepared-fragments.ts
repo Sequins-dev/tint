@@ -644,11 +644,19 @@ function readRecordField(reader: ByteReader): RecordField {
 function writeRecord(writer: ByteWriter, record: RecordLayout): void {
   writeUnsigned(writer, record.byteLength);
   writeRows<RecordField>(writer, record.fields, writeRecordField);
+  const variants = record.variants;
+  writeByte(writer, variants !== undefined ? 1 : 0);
+  if (variants !== undefined)
+    writeRows<number>(writer, variants, writeUnsigned);
 }
 function readRecord(reader: ByteReader): RecordLayout {
+  const byteLength = readUnsigned(reader);
+  const fields = readRows<RecordField>(reader, readRecordField);
+  if (!readBool(reader)) return { byteLength, fields };
   return {
-    byteLength: readUnsigned(reader),
-    fields: readRows<RecordField>(reader, readRecordField),
+    byteLength,
+    fields,
+    variants: readRows<number>(reader, readUnsigned),
   };
 }
 function writeSignatureGroup(

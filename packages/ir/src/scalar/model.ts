@@ -864,6 +864,9 @@ export type Instruction = Span &
         readonly kind: "record-new";
         readonly id: number;
         readonly record: number;
+        /** Optional index into `module.records[record].variants` selecting a
+         * truncated size-class descriptor and byte length for this allocation. */
+        readonly variant?: number;
         readonly arguments: readonly (number | undefined)[];
         readonly presence?: readonly (number | undefined)[];
       }
@@ -1447,6 +1450,12 @@ export interface RecordField {
 export interface RecordLayout {
   readonly byteLength: number;
   readonly fields: readonly RecordField[];
+  /** Optional smaller size-class variants of this record that share an exact
+   * prefix of `fields` and truncate trailing general-value fields. Each entry
+   * gives the field count of that variant (strictly ascending, below
+   * `fields.length`), producing an immutable GC descriptor immediately after
+   * the canonical descriptor. */
+  readonly variants?: readonly number[];
   /** Source-debugging names, present only when requested. */
   readonly debug?: RecordDebugInfo;
 }

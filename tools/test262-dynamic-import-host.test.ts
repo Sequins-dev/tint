@@ -669,6 +669,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "numberPower",
     "createObjectLiteralSite",
     "createLiteralObject",
+    "createLiteralObject0",
     "createLiteralObject1",
     "createLiteralObject2",
     "createLiteralObject3",
@@ -782,8 +783,9 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // createMethodDispatchSite, probeMethodDispatch, warmMethodDispatch,
   // createCallDispatchSite, probeCallDispatch, warmCallDispatch,
   // readCallCallee and readCallEntry; watched global constant folding adds
-  // createGlobalConstantEpoch and watchGlobalConstant.
-  assert.equal(current.values.length, 234);
+  // createGlobalConstantEpoch and watchGlobalConstant; empty-literal size
+  // classes add createLiteralObject0.
+  assert.equal(current.values.length, 235);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

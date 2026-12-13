@@ -3286,6 +3286,7 @@ function linkTypedProgram(request: CompileRequest): TypedLinking {
     globals,
     request.maxSpecializations ?? 8192,
     request.generationalBarriers === true,
+    request.recordBindings ?? [],
   );
   if (!surfaces.ok) return stageFailure("surface", surfaces.error);
   const surfacePlans = surfaces.value.plans;

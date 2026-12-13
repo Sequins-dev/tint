@@ -1,7 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { verify, type FunctionIR, type ModuleIR } from "@tint/ir/scalar";
+import {
+  recordDescriptorWords,
+  recordVariantByteLength,
+  recordVariantDescriptorOffset,
+  verify,
+  type FunctionIR,
+  type ModuleIR,
+} from "@tint/ir/scalar";
 import { emitModule } from "@tint/codegen/aarch64/scalar";
+import { emitModule as emitX64Module } from "@tint/codegen/x86_64/scalar";
+import { linuxX86_64HostFacts } from "@tint/platform/linux/host-abi";
 import {
   fusedPropertyAccesses,
   knownObjectFacts,
@@ -852,4 +861,170 @@ test("element-store of a general-wrap number skips the tag check without re-read
   assert.equal(generalStats.fpIndexedStores, 0);
   assert.equal(generalStats.gpIndexedStores, 1);
   assert.equal(generalStats.tagChecks, 1);
+});
+
+test("AArch64 and x86-64 emit immutable per-class variant descriptors and range checks", () => {
+  const layout = {
+    byteLength: 88,
+    fields: [
+      { offset: 8, type: "optional-reference" as const, mutable: true },
+      { offset: 16, type: "number" as const, mutable: true },
+      { offset: 24, type: "general" as const, mutable: true },
+      { offset: 40, type: "general" as const, mutable: true },
+      { offset: 56, type: "general" as const, mutable: true },
+      { offset: 72, type: "general" as const, mutable: true },
+    ],
+    variants: [2, 4],
+  };
+  assert.equal(recordVariantByteLength(layout, 0), 24);
+  assert.equal(recordVariantByteLength(layout, 1), 56);
+  assert.equal(recordVariantByteLength(layout, undefined), 88);
+  const mod: ModuleIR = {
+    records: [layout],
+    functions: [
+      {
+        id: 0,
+        name: "alloc0",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["optional-reference", "number"],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              {
+                kind: "record-new",
+                id: 2,
+                record: 0,
+                variant: 0,
+                arguments: [0, 1],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 2, ...span },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "alloc2",
+        exported: true,
+        parameters: [0, 1, 2, 3],
+        slots: ["optional-reference", "number", "general", "general"],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              { kind: "load", id: 2, slot: 2, ...span },
+              { kind: "load", id: 3, slot: 3, ...span },
+              {
+                kind: "record-new",
+                id: 4,
+                record: 0,
+                variant: 1,
+                arguments: [0, 1, 2, 3],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 4, ...span },
+          },
+        ],
+      },
+      {
+        id: 2,
+        name: "isVariant",
+        exported: true,
+        parameters: [0],
+        slots: ["general"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              {
+                kind: "general-record-is",
+                id: 1,
+                value: 0,
+                record: 0,
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 1, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+
+  const arm = emitModule(mod);
+  assert.ok(arm.ok, JSON.stringify(arm));
+  const armRec = arm.value.records.find((r) => r.record === 0);
+  assert.ok(armRec !== undefined);
+  const readArmWord = (byteOffset: number): number => {
+    const view = new DataView(
+      arm.value.code.buffer,
+      arm.value.code.byteOffset + byteOffset,
+      8,
+    );
+    return Number(view.getBigUint64(0, true));
+  };
+  const armOffset = armRec.offset;
+  // Verify canonical + both variant descriptors are placed contiguously at exact offsets.
+  for (const [v, expected] of [
+    [undefined, recordDescriptorWords(layout)],
+    [0, recordDescriptorWords(layout, 0)],
+    [1, recordDescriptorWords(layout, 1)],
+  ] as const) {
+    const descOffset =
+      armOffset +
+      (v === undefined ? 0 : recordVariantDescriptorOffset(layout, v));
+    for (let i = 0; i < expected.length; i++)
+      assert.equal(readArmWord(descOffset + i * 8), expected[i]);
+  }
+
+  const x64 = emitX64Module(
+    mod,
+    linuxX86_64HostFacts(),
+    true,
+    true,
+    false,
+    [],
+    false,
+    false,
+    { mode: "service", functions: [], records: [0] },
+  );
+  assert.ok(x64.ok, JSON.stringify(x64));
+  const x64Rec = x64.value.records.find((r) => r.record === 0);
+  assert.ok(x64Rec !== undefined);
+  const readX64Word = (byteOffset: number): number => {
+    const view = new DataView(
+      x64.value.code.buffer,
+      x64.value.code.byteOffset + byteOffset,
+      8,
+    );
+    return Number(view.getBigUint64(0, true));
+  };
+  const x64Offset = x64Rec.offset;
+  for (const [v, expected] of [
+    [undefined, recordDescriptorWords(layout)],
+    [0, recordDescriptorWords(layout, 0)],
+    [1, recordDescriptorWords(layout, 1)],
+  ] as const) {
+    const descOffset =
+      x64Offset +
+      (v === undefined ? 0 : recordVariantDescriptorOffset(layout, v));
+    for (let i = 0; i < expected.length; i++)
+      assert.equal(readX64Word(descOffset + i * 8), expected[i]);
+  }
 });

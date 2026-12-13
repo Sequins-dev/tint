@@ -216,7 +216,7 @@ test("Script surface instantiations match the real linked export namespaces and 
   }
   assert.deepEqual(
     { functions, types, genericFunctions, genericTypes },
-    { functions: 234, types: 27, genericFunctions: 34, genericTypes: 12 },
+    { functions: 235, types: 27, genericFunctions: 34, genericTypes: 12 },
   );
   const bound = bindModule(linked.value.module, globals);
   assert.ok(bound.ok, JSON.stringify(bound));
@@ -259,7 +259,7 @@ test("Script surface instantiations match the real linked export namespaces and 
     "$ScriptTable",
   );
   assert.ok(table.ok, JSON.stringify(table));
-  assert.equal(table.value.surface.entries.length, 234);
+  assert.equal(table.value.surface.entries.length, 235);
   assert.equal(table.value.surface.types.length, 27);
   const canonical = canonicalizeManagedSurfaceTypes(table.value.surface);
   assert.ok(canonical.ok, JSON.stringify(canonical));
@@ -411,21 +411,23 @@ test("Script surface instantiations match the real linked export namespaces and 
   // `ScriptAgent.scriptOrigins` (`Map<unknown, ScriptOrigin>`),
   // `ScriptScopeLocations` position maps (`ReadonlyMap<string, ScriptPosition>`),
   // and `ScriptSourceLocations.functions` (`ReadonlyMap<string, ScriptScopeLocations>`).
-  assert.equal(census.value.anchors.length, 155);
-  assert.equal(census.value.collections.length, 67);
+  // Per-capacity prototype root shapes (`OrdinaryRareSlots.internalChildShapes`)
+  // add one list anchor/class (+8 list operations).
+  assert.equal(census.value.anchors.length, 156);
+  assert.equal(census.value.collections.length, 68);
   assert.deepEqual(
     ["list", "set", "map"].map(
       (kind) =>
         census.value.collections.filter((row) => row.kind === kind).length,
     ),
-    [52, 4, 11],
+    [53, 4, 11],
   );
   assert.equal(
     census.value.collections.reduce(
       (sum, row) => sum + row.operations.length,
       0,
     ),
-    577,
+    585,
   );
 
   assert.ok(
@@ -456,7 +458,7 @@ test("Script surface instantiations match the real linked export namespaces and 
   // Map buckets and object contract lists reuse existing physical signatures;
   // the shape key index map adds a provider with two new ones; script origin
   // maps add three map providers (+33 operations).
-  assert.equal(facts.value.runtimes.length, 69);
+  assert.equal(facts.value.runtimes.length, 70);
   assert.equal(
     new Set(
       facts.value.runtimes.flatMap((provider) =>
@@ -472,7 +474,7 @@ test("Script surface instantiations match the real linked export namespaces and 
     (sum, row) => sum + row.operations.length,
     0,
   );
-  assert.equal(operationCount, 600);
+  assert.equal(operationCount, 608);
   assert.ok(
     facts.value.runtimes.every((row) =>
       row.operations.every((operation) => operation.returnType !== undefined),
@@ -658,7 +660,7 @@ test("Script surface instantiations match the real linked export namespaces and 
       // The cache list providers each contribute eight distinct targets, and
       // the shape key index map eleven.
       assert.equal(names.value.providers.length, facts.value.runtimes.length);
-      assert.equal(names.value.targets.length, 552);
+      assert.equal(names.value.targets.length, 560);
       const exported = prepareManagedRuntimeEntries(
         names.value,
         facts.value.runtimes,
@@ -666,7 +668,7 @@ test("Script surface instantiations match the real linked export namespaces and 
       );
       assert.ok(exported.ok, JSON.stringify(exported));
       assert.equal(exported.value.slots.length, operationCount);
-      assert.equal(exported.value.stubs.declarations.length, 597);
+      assert.equal(exported.value.stubs.declarations.length, 605);
       assert.equal(
         new Set(exported.value.slots.map((slot) => slot.entry)).size,
         names.value.targets.length,
@@ -724,13 +726,13 @@ test("Script surface instantiations match the real linked export namespaces and 
     assert.ok(binding, name);
     assert.ok(importIds.includes(binding.id), name);
   }
-  assert.equal(finalValues.length, 234);
+  assert.equal(finalValues.length, 235);
   assert.equal(collectionOperations.length, census.value.anchors.length);
   assert.equal(
     new Set(collectionOperations.map((names) => JSON.stringify(names))).size,
-    61,
+    62,
   );
-  assert.equal(new Set(collectionOperations.flat()).size, 529);
+  assert.equal(new Set(collectionOperations.flat()).size, 537);
   for (const name of new Set(collectionOperations.flat()))
     assert.ok(
       prepared.value.checked.module.statements.some(

@@ -5,6 +5,7 @@ import {
   nativeArrayLengthOffset,
 } from "@tint/abi/host";
 import {
+  recordVariantDescriptorSpan,
   scalarByteLength,
   type Block,
   type RecordLayout,
@@ -880,17 +881,43 @@ export function emitGeneralElementAccess(
       }
       emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
       descriptorPointer(op.record);
-      emit({
-        op: "sub-reg",
-        width: 64,
-        rd: "zr",
-        rn: 9,
-        rm: 11,
-        shift: "lsl",
-        amount: 0,
-        setFlags: true,
-      });
-      emitMissCond("ne", misses);
+      const recLayout = records?.[op.record];
+      const variantSpan =
+        recLayout === undefined ? 0 : recordVariantDescriptorSpan(recLayout);
+      if (variantSpan > 0) {
+        emit({
+          op: "sub-reg",
+          width: 64,
+          rd: 9,
+          rn: 9,
+          rm: 11,
+          shift: "lsl",
+          amount: 0,
+          setFlags: false,
+        });
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: variantSpan + 1,
+          shift: 0,
+          setFlags: true,
+        });
+        emitMissCond("cs", boundMisses);
+      } else {
+        emit({
+          op: "sub-reg",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          rm: 11,
+          shift: "lsl",
+          amount: 0,
+          setFlags: true,
+        });
+        emitMissCond("ne", misses);
+      }
     }
     emit({
       op: "ldr",

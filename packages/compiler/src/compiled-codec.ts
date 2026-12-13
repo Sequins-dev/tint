@@ -695,12 +695,21 @@ function writeRecordLayout(w: Writer, layout: RecordLayout): void {
     if (presenceOffset !== undefined) w.uvar(presenceOffset);
   }
   const dbg = layout.debug;
-  if (dbg === undefined) {
-    w.u8(0);
-  } else {
-    w.u8(1);
+  const variants = layout.variants;
+  let trailing = 0;
+  if (dbg !== undefined) trailing |= 1;
+  if (variants !== undefined) trailing |= 2;
+  w.u8(trailing);
+  if (dbg !== undefined) {
     w.str(dbg.name);
     writeStringArray(w, dbg.fields);
+  }
+  if (variants !== undefined) {
+    w.uvar(variants.length);
+    for (const count of variants) {
+      if (count === undefined) throw "compiled-codec: record variant invariant";
+      w.uvar(count);
+    }
   }
 }
 
@@ -720,11 +729,18 @@ function readRecordLayout(r: Reader): RecordLayout {
     fields.push(field);
   }
   let layout: RecordLayout = { byteLength, fields };
-  if (r.u8() === 1) {
+  const trailing = r.u8();
+  if ((trailing & 1) !== 0) {
     const name = r.str();
     const fieldNames = readStringArray(r);
     const debug: RecordDebugInfo = { name, fields: fieldNames };
     layout = { ...layout, debug };
+  }
+  if ((trailing & 2) !== 0) {
+    const variantLen = r.uvar();
+    const variants: number[] = [];
+    for (let i = 0; i < variantLen; i++) variants.push(r.uvar());
+    layout = { ...layout, variants };
   }
   return layout;
 }

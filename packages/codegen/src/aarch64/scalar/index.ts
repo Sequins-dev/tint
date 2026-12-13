@@ -343,6 +343,9 @@ import {
   typedArrayMarker,
   typedArrayScale,
   activationFieldType,
+  recordDescriptorWords,
+  recordVariantDescriptorSpan,
+  recordVariantExtraDescriptorBytes,
   type LoopForest,
   type SlotLiveness,
   type WordFacts,
@@ -13049,20 +13052,49 @@ function emitModuleForms(
           if (layoutKnown) return;
           emit({ op: "ldr", width: 64, rt: 10, rn: pointer, offset: 0 });
           descriptorPointer(record);
-          emit({
-            op: "sub-reg",
-            width: 64,
-            rd: "zr",
-            rn: 10,
-            rm: 11,
-            shift: "lsl",
-            amount: 0,
-            setFlags: true,
-          });
+          const guardLayout = module.records?.[record];
+          const guardSpan =
+            guardLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(guardLayout);
+          let guardMissCond: "ne" | "hi" = "ne";
+          if (guardSpan > 0) {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: 10,
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              immediate: guardSpan,
+              shift: 0,
+              setFlags: true,
+            });
+            guardMissCond = "hi";
+          } else {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+          }
           if (failure !== undefined)
-            branch({ op: "b.cond", condition: "ne" }, fn.id, failure);
+            branch({ op: "b.cond", condition: guardMissCond }, fn.id, failure);
           else {
-            trapIf({ op: "b.cond", condition: "ne" });
+            trapIf({ op: "b.cond", condition: guardMissCond });
           }
         }
         /** One null check and descriptor load, then a direct equality branch to
@@ -13096,7 +13128,8 @@ function emitModuleForms(
               (record) =>
                 record !== undefined &&
                 !recordImports.has(record) &&
-                !(record === functionRecord && brandImport !== undefined),
+                !(record === functionRecord && brandImport !== undefined) &&
+                module.records?.[record]?.variants === undefined,
             )
           ) {
             // Each local descriptor is preceded by its record index. A
@@ -13223,31 +13256,63 @@ function emitModuleForms(
             miss({ op: "cbz", width: 32, rt: 13 });
             return;
           }
-          const matches: number[] = [];
+          const matches: {
+            readonly index: number;
+            readonly condition: "eq" | "ls";
+          }[] = [];
           for (const record of chain.records) {
             if (record === undefined) throw "dispatch record invariant";
             descriptorPointer(record);
-            emit({
-              op: "sub-reg",
-              width: 64,
-              rd: "zr",
-              rn: 10,
-              rm: 11,
-              shift: "lsl",
-              amount: 0,
-              setFlags: true,
-            });
-            matches.push(instructions.length);
-            emit({ op: "b.cond", condition: "eq", displacement: 0 });
+            const recLayout = module.records?.[record];
+            const span =
+              recLayout === undefined
+                ? 0
+                : recordVariantDescriptorSpan(recLayout);
+            if (span > 0) {
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: 12,
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: false,
+              });
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 12,
+                immediate: span,
+                shift: 0,
+                setFlags: true,
+              });
+              matches.push({ index: instructions.length, condition: "ls" });
+              emit({ op: "b.cond", condition: "ls", displacement: 0 });
+            } else {
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+              matches.push({ index: instructions.length, condition: "eq" });
+              emit({ op: "b.cond", condition: "eq", displacement: 0 });
+            }
           }
           miss({ op: "b" });
           const read = instructions.length;
-          for (const index of matches) {
-            if (index === undefined) throw "dispatch branch invariant";
-            patchInstruction(index, {
+          for (const match of matches) {
+            if (match === undefined) throw "dispatch branch invariant";
+            patchInstruction(match.index, {
               op: "b.cond",
-              condition: "eq",
-              displacement: (read - index) * 4,
+              condition: match.condition,
+              displacement: (read - match.index) * 4,
             });
           }
         }
@@ -13268,20 +13333,49 @@ function emitModuleForms(
             const single = sw.cases[0];
             if (single === undefined) throw "record switch invariant";
             descriptorPointer(single.record);
-            emit({
-              op: "sub-reg",
-              width: 64,
-              rd: "zr",
-              rn: 10,
-              rm: 11,
-              shift: "lsl",
-              amount: 0,
-              setFlags: true,
-            });
+            const singleLayout = module.records?.[single.record];
+            const singleSpan =
+              singleLayout === undefined
+                ? 0
+                : recordVariantDescriptorSpan(singleLayout);
+            if (singleSpan > 0) {
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: 10,
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: false,
+              });
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                immediate: singleSpan,
+                shift: 0,
+                setFlags: true,
+              });
+            } else {
+              emit({
+                op: "sub-reg",
+                width: 64,
+                rd: "zr",
+                rn: 10,
+                rm: 11,
+                shift: "lsl",
+                amount: 0,
+                setFlags: true,
+              });
+            }
+            const eqCond = singleSpan > 0 ? "ls" : "eq",
+              neCond = singleSpan > 0 ? "hi" : "ne";
             if (single.target === nextBlock)
-              branch({ op: "b.cond", condition: "ne" }, fn.id, sw.failure);
+              branch({ op: "b.cond", condition: neCond }, fn.id, sw.failure);
             else {
-              branch({ op: "b.cond", condition: "eq" }, fn.id, single.target);
+              branch({ op: "b.cond", condition: eqCond }, fn.id, single.target);
               if (sw.failure !== nextBlock)
                 branch({ op: "b" }, fn.id, sw.failure);
             }
@@ -13293,23 +13387,54 @@ function emitModuleForms(
               (entry) =>
                 entry !== undefined &&
                 !recordImports.has(entry.record) &&
-                !(entry.record === functionRecord && brandImport !== undefined),
+                !(
+                  entry.record === functionRecord && brandImport !== undefined
+                ) &&
+                module.records?.[entry.record]?.variants === undefined,
             );
           if (!allLocal) {
             for (const entry of sw.cases) {
               if (entry === undefined) throw "record switch invariant";
               descriptorPointer(entry.record);
-              emit({
-                op: "sub-reg",
-                width: 64,
-                rd: "zr",
-                rn: 10,
-                rm: 11,
-                shift: "lsl",
-                amount: 0,
-                setFlags: true,
-              });
-              branch({ op: "b.cond", condition: "eq" }, fn.id, entry.target);
+              const entryLayout = module.records?.[entry.record];
+              const entrySpan =
+                entryLayout === undefined
+                  ? 0
+                  : recordVariantDescriptorSpan(entryLayout);
+              if (entrySpan > 0) {
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: 12,
+                  rn: 10,
+                  rm: 11,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: false,
+                });
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 12,
+                  immediate: entrySpan,
+                  shift: 0,
+                  setFlags: true,
+                });
+                branch({ op: "b.cond", condition: "ls" }, fn.id, entry.target);
+              } else {
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: "zr",
+                  rn: 10,
+                  rm: 11,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: true,
+                });
+                branch({ op: "b.cond", condition: "eq" }, fn.id, entry.target);
+              }
             }
             if (sw.failure !== nextBlock)
               branch({ op: "b" }, fn.id, sw.failure);
@@ -18741,8 +18866,10 @@ function emitModuleForms(
       // descriptor (union dispatch membership); descriptor readers start at
       // the descriptor itself.
       const header = descriptorPrefixBytes,
-        size =
-          header + 24 + (referenceOffsets.length + generalOffsets.length) * 8;
+        canonicalSize =
+          24 + (referenceOffsets.length + generalOffsets.length) * 8,
+        extraVariantBytes = recordVariantExtraDescriptorBytes(layout),
+        size = header + canonicalSize + extraVariantBytes;
       if (size > maxByteLength - codeLength)
         fail("CODE_LIMIT", "record descriptors exceed byte budget");
       records.push({
@@ -18997,6 +19124,19 @@ function emitModuleForms(
         const offset = record.generalOffsets[i];
         if (offset === undefined) throw "general offset invariant";
         poolWord(generalBase + 8 + i * 8, offset);
+      }
+      const layout = recordLayouts[record.record];
+      const variants = layout?.variants;
+      if (layout !== undefined && variants !== undefined) {
+        let variantAt = generalBase + 8 + record.generalOffsets.length * 8;
+        for (let v = 0; v < variants.length; v++) {
+          const words = recordDescriptorWords(layout, v);
+          for (const word of words) {
+            if (word === undefined) throw "variant descriptor word invariant";
+            poolWord(variantAt, word);
+            variantAt += 8;
+          }
+        }
       }
     }
     for (let index = 0; index < stackMapWords.length; index++)

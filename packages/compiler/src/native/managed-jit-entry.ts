@@ -166,6 +166,26 @@ export function prepareManagedSurfaceIR(
     [table.name, frameAlias],
   );
   if (!records.ok) return managedEntryFailure("profile", records.error);
+  let jitModule = lowered.value.module;
+  const variantUpdates = records.variantUpdates;
+  if (
+    variantUpdates !== undefined &&
+    variantUpdates.length > 0 &&
+    jitModule.records !== undefined
+  ) {
+    const updatedRecords = jitModule.records.slice();
+    for (const update of variantUpdates) {
+      if (update === undefined) continue;
+      const existing = updatedRecords[update.record];
+      if (existing === undefined) continue;
+      updatedRecords[update.record] = {
+        byteLength: existing.byteLength,
+        fields: existing.fields,
+        variants: update.variants,
+      };
+    }
+    jitModule = { ...jitModule, records: updatedRecords };
+  }
   const keys = managedRuntimeKeysForOptions(
     read.directory,
     prepared.value.checked,
@@ -178,7 +198,7 @@ export function prepareManagedSurfaceIR(
   if (!uses.ok) return managedEntryFailure("profile", uses.error);
   const functions = bindManagedRuntimeImports(
     read.directory,
-    lowered.value.module,
+    jitModule,
     lowered.value.sources,
     uses.value,
   );
@@ -200,7 +220,7 @@ export function prepareManagedSurfaceIR(
   return {
     ok: true,
     value: {
-      module: lowered.value.module,
+      module: jitModule,
       entry: lowered.value.entry,
       abi: {
         version: 1,

@@ -385,6 +385,7 @@ export function scriptRuntimeImports(
           ? [
               "createObjectLiteralSite",
               "createLiteralObject",
+              "createLiteralObject0",
               "createLiteralObject1",
               "createLiteralObject2",
               "createLiteralObject3",

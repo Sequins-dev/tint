@@ -7673,7 +7673,8 @@ function emitSingleCandidate(
           ctx.sharedObjectLiteralSite(keys, expr),
         ];
         for (const v of vals) args.push(v);
-        args.push(propAccess(ident("$global", expr), "hooks", expr));
+        if (vals.length > 0)
+          args.push(propAccess(ident("$global", expr), "hooks", expr));
         return callHelper(`createLiteralObject${vals.length}`, args, expr);
       }
       case "assignment": {

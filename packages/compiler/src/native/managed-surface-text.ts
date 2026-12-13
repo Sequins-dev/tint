@@ -336,7 +336,22 @@ export function canonicalizeManagedSurfaceTypes(
         type: rewrite(declaration.type),
       });
     }
-    return { ok: true, value: { declarations, table, entries, types } };
+    const sourceTypeNames = surface.typeNames;
+    let typeNames: Map<number, string> | undefined;
+    if (sourceTypeNames !== undefined) {
+      typeNames = new Map<number, string>();
+      for (const [id, raw] of sourceTypeNames) {
+        const canonicalName = names.get(raw);
+        if (canonicalName !== undefined) typeNames.set(id, canonicalName);
+      }
+    }
+    return {
+      ok: true,
+      value:
+        typeNames === undefined
+          ? { declarations, table, entries, types }
+          : { declarations, table, entries, types, typeNames },
+    };
   } catch (error) {
     return {
       ok: false,

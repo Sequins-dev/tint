@@ -32,6 +32,8 @@ export interface ManagedSurfaceTypeDescription {
     readonly local: string;
     readonly type: TypeNode;
   }[];
+  /** Transient mapping from source checked type IDs to reified alias names. */
+  readonly typeNames?: ReadonlyMap<number, string>;
 }
 export type ManagedSurfaceTypes =
   | { readonly ok: false; readonly error: string }
@@ -611,6 +613,7 @@ export function reifyManagedSurfaceTypes(
       declarations: reified.value.declarations,
       table,
       entries: exported,
+      typeNames: reified.value.names,
     },
   };
 }

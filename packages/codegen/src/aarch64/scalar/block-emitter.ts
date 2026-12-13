@@ -35,6 +35,8 @@ import type {
 import {
   instructionResult,
   recordHeaderBytes,
+  recordVariantByteLength,
+  recordVariantDescriptorSpan,
   scalarByteLength,
   typedArrayIntegerElements,
   typedArrayLayout,
@@ -2213,11 +2215,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       const batchSize = (inst: IRInstruction): number => {
         if (inst.kind === "record-new") {
           const layout = module.records?.[inst.record];
-          return layout !== undefined &&
-            layout.byteLength > 0 &&
-            layout.byteLength <= 4095
-            ? layout.byteLength
-            : 0;
+          if (layout === undefined) return 0;
+          const bytes = recordVariantByteLength(layout, inst.variant);
+          return bytes > 0 && bytes <= 4095 ? bytes : 0;
         }
         if (inst.kind === "array-new") {
           const constLen = numberConstant(inst.length);
@@ -2531,17 +2531,45 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                 emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 0 });
               }
               descriptorPointer(op.record);
-              emit({
-                op: "sub-reg",
-                width: 64,
-                rd: "zr",
-                rn: 10,
-                rm: 11,
-                shift: "lsl",
-                amount: 0,
-                setFlags: true,
-              });
-              comparisonBranch = negatedFuse ? "ne" : "eq";
+              const recLayout = module.records?.[op.record];
+              const variantSpan =
+                recLayout === undefined
+                  ? 0
+                  : recordVariantDescriptorSpan(recLayout);
+              if (variantSpan > 0) {
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: 10,
+                  rn: 10,
+                  rm: 11,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: false,
+                });
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: 10,
+                  immediate: variantSpan,
+                  shift: 0,
+                  setFlags: true,
+                });
+                comparisonBranch = negatedFuse ? "hi" : "ls";
+              } else {
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: "zr",
+                  rn: 10,
+                  rm: 11,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: true,
+                });
+                comparisonBranch = negatedFuse ? "ne" : "eq";
+              }
               break;
             }
           }
@@ -2570,20 +2598,48 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           // Tag 5 general values always carry a non-null managed pointer.
           emit({ op: "ldr", width: 64, rt: 10, rn: 10, offset: 0 });
           descriptorPointer(op.record);
-          emit({
-            op: "sub-reg",
-            width: 64,
-            rd: "zr",
-            rn: 10,
-            rm: 11,
-            shift: "lsl",
-            amount: 0,
-            setFlags: true,
-          });
+          const recLayout = module.records?.[op.record];
+          const variantSpan =
+            recLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(recLayout);
+          if (variantSpan > 0) {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: 12,
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 12,
+              immediate: variantSpan,
+              shift: 0,
+              setFlags: true,
+            });
+          } else {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+          }
+          const missCond = variantSpan > 0 ? "hi" : "ne";
           let different: number | undefined, tooLarge: number | undefined;
           if (reflection) {
             different = instructions.length;
-            emit({ op: "b.cond", condition: "ne", displacement: 0 });
+            emit({ op: "b.cond", condition: missCond, displacement: 0 });
             imm(12, Number.MAX_SAFE_INTEGER);
             emit({
               op: "sub-reg",
@@ -2598,11 +2654,16 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             tooLarge = instructions.length;
             emit({ op: "b.cond", condition: "hi", displacement: 0 });
             emit({ op: "scvtf-d-x", rd: 0, rn: 10 });
-          } else emit({ op: "cset", rd: 12, condition: "eq" });
+          } else
+            emit({
+              op: "cset",
+              rd: 12,
+              condition: variantSpan > 0 ? "ls" : "eq",
+            });
           if (different !== undefined)
             patchInstruction(different, {
               op: "b.cond",
-              condition: "ne",
+              condition: missCond,
               displacement: (instructions.length - different) * 4,
             });
           if (tooLarge !== undefined)
@@ -5309,14 +5370,17 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             fusion !== undefined && fusion.access === op.id
               ? fusion.miss
               : undefined;
-          const misses: number[] = [];
+          const misses: {
+            readonly at: number;
+            readonly condition: "ne" | "hi";
+          }[] = [];
           const cbzMisses: number[] = [];
-          function missNe(): void {
+          function missCond(condition: "ne" | "hi"): void {
             if (fusedMiss !== undefined)
-              branch({ op: "b.cond", condition: "ne" }, fn.id, fusedMiss);
+              branch({ op: "b.cond", condition }, fn.id, fusedMiss);
             else {
-              misses.push(instructions.length);
-              emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              misses.push({ at: instructions.length, condition });
+              emit({ op: "b.cond", condition, displacement: 0 });
             }
           }
           // Check general tag 5 (reference), record descriptor, non-null
@@ -5332,20 +5396,48 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             shift: 0,
             setFlags: true,
           });
-          missNe();
+          missCond("ne");
           emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
           descriptorPointer(op.record);
-          emit({
-            op: "sub-reg",
-            width: 64,
-            rd: "zr",
-            rn: 9,
-            rm: 11,
-            shift: "lsl",
-            amount: 0,
-            setFlags: true,
-          });
-          missNe();
+          const lenRecLayout = module.records?.[op.record];
+          const lenVariantSpan =
+            lenRecLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(lenRecLayout);
+          if (lenVariantSpan > 0) {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: 9,
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 9,
+              immediate: lenVariantSpan,
+              shift: 0,
+              setFlags: true,
+            });
+            missCond("hi");
+          } else {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            missCond("ne");
+          }
           emit({
             op: "ldr",
             width: 64,
@@ -5376,10 +5468,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const hit = instructions.length;
           emit({ op: "b", displacement: 0 });
           for (const site of misses)
-            patchInstruction(site, {
+            patchInstruction(site.at, {
               op: "b.cond",
-              condition: "ne",
-              displacement: (instructions.length - site) * 4,
+              condition: site.condition,
+              displacement: (instructions.length - site.at) * 4,
             });
           for (const site of cbzMisses)
             patchInstruction(site, {
@@ -5409,7 +5501,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             storageField === undefined
           )
             throw "element cache layout invariant";
-          const misses: number[] = [];
+          const misses: {
+            readonly at: number;
+            readonly condition: "ne" | "hi";
+          }[] = [];
           const cbzMisses: number[] = [];
           generalPair(9, value(op.object).offset, true);
           emit({
@@ -5421,22 +5516,51 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             shift: 0,
             setFlags: true,
           });
-          misses.push(instructions.length);
+          misses.push({ at: instructions.length, condition: "ne" });
           emit({ op: "b.cond", condition: "ne", displacement: 0 });
           emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
           descriptorPointer(op.record);
-          emit({
-            op: "sub-reg",
-            width: 64,
-            rd: "zr",
-            rn: 9,
-            rm: 11,
-            shift: "lsl",
-            amount: 0,
-            setFlags: true,
-          });
-          misses.push(instructions.length);
-          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          const esRecLayout = module.records?.[op.record];
+          const esVariantSpan =
+            esRecLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(esRecLayout);
+          if (esVariantSpan > 0) {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: 9,
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 9,
+              immediate: esVariantSpan,
+              shift: 0,
+              setFlags: true,
+            });
+            misses.push({ at: instructions.length, condition: "hi" });
+            emit({ op: "b.cond", condition: "hi", displacement: 0 });
+          } else {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 9,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            misses.push({ at: instructions.length, condition: "ne" });
+            emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          }
           emit({
             op: "ldr",
             width: 64,
@@ -5458,10 +5582,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             const hit = instructions.length;
             emit({ op: "b", displacement: 0 });
             for (const site of misses)
-              patchInstruction(site, {
+              patchInstruction(site.at, {
                 op: "b.cond",
-                condition: "ne",
-                displacement: (instructions.length - site) * 4,
+                condition: site.condition,
+                displacement: (instructions.length - site.at) * 4,
               });
             for (const site of cbzMisses)
               patchInstruction(site, {
@@ -5494,10 +5618,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             const hit = instructions.length;
             emit({ op: "b", displacement: 0 });
             for (const site of misses)
-              patchInstruction(site, {
+              patchInstruction(site.at, {
                 op: "b.cond",
-                condition: "ne",
-                displacement: (instructions.length - site) * 4,
+                condition: site.condition,
+                displacement: (instructions.length - site.at) * 4,
               });
             for (const site of cbzMisses)
               patchInstruction(site, {
@@ -5530,10 +5654,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             const hit = instructions.length;
             emit({ op: "b", displacement: 0 });
             for (const site of misses)
-              patchInstruction(site, {
+              patchInstruction(site.at, {
                 op: "b.cond",
-                condition: "ne",
-                displacement: (instructions.length - site) * 4,
+                condition: site.condition,
+                displacement: (instructions.length - site.at) * 4,
               });
             for (const site of cbzMisses)
               patchInstruction(site, {
@@ -5581,18 +5705,46 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           emit({ op: "cbz", width: 64, rt: 9, displacement: 0 });
           emit({ op: "ldr", width: 64, rt: 10, rn: 9, offset: 0 });
           descriptorPointer(op.record);
-          emit({
-            op: "sub-reg",
-            width: 64,
-            rd: "zr",
-            rn: 10,
-            rm: 11,
-            shift: "lsl",
-            amount: 0,
-            setFlags: true,
-          });
+          const hasRecLayout = module.records?.[op.record];
+          const hasVariantSpan =
+            hasRecLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(hasRecLayout);
+          if (hasVariantSpan > 0) {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: 10,
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: false,
+            });
+            emit({
+              op: "sub-imm",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              immediate: hasVariantSpan,
+              shift: 0,
+              setFlags: true,
+            });
+          } else {
+            emit({
+              op: "sub-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 11,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+          }
+          const differentCond = hasVariantSpan > 0 ? "hi" : "ne";
           const different = instructions.length;
-          emit({ op: "b.cond", condition: "ne", displacement: 0 });
+          emit({ op: "b.cond", condition: differentCond, displacement: 0 });
           if (field.presenceOffset === undefined) imm(12, 1);
           else if (field.presenceOffset <= 4095)
             emit({
@@ -5624,7 +5776,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           });
           patchInstruction(different, {
             op: "b.cond",
-            condition: "ne",
+            condition: differentCond,
             displacement: (done - different) * 4,
           });
           saveRaw(12, op.id);

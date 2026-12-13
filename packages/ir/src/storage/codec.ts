@@ -1002,9 +1002,16 @@ export function encodeInstruction(
       return true;
     case "record-new": {
       const presence = op.presence;
-      writePrefix(writer, 40, op, bit(presence !== undefined, 2));
+      const variant = op.variant;
+      writePrefix(
+        writer,
+        40,
+        op,
+        bit(presence !== undefined, 2) | bit(variant !== undefined, 4),
+      );
       writeSigned(writer, op.id);
       writeSigned(writer, op.record);
+      if (variant !== undefined) writeSigned(writer, variant);
       writeOptionalList(writer, op.arguments);
       if (presence !== undefined) writeOptionalList(writer, presence);
       return true;
@@ -1996,12 +2003,14 @@ export function decodeInstruction(
     case 40: {
       const id = readSigned(reader),
         record = readSigned(reader),
+        variant = flagged(flags, 4) ? readSigned(reader) : undefined,
         args = readOptionalList(reader);
       if (!flagged(flags, 2))
         return {
           kind: "record-new",
           id,
           record,
+          ...(variant === undefined ? {} : { variant }),
           arguments: args,
           start,
           end,
@@ -2012,6 +2021,7 @@ export function decodeInstruction(
         kind: "record-new",
         id,
         record,
+        ...(variant === undefined ? {} : { variant }),
         arguments: args,
         presence,
         start,

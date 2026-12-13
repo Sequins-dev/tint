@@ -76,10 +76,11 @@ const flagReferenced = 4;
 const flagClosed = 8;
 const flagIndexedById = 16;
 
-const timerTagMax = 8388607;
-const timerTagMin = -8388607;
-const timerTagOverflow = -8388608;
-const timerFlagMask = 255;
+const timerTagShift = 13;
+const timerTagMax = 262143;
+const timerTagMin = -262143;
+const timerTagOverflow = -262144;
+const timerFlagMask = (1 << timerTagShift) - 1;
 
 const slabShift = 8;
 const slabSize = 256;
@@ -254,15 +255,16 @@ export function installNodeEventLoopGlobals(
   function setTimerTag(object: ScriptObject, value: number): void {
     if (value >= timerTagMin && value <= timerTagMax) {
       object.internalFlags =
-        (object.internalFlags & timerFlagMask) | (value << 8);
+        (object.internalFlags & timerFlagMask) | (value << timerTagShift);
       return;
     }
     object.internalFlags =
-      (object.internalFlags & timerFlagMask) | (timerTagOverflow << 8);
+      (object.internalFlags & timerFlagMask) |
+      (timerTagOverflow << timerTagShift);
     ensureRareSlots<ScriptPropertyKey, unknown>(object).internalTimerId = value;
   }
   function rawTimerSlot(object: ScriptObject): number {
-    const tag = object.internalFlags >> 8;
+    const tag = object.internalFlags >> timerTagShift;
     if (tag !== timerTagOverflow) return tag;
     const rare = object.internalRareSlots;
     return rare === undefined ? 0 : rare.internalTimerId;

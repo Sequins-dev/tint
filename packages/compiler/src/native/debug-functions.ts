@@ -3,7 +3,15 @@ import type {
   NativeDebugVariable,
   NativeModule,
 } from "@tint/codegen/aarch64/scalar";
-import type { ModuleIR, RecordLayout, ScalarType, Span } from "@tint/ir/scalar";
+import {
+  recordVariantByteLength,
+  recordVariantDescriptorOffset,
+  recordVariantFieldCount,
+  type ModuleIR,
+  type RecordLayout,
+  type ScalarType,
+  type Span,
+} from "@tint/ir/scalar";
 
 /** A source position: file (module ID), 1-based line and UTF-16 column. */
 export interface SourcePoint {
@@ -239,12 +247,18 @@ export function describeFunctionDebug(
  * so heap tools can decode any object from its descriptor. Layouts without
  * source names are named by role: closure environments after their first
  * function, cells by their value type, others by index and field types. */
+export interface DebugHeapRecordVariant {
+  readonly byteLength: number;
+  readonly fieldCount: number;
+  readonly descriptorOffset: number;
+}
 export interface DebugHeapRecord {
   readonly name: string;
   readonly byteLength: number;
   readonly fields: readonly DebugRecordField[];
   /** Presence and cell-initialization bytes, by the field they guard. */
   readonly flags: readonly DebugRecordFlag[];
+  readonly variants?: readonly DebugHeapRecordVariant[];
 }
 export interface DebugRecordFlag {
   readonly name: string;
@@ -295,7 +309,25 @@ export function describeHeapRecords(
       only.stateOffset !== undefined
     )
       name = "cell<" + only.type + ">";
-    result.push({ name, byteLength: layout.byteLength, fields, flags });
+    const rawVariants = layout.variants;
+    let variants: DebugHeapRecordVariant[] | undefined;
+    if (rawVariants !== undefined) {
+      variants = [];
+      for (let v = 0; v < rawVariants.length; v++) {
+        variants.push({
+          byteLength: recordVariantByteLength(layout, v),
+          fieldCount: recordVariantFieldCount(layout, v),
+          descriptorOffset: recordVariantDescriptorOffset(layout, v),
+        });
+      }
+    }
+    result.push({
+      name,
+      byteLength: layout.byteLength,
+      fields,
+      flags,
+      ...(variants === undefined ? {} : { variants }),
+    });
   }
   return result;
 }

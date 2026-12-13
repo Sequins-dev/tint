@@ -28,6 +28,8 @@ import {
 } from "@tint/ts-native/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import type { RuntimeSource } from "./runtime-contracts.ts";
+import type { NativeRecordBinding } from "./boundary.ts";
+import { createManagedTypeContractIndex } from "./managed-contracts.ts";
 import {
   resolveManagedSurfaceSelections,
   prepareManagedSurfaceTable,
@@ -141,6 +143,7 @@ export function prepareManagedSurfaceExports(
   maxSpecializations: number,
   /** The image's barrier policy, recorded in each surface directory. */
   generationalBarriers: boolean,
+  recordBindings: readonly NativeRecordBinding[] = [],
 ): ManagedSurfaceAOTPreparation {
   // Ordinary builds must not traverse and clone the whole application's types
   // merely to discover that there is no managed-surface work to do.
@@ -277,10 +280,89 @@ export function prepareManagedSurfaceExports(
     if (!canonical.ok) return canonical;
     const facts = deriveFacts(canonical.value);
     if (!facts.ok) return facts;
+    let factRecords = facts.value.records;
+    const variantBindings = recordBindings.filter(
+      (binding) =>
+        binding !== undefined && binding.operation === "record-variant-new",
+    );
+    const canonicalTypeNames = canonical.value.typeNames;
+    if (variantBindings.length > 0 && canonicalTypeNames !== undefined) {
+      const checked = table.value.checked;
+      const contracts = createManagedTypeContractIndex(checked.types);
+      if (!contracts.ok) return reject(contracts.error);
+      const variantsByAlias = new Map<string, number[]>();
+      for (const binding of variantBindings) {
+        if (binding === undefined) continue;
+        const bindingField = binding.field;
+        const bindingCount = binding.count;
+        if (bindingField === undefined || bindingCount === undefined) continue;
+        const exported = linked.exports.find(
+          (item) =>
+            item !== undefined &&
+            item.module === binding.module &&
+            item.name === binding.name &&
+            item.namespace === "value",
+        );
+        if (exported === undefined) continue;
+        const fnBinding = checked.bindings.bindings.find(
+          (item) =>
+            item !== undefined &&
+            item.owner === undefined &&
+            item.scope === 0 &&
+            item.kind === "function" &&
+            item.name === exported.linkedName,
+        );
+        if (fnBinding === undefined) continue;
+        const fnTypeId = checked.bindingTypes[fnBinding.id];
+        const fnType =
+          fnTypeId === undefined ? undefined : checked.types[fnTypeId];
+        if (fnType === undefined || fnType.kind !== "function") continue;
+        const retTypeId = fnType.result;
+        const retType = checked.types[retTypeId];
+        if (retType === undefined || retType.kind !== "object") continue;
+        const firstSlot = retType.properties.findIndex(
+          (prop) => prop !== undefined && prop.name === bindingField,
+        );
+        if (firstSlot < 0) continue;
+        const fieldCount = firstSlot + bindingCount;
+        if (fieldCount < 0 || fieldCount >= retType.properties.length) continue;
+        for (const [typeId, alias] of canonicalTypeNames) {
+          const matched = contracts.value.matches(typeId, retTypeId);
+          if (!matched.ok) return reject(matched.error);
+          if (!matched.value) continue;
+          let list = variantsByAlias.get(alias);
+          if (list === undefined) {
+            list = [];
+            variantsByAlias.set(alias, list);
+          }
+          if (!list.includes(fieldCount)) list.push(fieldCount);
+        }
+      }
+      if (variantsByAlias.size > 0) {
+        factRecords = factRecords.map((record) => {
+          const list = variantsByAlias.get(record.alias);
+          if (list === undefined || list.length === 0) return record;
+          const sorted = list.slice().sort((a, b) => a - b);
+          return {
+            alias: record.alias,
+            layout: {
+              byteLength: record.layout.byteLength,
+              fields: record.layout.fields,
+              variants: sorted,
+            },
+          };
+        });
+      }
+    }
     const directory = createManagedSurfaceDirectory(
       request.name,
       canonical.value,
-      { ...facts.value, generationalBarriers },
+      {
+        records: factRecords,
+        signatures: facts.value.signatures,
+        runtimes: facts.value.runtimes,
+        generationalBarriers,
+      },
       request.frame,
     );
     if (!directory.ok) return directory;
