@@ -1,12 +1,22 @@
-import {
+import wtDefault, {
+  BroadcastChannel,
   MessageChannel,
   MessagePort,
   SHARE_ENV,
   Worker,
+  getEnvironmentData,
+  isInternalThread,
   isMainThread,
+  isMarkedAsUntransferable,
+  locks,
+  markAsUncloneable,
+  markAsUntransferable,
+  moveMessagePortToContext,
   parentPort,
+  postMessageToThread,
   receiveMessageOnPort,
   resourceLimits,
+  setEnvironmentData,
   threadId,
   threadName,
   workerData,
@@ -119,6 +129,76 @@ if (!isMainThread && workerData.mode === "noop") {
       throw new Error("no inspect");
     },
   };
+} else if (!isMainThread && workerData.mode === "bc-fanout") {
+  const bc = new BroadcastChannel(workerData.channel);
+  bc.onmessage = (ev) => {
+    parentPort.postMessage({
+      worker: workerData.tag,
+      data: ev.data,
+      isEvent: ev instanceof MessageEvent,
+      globalSame: globalThis.BroadcastChannel === BroadcastChannel,
+    });
+    bc.close();
+    parentPort.close();
+  };
+  parentPort.postMessage("bc-ready");
+} else if (!isMainThread && workerData.mode === "env-data-check") {
+  const cfg = getEnvironmentData("cfg");
+  const deleted = getEnvironmentData("deleted");
+  if (cfg && typeof cfg === "object") cfg.mutated = true;
+  setEnvironmentData("workerOnly", 123);
+  parentPort.postMessage({
+    tag: cfg ? cfg.tag : null,
+    count: cfg ? cfg.count : -1,
+    deleted,
+  });
+  parentPort.close();
+} else if (!isMainThread && workerData.mode === "pmtt-echo") {
+  import("node:process").then(({ default: proc }) => {
+    const keep = setInterval(() => {}, 1000);
+    proc.once("workerMessage", async (val, source) => {
+      try {
+        await postMessageToThread(source, {
+          echoed: val.text,
+          bufLen: val.buf ? val.buf.byteLength : -1,
+          fromThread: threadId,
+          sawSource: source,
+        });
+      } finally {
+        clearInterval(keep);
+        parentPort.close();
+      }
+    });
+    parentPort.postMessage("pmtt-ready");
+  });
+} else if (!isMainThread && workerData.mode === "pmtt-throw") {
+  import("node:process").then(({ default: proc }) => {
+    const keep = setTimeout(() => {
+      parentPort.close();
+    }, 500);
+    proc.once("workerMessage", () => {
+      clearTimeout(keep);
+      throw new Error("workerMessage-boom");
+    });
+    parentPort.postMessage("pmtt-throw-ready");
+  });
+} else if (!isMainThread && workerData.mode === "locks-contend") {
+  const shared = new Int32Array(workerData.shared);
+  const keep = setInterval(() => {}, 1000);
+  locks
+    .request(workerData.lockName, async (lock) => {
+      const prev = Atomics.add(shared, 0, 1);
+      if (prev !== 0) Atomics.store(shared, 1, 1); // overlap detected!
+      await new Promise((r) => setTimeout(r, 25));
+      Atomics.add(shared, 2, 1);
+      Atomics.sub(shared, 0, 1);
+      return lock.name + ":" + lock.mode;
+    })
+    .then((res) => {
+      clearInterval(keep);
+      parentPort.postMessage(res);
+      parentPort.close();
+    });
 } else if (!isMainThread && workerData.mode === "oom-callback") {
   parentPort.on("message", (msg) => {
     if (msg === "boom") {
@@ -1668,6 +1748,407 @@ async function verifyWorkerSurfaceAndOptions(filename) {
   return 42;
 }
 
+async function verifyMissingExportsAndGlobals(filename) {
+  const { default: proc } = await import("node:process");
+
+  // 1. All 21 named exports + default export object parity + global constructor identity
+  const expectedExports = [
+    "BroadcastChannel",
+    "MessageChannel",
+    "MessagePort",
+    "SHARE_ENV",
+    "Worker",
+    "getEnvironmentData",
+    "isInternalThread",
+    "isMainThread",
+    "isMarkedAsUntransferable",
+    "locks",
+    "markAsUncloneable",
+    "markAsUntransferable",
+    "moveMessagePortToContext",
+    "parentPort",
+    "postMessageToThread",
+    "receiveMessageOnPort",
+    "resourceLimits",
+    "setEnvironmentData",
+    "threadId",
+    "threadName",
+    "workerData",
+  ];
+  for (const name of expectedExports) {
+    if (!(name in wtDefault)) return 171;
+  }
+  if (
+    globalThis.MessageChannel !== MessageChannel ||
+    globalThis.MessagePort !== MessagePort ||
+    globalThis.BroadcastChannel !== BroadcastChannel ||
+    isInternalThread !== false
+  )
+    return 172;
+
+  // 2. BroadcastChannel fan-out to two workers + sender exclusion + closed InvalidStateError
+  {
+    const channelName = "tint-fanout-test";
+    const sender = new BroadcastChannel(channelName);
+    let senderReceived = false;
+    sender.onmessage = () => {
+      senderReceived = true;
+    };
+    const w1 = new Worker(filename, {
+      workerData: { mode: "bc-fanout", channel: channelName, tag: "w1" },
+    });
+    const w2 = new Worker(filename, {
+      workerData: { mode: "bc-fanout", channel: channelName, tag: "w2" },
+    });
+    try {
+      const ready1 = once(w1, "message");
+      const ready2 = once(w2, "message");
+      const e1 = once(w1, "exit");
+      const e2 = once(w2, "exit");
+      const [r1, r2] = await Promise.all([ready1, ready2]);
+      if (r1 !== "bc-ready" || r2 !== "bc-ready") return 173;
+      const p1 = once(w1, "message");
+      const p2 = once(w2, "message");
+      sender.postMessage({ seq: 99, label: "fanout" });
+      const [m1, m2] = await Promise.all([p1, p2]);
+      await Promise.all([e1, e2]);
+      if (
+        senderReceived ||
+        m1.worker !== "w1" ||
+        m2.worker !== "w2" ||
+        m1.data.seq !== 99 ||
+        m2.data.seq !== 99 ||
+        m1.data.label !== "fanout" ||
+        m2.data.label !== "fanout" ||
+        !m1.isEvent ||
+        !m2.isEvent ||
+        !m1.globalSame ||
+        !m2.globalSame
+      )
+        return 174;
+      // Uncloneable value throws DataCloneError synchronously
+      let uncloneErr = null;
+      try {
+        sender.postMessage(() => {});
+      } catch (e) {
+        uncloneErr = e;
+      }
+      if (!uncloneErr || uncloneErr.name !== "DataCloneError") return 175;
+      // ref/unref return this
+      if (sender.unref() !== sender || sender.ref() !== sender) return 176;
+      sender.close();
+      // postMessage after close throws InvalidStateError
+      let closedErr = null;
+      try {
+        sender.postMessage("after-close");
+      } catch (e) {
+        closedErr = e;
+      }
+      if (!closedErr || closedErr.name !== "InvalidStateError") return 177;
+    } finally {
+      sender.close();
+      await w1.terminate();
+      await w2.terminate();
+    }
+  }
+
+  // 3. setEnvironmentData / getEnvironmentData across workers
+  {
+    const cfg = { tag: "env-ok", count: 7 };
+    setEnvironmentData("cfg", cfg);
+    setEnvironmentData("deleted", "temp");
+    setEnvironmentData("deleted", undefined);
+    if (
+      getEnvironmentData("cfg") !== cfg ||
+      getEnvironmentData("deleted") !== undefined
+    )
+      return 178;
+    const w = new Worker(filename, {
+      workerData: { mode: "env-data-check" },
+    });
+    try {
+      const exitP = once(w, "exit");
+      const msg = await once(w, "message");
+      await exitP;
+      if (
+        msg.tag !== "env-ok" ||
+        msg.count !== 7 ||
+        msg.deleted !== undefined ||
+        cfg.mutated === true ||
+        getEnvironmentData("workerOnly") !== undefined
+      )
+        return 179;
+    } finally {
+      setEnvironmentData("cfg", undefined);
+      await w.terminate();
+    }
+  }
+
+  // 4. markAsUntransferable / isMarkedAsUntransferable / markAsUncloneable
+  {
+    const buf = new ArrayBuffer(16);
+    if (isMarkedAsUntransferable(buf) || isMarkedAsUntransferable(null))
+      return 180;
+    markAsUntransferable(buf);
+    if (!isMarkedAsUntransferable(buf)) return 181;
+    const { port1, port2 } = new MessageChannel();
+    try {
+      let transferErr = null;
+      try {
+        port1.postMessage(buf, [buf]);
+      } catch (e) {
+        transferErr = e;
+      }
+      if (
+        !transferErr ||
+        transferErr.name !== "DataCloneError" ||
+        buf.byteLength !== 16
+      )
+        return 182;
+      let scErr = null;
+      try {
+        structuredClone(buf, { transfer: [buf] });
+      } catch (e) {
+        scErr = e;
+      }
+      if (!scErr || scErr.name !== "DataCloneError" || buf.byteLength !== 16)
+        return 183;
+      // Cloning untransferable buffer WITHOUT transfer succeeds
+      const copy = structuredClone(buf);
+      if (copy.byteLength !== 16 || isMarkedAsUntransferable(copy)) return 184;
+
+      const blocked = { secret: 1 };
+      markAsUncloneable(blocked);
+      let ucPortErr = null;
+      try {
+        port1.postMessage(blocked);
+      } catch (e) {
+        ucPortErr = e;
+      }
+      if (!ucPortErr || ucPortErr.name !== "DataCloneError") return 185;
+      let ucScErr = null;
+      try {
+        structuredClone(blocked);
+      } catch (e) {
+        ucScErr = e;
+      }
+      if (!ucScErr || ucScErr.name !== "DataCloneError") return 186;
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  }
+
+  // 5. postMessageToThread + process.on('workerMessage') + ERR_WORKER_MESSAGING_*
+  {
+    let sameErr = null;
+    try {
+      await postMessageToThread(threadId, "self");
+    } catch (e) {
+      sameErr = e;
+    }
+    if (!sameErr || sameErr.code !== "ERR_WORKER_MESSAGING_SAME_THREAD")
+      return 187;
+
+    let missingErr = null;
+    try {
+      await postMessageToThread(999999, "nobody");
+    } catch (e) {
+      missingErr = e;
+    }
+    if (!missingErr || missingErr.code !== "ERR_WORKER_MESSAGING_FAILED")
+      return 188;
+
+    const w = new Worker(filename, { workerData: { mode: "pmtt-echo" } });
+    try {
+      if ((await once(w, "message")) !== "pmtt-ready") return 189;
+      const exitP = once(w, "exit");
+      const replyP = new Promise((resolve) => {
+        proc.once("workerMessage", (val, src) => resolve({ val, src }));
+      });
+      const transferBuf = new ArrayBuffer(12);
+      await postMessageToThread(
+        w.threadId,
+        { text: "direct-hi", buf: transferBuf },
+        [transferBuf],
+      );
+      if (transferBuf.byteLength !== 0) return 190;
+      const reply = await replyP;
+      await exitP;
+      if (
+        reply.val.echoed !== "direct-hi" ||
+        reply.val.bufLen !== 12 ||
+        reply.val.sawSource !== 0 ||
+        reply.src !== reply.val.fromThread
+      )
+        return 191;
+    } finally {
+      await w.terminate();
+    }
+
+    // Destination listener throws -> ERR_WORKER_MESSAGING_ERRORED
+    const wErr = new Worker(filename, { workerData: { mode: "pmtt-throw" } });
+    wErr.on("error", () => {});
+    try {
+      if ((await once(wErr, "message")) !== "pmtt-throw-ready") return 192;
+      let destErr = null;
+      try {
+        await postMessageToThread(wErr.threadId, "boom", 1000);
+      } catch (e) {
+        destErr = e;
+      }
+      if (!destErr || destErr.code !== "ERR_WORKER_MESSAGING_ERRORED")
+        return 193;
+    } finally {
+      await wErr.terminate();
+    }
+  }
+
+  // 6. Web Locks API (`locks.request`, `locks.query`, cross-worker mutual exclusion, ifAvailable, steal, signal)
+  {
+    const q0 = await locks.query();
+    if (!Array.isArray(q0.held) || !Array.isArray(q0.pending)) return 194;
+
+    // Cross-worker mutual exclusion
+    const shared = new SharedArrayBuffer(12);
+    const words = new Int32Array(shared);
+    const w1 = new Worker(filename, {
+      workerData: { mode: "locks-contend", lockName: "mutex-a", shared },
+    });
+    const w2 = new Worker(filename, {
+      workerData: { mode: "locks-contend", lockName: "mutex-a", shared },
+    });
+    try {
+      const e1 = once(w1, "exit");
+      const e2 = once(w2, "exit");
+      const [r1, r2] = await Promise.all([
+        once(w1, "message"),
+        once(w2, "message"),
+      ]);
+      await Promise.all([e1, e2]);
+      if (
+        r1 !== "mutex-a:exclusive" ||
+        r2 !== "mutex-a:exclusive" ||
+        Atomics.load(words, 1) !== 0 ||
+        Atomics.load(words, 2) !== 2
+      )
+        return 195;
+    } finally {
+      await w1.terminate();
+      await w2.terminate();
+    }
+
+    // ifAvailable, steal, signal, shared, query
+    let outerStepCode = 42;
+    let innerRan = false;
+    const heldPromise = locks.request("local-lock", async (lock) => {
+      if (lock.name !== "local-lock" || lock.mode !== "exclusive") {
+        outerStepCode = 196;
+        return;
+      }
+      const q = await locks.query();
+      if (!q.held.some((h) => h.name === "local-lock")) {
+        outerStepCode = 197;
+        return;
+      }
+      const avail = await locks.request(
+        "local-lock",
+        { ifAvailable: true },
+        (l) => l,
+      );
+      if (avail !== null) {
+        outerStepCode = 198;
+        return;
+      }
+      // Abort a pending lock request via AbortController
+      const ac = new AbortController();
+      const pendingP = locks.request(
+        "local-lock",
+        { signal: ac.signal },
+        () => {
+          innerRan = true;
+        },
+      );
+      ac.abort(new Error("cancel-lock"));
+      let abortErr = null;
+      try {
+        await pendingP;
+      } catch (e) {
+        abortErr = e;
+      }
+      if (!abortErr || abortErr.message !== "cancel-lock" || innerRan) {
+        outerStepCode = 199;
+        return;
+      }
+      // Steal breaks held lock immediately and rejects heldPromise with AbortError
+      const stolen = await locks.request(
+        "local-lock",
+        { steal: true },
+        (l) => l.name,
+      );
+      if (stolen !== "local-lock") {
+        outerStepCode = 200;
+        return;
+      }
+    });
+    let stealErr = null;
+    try {
+      await heldPromise;
+    } catch (e) {
+      stealErr = e;
+    }
+    if (outerStepCode !== 42) return outerStepCode;
+    if (!stealErr || stealErr.name !== "AbortError") return 201;
+
+    // Shared locks can overlap
+    let sharedOverlap = 0;
+    let maxOverlap = 0;
+    await Promise.all([
+      locks.request("shared-lock", { mode: "shared" }, async (l) => {
+        if (l.mode !== "shared") throw new Error("bad mode");
+        sharedOverlap++;
+        if (sharedOverlap > maxOverlap) maxOverlap = sharedOverlap;
+        await new Promise((r) => setTimeout(r, 20));
+        sharedOverlap--;
+      }),
+      locks.request("shared-lock", { mode: "shared" }, async (l) => {
+        if (l.mode !== "shared") throw new Error("bad mode");
+        sharedOverlap++;
+        if (sharedOverlap > maxOverlap) maxOverlap = sharedOverlap;
+        await new Promise((r) => setTimeout(r, 20));
+        sharedOverlap--;
+      }),
+    ]);
+    if (maxOverlap < 2) return 202;
+  }
+
+  // 7. moveMessagePortToContext argument validation
+  {
+    const { port1, port2 } = new MessageChannel();
+    try {
+      let badPortErr = null;
+      try {
+        moveMessagePortToContext({}, {});
+      } catch (e) {
+        badPortErr = e;
+      }
+      if (!badPortErr || badPortErr.code !== "ERR_INVALID_ARG_TYPE") return 203;
+      let badCtxErr = null;
+      try {
+        moveMessagePortToContext(port1, {});
+      } catch (e) {
+        badCtxErr = e;
+      }
+      if (!badCtxErr || badCtxErr.code !== "ERR_INVALID_ARG_TYPE") return 204;
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  }
+
+  return 42;
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -1687,6 +2168,9 @@ export async function run(filename) {
   if (worker !== 42) return worker;
   const surfaceAndOptions = await verifyWorkerSurfaceAndOptions(filename);
   if (surfaceAndOptions !== 42) return surfaceAndOptions;
+  const missingExportsAndGlobals =
+    await verifyMissingExportsAndGlobals(filename);
+  if (missingExportsAndGlobals !== 42) return missingExportsAndGlobals;
   const lifecycle = await verifyLifecycle(filename);
   if (lifecycle !== 42) return lifecycle;
   const closed = await verifyClosedPosts(filename);

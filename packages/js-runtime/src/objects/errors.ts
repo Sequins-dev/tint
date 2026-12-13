@@ -133,6 +133,12 @@ export interface ErrorRealm {
   dynamicFunctionCompiler: DynamicFunctionCompiler | undefined;
   /** Whether eval / Function code generation from strings is allowed (Node vm codeGeneration.strings). */
   codeGenerationStrings: boolean;
+  /** Lookup a VM context's inner ErrorRealm for `moveMessagePortToContext`. */
+  vmContextRealm:
+    | ((
+        sandbox: OrdinaryObject<ScriptPropertyKey, unknown>,
+      ) => ErrorRealm | undefined)
+    | undefined;
   namedTimeZones: NamedTimeZoneProvider | undefined;
   /** Stable, sorted primary-name inventory supplied by the database adapter. */
   availableTimeZoneIdentifiers: (() => readonly string[]) | undefined;
@@ -543,6 +549,7 @@ export function createErrorRealm(
     evalCompiler: undefined,
     directEvalCompiler: undefined,
     codeGenerationStrings: true,
+    vmContextRealm: undefined,
     namedTimeZones: undefined,
     availableTimeZoneIdentifiers: undefined,
     wallClockMilliseconds: undefined,

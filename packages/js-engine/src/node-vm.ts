@@ -399,6 +399,8 @@ export function createNodeVm(
   const { realm, global } = current;
   const hooks = global.hooks;
   const contexts = new Map<VmObject, ScriptEvaluationContext>();
+  realm.vmContextRealm = (sandbox: VmObject): ErrorRealm | undefined =>
+    contexts.get(sandbox)?.realm;
   const afterEvaluateContexts = new Set<ScriptEvaluationContext>();
   const scripts = new Map<VmObject, ScriptSource>();
   const interrupt = host.interrupt;

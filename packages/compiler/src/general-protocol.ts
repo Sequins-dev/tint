@@ -23,6 +23,7 @@ import {
   type SyntaxBinaryWriter,
 } from "@tint/typescript/syntax";
 import {
+  channelGlobals,
   consoleGlobals,
   networkGlobals,
   performanceGlobals,
@@ -61,7 +62,7 @@ import type {
 } from "./native/boundary.ts";
 
 export interface GeneralPreludeEntry {
-  readonly kind: "performance" | "network" | "streams" | "console";
+  readonly kind: "performance" | "network" | "streams" | "console" | "channels";
   readonly module: string;
 }
 
@@ -103,13 +104,14 @@ export type GeneralRpcResponse =
   | { readonly kind: "error"; readonly message: string };
 
 export function preludeNeededByKind(
-  kind: "performance" | "network" | "streams" | "console",
+  kind: "performance" | "network" | "streams" | "console" | "channels",
   source: SourceModule,
 ): boolean {
   if (kind === "performance")
     return usesPreludeGlobals(source, performanceGlobals);
   if (kind === "streams") return usesScopedGlobals(source, streamGlobals);
   if (kind === "console") return usesScopedGlobals(source, consoleGlobals);
+  if (kind === "channels") return usesScopedGlobals(source, channelGlobals);
   return usesScopedGlobals(source, networkGlobals);
 }
 
@@ -960,7 +962,9 @@ export function encodeGeneralRpcResponse(res: GeneralRpcResponse): Uint8Array {
             ? 3
             : p.kind === "console"
               ? 4
-              : 2,
+              : p.kind === "channels"
+                ? 5
+                : 2,
       );
       writeStr(w, p.module);
     }
@@ -994,14 +998,17 @@ export function decodeGeneralRpcResponse(
     const globalPreludes: GeneralPreludeEntry[] = [];
     for (let i = 0; i < preludeCount; i++) {
       const kindByte = readByte(r);
-      const kind: "performance" | "network" | "streams" | "console" =
+      const kind:
+        "performance" | "network" | "streams" | "console" | "channels" =
         kindByte === 1
           ? "performance"
           : kindByte === 3
             ? "streams"
             : kindByte === 4
               ? "console"
-              : "network";
+              : kindByte === 5
+                ? "channels"
+                : "network";
       const module = readStr(r);
       globalPreludes.push({ kind, module });
     }

@@ -3751,6 +3751,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/web-channels.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/web-event-source.ts",
       packageId: "native-runtime",
     },
@@ -3916,6 +3920,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/worker-backing.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/worker-coordination.ts",
       packageId: "native-runtime",
     },
     {

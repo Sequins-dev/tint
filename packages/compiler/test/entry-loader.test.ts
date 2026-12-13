@@ -7,6 +7,7 @@ import {
   normalizePosixPath,
 } from "../src/entry-loader.ts";
 import {
+  channelGlobals,
   consoleGlobals,
   eventLoopCoreGlobals,
   eventLoopGlobals,
@@ -259,6 +260,7 @@ test("eventLoopGlobals derives directly from canonical runtime and prelude globa
     ...performanceGlobals,
     ...streamGlobals,
     ...networkGlobals,
+    ...channelGlobals,
   ];
   assert.deepEqual(eventLoopGlobals, expected);
   for (const name of consoleGlobals) {

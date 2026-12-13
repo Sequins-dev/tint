@@ -19,6 +19,7 @@ import {
 import { currentDirectory } from "./path-cwd.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
 import {
+  notifyWorkerMessageListeners,
   schedulingFunction,
   setProcessWarningDispatch,
   workerProcessArgvAt,
@@ -228,6 +229,8 @@ function addProcessListener(
   const record: ProcessListenerRecord = { listener, once: onceFlag };
   if (prepend) activeList.unshift(record);
   else activeList.push(record);
+  if (event === "workerMessage")
+    notifyWorkerMessageListeners(activeList.length);
   return processObject;
 }
 
@@ -287,6 +290,7 @@ export function removeListener(
     if (idx >= 0) registeredEventNames.splice(idx, 1);
   }
   if (removed) {
+    if (event === "workerMessage") notifyWorkerMessageListeners(list.length);
     const hook = runtimeHooks?.onRemoveListener;
     if (hook !== undefined) hook(event, list.length);
   }
@@ -304,8 +308,10 @@ export function removeAllListeners(event?: string): NativeProcess {
   const hook = runtimeHooks?.onRemoveListener;
   if (event === undefined) {
     const names = eventNames();
+    const hadWorkerMessage = eventListeners.has("workerMessage");
     eventListeners.clear();
     registeredEventNames.length = 0;
+    if (hadWorkerMessage) notifyWorkerMessageListeners(0);
     if (hook !== undefined) {
       for (let i = 0; i < names.length; i++) {
         const name = names[i];
@@ -316,6 +322,7 @@ export function removeAllListeners(event?: string): NativeProcess {
     const had = eventListeners.delete(event);
     const idx = registeredEventNames.indexOf(event);
     if (idx >= 0) registeredEventNames.splice(idx, 1);
+    if (had && event === "workerMessage") notifyWorkerMessageListeners(0);
     if (had && hook !== undefined) hook(event, 0);
   }
   return processObject;

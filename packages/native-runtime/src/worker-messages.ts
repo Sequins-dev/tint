@@ -365,6 +365,8 @@ export function createNativeWorkerMessages(
           const known = indices.get(identity(object));
           if (known !== undefined) return known;
         }
+        if (exoticSlots(object).internalUncloneable)
+          return error("Cannot clone object of unsupported type.");
         if (options.portForObject(object) !== undefined)
           return error("A MessagePort must be listed in the transfer list");
         const buffer = exoticSlots(object).internalArrayBufferData;
@@ -565,6 +567,8 @@ export function createNativeWorkerMessages(
           const object = viewObjectValue(entry, realm.objectPrototype);
           if (object === undefined)
             return error("Found invalid value in transferList.");
+          if (exoticSlots(object).internalUntransferable)
+            return error("Cannot transfer object of unsupported type.");
           const id = identity(object);
           if (indices.has(id))
             return error("Duplicate object in transfer list");

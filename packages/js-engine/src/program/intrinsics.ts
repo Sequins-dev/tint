@@ -105,6 +105,45 @@ const byGlobal: ReadonlyMap<string, readonly string[]> = stringListMap([
   { key: "AbortController", value: ["installWebEventIntrinsics"] },
   { key: "AbortSignal", value: ["installWebEventIntrinsics"] },
   {
+    key: "MessageChannel",
+    value: [
+      "installArrayBufferIntrinsics",
+      "installTypedArrayIntrinsics",
+      "installWebEventIntrinsics",
+      "installMapIntrinsics",
+      "installSetIntrinsics",
+      "installWeakCollectionIntrinsics",
+      "installRegExpIntrinsics",
+      "installStructuredClone",
+    ],
+  },
+  {
+    key: "MessagePort",
+    value: [
+      "installArrayBufferIntrinsics",
+      "installTypedArrayIntrinsics",
+      "installWebEventIntrinsics",
+      "installMapIntrinsics",
+      "installSetIntrinsics",
+      "installWeakCollectionIntrinsics",
+      "installRegExpIntrinsics",
+      "installStructuredClone",
+    ],
+  },
+  {
+    key: "BroadcastChannel",
+    value: [
+      "installArrayBufferIntrinsics",
+      "installTypedArrayIntrinsics",
+      "installWebEventIntrinsics",
+      "installMapIntrinsics",
+      "installSetIntrinsics",
+      "installWeakCollectionIntrinsics",
+      "installRegExpIntrinsics",
+      "installStructuredClone",
+    ],
+  },
+  {
     key: "structuredClone",
     value: [
       "installArrayBufferIntrinsics",

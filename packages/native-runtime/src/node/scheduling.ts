@@ -34,6 +34,9 @@ let workerStdioOutHost: unknown = undefined;
 let workerStdioErrHost: unknown = undefined;
 let workerStdioInSubscribeHost: unknown = undefined;
 let workerStdioInStartHost: unknown = undefined;
+let workerMessageListenerCountHost = 0;
+let workerMessageListenerObserver: ((count: number) => void) | undefined =
+  undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
@@ -52,6 +55,8 @@ export function installNodeScheduling(functions: NodeScheduling): void {
   workerStdioErrHost = undefined;
   workerStdioInSubscribeHost = undefined;
   workerStdioInStartHost = undefined;
+  workerMessageListenerCountHost = 0;
+  workerMessageListenerObserver = undefined;
 }
 
 export function installWorkerProcessState(
@@ -120,6 +125,20 @@ export function workerStdioInputSubscribe(): unknown {
 
 export function workerStdioInputStart(): unknown {
   return workerStdioInStartHost;
+}
+
+export function notifyWorkerMessageListeners(count: number): void {
+  workerMessageListenerCountHost = count;
+  const observer = workerMessageListenerObserver;
+  if (observer !== undefined) observer(count);
+}
+
+export function setWorkerMessageListenerObserver(
+  observer: ((count: number) => void) | undefined,
+): void {
+  workerMessageListenerObserver = observer;
+  if (observer !== undefined && workerMessageListenerCountHost > 0)
+    observer(workerMessageListenerCountHost);
 }
 
 export function installNodeTimingScheduling(

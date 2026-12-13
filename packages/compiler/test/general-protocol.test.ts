@@ -75,6 +75,10 @@ describe("general-lowering binary RPC protocol", () => {
             kind: "network" as const,
             module: "packages/native-runtime/src/node/web-network.ts",
           },
+          {
+            kind: "channels" as const,
+            module: "packages/native-runtime/src/node/web-channels.ts",
+          },
         ],
         hasPrepareTypedWorkers: true,
       },
@@ -103,6 +107,22 @@ describe("general-lowering binary RPC protocol", () => {
     assert.equal(preludeNeededByKind("performance", mod), true);
     assert.equal(preludeNeededByKind("streams", mod), false);
     assert.equal(preludeNeededByKind("network", mod), false);
+    assert.equal(preludeNeededByKind("channels", mod), false);
+    for (const name of ["MessageChannel", "MessagePort", "BroadcastChannel"]) {
+      const chParsed = parseModule(
+        createSourceTextView(`export const ctor = ${name};\n`),
+      );
+      assert.equal(chParsed.ok, true);
+      assert.equal(
+        preludeNeededByKind("channels", {
+          id: "app.mjs",
+          module: chParsed.value,
+          dependencies: new Map(),
+        }),
+        true,
+        `expected channels prelude for ${name}`,
+      );
+    }
     for (const name of [
       "PerformanceObserverEntryList",
       "PerformanceResourceTiming",
