@@ -16,7 +16,11 @@ import { linuxHostABI } from "@tint/platform/linux/host-abi";
 import type { PosixHostABI } from "@tint/abi/host";
 import { createSourceTextView } from "@tint/source/text";
 import { parseModule } from "@tint/typescript/syntax";
-import { loadSourceGraph } from "@tint/typescript/modules";
+import {
+  appendSourceModules,
+  loadSourceGraph,
+  type SourceModuleLoader,
+} from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import { buildMacOSProgram, type BuildRequest } from "../src/build.ts";
 import { writeExecutableImage } from "../src/image-writer.ts";
@@ -391,5 +395,46 @@ test("selectX64ForeignRuntime preserves loadWithRoot and expandOptionalRuntimes 
   assert.ok(
     loadCalls.some((id) => id.includes("number-format")),
     "expected number-format optional runtime to be loaded",
+  );
+});
+
+test("appendSourceModules preserves loadLoaderWithRoot and retains generated modules", () => {
+  const parsed = parseModule(createSourceTextView("export const x = 1;"));
+  assert.ok(parsed.ok);
+  const generated: SourceModule = {
+    id: "generated.ts",
+    module: parsed.value,
+    dependencies: new Map(),
+  };
+  const extra: SourceModule = {
+    id: "deferred-root.ts",
+    module: parsed.value,
+    dependencies: new Map(),
+  };
+  const base: SourceModuleLoader = {
+    ids: ["base.ts"],
+    load: () => [],
+    loadLoaderWithRoot: (root: string) => {
+      if (root !== extra.id) return undefined;
+      return {
+        ok: true,
+        value: {
+          ids: ["base.ts", extra.id],
+          load: (selected?: readonly string[]) =>
+            selected === undefined || selected.includes(extra.id)
+              ? [extra]
+              : [],
+        },
+      };
+    },
+  };
+  const wrapped = appendSourceModules(base, [generated]);
+  assert.ok(wrapped.loadLoaderWithRoot !== undefined);
+  const extended = wrapped.loadLoaderWithRoot(extra.id);
+  assert.ok(extended !== undefined && extended.ok);
+  assert.deepEqual(extended.value.ids, ["base.ts", extra.id, generated.id]);
+  assert.deepEqual(
+    extended.value.load().map((m) => m.id),
+    [extra.id, generated.id],
   );
 });

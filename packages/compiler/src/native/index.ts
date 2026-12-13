@@ -1634,11 +1634,11 @@ function expandDynamicObjectRealm(
             expanded.error.module,
           ),
         };
-      expandedRequest = {
-        ...request,
-        modules: expanded.value,
-        moduleLoader: undefined,
-      };
+      expandedRequest = expandRequestModules(
+        request,
+        expanded.value,
+        loadWithRoot,
+      );
     }
   }
   const objects = "packages/js-runtime/src/objects/index.ts";
@@ -1916,6 +1916,50 @@ function mergeExpandedModules(
   return merged;
 }
 
+function expandRequestModules(
+  request: CompileRequest,
+  expandedModules: readonly SourceModule[],
+  baseLoadWithRoot: ((root: string) => LoadResult | undefined) | undefined,
+): CompileRequest {
+  const modules =
+    request.modules.length === 0
+      ? expandedModules
+      : mergeExpandedModules(request.modules, expandedModules);
+  let nextLoader: CompileRequest["moduleLoader"] = undefined;
+  if (baseLoadWithRoot !== undefined) {
+    const loadRoot = baseLoadWithRoot;
+    const ids: string[] = [];
+    for (const source of modules) {
+      if (source !== undefined) ids.push(source.id);
+    }
+    nextLoader = {
+      ids,
+      load: (selected) => {
+        if (selected === undefined) return modules;
+        const result: SourceModule[] = [];
+        for (const source of modules) {
+          if (source !== undefined && selected.includes(source.id))
+            result.push(source);
+        }
+        return result;
+      },
+      loadWithRoot: (root) => {
+        const more = loadRoot(root);
+        if (more === undefined || !more.ok) return more;
+        return {
+          ok: true,
+          value: mergeExpandedModules(modules, more.value),
+        };
+      },
+    };
+  }
+  return {
+    ...request,
+    modules,
+    moduleLoader: nextLoader,
+  };
+}
+
 function expandOptionalRuntimes(
   request: CompileRequest,
   current: CompileRequest,
@@ -2011,45 +2055,17 @@ function expandOptionalRuntimes(
         moduleLoader: activeLoader,
       };
     } else if (expandedModules !== undefined) {
-      const modules = expandedModules;
       const baseLoadWithRoot = initialLoader?.loadWithRoot;
-      let nextLoader: CompileRequest["moduleLoader"] = undefined;
-      if (baseLoadWithRoot !== undefined) {
-        const ids: string[] = [];
-        for (const source of modules) {
-          if (source !== undefined) ids.push(source.id);
-        }
-        nextLoader = {
-          ids,
-          load: (selected) => {
-            if (selected === undefined) return modules;
-            const result: SourceModule[] = [];
-            for (const source of modules) {
-              if (source !== undefined && selected.includes(source.id))
-                result.push(source);
-            }
-            return result;
-          },
-          loadWithRoot: (root) => {
-            const more = baseLoadWithRoot(root);
-            if (more === undefined || !more.ok) return more;
-            return {
-              ok: true,
-              value: mergeExpandedModules(modules, more.value),
-            };
-          },
-        };
-      }
-      nextRequest = {
-        ...nextRequest,
-        modules,
-        moduleLoader: nextLoader,
-      };
-      sourceRequest = {
-        ...sourceRequest,
-        modules,
-        moduleLoader: nextLoader,
-      };
+      nextRequest = expandRequestModules(
+        nextRequest,
+        expandedModules,
+        baseLoadWithRoot,
+      );
+      sourceRequest = expandRequestModules(
+        sourceRequest,
+        expandedModules,
+        baseLoadWithRoot,
+      );
     }
     nextRequest = { ...nextRequest, runtimes };
   }
@@ -2534,10 +2550,44 @@ function composeTypedWorkers<T>(
       )
     )
       foreignMemoryBindings.push(binding);
+  const baseLoadWithRoot = request.moduleLoader?.loadWithRoot;
+  let composedLoader: CompileRequest["moduleLoader"] = undefined;
+  if (baseLoadWithRoot !== undefined) {
+    const loadRoot = baseLoadWithRoot;
+    const ids: string[] = [];
+    for (const source of modules) {
+      if (source !== undefined) ids.push(source.id);
+    }
+    composedLoader = {
+      ids,
+      load: (selected) => {
+        if (selected === undefined) return modules;
+        const result: SourceModule[] = [];
+        for (const source of modules) {
+          if (source !== undefined && selected.includes(source.id))
+            result.push(source);
+        }
+        return result;
+      },
+      loadWithRoot: (root) => {
+        const more = loadRoot(root);
+        if (more === undefined || !more.ok) return more;
+        const filtered: SourceModule[] = [];
+        for (const source of more.value) {
+          if (source !== undefined && !replaced.has(source.id))
+            filtered.push(source);
+        }
+        return {
+          ok: true,
+          value: mergeExpandedModules(modules, filtered),
+        };
+      },
+    };
+  }
   return compile({
     ...request,
     modules,
-    moduleLoader: undefined,
+    moduleLoader: composedLoader,
     entry: program.entry,
     ...(program.workerModules !== undefined || guests !== undefined
       ? { workerModules: program.workerModules ?? guests }
