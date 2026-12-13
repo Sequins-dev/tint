@@ -377,3 +377,167 @@ export function run(x: string): string { return join(x); }`,
     true,
   );
 });
+
+test("global preludes install lazily so isolates do not evaluate unused preludes at startup", () => {
+  const mk = (id: string, source: string) => {
+    const parsed = parseModule(createSourceTextView(source));
+    assert.ok(parsed.ok, id);
+    return {
+      id,
+      module: parsed.value,
+      dependencies: new Map<string, string>(),
+    };
+  };
+  const consoleMod = mk("prelude-console", `export const c = 1;`);
+  const perfMod = mk(
+    "prelude-perf",
+    `export const performance = {};
+export class Performance {}
+export class PerformanceEntry {}
+export class PerformanceMark {}
+export class PerformanceMeasure {}
+export class PerformanceObserver {}
+export class PerformanceObserverEntryList {}
+export class PerformanceResourceTiming {}`,
+  );
+  const streamsMod = mk(
+    "prelude-streams",
+    `export class ReadableStream {}
+export class ReadableStreamDefaultReader {}
+export class ReadableStreamDefaultController {}
+export class ReadableByteStreamController {}
+export class ReadableStreamBYOBReader {}
+export class ReadableStreamBYOBRequest {}
+export class WritableStream {}
+export class WritableStreamDefaultWriter {}
+export class WritableStreamDefaultController {}
+export class TransformStream {}
+export class TransformStreamDefaultController {}
+export class ByteLengthQueuingStrategy {}
+export class CountQueuingStrategy {}
+export class TextEncoderStream {}
+export class TextDecoderStream {}
+export class CompressionStream {}
+export class DecompressionStream {}`,
+  );
+  const networkMod = mk(
+    "prelude-network",
+    `export function fetch() {}
+export class Headers {}
+export class Request {}
+export class Response {}
+export class WebSocket {}
+export class EventSource {}
+export class Blob {}
+export class File {}
+export class FormData {}
+export class CloseEvent {}`,
+  );
+  const entry = mk(
+    "main",
+    `export function run() {
+  return typeof console + typeof performance + typeof ReadableStream + typeof fetch;
+}`,
+  );
+  const lowering = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+    nodeEventLoop: {
+      globals: "ev-globals",
+      driver: "ev-driver",
+      clock: "ev-clock",
+      reactor: "ev-reactor",
+      console: consoleMod.id,
+      performance: perfMod.id,
+      webStreams: streamsMod.id,
+      webNetwork: networkMod.id,
+    },
+  });
+  const modules = [entry, consoleMod, perfMod, streamsMod, networkMod];
+  const result = lowering.lower({
+    modules,
+    available: modules,
+    entry: entry.id,
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  const host = result.value.modules.find(({ id }) => id === result.value.entry);
+  assert.ok(host);
+  const objectImports =
+    host.module.imports
+      .find((imp) => imp.specifier === "objects")
+      ?.bindings.map(({ imported }) => imported) ?? [];
+  assert.equal(objectImports.includes("defineOwnProperty"), true);
+  assert.equal(objectImports.includes("getOwnProperty"), true);
+  const startFn = host.module.statements.find(
+    (s) => s.kind === "function" && s.name === "run",
+  );
+  assert.ok(startFn && startFn.kind === "function");
+  const lazyCalls: number[] = [];
+  let hasInstallLazyDecl = false;
+  let hasInstallLazyConsoleCall = false;
+  let networkHasPerfPrerequisite = false;
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    if (record.kind === "function" && record.name === "installLazyPrelude")
+      hasInstallLazyDecl = true;
+    if (
+      record.kind === "call" &&
+      typeof record.callee === "object" &&
+      record.callee !== null &&
+      (record.callee as Record<string, unknown>).kind === "identifier"
+    ) {
+      const calleeName = (record.callee as Record<string, unknown>).name;
+      if (calleeName === "installLazyConsole") hasInstallLazyConsoleCall = true;
+      if (calleeName === "installLazyPrelude") {
+        const args = Array.isArray(record.arguments) ? record.arguments : [];
+        const firstArg = args[0] as Record<string, unknown> | undefined;
+        if (firstArg?.kind === "number" && typeof firstArg.value === "number")
+          lazyCalls.push(firstArg.value);
+        const thirdArg = args[2] as Record<string, unknown> | undefined;
+        if (
+          thirdArg?.kind === "identifier" &&
+          thirdArg.name === "ensurePerfPrelude"
+        )
+          networkHasPerfPrerequisite = true;
+      }
+    }
+    for (const value of Object.values(record)) visit(value);
+  };
+  visit(startFn.body);
+  assert.equal(hasInstallLazyDecl, true);
+  assert.equal(hasInstallLazyConsoleCall, true);
+  assert.equal(lazyCalls.length, 3);
+  assert.equal(networkHasPerfPrerequisite, true);
+  // Without any prelude modules, lazy helpers and accessor imports are omitted.
+  const noPreludes = lowering.lower({
+    modules: [entry],
+    available: [entry],
+    entry: entry.id,
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(noPreludes.ok, noPreludes.ok ? "" : noPreludes.error);
+  const noPreludeHost = noPreludes.value.modules.find(
+    ({ id }) => id === noPreludes.value.entry,
+  );
+  assert.ok(noPreludeHost);
+  const noPreludeObjectImports =
+    noPreludeHost.module.imports
+      .find((imp) => imp.specifier === "objects")
+      ?.bindings.map(({ imported }) => imported) ?? [];
+  assert.equal(noPreludeObjectImports.includes("defineOwnProperty"), false);
+  assert.equal(noPreludeObjectImports.includes("getOwnProperty"), false);
+});

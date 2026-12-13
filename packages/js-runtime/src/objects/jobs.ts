@@ -132,8 +132,9 @@ export interface AsyncHookDispatcher {
 }
 export interface ScriptAgent {
   readonly pendingAtomicWaits: PendingAtomicWait[];
-  /** Immutable host policy for this agent; other realms share the same agent. */
-  readonly canSuspend: boolean;
+  /** Host suspension policy for this agent (upgraded to true by worker hosts
+   * when an earlier module initializer created the realm with the default). */
+  canSuspend: boolean;
   readonly propertyStubCache: ScriptPropertyStubCache;
   /** Stable target flags shared by every realm using this agent. */
   atomicsCapabilities: AtomicCapabilities | undefined;

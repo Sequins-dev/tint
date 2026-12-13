@@ -251,6 +251,10 @@ export function createKeyIndex<K, V>(
     },
     clear() {
       if (state.traversals !== 0) throw "INDEX_ITERATION_MUTATION";
+      if (state.length === 0 && state.count === 0 && state.used === 0) {
+        state.found = -1;
+        return;
+      }
       state.keys = [];
       state.values = [];
       state.hashes = new Uint32Array(initialSlots / 2);
@@ -270,6 +274,7 @@ export function createKeyIndex<K, V>(
       });
     },
     forEach(visit) {
+      if (state.count === 0) return;
       traverse((value: V, key: K, _entry: number): void => visit(value, key));
     },
   };

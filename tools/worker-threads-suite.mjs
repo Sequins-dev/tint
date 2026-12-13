@@ -26,6 +26,18 @@ if (!isMainThread && workerData.mode === "noop") {
   Atomics.store(words, 2, Atomics.notify(words, 0, 1));
   Atomics.wait(words, 3, 0, 5000);
   parentPort.close();
+} else if (!isMainThread && workerData.mode === "prelude-globals") {
+  checkPreludeGlobals()
+    .then((status) => {
+      parentPort.postMessage(status);
+      parentPort.close();
+    })
+    .catch((error) => {
+      parentPort.postMessage(
+        "err:" + (error && error.message ? error.message : String(error)),
+      );
+      parentPort.close();
+    });
 } else if (!isMainThread && workerData.mode === "oom-callback") {
   parentPort.on("message", (msg) => {
     if (msg === "boom") {
@@ -822,6 +834,91 @@ async function verifyMessagePortSurface() {
   return 42;
 }
 
+async function checkPreludeGlobals() {
+  if (
+    typeof performance !== "object" ||
+    performance === null ||
+    typeof performance.now !== "function" ||
+    !(performance.now() >= 0) ||
+    typeof performance.timeOrigin !== "number" ||
+    !(performance.timeOrigin > 0)
+  )
+    return 81;
+  if (typeof MessageEvent !== "function") return 82;
+  const msgEvent = new MessageEvent("message", { data: "hello" });
+  if (msgEvent.type !== "message" || msgEvent.data !== "hello") return 83;
+  if (typeof DOMException !== "function") return 84;
+  const domErr = new DOMException("aborted", "AbortError");
+  if (domErr.name !== "AbortError" || domErr.message !== "aborted") return 85;
+  if (typeof EventTarget !== "function") return 86;
+  const target = new EventTarget();
+  let seen = 0;
+  const onPing = (event) => {
+    if (event.type === "ping") seen++;
+  };
+  target.addEventListener("ping", onPing);
+  target.dispatchEvent(new Event("ping"));
+  target.removeEventListener("ping", onPing);
+  target.dispatchEvent(new Event("ping"));
+  if (seen !== 1) return 87;
+  if (typeof structuredClone !== "function") return 88;
+  const cloned = structuredClone({ items: [1, 2], label: "ok" });
+  if (cloned.items[1] !== 2 || cloned.label !== "ok") return 89;
+  if (typeof import.meta.url !== "string" || import.meta.url.length === 0)
+    return 90;
+  if (typeof fetch !== "function") return 91;
+  if (typeof Headers !== "function") return 92;
+  const headers = new Headers({ "x-test": "42" });
+  if (headers.get("x-test") !== "42") return 93;
+  if (typeof Request !== "function") return 94;
+  const request = new Request("https://example.com/worker");
+  if (request.url !== "https://example.com/worker") return 95;
+  if (typeof Response !== "function") return 96;
+  if ((await new Response("worker-body").text()) !== "worker-body") return 97;
+  if (typeof Blob !== "function") return 98;
+  if ((await new Blob(["hi", " ", "worker"]).text()) !== "hi worker") return 99;
+  // Once accessed, lazy prelude globals materialize as normal data properties.
+  const blobDesc = Object.getOwnPropertyDescriptor(globalThis, "Blob");
+  if (!blobDesc || blobDesc.value !== Blob || blobDesc.writable !== true)
+    return 100;
+  if (typeof ReadableStream !== "function") return 101;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue("chunk");
+      controller.close();
+    },
+  });
+  const reader = stream.getReader();
+  const first = await reader.read();
+  const second = await reader.read();
+  if (first.done !== false || first.value !== "chunk" || second.done !== true)
+    return 102;
+  return 42;
+}
+
+async function verifyPreludeGlobals(filename) {
+  const mainStatus = await checkPreludeGlobals();
+  if (mainStatus !== 42) return mainStatus;
+  const worker = new Worker(filename, {
+    workerData: { mode: "prelude-globals" },
+  });
+  let deadline;
+  try {
+    const exit = once(worker, "exit");
+    const result = await Promise.race([
+      once(worker, "message"),
+      new Promise((resolve) => {
+        deadline = setTimeout(() => resolve("timeout"), 10000);
+      }),
+    ]);
+    if (result !== 42) return typeof result === "number" ? result : 103;
+    return (await exit) === 0 ? 42 : 104;
+  } finally {
+    clearTimeout(deadline);
+    await worker.terminate();
+  }
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -846,5 +943,7 @@ export async function run(filename) {
   const channelLifecycle = await verifyChannelLifecycle(filename);
   if (channelLifecycle !== 42) return channelLifecycle;
   const wait = await verifyWaitAsync(filename);
-  return wait === 42 ? verifyOutOfMemory(filename) : wait;
+  if (wait !== 42) return wait;
+  const preludes = await verifyPreludeGlobals(filename);
+  return preludes === 42 ? verifyOutOfMemory(filename) : preludes;
 }

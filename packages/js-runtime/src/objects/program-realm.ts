@@ -75,7 +75,10 @@ export function programRealmCore(
   canSuspend: boolean = false,
 ): ProgramRealmCore {
   const existing = current;
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    if (canSuspend) existing.realm.agent.canSuspend = true;
+    return existing;
+  }
   const initialized = createProgramRealmCore(undefined, canSuspend);
   current = initialized;
   return initialized;

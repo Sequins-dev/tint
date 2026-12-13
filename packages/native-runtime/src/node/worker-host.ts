@@ -226,14 +226,21 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       const old = requested.maxOldGenerationSizeMb,
         young = requested.maxYoungGenerationSizeMb;
       const combined = old === undefined ? undefined : old + (young ?? 0);
-      const heapBytes = size(combined, host.managedBytes, page * 4);
+      const requestedHeapBytes = size(combined, host.managedBytes, page * 4);
+      // Generational isolates use half of their managed mapping as active heap
+      // capacity (`floor(managedLength / 1024) * 512`), so double explicit
+      // budgets (clamped to `host.managedBytes`) to provide the requested MiB.
+      const heapBytes =
+        combined === undefined
+          ? host.managedBytes
+          : Math.min(host.managedBytes, requestedHeapBytes * 2);
       const youngBytes =
         young === undefined ? 0 : size(young, host.managedBytes, page * 4);
       const stackBytes = size(requested.stackSizeMb, host.stackBytes, page * 8);
       const resourceLimits: WorkerResourceLimits = {
         maxYoungGenerationSizeMb: young,
         maxOldGenerationSizeMb:
-          old ?? (young === undefined ? heapBytes / MiB : undefined),
+          old ?? (young === undefined ? heapBytes / (2 * MiB) : undefined),
         codeRangeSizeMb: undefined,
         stackSizeMb: stackBytes / MiB,
       };
