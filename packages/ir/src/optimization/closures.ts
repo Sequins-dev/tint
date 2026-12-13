@@ -1238,13 +1238,8 @@ export function devirtualizeClosureCalls(
       bodyInstructions: Instruction[] = [],
       args: number[] = [],
       firstBlock = fn.blocks[fn.entry],
-      thunkSpan =
-        firstBlock === undefined
-          ? { start: 0, end: 0 }
-          : {
-              start: firstBlock.terminator.start,
-              end: firstBlock.terminator.end,
-            };
+      start = firstBlock === undefined ? 0 : firstBlock.terminator.start,
+      end = firstBlock === undefined ? 0 : firstBlock.terminator.end;
     let nextId = 0;
     for (const parameter of fn.parameters) {
       if (parameter === undefined) throw "closure parameter invariant";
@@ -1254,7 +1249,7 @@ export function devirtualizeClosureCalls(
       slots.push(type);
       parameters.push(slot);
       const id = nextId++;
-      bodyInstructions.push({ kind: "load", id, slot, ...thunkSpan });
+      bodyInstructions.push({ kind: "load", id, slot, start, end });
       args.push(id);
     }
     if (fn.receiverSlot === undefined) throw "closure receiver slot invariant";
@@ -1268,19 +1263,21 @@ export function devirtualizeClosureCalls(
       kind: "load",
       id: bodyRecvLoad,
       slot: receiverSlot,
-      ...thunkSpan,
+      start,
+      end,
     });
     bodyInstructions.push({
       kind: "general-value",
       id: bodyRecvRef,
       value: bodyRecvLoad,
       type: "reference",
-      ...thunkSpan,
+      start,
+      end,
     });
     args.push(bodyRecvRef);
     if (fn.closureEnvironment !== undefined && analyzeClosureEnv(fn).needsEnv) {
       const id = nextId++;
-      bodyInstructions.push({ kind: "closure-environment", id, ...thunkSpan });
+      bodyInstructions.push({ kind: "closure-environment", id, start, end });
       args.push(id);
     }
     const result = fn.returnType === "void" ? undefined : nextId++;
@@ -1289,18 +1286,20 @@ export function devirtualizeClosureCalls(
       id: result,
       target,
       arguments: args,
-      ...thunkSpan,
+      start,
+      end,
     });
     const b0: Block = {
       id: 0,
       instructions: [
-        { kind: "load", id: entryLoad, slot: receiverSlot, ...thunkSpan },
+        { kind: "load", id: entryLoad, slot: receiverSlot, start, end },
         {
           kind: "general-is",
           id: isObj,
           value: entryLoad,
           type: "object",
-          ...thunkSpan,
+          start,
+          end,
         },
       ],
       terminator: {
@@ -1308,18 +1307,19 @@ export function devirtualizeClosureCalls(
         condition: isObj,
         consequent: 1,
         alternate: 2,
-        ...thunkSpan,
+        start,
+        end,
       },
     };
     const b1: Block = {
       id: 1,
       instructions: bodyInstructions,
-      terminator: { kind: "return", value: result, ...thunkSpan },
+      terminator: { kind: "return", value: result, start, end },
     };
     const b2: Block = {
       id: 2,
       instructions: [],
-      terminator: { kind: "trap", ...thunkSpan },
+      terminator: { kind: "trap", start, end },
     };
     return {
       id: fn.id,
