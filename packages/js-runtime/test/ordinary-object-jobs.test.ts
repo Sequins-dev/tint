@@ -15,6 +15,7 @@ import {
 } from "../src/objects/jobs.ts";
 import {
   createObject,
+  programRealmCore,
   type ObjectHooks,
   type ScriptPropertyKey,
 } from "../src/objects/index.ts";
@@ -307,4 +308,16 @@ test("Script records are fresh host identities retaining their realm and host da
   );
   assert.equal(observed, first);
   assert.equal(agent.activeContext, undefined);
+});
+
+test("programRealmCore(true) upgrades canSuspend after an earlier default initialization", () => {
+  const initial = programRealmCore();
+  assert.equal(initial.realm.agent.canSuspend, false);
+  const upgraded = programRealmCore(true);
+  assert.equal(upgraded, initial);
+  assert.equal(upgraded.realm.agent.canSuspend, true);
+  // Subsequent default calls preserve canSuspend=true.
+  const later = programRealmCore();
+  assert.equal(later, initial);
+  assert.equal(later.realm.agent.canSuspend, true);
 });

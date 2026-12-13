@@ -80,6 +80,8 @@ const performanceGlobals = [
   "PerformanceMark",
   "PerformanceMeasure",
   "PerformanceObserver",
+  "PerformanceObserverEntryList",
+  "PerformanceResourceTiming",
 ];
 
 const streamGlobals = [
@@ -2827,9 +2829,114 @@ export function $tintCallUnit(${signature}):number {
     : vmIndex !== undefined
       ? " installRealmScriptCompilers({realm,global},programScriptService());\n"
       : "";
+  const hasLazyPreludes =
+    consoleIndex >= 0 ||
+    perfIndex >= 0 ||
+    streamsIndex >= 0 ||
+    networkIndex >= 0;
+  const hasNamedLazyPreludes =
+    perfIndex >= 0 || streamsIndex >= 0 || networkIndex >= 0;
+  const lazyPreludeImports = hasLazyPreludes
+    ? ",defineOwnProperty,getOwnProperty"
+    : "";
+  const lazyPreludeHelper = !hasLazyPreludes
+    ? ""
+    : `function evaluatePreludeModule(index:number):ModuleRecord{
+  const prelude=record(index);
+  if(prelude.status==="new"){
+   const loadP=loadRequestedModules(prelude,hooks,undefined);
+   ignorePromise(loadP);
+   const loaded=settledModulePromise(loadP,realm);
+   if(loaded.kind==="rejected")throw loaded.error;
+   if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
+  }
+  if(prelude.status==="unlinked"){
+   const linked=linkModule(prelude);
+   if(!linked.ok)throw linked.error;
+  }
+  if(prelude.status==="linked"){
+   const evalP=evaluateModule(prelude,hooks);
+   ignorePromise(evalP);
+   const evaluated=settledModulePromise(evalP,realm);
+   if(evaluated.kind==="rejected")throw evaluated.error;
+   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";
+  }
+  return prelude;
+ }${
+   consoleIndex < 0
+     ? ""
+     : `
+ function installLazyConsole(index:number):void{
+  const bootstrap=getProperty<ScriptPropertyKey,unknown>(object,"console",object,hooks);
+  let consoleGetter:unknown=undefined;
+  const getter=createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(_receiver:unknown,_args:readonly unknown[]):unknown=>{
+   const existing=getOwnProperty<ScriptPropertyKey,unknown>(object,"console");
+   if(existing!==undefined&&existing.accessor&&existing.get===consoleGetter)
+    createDataProperty<ScriptPropertyKey,unknown>(object,"console",bootstrap,hooks);
+   evaluatePreludeModule(index);
+   return getProperty<ScriptPropertyKey,unknown>(object,"console",object,hooks);
+  },realm.executionContext);
+  consoleGetter=getter;
+  const setter=createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>{
+   const val=args.length>0?args[0]:undefined;
+   const target=viewObjectValue(receiver,object);
+   if(target!==undefined)createDataProperty<ScriptPropertyKey,unknown>(target,"console",val,hooks);
+   return undefined;
+  },realm.executionContext);
+  defineOwnProperty<ScriptPropertyKey,unknown>(object,"console",{fields:60,value:undefined,writable:false,get:getter,set:setter,enumerable:true,configurable:true},hooks);
+ }`
+ }${
+   !hasNamedLazyPreludes
+     ? ""
+     : `
+ function installLazyPrelude(index:number,names:readonly string[],prerequisite?:()=>void):()=>void{
+  const getters:unknown[]=[];
+  let namespace:OrdinaryObject<ScriptPropertyKey,unknown>|undefined=undefined;
+  function ensure():OrdinaryObject<ScriptPropertyKey,unknown>{
+   if(namespace!==undefined)return namespace;
+   if(prerequisite!==undefined)prerequisite();
+   const prelude=evaluatePreludeModule(index);
+   const ns=getModuleNamespace(prelude);
+   namespace=ns;
+   for(let i=0;i<names.length;i++){
+    const prop=names[i];
+    if(prop===undefined)continue;
+    const existing=getOwnProperty<ScriptPropertyKey,unknown>(object,prop);
+    if(existing===undefined||!existing.accessor||existing.get!==getters[i])continue;
+    const val=getProperty<ScriptPropertyKey,unknown>(ns,prop,ns,hooks);
+    if(prop==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,prop,val,hooks);
+    else builtinProperty(object,prop,val,true,true,hooks);
+   }
+   return ns;
+  }
+  for(let i=0;i<names.length;i++){
+   const name=names[i];
+   if(name===undefined)continue;
+   const enumerable=name==="performance";
+   const getter=createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(_receiver:unknown,_args:readonly unknown[]):unknown=>{
+    const ns=ensure();
+    return getProperty<ScriptPropertyKey,unknown>(ns,name,ns,hooks);
+   },realm.executionContext);
+   const setter=createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>{
+    const val=args.length>0?args[0]:undefined;
+    const target=viewObjectValue(receiver,object);
+    if(target===object){
+     if(enumerable)createDataProperty<ScriptPropertyKey,unknown>(object,name,val,hooks);
+     else builtinProperty(object,name,val,true,true,hooks);
+    }else if(target!==undefined){
+     createDataProperty<ScriptPropertyKey,unknown>(target,name,val,hooks);
+    }
+    return undefined;
+   },realm.executionContext);
+   getters.push(getter);
+   defineOwnProperty<ScriptPropertyKey,unknown>(object,name,{fields:60,value:undefined,writable:false,get:getter,set:setter,enumerable,configurable:true},hooks);
+  }
+  return ():void=>{ensure();};
+ }`
+ }`;
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue,${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
@@ -2996,10 +3103,11 @@ ${edges}
   if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:missingModuleError(request.specifier,from)});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
- ${globalPreludeSource(consoleIndex, [])}
- ${globalPreludeSource(perfIndex, performanceGlobals)}
- ${globalPreludeSource(streamsIndex, streamGlobals)}
- ${globalPreludeSource(networkIndex, networkGlobals)}
+ ${lazyPreludeHelper}
+ ${consoleIndex < 0 ? "" : `installLazyConsole(${consoleIndex});`}
+ ${perfIndex < 0 ? "" : `${networkIndex < 0 ? "" : "const ensurePerfPrelude="}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
+ ${lazyGlobalPreludeSource(streamsIndex, streamGlobals)}
+ ${lazyGlobalPreludeSource(networkIndex, networkGlobals, perfIndex < 0 ? undefined : "ensurePerfPrelude")}
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loadPromise=loadRequestedModules(root,hooks,undefined);
  ignorePromise(loadPromise);
@@ -3023,33 +3131,14 @@ ${edges}
 `;
 }
 
-function globalPreludeSource(index: number, names: readonly string[]): string {
-  return index < 0
+function lazyGlobalPreludeSource(
+  index: number,
+  names: readonly string[],
+  prerequisite?: string,
+): string {
+  return index < 0 || names.length === 0
     ? ""
-    : `{const prelude=record(${index});
-   const loadP=loadRequestedModules(prelude,hooks,undefined);
-   ignorePromise(loadP);
-   const loaded=settledModulePromise(loadP,realm);
-   if(loaded.kind==="rejected"){report(loaded.error);notifyExit(1);return 1;}
-   if(loaded.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_LOAD";
-   const linked=linkModule(prelude);
-   if(!linked.ok){report(linked.error);notifyExit(1);return 1;}
-   const evalP=evaluateModule(prelude,hooks);
-   ignorePromise(evalP);
-   const evaluated=settledModulePromise(evalP,realm);
-   if(evaluated.kind==="rejected"){report(evaluated.error);notifyExit(1);return 1;}
-   if(evaluated.kind==="pending")throw "GENERAL_GLOBAL_PRELUDE_ASYNC";${
-     names.length === 0
-       ? ""
-       : `
-   const namespace=getModuleNamespace(prelude);
-   for(const name of ${quoteStringArray(names)}) {
-     const value=getProperty<ScriptPropertyKey,unknown>(namespace,name,namespace,hooks);
-     if(name==="performance")createDataProperty<ScriptPropertyKey,unknown>(object,name,value,hooks);
-     else builtinProperty(object,name,value,true,true,hooks);
-   }`
-   }
- }`;
+    : `installLazyPrelude(${index},${quoteStringArray(names)}${prerequisite === undefined ? "" : "," + prerequisite});`;
 }
 
 function buildSharedContractRulesModule(rules: readonly Expression[]): Module {

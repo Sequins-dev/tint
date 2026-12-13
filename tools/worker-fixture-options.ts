@@ -155,8 +155,11 @@ export function workerFixtureOptions(
   nodeWorkerLibrary = false,
 ) {
   return {
-    managedBytes: 33554432,
-    allocationCapacity: 524288,
+    // Match node-core-suite / node-net-suite virtual reservation (lazy mmap;
+    // workers can still clamp per-isolate heaps via resourceLimits) so worker
+    // images that access Web networking preludes do not exhaust a 32 MiB cap.
+    managedBytes: 268435456,
+    allocationCapacity: 2097152,
     stackBytes: 16777216,
     threaded: true,
     threadExitPipe: true,

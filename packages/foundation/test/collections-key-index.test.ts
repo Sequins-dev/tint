@@ -296,3 +296,26 @@ test("replaceValues rewrites values in insertion order and keeps lookups", () =>
     }),
   );
 });
+
+test("clear and forEach on an empty index are no-ops and keep the index usable", () => {
+  const index = createStringIndex<number>();
+  let visits = 0;
+  index.forEach(() => {
+    visits++;
+  });
+  assert.equal(visits, 0);
+  index.clear();
+  index.clear();
+  assert.equal(index.has("k"), false);
+  index.set("k", 7);
+  assert.equal(index.get("k"), 7);
+  index.clear();
+  assert.equal(index.has("k"), false);
+  index.forEach(() => {
+    visits++;
+  });
+  assert.equal(visits, 0);
+  index.clear();
+  index.set("after", 9);
+  assert.equal(index.get("after"), 9);
+});
