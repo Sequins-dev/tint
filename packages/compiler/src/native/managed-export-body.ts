@@ -121,44 +121,43 @@ function directoryLiteral(
     field(
       "records",
       array(
-        directory.records.map((record) =>
-          object([
+        directory.records.map((record) => {
+          const layoutFields = [
+            field("byteLength", number(record.layout.byteLength)),
+            field(
+              "fields",
+              array(
+                record.layout.fields.map((layout) => {
+                  const properties = [
+                    field("offset", number(layout.offset)),
+                    field("type", text(layout.type)),
+                    field("mutable", {
+                      kind: "boolean",
+                      value: layout.mutable,
+                      start: 0,
+                      end: 0,
+                    }),
+                  ];
+                  const presence = layout.presenceOffset,
+                    state = layout.stateOffset;
+                  if (presence !== undefined)
+                    properties.push(field("presenceOffset", number(presence)));
+                  if (state !== undefined)
+                    properties.push(field("stateOffset", number(state)));
+                  return object(properties);
+                }),
+              ),
+            ),
+          ];
+          const variants = record.layout.variants;
+          if (variants !== undefined && variants.length > 0)
+            layoutFields.push(field("variants", array(variants.map(number))));
+          return object([
             field("alias", text(record.alias)),
             field("aliases", array(record.aliases.map(text))),
-            field(
-              "layout",
-              object([
-                field("byteLength", number(record.layout.byteLength)),
-                field(
-                  "fields",
-                  array(
-                    record.layout.fields.map((layout) => {
-                      const properties = [
-                        field("offset", number(layout.offset)),
-                        field("type", text(layout.type)),
-                        field("mutable", {
-                          kind: "boolean",
-                          value: layout.mutable,
-                          start: 0,
-                          end: 0,
-                        }),
-                      ];
-                      const presence = layout.presenceOffset,
-                        state = layout.stateOffset;
-                      if (presence !== undefined)
-                        properties.push(
-                          field("presenceOffset", number(presence)),
-                        );
-                      if (state !== undefined)
-                        properties.push(field("stateOffset", number(state)));
-                      return object(properties);
-                    }),
-                  ),
-                ),
-              ]),
-            ),
-          ]),
-        ),
+            field("layout", object(layoutFields)),
+          ]);
+        }),
       ),
     ),
     field(

@@ -6,7 +6,10 @@ import {
   managedTypeContracts,
   type ManagedTypeContractCache,
 } from "./managed-contracts.ts";
-import { sameManagedRecordLayout } from "./managed-imports.ts";
+import {
+  sameManagedRecordBaseLayout,
+  sameManagedRecordLayout,
+} from "./managed-imports.ts";
 import { managedSurfaceContract } from "./managed-directory-reader.ts";
 export interface ManagedJitRecordSurface {
   readonly name: string;
@@ -22,9 +25,17 @@ export interface ManagedJitRecordTypes {
   readonly checked: CheckedClosures;
   readonly aliasTypes: ReadonlyMap<string, number>;
 }
+export interface ManagedJitRecordVariantUpdate {
+  readonly record: number;
+  readonly variants: readonly number[];
+}
 export type ManagedJitRecordBindings =
   | { readonly ok: false; readonly error: string }
-  | { readonly ok: true; readonly value: readonly ManagedRecordBinding[] };
+  | {
+      readonly ok: true;
+      readonly value: readonly ManagedRecordBinding[];
+      readonly variantUpdates?: readonly ManagedJitRecordVariantUpdate[];
+    };
 /** Equal storage is only a compatibility check. Exact checked types select the
  * semantic class; no native address or physical layout grants membership. */
 export function bindManagedJitRecords(
@@ -67,6 +78,7 @@ export function bindManagedJitRecords(
     classTypes.push(aliases);
   }
   const value: ManagedRecordBinding[] = [],
+    variantUpdates: ManagedJitRecordVariantUpdate[] = [],
     bound = new Set<number>();
   for (let recordId = 0; recordId < records.length; recordId++) {
     const layout = records[recordId];
@@ -123,13 +135,29 @@ export function bindManagedJitRecords(
       if (classId === undefined) return reject("missing matched class");
       const record = surface.records[classId];
       if (record === undefined) return reject("missing matched record");
-      if (!sameManagedRecordLayout(layout, record.layout))
-        return reject("record layout skew " + record.alias);
+      const compatible =
+        layout.variants === undefined
+          ? sameManagedRecordBaseLayout(layout, record.layout)
+          : sameManagedRecordLayout(layout, record.layout);
+      if (!compatible) return reject("record layout skew " + record.alias);
     }
     if (matches.length > 1)
       return reject("record serves several surface classes");
     const classId = matches[0];
     if (classId === undefined) return reject("missing record contract");
+    const matchedSurface = surface.records[classId];
+    const surfaceVariants =
+      matchedSurface === undefined ? undefined : matchedSurface.layout.variants;
+    if (
+      layout.variants === undefined &&
+      surfaceVariants !== undefined &&
+      surfaceVariants.length > 0
+    ) {
+      variantUpdates.push({
+        record: recordId,
+        variants: surfaceVariants.slice(),
+      });
+    }
     value.push({
       witness: recordId,
       name: "$record" + String(recordId),
@@ -149,5 +177,7 @@ export function bindManagedJitRecords(
     if (record === undefined || !bound.has(record))
       return reject("surface frame record is not bound: " + alias);
   }
-  return { ok: true, value };
+  return variantUpdates.length === 0
+    ? { ok: true, value }
+    : { ok: true, value, variantUpdates };
 }

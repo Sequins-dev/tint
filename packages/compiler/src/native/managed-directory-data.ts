@@ -198,6 +198,17 @@ export function encodeManagedSurfaceDirectory(
         uint(field.mutable ? 1 : 0);
         uint(field.presenceOffset === undefined ? 0 : field.presenceOffset + 1);
       }
+      const variants = record.layout.variants;
+      if (variants !== undefined && variants.length > 0) {
+        uint(variants.length);
+        for (const count of variants) {
+          if (count === undefined)
+            throw "directory variant list contains a hole";
+          uint(count);
+        }
+      } else {
+        uint(0);
+      }
     }
     uint(directory.runtimes.length);
     for (const provider of directory.runtimes) {

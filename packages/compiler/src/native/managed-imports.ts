@@ -75,10 +75,9 @@ function sameSignature(
   }
   return true;
 }
-/** Storage equality is necessary but never substitutes for the loader-issued
- * versioned semantic contract. Field order, mutability and initialization tags
- * remain part of the checked view even when GC metadata would be identical. */
-export function sameManagedRecordLayout(
+/** Base record storage equality (byteLength and fields, ignoring trailing
+ * size-class variants). Used when JIT modules adopt surface record variants. */
+export function sameManagedRecordBaseLayout(
   left: RecordLayout | undefined,
   right: RecordLayout | undefined,
 ): boolean {
@@ -104,8 +103,19 @@ export function sameManagedRecordLayout(
     )
       return false;
   }
-  const leftVariants = leftLayout.variants,
-    rightVariants = rightLayout.variants;
+  return true;
+}
+/** Storage equality is necessary but never substitutes for the loader-issued
+ * versioned semantic contract. Field order, mutability and initialization tags
+ * remain part of the checked view even when GC metadata would be identical. */
+export function sameManagedRecordLayout(
+  left: RecordLayout | undefined,
+  right: RecordLayout | undefined,
+): boolean {
+  if (!sameManagedRecordBaseLayout(left, right)) return false;
+  if (left === undefined || right === undefined) return true;
+  const leftVariants = left.variants,
+    rightVariants = right.variants;
   if (leftVariants !== undefined || rightVariants !== undefined) {
     if (
       leftVariants === undefined ||
