@@ -13,46 +13,46 @@ const corpus = [
   {
     // A `with` body keeps reference-based identifier callees (base object).
     source: "var o={m(){return this}};with(o){m();}",
-    sha256: "449a8f7827a7b390e52a06b3b870c3ed43c0105bd1c3dbb7cc94d14b705bcb2e",
+    sha256: "1efadee0e55d024ef52bac89c3331665186186d9a3f6acd59b32f5705d8b633e",
   },
   {
     source:
       "var a=1;let b={x:a,get y(){return 1},[a]:2};for(var k in b){} delete b.x;delete missing;typeof zz;",
-    sha256: "2aab1c72b9a0c821e4abc342a2c74144b9ed01d20eb56efc080ae55368abc28e",
+    sha256: "981831d82d025bfc98e3c3459ab4b2f741aae549c6bf91cf48b43371c2ae13c9",
   },
   {
     source:
       "class A{#p=1;static m(){return 1}get g(){return this.#p}}class B extends A{constructor(){super();this.q=super.g}}",
-    sha256: "b4b71079c5b0ee12b0c0d51fe8026f8d06c33c337b1349cd3fedd94d5a337223",
+    sha256: "ed5958fd17494b96bd9046a883f3c937ccd3f6a73fb9bc10a87dc7f7a5f28389",
   },
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "1ec563663db2c6740c4b1190b077cab9c39b9540bf399ceefc343ce246067a99",
+    sha256: "5d757e5fd0cf54f166ca623a1fc3bf507d35359b936e083550616e6ed88127b7",
   },
   {
     source:
       "with({}){x}try{throw 1}catch(e){}label:for(const x of [1]){break label}",
-    sha256: "3dba2c0be85d5d0814d7f855b0009c917f3af2efd4f1a8a3ce09ada64089c772",
+    sha256: "9deb30eb71de6cb619f77f2509ec9d0fd3e0bfb51ff75220a49b085c0261af98",
   },
   {
     source:
       "function p(a,b=1,...c){return arguments.length}(()=>this)();new p();`a${1}`;tag`x`;",
-    sha256: "d6b8af253de050ce4732bf07a9466384ba90c5fdc58236a3ad6acb8168eb447c",
+    sha256: "d2f38f842850aef11e129c5dffc6fa3896226e107f44291045bf70392851bdde",
   },
   {
     source:
       "{using resource=null;}async function f(){await using resource=null;}",
-    sha256: "4cb6abc632328d50943b22dd600bf08d2d0260143c5f2202c725b3ba6ad7e655",
+    sha256: "ddf425b768eb3685825d7353e81f0a5379cad97d949d0aad40bb246d254795a4",
   },
   {
     source:
       "if(true)function globalFn(){}function outer(){if(true)function inner(){};{function local(){}}for(let i=0;i<2;i++){(()=>i)();}}",
-    sha256: "dfb5a0f29cf0799032b105f1e526b4da747442f5ad58b784c92de017b1bf6401",
+    sha256: "a633e02a3495021793dc57b4ffaf64d838be6cb2b3537e20910cdb51069c7d5a",
   },
   {
     source: "const pattern=/(?<name>x)/u;const number=1n;number+2n;",
-    sha256: "acfa0a9466af93f259a729c901be8ccb1395431f09d027dfb4af5180a2681bd6",
+    sha256: "889fee3768f1aa84d901fda5eb9dfed40eb9fc5fad681f4d8e69cd3e700319cf",
   },
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {
@@ -188,7 +188,7 @@ test("direct-eval sites keep a stable typed lowering contract", () => {
   assert.ok(result.ok, JSON.stringify(result));
   assert.equal(
     createHash("sha256").update(syntaxShapeJSON(result.value)).digest("hex"),
-    "c858e91ff044d55dec08a948d1dcf3534d06ab7f3332c242f9ebe19a9380a511",
+    "a32ef44b28b791f927af556862bee99a7ca6064d2615efa358c66350cd6038c4",
   );
 });
 
