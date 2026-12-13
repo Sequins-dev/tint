@@ -26,6 +26,11 @@ import {
   workspaceSourceIdentity,
 } from "./workspace-sources.ts";
 import { projectRoots, projectBuildRequest } from "@tint/compiler/cli";
+import {
+  eventLoopNodeBuiltinForDependency,
+  findDisabledEventLoopGlobalError,
+  usesEventLoopGlobals,
+} from "@tint/compiler/general-globals";
 import { createSourceText } from "@tint/source/text";
 import {
   bindingIdentifiers,
@@ -48,6 +53,7 @@ import {
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
   createSourceModuleLoader,
+  sourceLanguageForId,
   type SourceLanguage,
   type SourceModuleText,
 } from "@tint/typescript/modules";
@@ -831,20 +837,6 @@ function buildHostedFixture(
           stackBytes: options.stackBytes ?? nodeIsolateStackBytes,
         }
       : undefined;
-  const needsNodeLoop =
-    options.nodeEventLoop === true || workerImage !== undefined;
-  const general = workspaceGeneralLowering(
-    functionFallback,
-    needsNodeLoop,
-    workerImage,
-    options.nodeVm,
-    options.evalService,
-  );
-  const eventLoop = needsNodeLoop && general !== undefined;
-  /** The general fallback's reason, when the program took it. */
-  let generalFallback: string | undefined;
-  let fallbackFunctions: readonly GeneralFallbackFunction[] | undefined;
-  let fallbackClasses: readonly GeneralFallbackClass[] | undefined;
   const replaySources = options.replaySources;
   const fixtureSource =
     options.language === "javascript" ? "fixture.js" : "fixture";
@@ -866,6 +858,98 @@ function buildHostedFixture(
           };
         })()
       : undefined;
+  const scannedModules: SourceModule[] = [];
+  if (original !== undefined) {
+    scannedModules.push(original, ...generatedModules);
+  } else if (replaySources !== undefined) {
+    const parseForScan = (
+      id: string,
+      sourceBytes: Uint8Array,
+      deps: ReadonlyMap<string, string>,
+      language: SourceLanguage | undefined,
+    ): SourceModule | undefined => {
+      const source = createSourceText(sourceBytes, sourceBytes.length);
+      if (!source.ok) return undefined;
+      const parsed = parseModule(
+        source.value,
+        language ?? sourceLanguageForId(id),
+      );
+      if (!parsed.ok) return undefined;
+      return { id, module: parsed.value, dependencies: deps };
+    };
+    const entryScan = parseForScan(
+      fixtureSource,
+      bytes,
+      new Map(dependencies),
+      options.language,
+    );
+    if (entryScan !== undefined) scannedModules.push(entryScan);
+    for (const replay of replaySources) {
+      const replayBytes = new TextEncoder().encode(replay.text);
+      const scanned = parseForScan(
+        replay.id,
+        replayBytes,
+        replay.dependencies,
+        replay.language,
+      );
+      if (scanned !== undefined) scannedModules.push(scanned);
+    }
+  }
+  const firstEventLoopBuiltin = (): string | undefined => {
+    for (const [specifier, target] of dependencies) {
+      const builtin = eventLoopNodeBuiltinForDependency(specifier, target);
+      if (builtin !== undefined) return builtin;
+    }
+    for (const mod of scannedModules) {
+      for (const [specifier, target] of mod.dependencies) {
+        const builtin = eventLoopNodeBuiltinForDependency(specifier, target);
+        if (builtin !== undefined) return builtin;
+      }
+    }
+    return undefined;
+  };
+  let needsNodeLoop: boolean;
+  if (options.nodeEventLoop === false) {
+    if (workerImage !== undefined) {
+      throw Error(
+        "node:worker_threads requires the Node event loop (disabled by nodeEventLoop: false)",
+      );
+    }
+    const globalError = findDisabledEventLoopGlobalError(
+      scannedModules,
+      "nodeEventLoop: false",
+    );
+    if (globalError !== undefined) throw Error(globalError);
+    const builtin = firstEventLoopBuiltin();
+    if (builtin !== undefined) {
+      throw Error(
+        "module '" +
+          builtin +
+          "' requires the Node event loop (disabled by nodeEventLoop: false)",
+      );
+    }
+    needsNodeLoop = false;
+  } else if (options.nodeEventLoop === true || workerImage !== undefined) {
+    needsNodeLoop = true;
+  } else if (options.requireTyped === true) {
+    needsNodeLoop = false;
+  } else {
+    needsNodeLoop =
+      scannedModules.some((mod) => usesEventLoopGlobals(mod)) ||
+      firstEventLoopBuiltin() !== undefined;
+  }
+  const general = workspaceGeneralLowering(
+    functionFallback,
+    needsNodeLoop,
+    workerImage,
+    options.nodeVm,
+    options.evalService,
+  );
+  const eventLoop = needsNodeLoop && general !== undefined;
+  /** The general fallback's reason, when the program took it. */
+  let generalFallback: string | undefined;
+  let fallbackFunctions: readonly GeneralFallbackFunction[] | undefined;
+  let fallbackClasses: readonly GeneralFallbackClass[] | undefined;
   const stackTraces =
       options.stackTraces ?? process.env.TINT_STACK_TRACES === "1",
     signposts = options.signposts ?? process.env.TINT_SIGNPOSTS === "1",

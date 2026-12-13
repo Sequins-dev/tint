@@ -403,6 +403,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/general-globals.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/general-host.ts",
       packageId: "compiler",
     },
@@ -3359,6 +3363,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/event-loop-global-names.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/event-loop-globals.ts",
       packageId: "native-runtime",
     },
@@ -5076,6 +5084,11 @@ export function projectMappings(): ImportMapping[] {
     },
     {
       packageId: "compiler",
+      specifier: "@tint/native-runtime/event-loop-globals",
+      target: "packages/native-runtime/src/node/event-loop-global-names.ts",
+    },
+    {
+      packageId: "compiler",
       specifier: "@tint/native-runtime/graph",
       target: "packages/native-runtime/src/graph/index.ts",
     },
@@ -6033,6 +6046,11 @@ export function projectMappings(): ImportMapping[] {
       packageId: "js-engine",
       specifier: "@tint/compiler/compiled-codec",
       target: "packages/compiler/src/compiled-codec.ts",
+    },
+    {
+      packageId: "js-engine",
+      specifier: "@tint/compiler/general-globals",
+      target: "packages/compiler/src/general-globals.ts",
     },
     {
       packageId: "js-engine",
@@ -7508,6 +7526,11 @@ export function projectMappings(): ImportMapping[] {
       packageId: "platform",
       specifier: "@tint/native-runtime/event-loop",
       target: "packages/native-runtime/src/event-loop-reactor.ts",
+    },
+    {
+      packageId: "platform",
+      specifier: "@tint/native-runtime/event-loop-globals",
+      target: "packages/native-runtime/src/node/event-loop-global-names.ts",
     },
     {
       packageId: "platform",

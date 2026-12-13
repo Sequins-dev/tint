@@ -1,4 +1,12 @@
 import {
+  consoleGlobals,
+  networkGlobals,
+  performanceGlobals,
+  streamGlobals,
+  usesPreludeGlobals,
+  usesScopedGlobals,
+} from "@tint/compiler/general-globals";
+import {
   boundaryBoolean,
   boundaryNull,
   boundaryNumber,
@@ -26,7 +34,6 @@ import {
 import { createSourceTextView } from "@tint/source/text";
 import {
   eraseTypeSyntax,
-  literalPropertyName,
   rewriteModule,
   type Expression,
   type ImportDeclaration,
@@ -37,7 +44,6 @@ import {
   type TypeNode,
   typeOnlyDeclarations,
 } from "@tint/typescript/syntax";
-import { bindJavaScriptModule } from "@tint/typescript/binding";
 import type { SourceModule } from "@tint/typescript/modules/model";
 import {
   createSharedContractRulePool,
@@ -70,126 +76,6 @@ import {
   quoteStringArray,
   stringMap,
 } from "./format-literal.ts";
-
-const consoleGlobals = ["console"];
-
-const performanceGlobals = [
-  "performance",
-  "Performance",
-  "PerformanceEntry",
-  "PerformanceMark",
-  "PerformanceMeasure",
-  "PerformanceObserver",
-  "PerformanceObserverEntryList",
-  "PerformanceResourceTiming",
-];
-
-const streamGlobals = [
-  "ReadableStream",
-  "ReadableStreamDefaultReader",
-  "ReadableStreamDefaultController",
-  "ReadableByteStreamController",
-  "ReadableStreamBYOBReader",
-  "ReadableStreamBYOBRequest",
-  "WritableStream",
-  "WritableStreamDefaultWriter",
-  "WritableStreamDefaultController",
-  "TransformStream",
-  "TransformStreamDefaultController",
-  "ByteLengthQueuingStrategy",
-  "CountQueuingStrategy",
-  "TextEncoderStream",
-  "TextDecoderStream",
-  "CompressionStream",
-  "DecompressionStream",
-];
-
-const networkGlobals = [
-  "fetch",
-  "Headers",
-  "Request",
-  "Response",
-  "WebSocket",
-  "EventSource",
-  "Blob",
-  "File",
-  "FormData",
-  "CloseEvent",
-];
-
-function usesPreludeGlobals(
-  source: SourceModule,
-  names: readonly string[],
-): boolean {
-  const bound = bindJavaScriptModule(source.module);
-  if (!bound.ok) return true;
-  return bound.value.references.some((reference) => {
-    if (reference === undefined) return false;
-    const name = reference.global;
-    return (
-      name !== undefined &&
-      (names.includes(name) ||
-        name === "globalThis" ||
-        name === "eval" ||
-        name === "Function")
-    );
-  });
-}
-
-function usesScopedGlobals(
-  source: SourceModule,
-  names: readonly string[],
-): boolean {
-  const bound = bindJavaScriptModule(source.module);
-  if (!bound.ok) return true;
-  const realmReads = new Set<number>();
-  for (const reference of bound.value.references) {
-    if (reference === undefined) continue;
-    const name = reference.global;
-    if (name === undefined) continue;
-    if (names.includes(name) || name === "eval" || name === "Function")
-      return true;
-    if (name === "globalThis") realmReads.add(reference.node.start);
-  }
-  if (realmReads.size === 0) return false;
-
-  let needed = false;
-  function property(
-    object: Expression,
-    key: string | undefined,
-    lookup: boolean = true,
-  ): void {
-    while (object.kind === "group") object = object.expression;
-    if (key === undefined || !realmReads.has(object.start)) return;
-    if (lookup && key === "globalThis") return;
-    realmReads.delete(object.start);
-    if (
-      names.includes(key) ||
-      (lookup && (key === "eval" || key === "Function"))
-    )
-      needed = true;
-  }
-  rewriteModule(source.module, {
-    expression: (mapped, original) => {
-      if (original.kind === "member")
-        property(original.object, original.property);
-      else if (original.kind === "index")
-        property(original.object, literalPropertyName(original.index));
-      else if (original.kind === "binary" && original.operator === "in")
-        property(original.right, literalPropertyName(original.left), false);
-      return mapped;
-    },
-  });
-  // Runtime modules already own their realm registrations. A generic realm
-  // operation there does not request another host library. Preserve
-  // conservative selection for application code that passes the realm object
-  // around or indexes it dynamically.
-  return (
-    needed ||
-    (realmReads.size !== 0 &&
-      !source.id.startsWith("packages/native-runtime/src/"))
-  );
-}
 
 /** Module IDs of the JavaScript runtime the general lowering targets. */
 export interface GeneralRuntimeModules {

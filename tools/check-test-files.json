@@ -937,6 +937,7 @@
     "tools/native-await-flattening.test.ts",
     "tools/native-divisor-versions.test.ts",
     "tools/native-early-exit.test.ts",
+    "tools/native-event-loop-globals-autodetect.test.ts",
     "tools/native-ffi.test.ts",
     "tools/native-script-cases.test.ts",
     "tools/native-gc-compact.test.ts",

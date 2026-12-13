@@ -21,8 +21,17 @@ import {
   sourceLanguageForId,
 } from "@tint/typescript/modules";
 import type { SourceModule } from "@tint/typescript/modules/model";
+import {
+  eventLoopNodeBuiltins,
+  scanEventLoopGlobals,
+} from "./general-globals.ts";
 
 const maxSourceFileBytes = 67108864;
+
+export interface EventLoopGlobalReference {
+  readonly moduleId: string;
+  readonly name: string;
+}
 
 export interface LoadedEntryGraph {
   readonly entryId: string;
@@ -32,6 +41,8 @@ export interface LoadedEntryGraph {
   readonly usesNodeEventLoop: boolean;
   readonly usesNodeWorkers: boolean;
   readonly usesNodeCrypto: boolean;
+  readonly eventLoopGlobalReferences: readonly EventLoopGlobalReference[];
+  readonly eventLoopNodeBuiltins: readonly string[];
 }
 
 export type EntryLoadResult =
@@ -231,31 +242,6 @@ function resolveNodeModule(
   }
   return undefined;
 }
-
-const eventLoopNodeBuiltins: readonly string[] = [
-  "node:timers",
-  "node:timers/promises",
-  "node:net",
-  "node:http",
-  "node:https",
-  "node:http2",
-  "node:tls",
-  "node:dgram",
-  "node:dns",
-  "node:dns/promises",
-  "node:child_process",
-  "node:fs/promises",
-  "node:stream",
-  "node:stream/promises",
-  "node:stream/web",
-  "node:readline",
-  "node:readline/promises",
-  "node:crypto",
-  "node:zlib",
-  "node:worker_threads",
-  "node:perf_hooks",
-  "node:test",
-];
 
 function canonicalNodeBuiltinSpecifier(specifier: string): string | undefined {
   const candidate = specifier.startsWith("node:")
@@ -463,6 +449,8 @@ export function loadEntrySourceGraph(
   let usesNodeEventLoop = false;
   let usesNodeWorkers = false;
   let usesNodeCrypto = false;
+  const eventLoopGlobalReferences: EventLoopGlobalReference[] = [];
+  const referencedEventLoopBuiltins: string[] = [];
 
   function addWorkspaceRoot(id: string): void {
     if (!workspaceRootSet.has(id)) {
@@ -532,7 +520,11 @@ export function loadEntrySourceGraph(
       const builtin = resolveNodeBuiltinTarget(canonicalNode, options.target);
       if (builtin !== undefined) {
         usesNodeBuiltins = true;
-        if (builtin.eventLoop) usesNodeEventLoop = true;
+        if (builtin.eventLoop) {
+          usesNodeEventLoop = true;
+          if (!referencedEventLoopBuiltins.includes(canonicalNode))
+            referencedEventLoopBuiltins.push(canonicalNode);
+        }
         if (builtin.workers) usesNodeWorkers = true;
         if (builtin.crypto) usesNodeCrypto = true;
         dependencies.set(specifier, builtin.targetId);
@@ -645,7 +637,7 @@ export function loadEntrySourceGraph(
     }
 
     const view = sourceText.value;
-    modules.push({
+    const loadedModule: SourceModule = {
       id: item.path,
       module: parsed.value,
       dependencies,
@@ -653,7 +645,21 @@ export function loadEntrySourceGraph(
         const pos = view.positionAt(offset);
         return pos.ok ? pos.value : undefined;
       },
-    });
+    };
+    const eventLoopScan = scanEventLoopGlobals(loadedModule);
+    if (
+      eventLoopScan.explicitNames.length > 0 ||
+      eventLoopScan.dynamicGlobalAccess
+    ) {
+      usesNodeEventLoop = true;
+    }
+    for (let i = 0; i < eventLoopScan.explicitNames.length; i++) {
+      const name = eventLoopScan.explicitNames[i];
+      if (name !== undefined) {
+        eventLoopGlobalReferences.push({ moduleId: loadedModule.id, name });
+      }
+    }
+    modules.push(loadedModule);
   }
 
   return {
@@ -666,6 +672,8 @@ export function loadEntrySourceGraph(
       usesNodeEventLoop,
       usesNodeWorkers,
       usesNodeCrypto,
+      eventLoopGlobalReferences,
+      eventLoopNodeBuiltins: referencedEventLoopBuiltins,
     },
   };
 }

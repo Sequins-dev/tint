@@ -88,6 +88,10 @@
       "types": "./dist/event-loop-reactor.d.ts",
       "import": "./dist/event-loop-reactor.js"
     },
+    "./event-loop-globals": {
+      "types": "./dist/node/event-loop-global-names.d.ts",
+      "import": "./dist/node/event-loop-global-names.js"
+    },
     "./workers": {
       "types": "./dist/worker-lifecycle.d.ts",
       "import": "./dist/worker-lifecycle.js"

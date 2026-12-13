@@ -40,6 +40,10 @@
       "types": "./dist/general-host.d.ts",
       "import": "./dist/general-host.js"
     },
+    "./general-globals": {
+      "types": "./dist/general-globals.d.ts",
+      "import": "./dist/general-globals.js"
+    },
     "./spill-files": {
       "types": "./dist/spill-files.d.ts",
       "import": "./dist/spill-files.js"
