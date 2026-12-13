@@ -38,6 +38,7 @@ import type {
 import type { ReactorEventLoop } from "../event-loop-reactor.ts";
 import {
   installNodeScheduling,
+  installNodeTimingScheduling,
   processWarningDispatch,
   processWarningEmitter,
 } from "./scheduling.ts";
@@ -142,6 +143,7 @@ export function installNodeEventLoopGlobals(
   const byId = new Map<number, number>();
   let nextTimerId = 1;
   const defaultContext = realm.agent.asyncContext;
+  if (reactor !== undefined) reactor.markEnvironment();
 
   function property(
     target: ScriptObject,
@@ -1900,6 +1902,58 @@ export function installNodeEventLoopGlobals(
       throw new TypeError("FATAL_ASYNC_HOOK_ERROR");
     }),
   });
+  function reactorTimingMetric(activeReactor: ReactorEventLoop): ScriptObject {
+    return callable((_receiver, args): unknown => {
+      const rawId = args[0];
+      const id: number = typeof rawId === "number" ? rawId : -1;
+      if (id <= 6) {
+        const m = activeReactor.timingMilestones();
+        switch (id) {
+          case 0:
+            return m.timeOriginMonotonic;
+          case 1:
+            return m.nodeStart;
+          case 2:
+            return m.v8Start;
+          case 3:
+            return m.environment;
+          case 4:
+            return m.bootstrapComplete;
+          case 5:
+            return m.loopStart;
+          case 6:
+            return m.loopExit;
+        }
+        return -1;
+      }
+      const u = activeReactor.uvMetrics();
+      switch (id) {
+        case 7:
+          return u.loopCount;
+        case 8:
+          return u.events;
+        case 9:
+          return u.eventsWaiting;
+      }
+      return 0;
+    });
+  }
+  installNodeTimingScheduling(
+    reactor === undefined ? undefined : reactorTimingMetric(reactor),
+    callable((_receiver, args): unknown => {
+      const fn = checkedCallback(args[0]);
+      const ms = delayOf(args[1]);
+      const handle = loop.setInterval((): void => {
+        invoke(fn, undefined, emptyArgs);
+      }, ms);
+      handle.unref();
+      return callable((_r, _a): unknown => {
+        handle.close();
+        return undefined;
+      });
+    }),
+  );
+  if (reactor !== undefined) reactor.markBootstrapComplete();
 
   property(global, "setTimeout", setTimeoutFn);
   registerGlobal(

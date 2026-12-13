@@ -4,6 +4,7 @@ import { request as httpsRequest } from "./https.ts";
 import { addAbortListener } from "./events.ts";
 import { channel } from "./diagnostics-channel.ts";
 import { codedError } from "./coded-errors.ts";
+import { performance } from "./perf-hooks.ts";
 import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 import { Socket } from "./net.ts";
@@ -1861,6 +1862,63 @@ function mapTerminatedCause(error: unknown): unknown {
   }
   return error;
 }
+interface FetchTimingTracker {
+  readonly requestedUrl: string;
+  readonly startTime: number;
+  redirectStartTime: number;
+  redirectEndTime: number;
+  postRedirectStartTime: number;
+  recorded: boolean;
+}
+function recordFetchResourceTiming(
+  tracker: FetchTimingTracker,
+  requestStart: number,
+  responseStart: number,
+  encodedBodySize: number,
+  decodedBodySize: number,
+  status: number,
+  contentType: string,
+  contentEncoding: string,
+  secure: boolean,
+): void {
+  if (tracker.recorded) return;
+  tracker.recorded = true;
+  const endTime = performance.now();
+  performance.markResourceTiming(
+    {
+      startTime: tracker.startTime,
+      endTime,
+      redirectStartTime: tracker.redirectStartTime,
+      redirectEndTime: tracker.redirectEndTime,
+      postRedirectStartTime: tracker.postRedirectStartTime,
+      finalServiceWorkerStartTime: 0,
+      finalNetworkRequestStartTime: requestStart,
+      finalNetworkResponseStartTime: responseStart,
+      firstInterimResponseStartTime: 0,
+      encodedBodySize,
+      decodedBodySize,
+      finalConnectionTimingInfo: {
+        domainLookupStartTime: tracker.postRedirectStartTime,
+        domainLookupEndTime: tracker.postRedirectStartTime,
+        connectionStartTime: tracker.postRedirectStartTime,
+        connectionEndTime: tracker.postRedirectStartTime,
+        secureConnectionStartTime: secure ? tracker.postRedirectStartTime : 0,
+      },
+    },
+    tracker.requestedUrl,
+    "fetch",
+    globalThis,
+    "",
+    {
+      encodedBodySize,
+      decodedBodySize,
+      contentType,
+      contentEncoding,
+    },
+    status,
+    "",
+  );
+}
 function dispatch(
   url: URL,
   method: string,
@@ -1869,8 +1927,12 @@ function dispatch(
   signal: AbortSignal,
   redirected: boolean,
   mode: RequestMode,
+  timing: FetchTimingTracker,
+  willFollowRedirect: (status: number, location: string | null) => boolean,
 ): Promise<Response> {
   return new Promise((resolve, reject) => {
+    const requestStart = performance.now();
+    const isSecure = url.protocol === "https:";
     const outgoing: Record<string, string | string[]> = Object.create(null);
     for (const [key, value] of headers) outgoing[key] = value;
     if (headers.has("set-cookie"))
@@ -1943,6 +2005,30 @@ function dispatch(
           ]);
         const responseHeaders = new Headers(fields);
         const status = incoming.statusCode ?? 0;
+        const responseStart = performance.now();
+        const isRedirectHop = willFollowRedirect(
+          status,
+          responseHeaders.get("location"),
+        );
+        const rawContentType = responseHeaders.get("content-type") ?? "";
+        const rawContentEncoding =
+          responseHeaders.get("content-encoding") ?? "";
+        let encodedBytes = 0;
+        let decodedBytes = 0;
+        const emitResourceTiming = (): void => {
+          if (isRedirectHop) return;
+          recordFetchResourceTiming(
+            timing,
+            requestStart,
+            responseStart,
+            encodedBytes,
+            decodedBytes,
+            status,
+            rawContentType,
+            rawContentEncoding,
+            isSecure,
+          );
+        };
         if (undiciReq !== undefined && undiciRequestHeaders.hasSubscribers) {
           const rawBufs: Buffer[] = [];
           for (let i = 0; i < incoming.rawHeaders.length; i++)
@@ -2023,7 +2109,13 @@ function dispatch(
                     controller.error(signal.reason);
                     return;
                   }
-                  if (decoder !== null) incoming.pipe(decoder);
+                  if (decoder !== null) {
+                    incoming.on("data", (rawChunk: unknown) => {
+                      if (rawChunk instanceof Uint8Array)
+                        encodedBytes += rawChunk.byteLength;
+                    });
+                    incoming.pipe(decoder);
+                  }
                   if (source.errored !== null)
                     controller.error(reason(source.errored));
                 },
@@ -2034,6 +2126,7 @@ function dispatch(
                       const result = await iterator.next();
                       if (signal.aborted) throw signal.reason;
                       if (result.done) {
+                        emitResourceTiming();
                         controller.close();
                         return;
                       }
@@ -2041,6 +2134,8 @@ function dispatch(
                         throw new TypeError("Expected HTTP response bytes");
                       const chunk = result.value;
                       if (chunk.byteLength !== 0) {
+                        decodedBytes += chunk.byteLength;
+                        if (decoder === null) encodedBytes += chunk.byteLength;
                         const view = new Uint8Array(
                           chunk.buffer,
                           chunk.byteOffset,
@@ -2069,7 +2164,10 @@ function dispatch(
               },
               { highWaterMark: 0 },
             );
-        if (noBody) incoming.resume();
+        if (noBody) {
+          incoming.resume();
+          emitResourceTiming();
+        }
         const endpoint = new URL(url.href);
         endpoint.hash = "";
         resolve(
@@ -2208,6 +2306,24 @@ export async function fetch(
   let source = Request.source(request);
   let stream = Body.take(request);
   const headers = new Headers(request.headers);
+  const initialEndpoint = new URL(url.href);
+  initialEndpoint.hash = "";
+  const timingStart = performance.now();
+  const timing: FetchTimingTracker = {
+    requestedUrl: initialEndpoint.href,
+    startTime: timingStart,
+    redirectStartTime: 0,
+    redirectEndTime: 0,
+    postRedirectStartTime: timingStart,
+    recorded: false,
+  };
+  const willFollowRedirect = (
+    status: number,
+    location: string | null,
+  ): boolean =>
+    location !== null &&
+    [301, 302, 303, 307, 308].includes(status) &&
+    request.redirect !== "manual";
   for (let count = 0; ; count++) {
     signal.throwIfAborted();
     if (url.protocol === "data:") return fetchDataUrl(url, count !== 0);
@@ -2223,6 +2339,8 @@ export async function fetch(
       signal,
       count !== 0,
       request.mode,
+      timing,
+      willFollowRedirect,
     );
     const location = response.headers.get("location");
     if (
@@ -2231,6 +2349,10 @@ export async function fetch(
       request.redirect === "manual"
     )
       return response;
+    if (timing.redirectStartTime === 0)
+      timing.redirectStartTime = timing.startTime;
+    timing.redirectEndTime = performance.now();
+    timing.postRedirectStartTime = timing.redirectEndTime;
     void response.body?.cancel().catch(() => {});
     if (request.redirect === "error")
       throw failure(new Error("unexpected redirect"));

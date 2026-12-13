@@ -387,6 +387,7 @@ const tagError = 69; // E
 const tagDOMException = 121; // y: name, message, stack flags
 const tagBlob = 98; // b: type, byteLength, raw bytes
 const tagFile = 102; // f: name, type, lastModified, byteLength, raw bytes
+const tagHistogram = 104; // h: mode string, serialized Uint8Array bytes
 const tagTypedArray = 86; // V
 const tagDataView = 87; // W
 const tagArrayBuffer = 66; // B
@@ -1388,6 +1389,18 @@ function serializeWorkerGraph(
             hooks,
           );
           if (typeof typeVal === "string" && bytesVal !== undefined) {
+            if (kind === "uncloneable") {
+              return throwWorkerCloneError(
+                realm,
+                unsupportedObjectMessage(object),
+              );
+            }
+            if (kind === "histogram") {
+              tag(tagHistogram);
+              string(typeVal);
+              encode(bytesVal);
+              return;
+            }
             if (kind === "blob") {
               tag(tagBlob);
               string(typeVal);
@@ -2045,6 +2058,36 @@ function deserializeWorkerGraph(
       if (stack !== undefined)
         ensureExoticSlots(exception).internalErrorStack = stack;
       return exception;
+    }
+    if (kind === tagHistogram) {
+      const index = objects.length;
+      objects.push(undefined);
+      const mode = string();
+      const u8 = decode();
+      const hostGlobal = realm.constructors.get("web-global");
+      if (hostGlobal === undefined) return invalid();
+      const factorySym = registeredSymbol(
+        realm.symbolRegistry,
+        "tint.perf.cloneHistogram",
+      );
+      const factoryProp = getOwnProperty<ScriptPropertyKey, unknown>(
+        hostGlobal,
+        factorySym,
+      );
+      if (factoryProp === undefined || factoryProp.accessor) return invalid();
+      const created = viewObjectValue(
+        callObjectValueOrThrow(
+          factoryProp.value,
+          undefined,
+          [mode, u8],
+          hostGlobal,
+          realm,
+        ),
+        hostGlobal,
+      );
+      if (created === undefined) return invalid();
+      objects[index] = created;
+      return created;
     }
     if (kind === tagBlob || kind === tagFile) {
       const index = objects.length;

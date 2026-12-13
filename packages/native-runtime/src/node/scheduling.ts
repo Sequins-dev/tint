@@ -21,11 +21,23 @@ let scheduling: NodeScheduling | undefined = undefined;
 let warningEmitter: unknown = undefined;
 let warningDispatch: unknown = undefined;
 let workerThreadsPublish: unknown = undefined;
+let timingMetricHost: unknown = undefined;
+let startUnrefIntervalHost: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
   warningEmitter = undefined;
   workerThreadsPublish = undefined;
+  timingMetricHost = undefined;
+  startUnrefIntervalHost = undefined;
+}
+
+export function installNodeTimingScheduling(
+  timingMetric: unknown,
+  startUnrefInterval: unknown,
+): void {
+  timingMetricHost = timingMetric;
+  startUnrefIntervalHost = startUnrefInterval;
 }
 
 export function setWorkerThreadsChannelPublish(publish: unknown): void {
@@ -86,6 +98,10 @@ export function schedulingFunction(name: string): unknown {
       return current.setAsyncHooks;
     case "fatalAsyncHookError":
       return current.fatalAsyncHookError;
+    case "timingMetric":
+      return timingMetricHost;
+    case "startUnrefInterval":
+      return startUnrefIntervalHost;
   }
   return undefined;
 }
