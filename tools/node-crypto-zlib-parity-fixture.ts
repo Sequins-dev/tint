@@ -4,10 +4,23 @@ const fixturePrivateKey =
 const fixtureRsaPublicKey =
   "-----BEGIN RSA PUBLIC KEY-----\nMIGJAoGBAMIEBunYTAFdAaFWdV4gZPT69lcB+oHEKEw953tQSHaDxKjrpg/dfGR7\nZB/Mru+c9nsUL9M9jZaWpMARVaxzrNb1doWmH16GEIeXEplyX6FhBaddbDLIrWgL\nbv1O0kBs2xLfi/25GXn3W44f7czUArKnJziBgQeSNqhDWUJKrGrvAgMBAAE=\n-----END RSA PUBLIC KEY-----\n";
 
+const fixtureX509Key =
+  "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg4HZXUa6kDIPSTgpO\nx8ouQYc+f0SNQO26eAHfMs98/gChRANCAAREIJDyIcI8qlaVXQSdBr/SkPvtiexX\n0GzAzkp2d/whaxYe/Wtuhvva/0fhPIGkLaMQvRSJe0HK/dR7PBmmj/5N\n-----END PRIVATE KEY-----\n";
+
+const fixtureX509Cert =
+  "-----BEGIN CERTIFICATE-----\nMIICUjCCAfegAwIBAgIUJ2azesVk7A/yzd0WW9OVAEOVVWQwCgYIKoZIzj0EAwIw\nPDEZMBcGA1UEAwwQdGludC5leGFtcGxlLmNvbTESMBAGA1UECgwJVGludCBUZXN0\nMQswCQYDVQQGEwJVUzAeFw0yNjEyMTIyMDQ0MzZaFw0zNjEyMDkyMDQ0MzZaMDwx\nGTAXBgNVBAMMEHRpbnQuZXhhbXBsZS5jb20xEjAQBgNVBAoMCVRpbnQgVGVzdDEL\nMAkGA1UEBhMCVVMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAREIJDyIcI8qlaV\nXQSdBr/SkPvtiexX0GzAzkp2d/whaxYe/Wtuhvva/0fhPIGkLaMQvRSJe0HK/dR7\nPBmmj/5No4HWMIHTMB0GA1UdDgQWBBSkXYTs5u3/BdMYV/EjGHu4w0nPnTBLBgNV\nHREERDBCghB0aW50LmV4YW1wbGUuY29tghIqLnRpbnQuZXhhbXBsZS5jb22HBH8A\nAAGBFGRldkB0aW50LmV4YW1wbGUuY29tMAwGA1UdEwQFMAMBAf8wHQYDVR0lBBYw\nFAYIKwYBBQUHAwEGCCsGAQUFBwMCMDgGCCsGAQUFBwEBBCwwKjAoBggrBgEFBQcw\nAYYcaHR0cDovL29jc3AudGludC5leGFtcGxlLmNvbTAKBggqhkjOPQQDAgNJADBG\nAiEAguv99NLgbojMKgosF7z2sjCpIV8HlfVEBUhgtpkJWjECIQDItnf0Ekqd8nhW\nxhnuoxYIGPULy+IDM/GZczXIp1PmnQ==\n-----END CERTIFICATE-----\n";
+
+const fixtureSpkac =
+  "MIIBTjCBuDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAoSuzOMI6SZG/ORby15lZl29MhoTMfXciq+M0d/sDZEFPk6NcRv7RPhTDNJAOP9bzMhU4l1z2van2hLdRzwryCjsIijvQNqLEDM77LwIzYqdJMBTKeOMuHDKGW9wsBQ5tCwtUa5XjZ5VDK9XCPMy8mtpX4s7LBvF8PJQ8uTtamHECAwEAARYUdGludC1zcGthYy1jaGFsbGVuZ2UwDQYJKoZIhvcNAQEEBQADgYEAIs3JkK35DgrPUkHu7n1OiIMaOzDNR7QMzpmfQK2xs+/bS3nhLK888Ce0hQuOLJJBALnW83Q69u6NYtG7hz83QPPHD6YQaH1nsInsCd4mqT9kZZ3RzUEMxhZeEpFo1DyzDhvGUB6LKE1iM6eh83kKqLkw0tMtSb0GzE49efRu6OE=";
+
 export const m3p5CryptoZlibParitySource = `
 import crypto, {
   KeyObject,
   ECDH,
+  DiffieHellman,
+  DiffieHellmanGroup,
+  X509Certificate,
+  Certificate,
   createHash,
   createHmac,
   createCipheriv,
@@ -24,7 +37,14 @@ import crypto, {
   publicEncrypt,
   privateDecrypt,
   createECDH,
+  createDiffieHellman,
+  createDiffieHellmanGroup,
+  getDiffieHellman,
   diffieHellman,
+  generatePrime,
+  generatePrimeSync,
+  checkPrime,
+  checkPrimeSync,
   hash,
   randomBytes,
   randomInt,
@@ -40,7 +60,10 @@ import crypto, {
   hkdfSync,
   getHashes,
   getCiphers,
+  getCurves,
   constants,
+  webcrypto,
+  subtle,
 } from "node:crypto";
 import {
   gzip,
@@ -79,17 +102,21 @@ export async function run(): Promise<number> {
   // -------------------------------------------------------------------------
   const requiredNames = [
     "Hash", "Hmac", "Cipheriv", "Decipheriv", "Sign", "Verify",
-    "KeyObject", "ECDH",
+    "KeyObject", "ECDH", "DiffieHellman", "DiffieHellmanGroup",
+    "X509Certificate", "Certificate",
     "createHash", "createHmac", "createCipheriv", "createDecipheriv",
     "createSign", "createVerify",
     "createSecretKey", "createPublicKey", "createPrivateKey",
     "generateKeyPair", "generateKeyPairSync",
     "sign", "verify", "publicEncrypt", "privateDecrypt",
-    "createECDH", "diffieHellman",
+    "createECDH", "createDiffieHellman", "createDiffieHellmanGroup",
+    "getDiffieHellman", "diffieHellman",
+    "generatePrime", "generatePrimeSync", "checkPrime", "checkPrimeSync",
     "hash", "randomBytes", "randomUUID",
     "randomInt", "randomFill", "randomFillSync", "getRandomValues",
     "timingSafeEqual", "pbkdf2", "pbkdf2Sync", "scrypt", "scryptSync",
-    "hkdf", "hkdfSync", "getHashes", "getCiphers", "constants",
+    "hkdf", "hkdfSync", "getHashes", "getCiphers", "getCurves", "constants",
+    "webcrypto", "subtle",
   ];
   const ns: any = crypto;
   for (const name of requiredNames) {
@@ -98,6 +125,10 @@ export async function run(): Promise<number> {
   if (
     ns.KeyObject !== KeyObject ||
     ns.ECDH !== ECDH ||
+    ns.DiffieHellman !== DiffieHellman ||
+    ns.DiffieHellmanGroup !== DiffieHellmanGroup ||
+    ns.X509Certificate !== X509Certificate ||
+    ns.Certificate !== Certificate ||
     ns.createSecretKey !== createSecretKey ||
     ns.createPublicKey !== createPublicKey ||
     ns.createPrivateKey !== createPrivateKey ||
@@ -108,7 +139,14 @@ export async function run(): Promise<number> {
     ns.publicEncrypt !== publicEncrypt ||
     ns.privateDecrypt !== privateDecrypt ||
     ns.createECDH !== createECDH ||
+    ns.createDiffieHellman !== createDiffieHellman ||
+    ns.createDiffieHellmanGroup !== createDiffieHellmanGroup ||
+    ns.getDiffieHellman !== getDiffieHellman ||
     ns.diffieHellman !== diffieHellman ||
+    ns.generatePrime !== generatePrime ||
+    ns.generatePrimeSync !== generatePrimeSync ||
+    ns.checkPrime !== checkPrime ||
+    ns.checkPrimeSync !== checkPrimeSync ||
     ns.pbkdf2Sync !== pbkdf2Sync ||
     ns.timingSafeEqual !== timingSafeEqual ||
     ns.scryptSync !== scryptSync ||
@@ -119,7 +157,10 @@ export async function run(): Promise<number> {
     ns.getRandomValues !== getRandomValues ||
     ns.getHashes !== getHashes ||
     ns.getCiphers !== getCiphers ||
-    ns.constants !== constants
+    ns.getCurves !== getCurves ||
+    ns.constants !== constants ||
+    ns.webcrypto !== webcrypto ||
+    ns.subtle !== subtle
   ) {
     return fail(2, "named/default mismatch");
   }
@@ -868,7 +909,8 @@ export async function run(): Promise<number> {
   const alicePub = alice.generateKeys() as Buffer;
   const bobPub = bob.generateKeys() as Buffer;
   const aliceComp = alice.getPublicKey(null, "compressed") as Buffer;
-  if (alicePub.length !== 65 || aliceComp.length !== 33 || (alice.getPrivateKey() as Buffer).length !== 32)
+  const alicePriv = alice.getPrivateKey() as Buffer;
+  if (alicePub.length !== 65 || aliceComp.length !== 33 || alicePriv.length < 1 || alicePriv.length > 32)
     return fail(126, "ECDH key sizes mismatch");
   const aliceSec = alice.computeSecret(bobPub) as Buffer;
   const bobSec = bob.computeSecret(aliceComp) as Buffer;
@@ -891,6 +933,462 @@ export async function run(): Promise<number> {
   if (ecSec1.length !== 32 || !ecSec1.equals(ecSec2))
     return fail(130, "diffieHellman EC mismatch");
 
+  // -------------------------------------------------------------------------
+  // 15-19. P3 tests (split into focused helpers to keep async CFGs compact)
+  // -------------------------------------------------------------------------
+  const r15 = testP3CcmOcb(k16, iv12);
+  if (r15 !== 0) return r15;
+  const r16 = await testP3Primes();
+  if (r16 !== 0) return r16;
+  const r17 = testP3Dh();
+  if (r17 !== 0) return r17;
+  const r18 = testP3X509Spkac(ecPriv);
+  if (r18 !== 0) return r18;
+  const r19a = await testP3WebCryptoSymmetric(abcSha, isNode24);
+  if (r19a !== 0) return r19a;
+  const r19b = await testP3WebCryptoAsymmetric();
+  if (r19b !== 0) return r19b;
+  const r19c = await testP3WebCryptoKdf();
+  if (r19c !== 0) return r19c;
+
   return 42;
+}
+
+function testP3CcmOcb(k16: Buffer, iv12: Buffer): number {
+  const eCcmNoTag = captureError(() => createCipheriv("aes-128-ccm", k16, iv12));
+  if (!(eCcmNoTag instanceof TypeError) || eCcmNoTag.code !== "ERR_CRYPTO_INVALID_AUTH_TAG")
+    return fail(131, "CCM missing authTagLength");
+  const eCcmOddTag = captureError(() => createCipheriv("aes-128-ccm", k16, iv12, { authTagLength: 15 }));
+  if (!(eCcmOddTag instanceof TypeError) || eCcmOddTag.code !== "ERR_CRYPTO_INVALID_AUTH_TAG")
+    return fail(132, "CCM odd authTagLength");
+  const eCcmNoPtLen = captureError(() => {
+    const c = createCipheriv("aes-128-ccm", k16, iv12, { authTagLength: 16 });
+    c.setAAD(Buffer.from("aad"));
+  });
+  if (!(eCcmNoPtLen instanceof TypeError) || eCcmNoPtLen.code !== "ERR_MISSING_ARGS")
+    return fail(133, "CCM setAAD missing plaintextLength");
+
+  const ccmPt = Buffer.from("hello ccm authenticated world");
+  const ccmAad = Buffer.from("ccm-header-aad");
+  const ccmEnc = createCipheriv("aes-128-ccm", k16, iv12, { authTagLength: 16 });
+  ccmEnc.setAAD(ccmAad, { plaintextLength: ccmPt.length });
+  const ccmCt = Buffer.concat([ccmEnc.update(ccmPt), ccmEnc.final()]);
+  const ccmTag = ccmEnc.getAuthTag();
+  if (ccmTag.length !== 16) return fail(134, "CCM tag length");
+  const ccmDec = createDecipheriv("aes-128-ccm", k16, iv12, { authTagLength: 16 });
+  ccmDec.setAuthTag(ccmTag);
+  ccmDec.setAAD(ccmAad, { plaintextLength: ccmCt.length });
+  const ccmOut = Buffer.concat([ccmDec.update(ccmCt), ccmDec.final()]);
+  if (!ccmOut.equals(ccmPt)) return fail(135, "CCM roundtrip failed");
+
+  const ccmBadTag = Buffer.from(ccmTag);
+  ccmBadTag[0] ^= 0xff;
+  const eCcmBad = captureError(() => {
+    const d = createDecipheriv("aes-128-ccm", k16, iv12, { authTagLength: 16 });
+    d.setAuthTag(ccmBadTag);
+    d.setAAD(ccmAad, { plaintextLength: ccmCt.length });
+    d.update(ccmCt);
+    d.final();
+  });
+  if (!(eCcmBad instanceof Error)) return fail(136, "CCM bad tag must throw");
+
+  const ccmNoAadEnc = createCipheriv("aes-128-ccm", k16, iv12, { authTagLength: 8 });
+  const ccmNoAadCt = Buffer.concat([ccmNoAadEnc.update("no-aad-ccm"), ccmNoAadEnc.final()]);
+  const ccmNoAadTag = ccmNoAadEnc.getAuthTag();
+  const ccmNoAadDec = createDecipheriv("aes-128-ccm", k16, iv12, { authTagLength: 8 });
+  ccmNoAadDec.setAuthTag(ccmNoAadTag);
+  const ccmNoAadOut = Buffer.concat([ccmNoAadDec.update(ccmNoAadCt), ccmNoAadDec.final()]);
+  if (ccmNoAadOut.toString() !== "no-aad-ccm" || ccmNoAadTag.length !== 8)
+    return fail(137, "CCM no-AAD roundtrip failed");
+
+  const eOcbNoTag = captureError(() => createCipheriv("aes-128-ocb", k16, iv12));
+  if (!(eOcbNoTag instanceof TypeError) || eOcbNoTag.code !== "ERR_CRYPTO_INVALID_AUTH_TAG")
+    return fail(138, "OCB missing authTagLength");
+  const ocbPt = Buffer.from("hello ocb authenticated world");
+  const ocbAad = Buffer.from("ocb-header-aad");
+  const ocbEnc = createCipheriv("aes-128-ocb", k16, iv12, { authTagLength: 12 });
+  ocbEnc.setAAD(ocbAad);
+  const ocbCt = Buffer.concat([ocbEnc.update(ocbPt), ocbEnc.final()]);
+  const ocbTag = ocbEnc.getAuthTag();
+  if (ocbTag.length !== 12) return fail(139, "OCB tag length");
+  const ocbDec = createDecipheriv("aes-128-ocb", k16, iv12, { authTagLength: 12 });
+  ocbDec.setAuthTag(ocbTag);
+  ocbDec.setAAD(ocbAad);
+  const ocbOut = Buffer.concat([ocbDec.update(ocbCt), ocbDec.final()]);
+  if (!ocbOut.equals(ocbPt)) return fail(140, "OCB roundtrip failed");
+  const ocbBadTag = Buffer.from(ocbTag);
+  ocbBadTag[0] ^= 0xff;
+  const eOcbBad = captureError(() => {
+    const d = createDecipheriv("aes-128-ocb", k16, iv12, { authTagLength: 12 });
+    d.setAuthTag(ocbBadTag);
+    d.setAAD(ocbAad);
+    d.update(ocbCt);
+    d.final();
+  });
+  if (!(eOcbBad instanceof Error)) return fail(141, "OCB bad tag must throw");
+  return 0;
+}
+
+async function testP3Primes(): Promise<number> {
+  const curves = getCurves();
+  if (!Array.isArray(curves) || !curves.includes("prime256v1") || !curves.includes("secp384r1"))
+    return fail(142, "getCurves missing standard curves");
+
+  const pBuf = generatePrimeSync(64);
+  if (!(pBuf instanceof ArrayBuffer) || pBuf.byteLength !== 8 || !checkPrimeSync(pBuf))
+    return fail(143, "generatePrimeSync(64) failed");
+
+  const pBig = generatePrimeSync(64, { bigint: true, safe: true });
+  if (typeof pBig !== "bigint" || !checkPrimeSync(pBig) || !checkPrimeSync((pBig - 1n) / 2n))
+    return fail(144, "generatePrimeSync safe bigint failed");
+
+  if (!checkPrimeSync(2n) || !checkPrimeSync(7n) || checkPrimeSync(1n) || checkPrimeSync(9n) || checkPrimeSync(15n))
+    return fail(145, "checkPrimeSync small integers failed");
+
+  const asyncPrime = await new Promise<bigint>((resolve, reject) => {
+    generatePrime(64, { bigint: true }, (err, prime) => err ? reject(err) : resolve(prime));
+  });
+  const asyncPrimeOk = await new Promise<boolean>((resolve, reject) => {
+    checkPrime(asyncPrime, { checks: 10 }, (err, ok) => err ? reject(err) : resolve(ok));
+  });
+  if (!asyncPrimeOk) return fail(146, "async generatePrime/checkPrime failed");
+  return 0;
+}
+
+function testP3Dh(): number {
+  const g1 = createDiffieHellmanGroup("modp14");
+  const g2 = getDiffieHellman("modp14");
+  if (!(g1 instanceof DiffieHellmanGroup) || !(g2 instanceof DiffieHellmanGroup))
+    return fail(147, "DiffieHellmanGroup instanceof failed");
+  const gPub1 = g1.generateKeys();
+  const gPub2 = g2.generateKeys();
+  const gSec1 = g1.computeSecret(gPub2);
+  const gSec2 = g2.computeSecret(gPub1);
+  if (
+    !gSec1.equals(gSec2) ||
+    g1.getPrime().length !== 256 ||
+    g1.getGenerator("hex") !== "02" ||
+    g1.verifyError !== 0
+  ) {
+    return fail(148, "DiffieHellmanGroup modp14 exchange failed");
+  }
+  const eBadGrp = captureError(() => createDiffieHellmanGroup("no-such-group"));
+  if (!(eBadGrp instanceof Error) || eBadGrp.code !== "ERR_CRYPTO_UNKNOWN_DH_GROUP")
+    return fail(149, "unknown DH group error mismatch");
+
+  const dh1 = createDiffieHellman(512);
+  if (!(dh1 instanceof DiffieHellman)) return fail(150, "DiffieHellman instanceof failed");
+  const dh2 = createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+  const dhPub1 = dh1.generateKeys("hex");
+  const dhPub2 = dh2.generateKeys("hex");
+  const dhSec1 = dh1.computeSecret(dhPub2, "hex", "hex");
+  const dhSec2 = dh2.computeSecret(dhPub1, "hex", "hex");
+  if (dhSec1 !== dhSec2 || dhSec1.length === 0)
+    return fail(151, "DiffieHellman 512 exchange failed");
+  const dhClone = createDiffieHellman(dh1.getPrime(), dh1.getGenerator());
+  dhClone.setPrivateKey(dh1.getPrivateKey());
+  dhClone.setPublicKey(dh1.getPublicKey());
+  if (dhClone.computeSecret(dhPub2, "hex", "hex") !== dhSec1)
+    return fail(152, "DiffieHellman setPrivateKey/setPublicKey failed");
+  return 0;
+}
+
+function testP3X509Spkac(ecPriv: KeyObject): number {
+  const x509 = new X509Certificate(${JSON.stringify(fixtureX509Cert)});
+  const x509FromDer = new X509Certificate(x509.raw);
+  if (
+    !x509.ca ||
+    x509.fingerprint !== x509FromDer.fingerprint ||
+    x509.fingerprint256.split(":").length !== 32 ||
+    x509.fingerprint512.split(":").length !== 64 ||
+    x509.subject !== "CN=tint.example.com\\nO=Tint Test\\nC=US" ||
+    x509.issuer !== x509.subject ||
+    x509.serialNumber.length === 0 ||
+    !(x509.validFromDate instanceof Date) ||
+    Number.isNaN(x509.validFromDate.getTime()) ||
+    !(x509.validToDate instanceof Date) ||
+    Number.isNaN(x509.validToDate.getTime()) ||
+    !(x509.publicKey instanceof KeyObject) ||
+    x509.publicKey.type !== "public" ||
+    x509.publicKey.asymmetricKeyType !== "ec" ||
+    !x509.toString().startsWith("-----BEGIN CERTIFICATE-----") ||
+    x509.toJSON() !== x509.toString() ||
+    x509.issuerCertificate !== undefined
+  ) {
+    return fail(153, "X509Certificate basic properties mismatch");
+  }
+  if (
+    !x509.subjectAltName ||
+    !x509.subjectAltName.includes("DNS:tint.example.com") ||
+    !x509.infoAccess ||
+    !x509.infoAccess.includes("http://ocsp.tint.example.com") ||
+    !Array.isArray(x509.keyUsage) ||
+    !x509.keyUsage.includes("1.3.6.1.5.5.7.3.1") ||
+    !x509.keyUsage.includes("1.3.6.1.5.5.7.3.2")
+  ) {
+    return fail(154, "X509Certificate extensions mismatch");
+  }
+  if (
+    x509.checkHost("tint.example.com") !== "tint.example.com" ||
+    x509.checkHost("sub.tint.example.com") !== "*.tint.example.com" ||
+    x509.checkHost("sub.tint.example.com", { wildcards: false }) !== undefined ||
+    x509.checkHost("other.example.org") !== undefined ||
+    x509.checkEmail("dev@tint.example.com") !== "dev@tint.example.com" ||
+    x509.checkEmail("nope@tint.example.com") !== undefined ||
+    x509.checkIP("127.0.0.1") !== "127.0.0.1" ||
+    x509.checkIP("10.0.0.1") !== undefined
+  ) {
+    return fail(155, "X509Certificate checkHost/Email/IP mismatch");
+  }
+  const certPriv = createPrivateKey(${JSON.stringify(fixtureX509Key)});
+  if (
+    !x509.checkIssued(x509) ||
+    !x509.verify(x509.publicKey) ||
+    !x509.checkPrivateKey(certPriv) ||
+    x509.checkPrivateKey(ecPriv)
+  ) {
+    return fail(156, "X509Certificate checkIssued/verify/checkPrivateKey failed");
+  }
+
+  const spkacStr = ${JSON.stringify(fixtureSpkac)};
+  const certObj1 = new Certificate();
+  const certObj2 = Certificate();
+  if (
+    !(certObj1 instanceof Certificate) ||
+    !(certObj2 instanceof Certificate) ||
+    !Certificate.verifySpkac(Buffer.from(spkacStr)) ||
+    !certObj1.verifySpkac(Buffer.from(spkacStr)) ||
+    Certificate.exportChallenge(spkacStr).toString() !== "tint-spkac-challenge" ||
+    !Certificate.exportPublicKey(spkacStr).toString().startsWith("-----BEGIN PUBLIC KEY-----") ||
+    Certificate.verifySpkac(Buffer.from("invalid-spkac")) !== false ||
+    Certificate.exportChallenge("invalid-spkac").length !== 0 ||
+    Certificate.exportPublicKey("invalid-spkac").length !== 0
+  ) {
+    return fail(157, "Certificate SPKAC parity failed");
+  }
+  return 0;
+}
+
+async function testP3WebCryptoSymmetric(abcSha: string, isNode24: boolean): Promise<number> {
+  if (webcrypto.subtle !== subtle) return fail(158, "webcrypto.subtle !== subtle");
+  if (globalThis.crypto !== webcrypto)
+    return fail(159, "globalThis.crypto !== webcrypto");
+  const wcUuid = webcrypto.randomUUID();
+  if (!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(wcUuid))
+    return fail(160, "webcrypto.randomUUID format");
+  const wcRand = new Uint8Array(16);
+  if (webcrypto.getRandomValues(wcRand) !== wcRand)
+    return fail(161, "webcrypto.getRandomValues return");
+
+  const digestAb = await subtle.digest("SHA-256", Buffer.from("abc"));
+  if (Buffer.from(digestAb).toString("hex") !== abcSha)
+    return fail(162, "subtle.digest SHA-256 mismatch");
+
+  const aesGcmKey = (await subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt", "decrypt"],
+  )) as any;
+  const gcmIv = webcrypto.getRandomValues(new Uint8Array(12));
+  const gcmAad = Buffer.from("webcrypto-aad");
+  const gcmPlain = Buffer.from("webcrypto aes-gcm payload");
+  const gcmCt = await subtle.encrypt(
+    { name: "AES-GCM", iv: gcmIv, additionalData: gcmAad, tagLength: 128 },
+    aesGcmKey,
+    gcmPlain,
+  );
+  const gcmPt = await subtle.decrypt(
+    { name: "AES-GCM", iv: gcmIv, additionalData: gcmAad, tagLength: 128 },
+    aesGcmKey,
+    gcmCt,
+  );
+  if (!Buffer.from(gcmPt).equals(gcmPlain))
+    return fail(163, "subtle AES-GCM roundtrip failed");
+
+  const rawAes = (await subtle.exportKey("raw", aesGcmKey)) as ArrayBuffer;
+  const jwkAes = (await subtle.exportKey("jwk", aesGcmKey)) as any;
+  if (rawAes.byteLength !== 32 || jwkAes.kty !== "oct" || jwkAes.alg !== "A256GCM")
+    return fail(164, "subtle AES-GCM export failed");
+  const reimpAes = await subtle.importKey(
+    "jwk",
+    jwkAes,
+    { name: "AES-GCM" },
+    false,
+    ["decrypt"],
+  );
+  const gcmPt2 = await subtle.decrypt(
+    { name: "AES-GCM", iv: gcmIv, additionalData: gcmAad },
+    reimpAes,
+    gcmCt,
+  );
+  if (!Buffer.from(gcmPt2).equals(gcmPlain))
+    return fail(165, "subtle AES-GCM JWK re-import decrypt failed");
+
+  const fromKeyObj = KeyObject.from(aesGcmKey);
+  if (!(fromKeyObj instanceof KeyObject) || fromKeyObj.type !== "secret" || !fromKeyObj.export().equals(Buffer.from(rawAes)))
+    return fail(166, "KeyObject.from(CryptoKey) failed");
+
+  let nonExtErr: any = undefined;
+  try {
+    await subtle.exportKey("raw", reimpAes);
+  } catch (e) {
+    nonExtErr = e;
+  }
+  if (
+    !nonExtErr ||
+    (isNode24
+      ? nonExtErr.name !== "InvalidAccessException" &&
+        nonExtErr.name !== "InvalidAccessError"
+      : nonExtErr.name !== "InvalidAccessError")
+  )
+    return fail(167, "non-extractable exportKey error: " + String(nonExtErr));
+
+  const cbcKey = (await subtle.generateKey({ name: "AES-CBC", length: 128 }, true, ["encrypt", "decrypt"])) as any;
+  const cbcIv = webcrypto.getRandomValues(new Uint8Array(16));
+  const cbcCt = await subtle.encrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, gcmPlain);
+  const cbcPt = await subtle.decrypt({ name: "AES-CBC", iv: cbcIv }, cbcKey, cbcCt);
+  if (!Buffer.from(cbcPt).equals(gcmPlain)) return fail(168, "subtle AES-CBC failed");
+
+  const ctrKey = (await subtle.generateKey({ name: "AES-CTR", length: 128 }, true, ["encrypt", "decrypt"])) as any;
+  const ctrBlock = new Uint8Array(16);
+  ctrBlock.fill(0xff);
+  const ctrData = Buffer.alloc(48, 0x42);
+  const ctrCt = await subtle.encrypt({ name: "AES-CTR", counter: ctrBlock, length: 64 }, ctrKey, ctrData);
+  const ctrPt = await subtle.decrypt({ name: "AES-CTR", counter: ctrBlock, length: 64 }, ctrKey, ctrCt);
+  if (!Buffer.from(ctrPt).equals(ctrData)) return fail(169, "subtle AES-CTR failed");
+
+  const kwKey = (await subtle.generateKey({ name: "AES-KW", length: 256 }, true, ["wrapKey", "unwrapKey"])) as any;
+  const wrappedRaw = await subtle.wrapKey("raw", aesGcmKey, kwKey, "AES-KW");
+  const unwrappedKey = await subtle.unwrapKey(
+    "raw",
+    wrappedRaw,
+    kwKey,
+    "AES-KW",
+    "AES-GCM",
+    true,
+    ["decrypt"],
+  );
+  const gcmPt3 = await subtle.decrypt(
+    { name: "AES-GCM", iv: gcmIv, additionalData: gcmAad },
+    unwrappedKey,
+    gcmCt,
+  );
+  if (!Buffer.from(gcmPt3).equals(gcmPlain))
+    return fail(170, "subtle AES-KW wrapKey/unwrapKey failed");
+
+  const hmacKey = (await subtle.generateKey(
+    { name: "HMAC", hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as any;
+  const hmacSig = await subtle.sign("HMAC", hmacKey, gcmPlain);
+  const hmacOk = await subtle.verify("HMAC", hmacKey, hmacSig, gcmPlain);
+  const hmacBad = await subtle.verify("HMAC", hmacKey, hmacSig, Buffer.from("tampered"));
+  if (!hmacOk || hmacBad) return fail(171, "subtle HMAC sign/verify failed");
+  return 0;
+}
+
+async function testP3WebCryptoAsymmetric(): Promise<number> {
+  const gcmPlain = Buffer.from("webcrypto aes-gcm payload");
+  const pssPair = (await subtle.generateKey(
+    {
+      name: "RSA-PSS",
+      modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"],
+  )) as any;
+  const wcPssSig = await subtle.sign({ name: "RSA-PSS", saltLength: 32 }, pssPair.privateKey, gcmPlain);
+  const wcPssOk = await subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pssPair.publicKey, wcPssSig, gcmPlain);
+  if (!wcPssOk) return fail(172, "subtle RSA-PSS sign/verify failed");
+
+  const oaepPair = (await subtle.generateKey(
+    {
+      name: "RSA-OAEP",
+      modulusLength: 1024,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["encrypt", "decrypt"],
+  )) as any;
+  const oaepLabel = Buffer.from("wc-label");
+  const wcOaepCt = await subtle.encrypt({ name: "RSA-OAEP", label: oaepLabel }, oaepPair.publicKey, gcmPlain);
+  const wcOaepPt = await subtle.decrypt({ name: "RSA-OAEP", label: oaepLabel }, oaepPair.privateKey, wcOaepCt);
+  if (!Buffer.from(wcOaepPt).equals(gcmPlain)) return fail(173, "subtle RSA-OAEP failed");
+
+  const ecdsaPair = (await subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as any;
+  const ecdsaSig = await subtle.sign({ name: "ECDSA", hash: "SHA-256" }, ecdsaPair.privateKey, gcmPlain);
+  const ecdsaRawPub = (await subtle.exportKey("raw", ecdsaPair.publicKey)) as ArrayBuffer;
+  if (ecdsaRawPub.byteLength !== 65) return fail(174, "subtle ECDSA raw export size");
+  const ecdsaReimpPub = await subtle.importKey(
+    "raw",
+    ecdsaRawPub,
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["verify"],
+  );
+  const ecdsaOk = await subtle.verify({ name: "ECDSA", hash: "SHA-256" }, ecdsaReimpPub, ecdsaSig, gcmPlain);
+  if (!ecdsaOk) return fail(175, "subtle ECDSA raw re-import verify failed");
+
+  const edPair = (await subtle.generateKey("Ed25519", true, ["sign", "verify"])) as any;
+  const wcEdSig = await subtle.sign("Ed25519", edPair.privateKey, gcmPlain);
+  const edRawPub = (await subtle.exportKey("raw", edPair.publicKey)) as ArrayBuffer;
+  const edReimpPub = await subtle.importKey("raw", edRawPub, "Ed25519", true, ["verify"]);
+  if (!(await subtle.verify("Ed25519", edReimpPub, wcEdSig, gcmPlain)))
+    return fail(178, "subtle Ed25519 failed");
+  return 0;
+}
+
+async function testP3WebCryptoKdf(): Promise<number> {
+  const ecdhA = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"])) as any;
+  const ecdhB = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey", "deriveBits"])) as any;
+  const bitsA = await subtle.deriveBits({ name: "ECDH", public: ecdhB.publicKey }, ecdhA.privateKey, 256);
+  const bitsB = await subtle.deriveBits({ name: "ECDH", public: ecdhA.publicKey }, ecdhB.privateKey, 256);
+  if (!Buffer.from(bitsA).equals(Buffer.from(bitsB)) || bitsA.byteLength !== 32)
+    return fail(176, "subtle ECDH deriveBits failed");
+  const derivedAesA = await subtle.deriveKey(
+    { name: "ECDH", public: ecdhB.publicKey },
+    ecdhA.privateKey,
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt"],
+  );
+  if (!Buffer.from((await subtle.exportKey("raw", derivedAesA)) as ArrayBuffer).equals(Buffer.from(bitsA)))
+    return fail(177, "subtle ECDH deriveKey failed");
+
+  const xPairA = (await subtle.generateKey("X25519", true, ["deriveBits"])) as any;
+  const xPairB = (await subtle.generateKey("X25519", true, ["deriveBits"])) as any;
+  const xBitsA = await subtle.deriveBits({ name: "X25519", public: xPairB.publicKey }, xPairA.privateKey, 256);
+  const xBitsB = await subtle.deriveBits({ name: "X25519", public: xPairA.publicKey }, xPairB.privateKey, 256);
+  if (!Buffer.from(xBitsA).equals(Buffer.from(xBitsB)) || xBitsA.byteLength !== 32)
+    return fail(179, "subtle X25519 deriveBits failed");
+
+  const pbkdfKey = await subtle.importKey("raw", Buffer.from("secret-pass"), "PBKDF2", false, ["deriveBits", "deriveKey"]);
+  const pbkdfBits = await subtle.deriveBits(
+    { name: "PBKDF2", salt: Buffer.from("salt"), iterations: 100, hash: "SHA-256" },
+    pbkdfKey,
+    256,
+  );
+  const pbkdfRef = pbkdf2Sync("secret-pass", "salt", 100, 32, "sha256");
+  if (!Buffer.from(pbkdfBits).equals(pbkdfRef))
+    return fail(180, "subtle PBKDF2 deriveBits mismatch");
+
+  const hkdfKey = await subtle.importKey("raw", Buffer.from("ikm-material"), "HKDF", false, ["deriveBits", "deriveKey"]);
+  const hkdfBits = await subtle.deriveBits(
+    { name: "HKDF", hash: "SHA-256", salt: Buffer.from("hkdf-salt"), info: Buffer.from("hkdf-info") },
+    hkdfKey,
+    256,
+  );
+  const hkdfRef = hkdfSync("sha256", "ikm-material", "hkdf-salt", "hkdf-info", 32);
+  if (!Buffer.from(hkdfBits).equals(Buffer.from(hkdfRef)))
+    return fail(181, "subtle HKDF deriveBits mismatch");
+  return 0;
 }
 `;

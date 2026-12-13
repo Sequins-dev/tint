@@ -15,12 +15,14 @@ import type { NativeBlockingPool } from "../blocking-pool.ts";
 import type { EventLoop, EventLoopHandle } from "../event-loop.ts";
 import { codedError, codedRangeError } from "./errors.ts";
 import {
+  checkPrimeBytes,
   deriveHkdfBytes,
   deriveScryptBytes,
   digestName,
   disposeAddress,
   fetchDigest,
   generateEvpKeyPair,
+  generatePrimeBytes,
   readOpenSSLError,
   systemOpenSSL,
 } from "./openssl.ts";
@@ -55,6 +57,14 @@ const scryptHeaderSize = 56;
 const hkdfHeaderSize = 32;
 const randomHeaderSize = 8;
 const keygenHeaderSize = 48;
+const primeGenHeaderSize = 32;
+const primeCheckHeaderSize = 16;
+
+export type BoolJobCallback = (
+  errorCode: string | null,
+  errorMessage: string | null,
+  result: boolean,
+) => void;
 
 export type KeygenJobCallback = (
   errorCode: string | null,
@@ -702,6 +712,130 @@ function performKeygenJob(base: number): string {
   return "";
 }
 
+export function submitGeneratePrimeJob(
+  bits: number,
+  safe: boolean,
+  addBytes: Uint8Array | undefined,
+  remBytes: Uint8Array | undefined,
+  callback: JobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const addLen = addBytes === undefined ? 0 : addBytes.length;
+  const remLen = remBytes === undefined ? 0 : remBytes.length;
+  const resultLen = Math.max(1, (bits + 7) >> 3);
+  const addOff = primeGenHeaderSize;
+  const remOff = addOff + addLen;
+  const resOff = remOff + remLen;
+  const payload = allocate(Math.max(primeGenHeaderSize, resOff + resultLen));
+  let submitted = false;
+  try {
+    writeWord(payload, 0, bits);
+    writeWord(payload, 4, safe ? 1 : 0);
+    writeWord(payload, 8, addOff);
+    writeWord(payload, 12, addLen);
+    writeWord(payload, 16, remOff);
+    writeWord(payload, 20, remLen);
+    writeWord(payload, 24, resOff);
+    writeWord(payload, 28, resultLen);
+    if (addBytes !== undefined && addLen > 0) payload.set(addBytes, addOff);
+    if (remBytes !== undefined && remLen > 0) payload.set(remBytes, remOff);
+    submitted = submitRawBlockingJob("p:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback("ERR_CRYPTO_OPERATION_FAILED", result, undefined);
+            return;
+          }
+          const output = new Uint8Array(resultLen);
+          output.set(payload.subarray(resOff, resOff + resultLen));
+          callback(null, null, output);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+function performGeneratePrimeJob(base: number): string {
+  const header = bytesAt(base, primeGenHeaderSize);
+  const bits = readWord(header, 0);
+  const safe = readWord(header, 4) !== 0;
+  const addOff = readWord(header, 8);
+  const addLen = readWord(header, 12);
+  const remOff = readWord(header, 16);
+  const remLen = readWord(header, 20);
+  const resOff = readWord(header, 24);
+  const resLen = readWord(header, 28);
+  const add = addLen > 0 ? bytesAt(base + addOff, addLen) : undefined;
+  const rem = remLen > 0 ? bytesAt(base + remOff, remLen) : undefined;
+  const ffi = systemOpenSSL();
+  const prime = generatePrimeBytes(ffi, bits, safe, add, rem);
+  if (prime === undefined) throw "Prime generation failed";
+  const out = bytesAt(base + resOff, resLen);
+  out.set(prime.subarray(0, Math.min(resLen, prime.length)));
+  return "";
+}
+
+export function submitCheckPrimeJob(
+  candidateBytes: Uint8Array,
+  checks: number,
+  callback: BoolJobCallback,
+): boolean {
+  if (active === undefined) return false;
+  const candLen = candidateBytes.length;
+  const payload = allocate(
+    Math.max(primeCheckHeaderSize, primeCheckHeaderSize + candLen),
+  );
+  let submitted = false;
+  try {
+    writeWord(payload, 0, checks);
+    writeWord(payload, 4, primeCheckHeaderSize);
+    writeWord(payload, 8, candLen);
+    writeWord(payload, 12, 0);
+    if (candLen > 0) payload.set(candidateBytes, primeCheckHeaderSize);
+    submitted = submitRawBlockingJob("c:" + String(address(payload)), {
+      onComplete(failed: boolean, result: string): void {
+        try {
+          if (failed) {
+            callback("ERR_CRYPTO_OPERATION_FAILED", result, false);
+            return;
+          }
+          callback(null, null, readWord(payload, 12) !== 0);
+        } finally {
+          wipeAndRelease(payload);
+        }
+      },
+      onAbort(): void {
+        wipeAndRelease(payload);
+      },
+    });
+    return submitted;
+  } finally {
+    if (!submitted) wipeAndRelease(payload);
+  }
+}
+
+function performCheckPrimeJob(base: number): string {
+  const header = bytesAt(base, primeCheckHeaderSize);
+  const checks = readWord(header, 0);
+  const candOff = readWord(header, 4);
+  const candLen = readWord(header, 8);
+  const cand =
+    candLen > 0 ? bytesAt(base + candOff, candLen) : new Uint8Array(0);
+  const ffi = systemOpenSSL();
+  const res = checkPrimeBytes(ffi, cand, checks);
+  if (res < 0) throw "Prime check failed";
+  writeWord(header, 12, res === 1 ? 1 : 0);
+  return "";
+}
+
 export function performCryptoJob(request: string): string {
   if (request.startsWith("s:"))
     return performScryptJob(Number(request.slice(2)));
@@ -710,5 +844,9 @@ export function performCryptoJob(request: string): string {
     return performRandomBytesJob(Number(request.slice(2)));
   if (request.startsWith("k:"))
     return performKeygenJob(Number(request.slice(2)));
+  if (request.startsWith("p:"))
+    return performGeneratePrimeJob(Number(request.slice(2)));
+  if (request.startsWith("c:"))
+    return performCheckPrimeJob(Number(request.slice(2)));
   return performPbkdf2Job(Number(request));
 }

@@ -61,17 +61,31 @@ import {
 } from "./buffer-codecs.ts";
 import { adoptNodeBuffer } from "./buffer.ts";
 import {
+  checkPrimeBytes,
+  createDhByGroup,
+  createDhByLength,
+  createDhFromParams,
   createEcdhKey,
   curveToJwkCrv,
   deriveHkdfBytes,
   derivePublicPkey,
   deriveScryptBytes,
   derToIeeeP1363,
+  dhComputeSecret,
+  dhGenerateKeys,
+  dhGetGenerator,
+  dhGetPrime,
+  dhGetPrivateKey,
+  dhGetPublicKey,
+  dhSetPrivateKey,
+  dhSetPublicKey,
+  dhVerifyError,
   digestName,
   digestSignWithOptions,
   digestSize,
   digestVerifyWithOptions,
   disposeAddress,
+  disposeDh,
   ecCurveCoordSize,
   ecdhComputeSecret,
   ecdhGenerateKeys,
@@ -88,22 +102,27 @@ import {
   EVP_PKEY_RSA_PSS,
   EVP_PKEY_X25519,
   EVP_PKEY_X448,
+  exportEcRawPublicKey,
   exportPrivateKeyDer,
   exportPrivateKeyPem,
   exportPublicKeyDer,
   exportPublicKeyPem,
   fetchDigest,
   generateEvpKeyPair,
+  generatePrimeBytes,
   ieeeP1363ToDer,
   importEcJwk,
+  importEcRawPublicKey,
   importOkpJwk,
   importRsaJwk,
+  listBuiltinCurves,
   loadPrivateKeyDer,
   loadPrivateKeyPem,
   loadPublicKeyDer,
   loadPublicKeyPem,
   oneShotSign,
   oneShotVerify,
+  parseX509Cert,
   pkeyBaseId,
   pkeyBits,
   pkeyDeriveSecret,
@@ -118,10 +137,32 @@ import {
   readOpenSSLError,
   readPublicKeyFallback,
   resetBio,
+  setCipherCcmPlaintextLength,
   signFinal,
+  spkacExportPublicKey,
+  spkacIsValid,
+  spkacVerify,
   systemOpenSSL,
   timingSafeCompare,
   verifyFinal,
+  x509CheckEmail,
+  x509CheckHost,
+  x509CheckIP,
+  x509CheckIssued,
+  x509CheckPrivateKey,
+  x509ExtensionText,
+  x509Fingerprint,
+  x509GetPublicKey,
+  x509IsCa,
+  x509Issuer,
+  x509KeyUsage,
+  x509SerialNumber,
+  x509Subject,
+  x509ToDer,
+  x509ToPem,
+  x509ValidFrom,
+  x509ValidTo,
+  x509Verify,
   type OpenSSL,
 } from "./openssl.ts";
 import {
@@ -140,6 +181,8 @@ import {
 } from "./crypto.ts";
 import {
   hasBlockingJobs,
+  submitCheckPrimeJob,
+  submitGeneratePrimeJob,
   submitHkdfJob,
   submitKeygenJob,
   submitPbkdf2Job,
@@ -167,6 +210,7 @@ let recentCipher = 0;
 export interface CipherLifetime {
   address: number;
   owner: unknown;
+  ccmAuthFailed: boolean;
 }
 
 let cipherLifetimes: CipherLifetime[] = [];
@@ -228,6 +272,8 @@ export function closeCipherContexts(): void {
   cipherSweepAt = 256;
   closePKeyContexts();
   closeEcdhContexts();
+  closeDhContexts();
+  closeX509Contexts();
 }
 
 export interface PKeyLifetime {
@@ -1010,7 +1056,8 @@ export function createCipherState(
   keyEncoding: string | undefined,
   ivValue: unknown,
   encrypt: boolean,
-  variableIV: boolean,
+  aeadMode: number,
+  tagLength: number,
   owner: unknown,
 ): CipherLifetime {
   sweepCiphers();
@@ -1039,11 +1086,18 @@ export function createCipherState(
   }
   if (keyLen !== EVP_CIPHER_get_key_length(cipher))
     rangeError("Invalid key length", "ERR_CRYPTO_INVALID_KEYLEN");
-  if (
-    (!variableIV && ivLen !== EVP_CIPHER_get_iv_length(cipher)) ||
-    (variableIV && ivLen === 0)
-  )
+  if (aeadMode === 1) {
+    if (ivLen === 0)
+      typeError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+  } else if (aeadMode === 2) {
+    if (ivLen < 7 || ivLen > 13)
+      typeError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+  } else if (aeadMode === 3) {
+    if (ivLen < 1 || ivLen > 15)
+      typeError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+  } else if (ivLen !== EVP_CIPHER_get_iv_length(cipher)) {
     typeError("Invalid initialization vector", "ERR_CRYPTO_INVALID_IV");
+  }
   const ctx: number = EVP_CIPHER_CTX_new();
   if (ctx === 0)
     plainCodedError(
@@ -1055,12 +1109,16 @@ export function createCipherState(
   const block = reuse ? cipherScratchBlock() : allocate(Math.max(1, total));
   const base: number = reuse ? cipherParamBase : address(block);
   const direction = encrypt ? 1 : 0;
+  const variableIV = aeadMode === 1 || aeadMode === 2 || aeadMode === 3;
+  const setTagLenInit = (aeadMode === 2 || aeadMode === 3) && tagLength > 0;
   try {
     if (keyLen > 0) memcpy$into(base, key, keyLen);
     if (ivLen > 0) memcpy$into(base + keyLen, iv, ivLen);
     if (
       EVP_CipherInit_ex2(ctx, cipher, 0, 0, direction, 0) !== 1 ||
       (variableIV && EVP_CIPHER_CTX_ctrl$null(ctx, 9, ivLen, 0) !== 1) ||
+      (setTagLenInit &&
+        EVP_CIPHER_CTX_ctrl$null(ctx, 17, tagLength, 0) !== 1) ||
       EVP_CipherInit_ex2(
         ctx,
         0,
@@ -1074,7 +1132,11 @@ export function createCipherState(
         "Cipher initialization failed",
         "ERR_CRYPTO_INVALID_STATE",
       );
-    const lifetime: CipherLifetime = { address: ctx, owner: undefined };
+    const lifetime: CipherLifetime = {
+      address: ctx,
+      owner: undefined,
+      ccmAuthFailed: false,
+    };
     trackCipher(lifetime, owner);
     return lifetime;
   } catch (error) {
@@ -1097,15 +1159,46 @@ export function closeCipherState(state: CipherLifetime): void {
   }
 }
 
+export function cipherCcmPlaintextLength(
+  state: CipherLifetime,
+  plaintextLength: number,
+): void {
+  if (
+    !setCipherCcmPlaintextLength(
+      systemOpenSSL(),
+      state.address,
+      plaintextLength,
+    )
+  )
+    throwOpenSSLError(
+      "Invalid state for operation setAAD",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+}
+
 export function cipherData(
   state: CipherLifetime,
   value: unknown,
   inputEncoding: string | undefined,
   final: boolean,
   aead: boolean,
+  ccmDecrypt: boolean,
   outputEncoding: string | undefined,
 ): unknown {
   const ctx = state.address;
+  if (final && state.ccmAuthFailed) {
+    const core = programRealmCore();
+    const error = createRuntimeError(core.realm, "error");
+    builtinProperty(
+      error,
+      "message",
+      "Unsupported state or unable to authenticate data",
+      true,
+      true,
+      core.hooks,
+    );
+    throw error;
+  }
   let data: Uint8Array = emptyBytes;
   let dataLen = 0;
   if (!final) {
@@ -1120,6 +1213,11 @@ export function cipherData(
     ? EVP_CipherFinal_ex(ctx, out, cipherOutLen)
     : EVP_CipherUpdate(ctx, out, cipherOutLen, data, dataLen);
   if (status !== 1) {
+    if (!final && ccmDecrypt) {
+      ERR_clear_error();
+      state.ccmAuthFailed = true;
+      return adoptNodeBuffer(programRealmCore(), new Uint8Array(0));
+    }
     if (final && aead)
       throwOpenSSLError(
         "error:1C800064:Provider routines::bad decrypt",
@@ -1190,7 +1288,7 @@ export function cipherGetTag(state: CipherLifetime, size: number): unknown {
 export function cipherSetTag(
   state: CipherLifetime,
   value: unknown,
-  gcm: boolean,
+  aeadMode: number,
   expectedLength: number | undefined,
 ): void {
   const slice = borrowByteSlice(value, undefined, false, keyScratch, "buffer");
@@ -1201,8 +1299,20 @@ export function cipherSetTag(
         "Invalid authentication tag length: " + String(len),
         "ERR_CRYPTO_INVALID_AUTH_TAG",
       );
-  } else if (gcm) {
+  } else if (aeadMode === 1) {
     if (len !== 4 && len !== 8 && (len < 12 || len > 16))
+      typeError(
+        "Invalid authentication tag length: " + String(len),
+        "ERR_CRYPTO_INVALID_AUTH_TAG",
+      );
+  } else if (aeadMode === 2) {
+    if (len < 4 || len > 16 || len % 2 !== 0)
+      typeError(
+        "Invalid authentication tag length: " + String(len),
+        "ERR_CRYPTO_INVALID_AUTH_TAG",
+      );
+  } else if (aeadMode === 3) {
+    if (len < 1 || len > 16)
       typeError(
         "Invalid authentication tag length: " + String(len),
         "ERR_CRYPTO_INVALID_AUTH_TAG",
@@ -2830,4 +2940,767 @@ export function ecdhComputeSecretHost(
       "ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY",
     );
   return formatBufferOutput(secret, outputEncoding);
+}
+
+// ---------------------------------------------------------------------------
+// P3: Lifetimes for DiffieHellman and X509Certificate
+// ---------------------------------------------------------------------------
+
+export interface DhLifetime {
+  address: number;
+  owner: unknown;
+}
+
+let dhLifetimes: DhLifetime[] = [];
+let dhSweepAt = 256;
+
+function sweepDh(force: boolean): void {
+  if (!force && dhLifetimes.length < dhSweepAt) return;
+  const ffi = systemOpenSSL();
+  const live: DhLifetime[] = [];
+  for (const lifetime of dhLifetimes) {
+    if (lifetime === undefined || lifetime.address === 0) continue;
+    if (
+      lifetime.owner !== undefined &&
+      weakSlotKey(lifetime.owner) === undefined
+    ) {
+      disposeDh(ffi, lifetime.address);
+      lifetime.address = 0;
+    } else live.push(lifetime);
+  }
+  dhLifetimes = live;
+  dhSweepAt = Math.max(256, live.length * 2);
+}
+
+function trackDh(addr: number, owner: unknown): DhLifetime {
+  sweepDh(false);
+  const lifetime: DhLifetime = {
+    address: addr,
+    owner:
+      owner === undefined ? undefined : createWeakSlot(owner, undefined, false),
+  };
+  dhLifetimes.push(lifetime);
+  return lifetime;
+}
+
+function closeDhContexts(): void {
+  if (dhLifetimes.length === 0) return;
+  const ffi = systemOpenSSL();
+  for (const lifetime of dhLifetimes) {
+    if (lifetime !== undefined && lifetime.address !== 0) {
+      disposeDh(ffi, lifetime.address);
+      lifetime.address = 0;
+    }
+  }
+  dhLifetimes = [];
+  dhSweepAt = 256;
+}
+
+export interface X509Lifetime {
+  address: number;
+  owner: unknown;
+}
+
+let x509Lifetimes: X509Lifetime[] = [];
+let x509SweepAt = 256;
+
+function sweepX509(force: boolean): void {
+  if (!force && x509Lifetimes.length < x509SweepAt) return;
+  const ffi = systemOpenSSL();
+  const live: X509Lifetime[] = [];
+  for (const lifetime of x509Lifetimes) {
+    if (lifetime === undefined || lifetime.address === 0) continue;
+    if (
+      lifetime.owner !== undefined &&
+      weakSlotKey(lifetime.owner) === undefined
+    ) {
+      disposeAddress(ffi.x509Free, lifetime.address);
+      lifetime.address = 0;
+    } else live.push(lifetime);
+  }
+  x509Lifetimes = live;
+  x509SweepAt = Math.max(256, live.length * 2);
+}
+
+function trackX509(addr: number, owner: unknown): X509Lifetime {
+  sweepX509(false);
+  const lifetime: X509Lifetime = {
+    address: addr,
+    owner:
+      owner === undefined ? undefined : createWeakSlot(owner, undefined, false),
+  };
+  x509Lifetimes.push(lifetime);
+  return lifetime;
+}
+
+function closeX509Contexts(): void {
+  if (x509Lifetimes.length === 0) return;
+  const ffi = systemOpenSSL();
+  for (const lifetime of x509Lifetimes) {
+    if (lifetime !== undefined && lifetime.address !== 0) {
+      disposeAddress(ffi.x509Free, lifetime.address);
+      lifetime.address = 0;
+    }
+  }
+  x509Lifetimes = [];
+  x509SweepAt = 256;
+}
+
+// ---------------------------------------------------------------------------
+// P3: getCurves
+// ---------------------------------------------------------------------------
+
+let cachedCurves: unknown[] | undefined = undefined;
+
+export function supportedCurves(): unknown {
+  const core = programRealmCore();
+  if (cachedCurves === undefined) {
+    const curves = listBuiltinCurves(systemOpenSSL());
+    const items: unknown[] = [];
+    for (let i = 0; i < curves.length; i++) {
+      const name = curves[i];
+      if (name !== undefined) items.push(name);
+    }
+    cachedCurves = items;
+  }
+  return createArrayFromList(
+    cachedCurves,
+    0,
+    core.realm.arrayPrototype,
+    core.realm,
+    core.hooks,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// P3: generatePrime / checkPrime
+// ---------------------------------------------------------------------------
+
+export function generatePrimeSyncHost(
+  bits: number,
+  safe: boolean,
+  addValue: unknown,
+  remValue: unknown,
+): unknown {
+  const core = programRealmCore();
+  const addBytes =
+    addValue === undefined ? undefined : tryBorrowBytes(core, addValue, true);
+  const remBytes =
+    remValue === undefined ? undefined : tryBorrowBytes(core, remValue, true);
+  const prime = generatePrimeBytes(
+    systemOpenSSL(),
+    bits,
+    safe,
+    addBytes,
+    remBytes,
+  );
+  if (prime === undefined)
+    throwOpenSSLError("Prime generation failed", "ERR_CRYPTO_OPERATION_FAILED");
+  return adoptArrayBuffer(prime, core.realm);
+}
+
+export function generatePrimeAsyncHost(
+  bits: number,
+  safe: boolean,
+  addValue: unknown,
+  remValue: unknown,
+  callback: unknown,
+): boolean {
+  if (!hasBlockingJobs()) return false;
+  const core = programRealmCore();
+  const addBytes =
+    addValue === undefined ? undefined : tryBorrowBytes(core, addValue, true);
+  const remBytes =
+    remValue === undefined ? undefined : tryBorrowBytes(core, remValue, true);
+  return submitGeneratePrimeJob(
+    bits,
+    safe,
+    addBytes,
+    remBytes,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: Uint8Array | undefined,
+    ): void => {
+      const realmCore = programRealmCore();
+      if (errorCode !== null || result === undefined) {
+        const err = createCodedRuntimeError(
+          realmCore.realm,
+          realmCore.hooks,
+          "error",
+          errorMessage ?? "Prime generation failed",
+          errorCode ?? "ERR_CRYPTO_OPERATION_FAILED",
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [
+        null,
+        adoptArrayBuffer(result, realmCore.realm),
+      ]);
+    },
+  );
+}
+
+export function checkPrimeSyncHost(
+  candidateValue: unknown,
+  checks: number,
+): boolean {
+  const core = programRealmCore();
+  const bytes = tryBorrowBytes(core, candidateValue, true);
+  if (bytes === undefined)
+    invalidArgType(
+      core,
+      "candidate",
+      "an instance of ArrayBuffer, Buffer, TypedArray, DataView, or bigint",
+      candidateValue,
+    );
+  const res = checkPrimeBytes(systemOpenSSL(), bytes, checks);
+  if (res < 0)
+    throwOpenSSLError("Prime check failed", "ERR_CRYPTO_OPERATION_FAILED");
+  return res === 1;
+}
+
+export function checkPrimeAsyncHost(
+  candidateValue: unknown,
+  checks: number,
+  callback: unknown,
+): boolean {
+  if (!hasBlockingJobs()) return false;
+  const core = programRealmCore();
+  const bytes = tryBorrowBytes(core, candidateValue, true);
+  if (bytes === undefined)
+    invalidArgType(
+      core,
+      "candidate",
+      "an instance of ArrayBuffer, Buffer, TypedArray, DataView, or bigint",
+      candidateValue,
+    );
+  return submitCheckPrimeJob(
+    bytes,
+    checks,
+    (
+      errorCode: string | null,
+      errorMessage: string | null,
+      result: boolean,
+    ): void => {
+      const realmCore = programRealmCore();
+      if (errorCode !== null) {
+        const err = createCodedRuntimeError(
+          realmCore.realm,
+          realmCore.hooks,
+          "error",
+          errorMessage ?? "Prime check failed",
+          errorCode,
+          undefined,
+          false,
+        );
+        invokeRealmCallback(callback, [err]);
+        return;
+      }
+      invokeRealmCallback(callback, [null, result]);
+    },
+  );
+}
+
+// ---------------------------------------------------------------------------
+// P3: DiffieHellman / DiffieHellmanGroup
+// ---------------------------------------------------------------------------
+
+export function createDhByLengthHost(
+  primeLength: number,
+  generator: number,
+  owner: unknown,
+): DhLifetime {
+  if (primeLength < 512)
+    typeError("Invalid DH parameters", "ERR_INVALID_ARG_VALUE");
+  const dh = createDhByLength(systemOpenSSL(), primeLength, generator);
+  if (dh === 0) typeError("Invalid DH parameters", "ERR_INVALID_ARG_VALUE");
+  return trackDh(dh, owner);
+}
+
+export function createDhByGroupHost(
+  groupName: string,
+  owner: unknown,
+): DhLifetime {
+  const dh = createDhByGroup(systemOpenSSL(), groupName);
+  if (dh === 0)
+    plainCodedError("Unknown DH group", "ERR_CRYPTO_UNKNOWN_DH_GROUP");
+  return trackDh(dh, owner);
+}
+
+export function createDhFromParamsHost(
+  primeValue: unknown,
+  primeEncoding: string | undefined,
+  genValue: unknown,
+  genEncoding: string | undefined,
+  owner: unknown,
+): DhLifetime {
+  const primeSlice = borrowByteSlice(
+    primeValue,
+    primeEncoding,
+    true,
+    keyScratch,
+    "sizeOrKey",
+  );
+  const primeCopy = new Uint8Array(primeSlice.length);
+  if (primeSlice.length > 0)
+    primeCopy.set(primeSlice.bytes.subarray(0, primeSlice.length));
+  const genSlice = borrowByteSlice(
+    genValue,
+    genEncoding,
+    true,
+    keyScratch,
+    "generator",
+  );
+  const genCopy = new Uint8Array(genSlice.length);
+  if (genSlice.length > 0)
+    genCopy.set(genSlice.bytes.subarray(0, genSlice.length));
+  const dh = createDhFromParams(systemOpenSSL(), primeCopy, genCopy);
+  if (dh === 0) typeError("Invalid DH parameters", "ERR_INVALID_ARG_VALUE");
+  return trackDh(dh, owner);
+}
+
+export function dhVerifyErrorHost(state: DhLifetime): number {
+  return dhVerifyError(systemOpenSSL(), state.address);
+}
+
+export function dhGenerateKeysHost(
+  state: DhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const ffi = systemOpenSSL();
+  if (!dhGenerateKeys(ffi, state.address))
+    throwOpenSSLError(
+      "Failed to generate Diffie-Hellman keys",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  const pub = dhGetPublicKey(ffi, state.address);
+  if (pub === undefined)
+    throwOpenSSLError(
+      "Failed to get Diffie-Hellman public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return formatBufferOutput(pub, encoding);
+}
+
+export function dhGetPrimeHost(
+  state: DhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const prime = dhGetPrime(systemOpenSSL(), state.address);
+  if (prime === undefined)
+    plainCodedError("No prime has been set", "ERR_CRYPTO_INVALID_STATE");
+  return formatBufferOutput(prime, encoding);
+}
+
+export function dhGetGeneratorHost(
+  state: DhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const gen = dhGetGenerator(systemOpenSSL(), state.address);
+  if (gen === undefined)
+    plainCodedError("No generator has been set", "ERR_CRYPTO_INVALID_STATE");
+  return formatBufferOutput(gen, encoding);
+}
+
+export function dhGetPublicKeyHost(
+  state: DhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const pub = dhGetPublicKey(systemOpenSSL(), state.address);
+  if (pub === undefined)
+    plainCodedError(
+      "No public key - did you forget to generate one?",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  return formatBufferOutput(pub, encoding);
+}
+
+export function dhGetPrivateKeyHost(
+  state: DhLifetime,
+  encoding: string | undefined,
+): unknown {
+  const priv = dhGetPrivateKey(systemOpenSSL(), state.address);
+  if (priv === undefined)
+    plainCodedError(
+      "No private key - did you forget to generate one?",
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  return formatBufferOutput(priv, encoding);
+}
+
+export function dhSetPublicKeyHost(
+  state: DhLifetime,
+  pubValue: unknown,
+  encoding: string | undefined,
+): void {
+  const slice = borrowByteSlice(pubValue, encoding, true, keyScratch, "key");
+  const bytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  if (!dhSetPublicKey(systemOpenSSL(), state.address, bytes))
+    throwOpenSSLError(
+      "Failed to set Diffie-Hellman public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+}
+
+export function dhSetPrivateKeyHost(
+  state: DhLifetime,
+  privValue: unknown,
+  encoding: string | undefined,
+): void {
+  const slice = borrowByteSlice(privValue, encoding, true, keyScratch, "key");
+  const bytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  if (!dhSetPrivateKey(systemOpenSSL(), state.address, bytes))
+    throwOpenSSLError(
+      "Failed to set Diffie-Hellman private key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+}
+
+export function dhComputeSecretHost(
+  state: DhLifetime,
+  otherPub: unknown,
+  inputEncoding: string | undefined,
+  outputEncoding: string | undefined,
+): unknown {
+  const slice = borrowByteSlice(
+    otherPub,
+    inputEncoding,
+    true,
+    keyScratch,
+    "otherPublicKey",
+  );
+  const pubBytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  const secret = dhComputeSecret(systemOpenSSL(), state.address, pubBytes);
+  if (secret === undefined)
+    throwOpenSSLError("Supplied key is too small", "ERR_CRYPTO_INVALID_KEYLEN");
+  return formatBufferOutput(secret, outputEncoding);
+}
+
+// ---------------------------------------------------------------------------
+// P3: X509Certificate
+// ---------------------------------------------------------------------------
+
+export function parseX509Host(input: unknown, owner: unknown): X509Lifetime {
+  const data = copyToBytes(input, true, "buffer");
+  const cert = parseX509Cert(systemOpenSSL(), data);
+  if (cert === 0)
+    throwOpenSSLError(
+      "Cannot parse X509 certificate",
+      "ERR_OSSL_PEM_NO_START_LINE",
+    );
+  return trackX509(cert, owner);
+}
+
+export function x509ToPemHost(state: X509Lifetime): string {
+  const pem = x509ToPem(systemOpenSSL(), state.address);
+  if (pem === undefined)
+    throwOpenSSLError(
+      "Failed to export X509 certificate",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return pem;
+}
+
+export function x509ToDerHost(state: X509Lifetime): unknown {
+  const der = x509ToDer(systemOpenSSL(), state.address);
+  if (der === undefined)
+    throwOpenSSLError(
+      "Failed to export X509 certificate",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return adoptNodeBuffer(programRealmCore(), der);
+}
+
+export function x509FingerprintHost(
+  state: X509Lifetime,
+  mdName: string,
+): string {
+  const fp = x509Fingerprint(systemOpenSSL(), state.address, mdName);
+  if (fp === undefined)
+    throwOpenSSLError(
+      "Failed to compute X509 fingerprint",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return fp;
+}
+
+export function x509SerialNumberHost(state: X509Lifetime): string {
+  return x509SerialNumber(systemOpenSSL(), state.address);
+}
+
+export function x509SubjectHost(state: X509Lifetime): string {
+  return x509Subject(systemOpenSSL(), state.address);
+}
+
+export function x509IssuerHost(state: X509Lifetime): string {
+  return x509Issuer(systemOpenSSL(), state.address);
+}
+
+export function x509ValidFromHost(state: X509Lifetime): string {
+  return x509ValidFrom(systemOpenSSL(), state.address);
+}
+
+export function x509ValidToHost(state: X509Lifetime): string {
+  return x509ValidTo(systemOpenSSL(), state.address);
+}
+
+export function x509IsCaHost(state: X509Lifetime): boolean {
+  return x509IsCa(systemOpenSSL(), state.address);
+}
+
+export function x509PublicKeyHost(state: X509Lifetime): PKeyLifetime {
+  const pkey = x509GetPublicKey(systemOpenSSL(), state.address);
+  if (pkey === 0)
+    throwOpenSSLError(
+      "Failed to extract X509 public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return trackPKey(pkey, undefined);
+}
+
+export function x509SubjectAltNameHost(
+  state: X509Lifetime,
+): string | undefined {
+  // NID_subject_alt_name = 85
+  return x509ExtensionText(systemOpenSSL(), state.address, 85);
+}
+
+export function x509InfoAccessHost(state: X509Lifetime): string | undefined {
+  // NID_info_access = 177
+  return x509ExtensionText(systemOpenSSL(), state.address, 177);
+}
+
+export function x509KeyUsageHost(state: X509Lifetime): unknown {
+  const list = x509KeyUsage(systemOpenSSL(), state.address);
+  if (list === undefined) return undefined;
+  const items: unknown[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const oid = list[i];
+    if (oid !== undefined) items.push(oid);
+  }
+  const core = programRealmCore();
+  return createArrayFromList(
+    items,
+    0,
+    core.realm.arrayPrototype,
+    core.realm,
+    core.hooks,
+  );
+}
+
+export function x509CheckHostHost(
+  state: X509Lifetime,
+  name: string,
+  flags: number,
+): string | undefined {
+  return x509CheckHost(systemOpenSSL(), state.address, name, flags);
+}
+
+export function x509CheckEmailHost(
+  state: X509Lifetime,
+  email: string,
+  flags: number,
+): string | undefined {
+  return x509CheckEmail(systemOpenSSL(), state.address, email, flags);
+}
+
+export function x509CheckIPHost(
+  state: X509Lifetime,
+  ip: string,
+  flags: number,
+): string | undefined {
+  return x509CheckIP(systemOpenSSL(), state.address, ip, flags);
+}
+
+export function x509CheckIssuedHost(
+  state: X509Lifetime,
+  otherState: X509Lifetime,
+): boolean {
+  return x509CheckIssued(systemOpenSSL(), state.address, otherState.address);
+}
+
+export function x509CheckPrivateKeyHost(
+  state: X509Lifetime,
+  pkeyState: PKeyLifetime,
+): boolean {
+  return x509CheckPrivateKey(systemOpenSSL(), state.address, pkeyState.address);
+}
+
+export function x509VerifyHost(
+  state: X509Lifetime,
+  pkeyState: PKeyLifetime,
+): boolean {
+  return x509Verify(systemOpenSSL(), state.address, pkeyState.address);
+}
+
+// ---------------------------------------------------------------------------
+// P3: Certificate (SPKAC)
+// ---------------------------------------------------------------------------
+
+function readAsn1Tlv(
+  der: Uint8Array,
+  offset: number,
+):
+  | {
+      readonly tag: number;
+      readonly valueOffset: number;
+      readonly valueLength: number;
+      readonly nextOffset: number;
+    }
+  | undefined {
+  if (offset + 2 > der.length) return undefined;
+  const tag = der[offset] ?? 0;
+  const firstLen = der[offset + 1] ?? 0;
+  let valueOffset = offset + 2;
+  let valueLength = firstLen;
+  if ((firstLen & 0x80) !== 0) {
+    const count = firstLen & 0x7f;
+    if (count === 0 || count > 4 || valueOffset + count > der.length)
+      return undefined;
+    valueLength = 0;
+    for (let i = 0; i < count; i++) {
+      valueLength = (valueLength << 8) | (der[valueOffset + i] ?? 0);
+    }
+    valueOffset += count;
+  }
+  const nextOffset = valueOffset + valueLength;
+  if (nextOffset > der.length) return undefined;
+  return { tag, valueOffset, valueLength, nextOffset };
+}
+
+function extractSpkacChallengeFromDer(der: Uint8Array): Uint8Array | undefined {
+  // NetscapeSPKI ::= SEQUENCE { spkac PublicKeyAndChallenge, ... }
+  const outer = readAsn1Tlv(der, 0);
+  if (outer === undefined || outer.tag !== 0x30) return undefined;
+  // PublicKeyAndChallenge ::= SEQUENCE { spki SubjectPublicKeyInfo, challenge IA5STRING }
+  const pkac = readAsn1Tlv(der, outer.valueOffset);
+  if (pkac === undefined || pkac.tag !== 0x30) return undefined;
+  // Skip SubjectPublicKeyInfo
+  const spki = readAsn1Tlv(der, pkac.valueOffset);
+  if (spki === undefined || spki.tag !== 0x30) return undefined;
+  // Read challenge IA5STRING (tag 0x16)
+  const challenge = readAsn1Tlv(der, spki.nextOffset);
+  if (challenge === undefined || challenge.tag !== 0x16) return undefined;
+  const out = new Uint8Array(challenge.valueLength);
+  out.set(
+    der.subarray(
+      challenge.valueOffset,
+      challenge.valueOffset + challenge.valueLength,
+    ),
+  );
+  return out;
+}
+
+export function spkacVerifyHost(
+  input: unknown,
+  encoding: string | undefined,
+): boolean {
+  const slice = borrowByteSlice(input, encoding, true, keyScratch, "spkac");
+  const bytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  return spkacVerify(systemOpenSSL(), bytes);
+}
+
+export function spkacExportPublicKeyHost(
+  input: unknown,
+  encoding: string | undefined,
+): unknown {
+  const slice = borrowByteSlice(input, encoding, true, keyScratch, "spkac");
+  const bytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  const pem = spkacExportPublicKey(systemOpenSSL(), bytes);
+  if (pem === undefined)
+    return adoptNodeBuffer(programRealmCore(), new Uint8Array(0));
+  return adoptNodeBuffer(programRealmCore(), pem);
+}
+
+export function spkacExportChallengeHost(
+  input: unknown,
+  encoding: string | undefined,
+): unknown {
+  const slice = borrowByteSlice(input, encoding, true, keyScratch, "spkac");
+  const bytes =
+    slice.length === slice.bytes.length
+      ? slice.bytes
+      : slice.bytes.subarray(0, slice.length);
+  if (!spkacIsValid(systemOpenSSL(), bytes))
+    return adoptNodeBuffer(programRealmCore(), new Uint8Array(0));
+  const b64Text = decodeUTF8(createUTF8Decoder(false, false), bytes) ?? "";
+  const der = bufferBytes(b64Text, "base64");
+  const challenge = extractSpkacChallengeFromDer(der);
+  if (challenge === undefined)
+    return adoptNodeBuffer(programRealmCore(), new Uint8Array(0));
+  return adoptNodeBuffer(programRealmCore(), challenge);
+}
+
+// ---------------------------------------------------------------------------
+// P3: Raw EC / OKP public key import/export (for WebCrypto)
+// ---------------------------------------------------------------------------
+
+export function importEcRawPublicKeyHost(
+  curveName: string,
+  data: unknown,
+): PKeyLifetime {
+  const raw = copyToBytes(data, true, "keyData");
+  const pkey = importEcRawPublicKey(systemOpenSSL(), curveName, raw);
+  if (pkey === 0)
+    throwOpenSSLError("Invalid raw EC public key", "ERR_CRYPTO_INVALID_KEYVAL");
+  return trackPKey(pkey, undefined);
+}
+
+export function exportEcRawPublicKeyHost(state: PKeyLifetime): unknown {
+  const raw = exportEcRawPublicKey(systemOpenSSL(), state.address);
+  if (raw === undefined)
+    throwOpenSSLError(
+      "Failed to export raw EC public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return adoptNodeBuffer(programRealmCore(), raw);
+}
+
+export function importOkpRawPublicKeyHost(
+  curveName: string,
+  data: unknown,
+): PKeyLifetime {
+  let nid = 0;
+  if (curveName === "Ed25519") nid = EVP_PKEY_ED25519;
+  else if (curveName === "Ed448") nid = EVP_PKEY_ED448;
+  else if (curveName === "X25519") nid = EVP_PKEY_X25519;
+  else if (curveName === "X448") nid = EVP_PKEY_X448;
+  else plainCodedError("Unsupported OKP curve", "ERR_CRYPTO_INVALID_KEYVAL");
+  const raw = copyToBytes(data, true, "keyData");
+  const pkey = importOkpJwk(systemOpenSSL(), nid, false, raw);
+  if (pkey === 0)
+    throwOpenSSLError(
+      "Invalid raw OKP public key",
+      "ERR_CRYPTO_INVALID_KEYVAL",
+    );
+  return trackPKey(pkey, undefined);
+}
+
+export function exportOkpRawPublicKeyHost(state: PKeyLifetime): unknown {
+  const raw = pkeyGetRawPublic(systemOpenSSL(), state.address);
+  if (raw === undefined)
+    throwOpenSSLError(
+      "Failed to export raw OKP public key",
+      "ERR_CRYPTO_OPERATION_FAILED",
+    );
+  return adoptNodeBuffer(programRealmCore(), raw);
 }

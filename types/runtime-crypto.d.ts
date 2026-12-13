@@ -48,6 +48,10 @@ declare module "node:crypto" {
     authTagLength?: number;
     encoding?: string;
   }
+  export interface SetAADOptions {
+    plaintextLength?: number;
+    encoding?: string;
+  }
   export class Cipheriv extends Transform<Input, Buffer> {
     constructor(
       algorithm: string,
@@ -64,7 +68,7 @@ declare module "node:crypto" {
     final(): Buffer;
     final(outputEncoding: string): string;
     setAutoPadding(autoPadding?: boolean): this;
-    setAAD(buffer: ArrayBufferView): this;
+    setAAD(buffer: Input, options?: string | SetAADOptions): this;
     getAuthTag(): Buffer;
   }
   export class Decipheriv extends Transform<Input, Buffer> {
@@ -83,7 +87,7 @@ declare module "node:crypto" {
     final(): Buffer;
     final(outputEncoding: string): string;
     setAutoPadding(autoPadding?: boolean): this;
-    setAAD(buffer: ArrayBufferView): this;
+    setAAD(buffer: Input, options?: string | SetAADOptions): this;
     setAuthTag(tag: ArrayBufferView): this;
   }
   export function createCipheriv(
@@ -150,6 +154,7 @@ declare module "node:crypto" {
     }): Buffer;
     export(options?: KeyExportOptions): Buffer | string | JsonWebKey;
     equals(otherKeyObject: KeyObject): boolean;
+    static from(key: CryptoKey): KeyObject;
   }
   export function createSecretKey(key: Bytes, encoding?: string): KeyObject;
   export interface KeyInputObject {
@@ -389,6 +394,272 @@ declare module "node:crypto" {
   ): void;
   export function getHashes(): string[];
   export function getCiphers(): string[];
+  export function getCurves(): string[];
+  export interface GeneratePrimeOptions {
+    add?: ArrayBuffer | ArrayBufferView | bigint;
+    rem?: ArrayBuffer | ArrayBufferView | bigint;
+    safe?: boolean;
+    bigint?: boolean;
+  }
+  export interface CheckPrimeOptions {
+    checks?: number;
+  }
+  export function generatePrimeSync(
+    size: number,
+    options?: GeneratePrimeOptions & { bigint?: false },
+  ): ArrayBuffer;
+  export function generatePrimeSync(
+    size: number,
+    options: GeneratePrimeOptions & { bigint: true },
+  ): bigint;
+  export function generatePrimeSync(
+    size: number,
+    options?: GeneratePrimeOptions,
+  ): ArrayBuffer | bigint;
+  export function generatePrime(
+    size: number,
+    callback: (err: Error | null, prime: ArrayBuffer) => void,
+  ): void;
+  export function generatePrime(
+    size: number,
+    options: GeneratePrimeOptions & { bigint?: false },
+    callback: (err: Error | null, prime: ArrayBuffer) => void,
+  ): void;
+  export function generatePrime(
+    size: number,
+    options: GeneratePrimeOptions & { bigint: true },
+    callback: (err: Error | null, prime: bigint) => void,
+  ): void;
+  export function generatePrime(
+    size: number,
+    options: GeneratePrimeOptions,
+    callback: (err: Error | null, prime: ArrayBuffer | bigint) => void,
+  ): void;
+  export function checkPrimeSync(
+    candidate: ArrayBuffer | ArrayBufferView | bigint,
+    options?: CheckPrimeOptions,
+  ): boolean;
+  export function checkPrime(
+    candidate: ArrayBuffer | ArrayBufferView | bigint,
+    callback: (err: Error | null, result: boolean) => void,
+  ): void;
+  export function checkPrime(
+    candidate: ArrayBuffer | ArrayBufferView | bigint,
+    options: CheckPrimeOptions,
+    callback: (err: Error | null, result: boolean) => void,
+  ): void;
+  export class DiffieHellmanGroup {
+    constructor(name: string);
+    readonly verifyError: number;
+    generateKeys(): Buffer;
+    generateKeys(encoding: string): string;
+    computeSecret(otherPublicKey: Bytes): Buffer;
+    computeSecret(otherPublicKey: string, inputEncoding: string): Buffer;
+    computeSecret(
+      otherPublicKey: Bytes,
+      inputEncoding: null | undefined,
+      outputEncoding: string,
+    ): string;
+    computeSecret(
+      otherPublicKey: string,
+      inputEncoding: string,
+      outputEncoding: string,
+    ): string;
+    getPrime(): Buffer;
+    getPrime(encoding: string): string;
+    getGenerator(): Buffer;
+    getGenerator(encoding: string): string;
+    getPublicKey(): Buffer;
+    getPublicKey(encoding: string): string;
+    getPrivateKey(): Buffer;
+    getPrivateKey(encoding: string): string;
+  }
+  export class DiffieHellman {
+    constructor(primeLength: number, generator?: number);
+    constructor(
+      prime: Bytes,
+      primeEncoding?: string | number | Bytes,
+      generator?: number | Bytes | string,
+      generatorEncoding?: string,
+    );
+    readonly verifyError: number;
+    generateKeys(): Buffer;
+    generateKeys(encoding: string): string;
+    computeSecret(otherPublicKey: Bytes): Buffer;
+    computeSecret(otherPublicKey: string, inputEncoding: string): Buffer;
+    computeSecret(
+      otherPublicKey: Bytes,
+      inputEncoding: null | undefined,
+      outputEncoding: string,
+    ): string;
+    computeSecret(
+      otherPublicKey: string,
+      inputEncoding: string,
+      outputEncoding: string,
+    ): string;
+    getPrime(): Buffer;
+    getPrime(encoding: string): string;
+    getGenerator(): Buffer;
+    getGenerator(encoding: string): string;
+    getPublicKey(): Buffer;
+    getPublicKey(encoding: string): string;
+    getPrivateKey(): Buffer;
+    getPrivateKey(encoding: string): string;
+    setPublicKey(publicKey: Bytes, encoding?: string): void;
+    setPrivateKey(privateKey: Bytes, encoding?: string): void;
+  }
+  export function createDiffieHellman(
+    primeLength: number,
+    generator?: number,
+  ): DiffieHellman;
+  export function createDiffieHellman(
+    prime: Bytes,
+    primeEncoding?: string | number | Bytes,
+    generator?: number | Bytes | string,
+    generatorEncoding?: string,
+  ): DiffieHellman;
+  export function createDiffieHellmanGroup(name: string): DiffieHellmanGroup;
+  export function getDiffieHellman(groupName: string): DiffieHellmanGroup;
+  export interface X509CheckOptions {
+    subject?: "default" | "always" | "never";
+    wildcards?: boolean;
+    partialWildcards?: boolean;
+    multiLabelWildcards?: boolean;
+    singleLabelSubdomains?: boolean;
+  }
+  export class X509Certificate {
+    constructor(buffer: Bytes);
+    readonly ca: boolean;
+    readonly fingerprint: string;
+    readonly fingerprint256: string;
+    readonly fingerprint512: string;
+    readonly infoAccess: string | undefined;
+    readonly issuer: string;
+    readonly issuerCertificate: X509Certificate | undefined;
+    readonly keyUsage: string[] | undefined;
+    readonly publicKey: KeyObject;
+    readonly raw: Buffer;
+    readonly serialNumber: string;
+    readonly subject: string;
+    readonly subjectAltName: string | undefined;
+    readonly validFrom: string;
+    readonly validFromDate: Date;
+    readonly validTo: string;
+    readonly validToDate: Date;
+    checkEmail(email: string, options?: X509CheckOptions): string | undefined;
+    checkHost(name: string, options?: X509CheckOptions): string | undefined;
+    checkIP(ip: string, options?: X509CheckOptions): string | undefined;
+    checkIssued(otherCert: X509Certificate): boolean;
+    checkPrivateKey(privateKey: KeyObject): boolean;
+    verify(publicKey: KeyObject): boolean;
+    toString(): string;
+    toJSON(): string;
+  }
+  export interface CertificateInstance {
+    exportChallenge(spkac: Bytes, encoding?: string): Buffer;
+    exportPublicKey(spkac: Bytes, encoding?: string): Buffer;
+    verifySpkac(spkac: Bytes): boolean;
+  }
+  export interface CertificateConstructor {
+    new (): CertificateInstance;
+    (): CertificateInstance;
+    exportChallenge(spkac: Bytes, encoding?: string): Buffer;
+    exportPublicKey(spkac: Bytes, encoding?: string): Buffer;
+    verifySpkac(spkac: Bytes): boolean;
+  }
+  export const Certificate: CertificateConstructor;
+  export class CryptoKey {
+    readonly type: "secret" | "public" | "private";
+    readonly extractable: boolean;
+    readonly algorithm: Record<string, unknown>;
+    readonly usages: string[];
+  }
+  export interface CryptoKeyPair {
+    publicKey: CryptoKey;
+    privateKey: CryptoKey;
+  }
+  export class SubtleCrypto {
+    digest(
+      algorithm: string | { name: string },
+      data: ArrayBuffer | ArrayBufferView,
+    ): Promise<ArrayBuffer>;
+    generateKey(
+      algorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: string[],
+    ): Promise<CryptoKey | CryptoKeyPair>;
+    importKey(
+      format: "raw" | "pkcs8" | "spki" | "jwk",
+      keyData: ArrayBuffer | ArrayBufferView | JsonWebKey,
+      algorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: string[],
+    ): Promise<CryptoKey>;
+    exportKey(format: "jwk", key: CryptoKey): Promise<JsonWebKey>;
+    exportKey(
+      format: "raw" | "pkcs8" | "spki",
+      key: CryptoKey,
+    ): Promise<ArrayBuffer>;
+    exportKey(
+      format: "raw" | "pkcs8" | "spki" | "jwk",
+      key: CryptoKey,
+    ): Promise<ArrayBuffer | JsonWebKey>;
+    encrypt(
+      algorithm: string | Record<string, unknown>,
+      key: CryptoKey,
+      data: ArrayBuffer | ArrayBufferView,
+    ): Promise<ArrayBuffer>;
+    decrypt(
+      algorithm: string | Record<string, unknown>,
+      key: CryptoKey,
+      data: ArrayBuffer | ArrayBufferView,
+    ): Promise<ArrayBuffer>;
+    sign(
+      algorithm: string | Record<string, unknown>,
+      key: CryptoKey,
+      data: ArrayBuffer | ArrayBufferView,
+    ): Promise<ArrayBuffer>;
+    verify(
+      algorithm: string | Record<string, unknown>,
+      key: CryptoKey,
+      signature: ArrayBuffer | ArrayBufferView,
+      data: ArrayBuffer | ArrayBufferView,
+    ): Promise<boolean>;
+    deriveBits(
+      algorithm: string | Record<string, unknown>,
+      baseKey: CryptoKey,
+      length?: number | null,
+    ): Promise<ArrayBuffer>;
+    deriveKey(
+      algorithm: string | Record<string, unknown>,
+      baseKey: CryptoKey,
+      derivedKeyAlgorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: string[],
+    ): Promise<CryptoKey>;
+    wrapKey(
+      format: "raw" | "pkcs8" | "spki" | "jwk",
+      key: CryptoKey,
+      wrappingKey: CryptoKey,
+      wrapAlgorithm: string | Record<string, unknown>,
+    ): Promise<ArrayBuffer>;
+    unwrapKey(
+      format: "raw" | "pkcs8" | "spki" | "jwk",
+      wrappedKey: ArrayBuffer | ArrayBufferView,
+      unwrappingKey: CryptoKey,
+      unwrapAlgorithm: string | Record<string, unknown>,
+      unwrappedKeyAlgorithm: string | Record<string, unknown>,
+      extractable: boolean,
+      keyUsages: string[],
+    ): Promise<CryptoKey>;
+  }
+  export class Crypto {
+    readonly subtle: SubtleCrypto;
+    getRandomValues<T extends ArrayBufferView>(typedArray: T): T;
+    randomUUID(): `${string}-${string}-${string}-${string}-${string}`;
+  }
+  export const subtle: SubtleCrypto;
+  export const webcrypto: Crypto;
   export const constants: Readonly<Record<string, number | string>>;
   export function hash(
     algorithm: string,
@@ -418,6 +689,10 @@ declare module "node:crypto" {
     Verify: typeof Verify;
     KeyObject: typeof KeyObject;
     ECDH: typeof ECDH;
+    DiffieHellman: typeof DiffieHellman;
+    DiffieHellmanGroup: typeof DiffieHellmanGroup;
+    X509Certificate: typeof X509Certificate;
+    Certificate: typeof Certificate;
     createCipheriv: typeof createCipheriv;
     createDecipheriv: typeof createDecipheriv;
     createSign: typeof createSign;
@@ -434,7 +709,14 @@ declare module "node:crypto" {
     publicEncrypt: typeof publicEncrypt;
     privateDecrypt: typeof privateDecrypt;
     createECDH: typeof createECDH;
+    createDiffieHellman: typeof createDiffieHellman;
+    createDiffieHellmanGroup: typeof createDiffieHellmanGroup;
+    getDiffieHellman: typeof getDiffieHellman;
     diffieHellman: typeof diffieHellman;
+    generatePrime: typeof generatePrime;
+    generatePrimeSync: typeof generatePrimeSync;
+    checkPrime: typeof checkPrime;
+    checkPrimeSync: typeof checkPrimeSync;
     randomBytes: typeof randomBytes;
     randomFill: typeof randomFill;
     randomFillSync: typeof randomFillSync;
@@ -449,9 +731,12 @@ declare module "node:crypto" {
     hkdfSync: typeof hkdfSync;
     getHashes: typeof getHashes;
     getCiphers: typeof getCiphers;
+    getCurves: typeof getCurves;
     constants: typeof constants;
     hash: typeof hash;
     randomUUID: typeof randomUUID;
+    webcrypto: typeof webcrypto;
+    subtle: typeof subtle;
   };
   export default crypto;
 }
