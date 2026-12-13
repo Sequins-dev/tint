@@ -380,3 +380,50 @@ test("derived private elements reject a non-extensible return override in the cl
   // The field initializer runs before PrivateFieldAdd rejects the receiver.
   assert.deepEqual(order, ["initializer", "initializer"]);
 });
+
+test("zero-field ConstructSite warms empty classes with a shared root shape and invalidates on prototype mutation", () => {
+  const { callee: realm } = realms();
+  const emptyClass = objects.createBaseClass(
+    "Empty",
+    0,
+    undefined,
+    [],
+    realm,
+    hooks,
+  );
+  const proto = objects.getOwnProperty(emptyClass, "prototype")!
+    .value as OrdinaryObject<ScriptPropertyKey, unknown>;
+  const site = objects.createConstructSite([]);
+  assert.equal(
+    objects.warmConstructSite(emptyClass, emptyClass, false, realm, site),
+    true,
+  );
+  const inst = objects.createConstructedObject0(site, true);
+  assert.ok(inst !== undefined);
+  assert.equal(inst.prototype, proto);
+  assert.equal(inst.internalShape, proto.internalRareSlots?.internalChildShape);
+  assert.equal(inst.internalShape?.keys.length, 0);
+  // Mutating the prototype advances propertyEpoch and invalidates rechecked allocation.
+  objects.defineOwnProperty(
+    proto,
+    "tag",
+    {
+      fields: 51,
+      value: 1,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+      get: undefined,
+      set: undefined,
+    },
+    hooks,
+  );
+  assert.equal(objects.createConstructedObject0(site, true), undefined);
+  assert.equal(
+    objects.warmConstructSite(emptyClass, emptyClass, false, realm, site),
+    true,
+  );
+  const inst2 = objects.createConstructedObject0(site, true);
+  assert.ok(inst2 !== undefined);
+  assert.equal(inst2.prototype, proto);
+});

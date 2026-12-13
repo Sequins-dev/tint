@@ -410,6 +410,51 @@ function hostCreateNativeSourceFunction(
   )(implementation, wrappedInvoke, ...rest);
 }
 
+function hostCreateBaseClass(
+  name: unknown,
+  length: unknown,
+  body: unknown,
+  fields: unknown,
+  realm: unknown,
+  hooks: unknown,
+  preparedPrototype?: unknown,
+  privateMethods?: unknown,
+  initializers?: unknown,
+  scriptInvoke?: (...args: unknown[]) => unknown,
+): unknown {
+  const wrappedInvoke =
+    scriptInvoke === undefined
+      ? undefined
+      : function (
+          callee: unknown,
+          receiver: unknown,
+          newTarget: unknown,
+          argumentsList: readonly unknown[] | undefined,
+          ...directArgs: unknown[]
+        ): unknown {
+          nativeSourceArgStack.push(
+            argumentsList !== undefined ? argumentsList : directArgs,
+          );
+          try {
+            return scriptInvoke(callee, receiver, newTarget, argumentsList);
+          } finally {
+            nativeSourceArgStack.pop();
+          }
+        };
+  return (runtime.createBaseClass as (...args: unknown[]) => unknown)(
+    name,
+    length,
+    body,
+    fields,
+    realm,
+    hooks,
+    preparedPrototype,
+    privateMethods,
+    initializers,
+    wrappedInvoke,
+  );
+}
+
 /** Instantiate a lowered module's printed entry over this checkout's runtime. */
 export function instantiateLoweredModule(module: Module): Entry {
   const printed = printLoweredModule(module);
@@ -431,7 +476,9 @@ export function instantiateLoweredModule(module: Module): Entry {
               ? hostSourceArgumentCount
               : name === "createNativeSourceFunction"
                 ? hostCreateNativeSourceFunction
-                : source[name],
+                : name === "createBaseClass"
+                  ? hostCreateBaseClass
+                  : source[name],
       );
     }
   }

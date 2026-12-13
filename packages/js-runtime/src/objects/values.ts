@@ -18,6 +18,7 @@ import {
   isOrdinaryPrototypeChain,
   propertyEpoch,
   ensureExoticSlots,
+  ensurePrototypeChildShape,
   getProperty,
   setProperty,
   deleteProperty,
@@ -315,7 +316,22 @@ export function warmConstructSite(
     if (!applyRead.ok || applyRead.value !== fnApply) return false;
   }
   const keys = site.constructKeys;
-  if (keys.length === 0 || keys.length > 8) return false;
+  if (keys.length > 8) return false;
+  if (keys.length === 0) {
+    if (proto.internalMethods !== undefined) return false;
+    if ((proto.internalFlags & objectFlagUsedAsPrototype) === 0)
+      markPrototype<ScriptPropertyKey, unknown>(proto);
+    const rootShape = ensurePrototypeChildShape<ScriptPropertyKey, unknown>(
+      proto,
+      undefined,
+    );
+    site.constructCtor = target;
+    site.constructProto = proto;
+    site.constructRoot = rootShape;
+    site.constructShape = rootShape;
+    site.constructEpoch = propertyEpoch.propertyEpochTick;
+    return true;
+  }
   let cursor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = proto;
   while (cursor !== undefined) {
     if (cursor.internalMethods !== undefined) return false;
@@ -488,10 +504,43 @@ export function warmGlobalChain(
   return true;
 }
 
-/** Direct fixed-arity final-shape constructor allocators (1..8 own fields).
+/** Direct fixed-arity final-shape constructor allocators (0..8 own fields).
  * Callers guard with `warmConstructSite` (or its inline epoch/ctor fast check)
  * before evaluating constructor field values. When `recheckEpoch` is false,
  * the caller already proved no intervening code could mutate `propertyEpoch`. */
+export function createConstructedObject0(
+  site: ConstructSite,
+  recheckEpoch: boolean,
+): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
+  const proto = site.constructProto;
+  const shape = site.constructShape;
+  if (
+    proto !== undefined &&
+    shape !== undefined &&
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
+  )
+    return {
+      internalShape: shape,
+      prototype: proto,
+      internalFlags: objectFlagExtensible,
+      internalPropertyEpoch: 0,
+      internalValues: undefined,
+      internalRegisterCall: undefined,
+      internalArrayElements: undefined,
+      internalMethods: undefined,
+      internalRareSlots: undefined,
+      internalValue0: undefined,
+      internalValue1: undefined,
+      internalValue2: undefined,
+      internalValue3: undefined,
+      internalValue4: undefined,
+      internalValue5: undefined,
+      internalValue6: undefined,
+      internalValue7: undefined,
+    };
+  return undefined;
+}
 export function createConstructedObject1(
   site: ConstructSite,
   v0: unknown,

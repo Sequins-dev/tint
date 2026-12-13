@@ -884,3 +884,219 @@ test("outer ScalarObjectSlot respects explicit TypeScript type contracts and doe
     "expected projectPropertyContract on both declaration and reassignment of typed local p",
   );
 });
+
+test("base class constructors inline via createConstructedObject0..N and scalar-replace non-escaping instances", () => {
+  const source = [
+    "class Empty {}",
+    "class Pair {",
+    "  constructor(a, b) { this.a = a; this.b = b; }",
+    "  sum() { return this.a + this.b; }",
+    "}",
+    "const ExprPair = class {",
+    "  constructor(x, y) { this.x = x; this.y = y; }",
+    "};",
+    "class TreeNode {",
+    "  constructor(left, right) { this.left = left; this.right = right; }",
+    "}",
+    "function buildTree(d) {",
+    "  return d > 0 ? new TreeNode(buildTree(d - 1), buildTree(d - 1)) : new TreeNode(null, null);",
+    "}",
+    "function countTree(n) {",
+    "  return n.left === null ? 1 : 1 + countTree(n.left) + countTree(n.right);",
+    "}",
+    "function testAll() {",
+    "  let s = 0;",
+    "  for (let i = 0; i < 5; i++) {",
+    "    const e = new Empty();",
+    "    if (e instanceof Empty && Object.getPrototypeOf(e) === Empty.prototype) s += 1;",
+    "    const p = new Pair(i, i + 10);",
+    "    s += p.a + p.b;",
+    "    const ep = new ExprPair(i, 2);",
+    "    s += ep.x * ep.y;",
+    "  }",
+    "  const escaping = new Pair(3, 4);",
+    "  return s + ':' + escaping.sum() + ':' + (escaping instanceof Pair) + ':' + (escaping.constructor === Pair) + ':' + countTree(buildTree(3));",
+    "}",
+    "print(testAll());",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let ctor0Calls = 0;
+  let ctor2Calls = 0;
+  let warmCalls = 0;
+  let scriptEntryConstructs = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier") {
+        if (node.callee.name === "createConstructedObject0") ctor0Calls++;
+        if (node.callee.name === "createConstructedObject2") ctor2Calls++;
+        if (node.callee.name === "warmConstructSite") warmCalls++;
+        if (node.callee.name === "resolveScriptConstructEntry")
+          scriptEntryConstructs++;
+      }
+      return node;
+    },
+  });
+  assert.ok(
+    ctor0Calls >= 1,
+    "expected createConstructedObject0 for new Empty()",
+  );
+  assert.ok(
+    ctor2Calls >= 2,
+    "expected createConstructedObject2 for escaping TreeNode/Pair",
+  );
+  assert.ok(
+    warmCalls >= 3,
+    "expected warmConstructSite for class constructors",
+  );
+  assert.ok(
+    scriptEntryConstructs >= 1,
+    "expected resolveScriptConstructEntry fallback path",
+  );
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, ["95:7:true:true:15"]);
+});
+
+test("base class fast paths preserve full ECMAScript class semantics and edge cases", () => {
+  const source = [
+    "class Empty {}",
+    "class Pair {",
+    "  constructor(a, b) { this.a = a; this.b = b; }",
+    "  tag() { return this.a + ':' + this.b; }",
+    "}",
+    // Non-inlined base class (loop in constructor -> uses direct script entry)
+    "class Accum {",
+    "  constructor(n) {",
+    "    let total = 0;",
+    "    for (let i = 1; i <= n; i++) total += i;",
+    "    this.total = total;",
+    "  }",
+    "}",
+    // Default parameter side effect must NOT run when called without `new`
+    "let defaultRan = 0;",
+    "class Guarded {",
+    "  constructor(x = (defaultRan++, 1)) { this.x = x; }",
+    "}",
+    // Explicit object vs primitive return values
+    "const overrideObj = { custom: 99 };",
+    "class ReturnTest {",
+    "  constructor(mode) {",
+    "    this.orig = 1;",
+    "    if (mode === 'obj') return overrideObj;",
+    "    if (mode === 'num') return 42;",
+    "    if (mode === 'str') return 'hi';",
+    "    if (mode === 'null') return null;",
+    "  }",
+    "}",
+    // new.target observation
+    "class TargetCheck {",
+    "  constructor() { this.nt = new.target; }",
+    "}",
+    // Subclassing / extends / super()
+    "class SubPair extends Pair {",
+    "  constructor(a, b, c) { super(a, b); this.c = c; }",
+    "  tag() { return super.tag() + ':' + this.c; }",
+    "}",
+    "class ImplicitSub extends Pair {}",
+    "class NullBase extends null {",
+    "  constructor() { return Object.create(new.target.prototype); }",
+    "}",
+    // Fields, private fields, private methods, static blocks
+    "const order = [];",
+    "class WithElements {",
+    "  #secret = (order.push('privField'), 7);",
+    "  pub = (order.push('pubField'), 11);",
+    "  #getSecret() { return this.#secret; }",
+    "  constructor(x) { order.push('ctor'); this.x = x + this.#getSecret(); }",
+    "}",
+    // Named class expression immutable inner binding
+    "let OuterAlias = class InnerClass {",
+    "  constructor() { this.self = InnerClass; }",
+    "};",
+    "const OrigInner = OuterAlias;",
+    "OuterAlias = function() {};",
+    // 1. Calling classes without `new` throws TypeError (both inline-eligible, empty, and non-inlined)
+    "function checkNoNew(fn) {",
+    "  try { fn(); return 'no-throw'; } catch (e) { return e instanceof TypeError ? 'TypeError' : 'other'; }",
+    "}",
+    "let directCallErr = '';",
+    "try { Empty(); } catch (e) { directCallErr += (e instanceof TypeError ? 'E' : 'x'); }",
+    "try { Pair(1, 2); } catch (e) { directCallErr += (e instanceof TypeError ? 'P' : 'x'); }",
+    "try { Accum(3); } catch (e) { directCallErr += (e instanceof TypeError ? 'A' : 'x'); }",
+    "try { Guarded(); } catch (e) { directCallErr += (e instanceof TypeError ? 'G' : 'x'); }",
+    "try { Pair.call(null, 1, 2); } catch (e) { directCallErr += (e instanceof TypeError ? 'C' : 'x'); }",
+    "try { Reflect.apply(Pair, null, [1, 2]); } catch (e) { directCallErr += (e instanceof TypeError ? 'R' : 'x'); }",
+    "print('noNew=' + directCallErr + ':' + checkNoNew(Empty) + ':' + checkNoNew(Pair) + ':' + defaultRan);",
+    // 2. Dynamic construction via helper (hits direct script entry, not static inline)
+    "function makeDyn(C, a, b) { return new C(a, b); }",
+    "const dynEmpty = makeDyn(Empty);",
+    "const dynPair = makeDyn(Pair, 5, 6);",
+    "const dynAccum = makeDyn(Accum, 4);",
+    "print('dyn=' + (dynEmpty instanceof Empty) + ':' + dynPair.tag() + ':' + dynAccum.total);",
+    // 3. Explicit object vs primitive return
+    "const rObj = new ReturnTest('obj');",
+    "const rNum = new ReturnTest('num');",
+    "const rStr = new ReturnTest('str');",
+    "const rNull = new ReturnTest('null');",
+    "print('ret=' + (rObj === overrideObj) + ':' + (rNum instanceof ReturnTest) + ':' + rNum.orig + ':' + (rStr instanceof ReturnTest) + ':' + (rNull instanceof ReturnTest));",
+    // 4. new.target & Reflect.construct
+    "function OtherTarget() {}",
+    "OtherTarget.prototype.marker = 'other';",
+    "const tDirect = new TargetCheck();",
+    "const tReflect = Reflect.construct(TargetCheck, [], OtherTarget);",
+    "const pReflect = Reflect.construct(Pair, [8, 9], OtherTarget);",
+    "print('nt=' + (tDirect.nt === TargetCheck) + ':' + (tReflect.nt === OtherTarget) + ':' + (Object.getPrototypeOf(tReflect) === OtherTarget.prototype) + ':' + pReflect.marker + ':' + pReflect.a + ':' + pReflect.b);",
+    // 5. Subclasses & super()
+    "const sp = new SubPair(1, 2, 3);",
+    "const isub = new ImplicitSub(4, 5);",
+    "const nb = new NullBase();",
+    "print('sub=' + sp.tag() + ':' + (sp instanceof Pair) + ':' + (sp instanceof SubPair) + ':' + isub.tag() + ':' + (nb instanceof NullBase) + ':' + (Object.getPrototypeOf(NullBase.prototype) === null));",
+    // 6. Fields, private fields/methods, initialization order
+    "const we = new WithElements(10);",
+    "print('el=' + order.join(',') + ':' + we.pub + ':' + we.x);",
+    // 7. Inner immutable class name preserved after outer reassignment
+    "const innerInst = new OrigInner();",
+    "print('inner=' + (innerInst.self === OrigInner));",
+    // 8. Non-writable / non-configurable prototype
+    "const pDesc = Object.getOwnPropertyDescriptor(Pair, 'prototype');",
+    "print('pdesc=' + pDesc.writable + ':' + pDesc.enumerable + ':' + pDesc.configurable);",
+    // 9. Prototype mutation invalidates cached ConstructSite via propertyEpochTick
+    "const setterLog = [];",
+    "function makePair(a, b) { return new Pair(a, b); }",
+    "const p1 = makePair(1, 2);",
+    "Object.defineProperty(Pair.prototype, 'a', { set(v) { setterLog.push(v); }, configurable: true });",
+    "const p2 = makePair(77, 88);",
+    "delete Pair.prototype.a;",
+    "print('protoMut=' + p1.a + ':' + setterLog.join(',') + ':' + ('a' in p2) + ':' + p2.b);",
+    // 10. Reassigning class binding invalidates inline guard
+    "class Reassignable { constructor(v) { this.v = v; } }",
+    "function makeR(v) { return new Reassignable(v); }",
+    "const r1 = makeR(10);",
+    "Reassignable = class { constructor(v) { this.v = v * 100; } };",
+    "const r2 = makeR(10);",
+    "print('reassign=' + r1.v + ':' + r2.v);",
+    // 11. Proxy wrapping a base class
+    "let proxyCalls = 0;",
+    "const PProxy = new Proxy(Pair, { construct(t, args, nt) { proxyCalls++; return Reflect.construct(t, args, nt); } });",
+    "const pp = new PProxy(3, 4);",
+    "print('proxy=' + proxyCalls + ':' + pp.a + ':' + pp.b);",
+  ].join("\n");
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "noNew=EPAGCR:TypeError:TypeError:0",
+    "dyn=true:5:6:10",
+    "ret=true:true:1:true:true",
+    "nt=true:true:true:other:8:9",
+    "sub=1:2:3:true:true:4:5:true:true",
+    "el=privField,pubField,ctor:11:17",
+    "inner=true",
+    "pdesc=false:false:false",
+    "protoMut=1:77:false:88",
+    "reassign=10:1000",
+    "proxy=1:3:4",
+  ]);
+});

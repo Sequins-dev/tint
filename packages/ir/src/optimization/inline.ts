@@ -346,12 +346,13 @@ function isScriptInlineIntrinsic(fn: FunctionIR): boolean {
   );
 }
 /** Fixed-arity JS object literal and constructor fast-path allocators
- * (`createLiteralObject1..4`, `createConstructedObject1..8`): recognized by
- * their IR shape (returns an object reference, takes at least one `general`
- * field value parameter, allocates one wide `OrdinaryObject` record with at
- * least 16 fields, and has at most one fallback `call`). Exempt from the small
- * `maxExpansion`/`referenceAllowance` caps so hot allocation sites expand
- * directly to bump-pointer allocation. */
+ * (`createLiteralObject1..4`, `createConstructedObject0..8`): recognized by
+ * their IR shape (returns an object reference, takes either at least one
+ * `general` field value parameter or `(reference, boolean)` with zero calls
+ * for `createConstructedObject0`, allocates one wide `OrdinaryObject` record
+ * with at least 16 fields, and has at most one fallback `call`). Exempt from
+ * the small `maxExpansion`/`referenceAllowance` caps so hot allocation sites
+ * expand directly to bump-pointer allocation. */
 function isScriptObjectAllocator(fn: FunctionIR, module: ModuleIR): boolean {
   if (fn.returnType !== "reference" && fn.returnType !== "optional-reference")
     return false;
@@ -362,7 +363,17 @@ function isScriptObjectAllocator(fn: FunctionIR, module: ModuleIR): boolean {
       break;
     }
   }
-  if (!hasGeneralParam) return false;
+  const p0 = fn.parameters[0],
+    p1 = fn.parameters[1];
+  const isZeroFieldCtor =
+    !hasGeneralParam &&
+    fn.returnType === "optional-reference" &&
+    fn.parameters.length === 2 &&
+    p0 !== undefined &&
+    p1 !== undefined &&
+    fn.slots[p0] === "reference" &&
+    fn.slots[p1] === "boolean";
+  if (!hasGeneralParam && !isZeroFieldCtor) return false;
   const records = module.records;
   if (records === undefined) return false;
   let wideRecordNew = 0,
@@ -381,6 +392,7 @@ function isScriptObjectAllocator(fn: FunctionIR, module: ModuleIR): boolean {
       }
     }
   }
+  if (isZeroFieldCtor && calls !== 0) return false;
   return wideRecordNew === 1 && otherRecordNew === 0 && calls <= 1;
 }
 /** Steady-state packed array append fast path (`scriptArrayPushFast`):

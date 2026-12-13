@@ -3,8 +3,12 @@ import {
   type ClassFieldDecoration,
 } from "./class-decorators.ts";
 import {
-  createSourceExecutionContext,
   createFunctionRealmContext,
+  functionExecutionContext,
+  enterExecutionName,
+  leaveExecutionName,
+  enterSourceCall,
+  exitSourceCall,
 } from "./jobs.ts";
 import { propertyFunctionName } from "./symbols.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
@@ -26,6 +30,7 @@ import {
   type OrdinaryObject,
   type ObjectHooks,
   type ObjectCall,
+  type ObjectScriptCall,
   type ObjectExecutionContext,
 } from "./operations.ts";
 import {
@@ -462,48 +467,92 @@ export function createBaseClass(
   preparedPrototype:
     OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
   privateMethods: readonly ClassPrivateMethod[] = [],
-  initializers: readonly unknown[] = [],
+  initializers?: readonly unknown[],
+  scriptInvoke?: ObjectScriptCall<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  let prototype = preparedPrototype;
-  if (prototype === undefined)
-    prototype = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
-  const execution = createSourceExecutionContext(realm);
+  const resolvedPrototype: OrdinaryObject<ScriptPropertyKey, unknown> =
+    preparedPrototype !== undefined
+      ? preparedPrototype
+      : createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+  const agent = realm.agent;
+  const entryContext = functionExecutionContext(realm);
   const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =
     createConstructorObject<ScriptPropertyKey, unknown>(
       realm.functionPrototype,
-      (receiver, args): unknown => {
+      (_receiver, _args): unknown => {
         throw createRuntimeError(realm, "type");
       },
       (args, newTarget): unknown => {
         // OrdinaryCreateFromConstructor precedes PrepareForOrdinaryCall, so its
         // abrupt completions (such as GetFunctionRealm of a revoked proxy
         // newTarget) are created in the caller's realm, not the class realm.
+        // A class constructor's own "prototype" is non-writable and
+        // non-configurable, so when newTarget === constructor use it directly.
         const instance = createObject<ScriptPropertyKey, unknown>(
-          constructorPrototype(newTarget, "object", realm, hooks),
+          newTarget === constructor
+            ? resolvedPrototype
+            : constructorPrototype(newTarget, "object", realm, hooks),
         );
-        return execution.run((): unknown => {
+        const trace = enterExecutionName(
+          agent,
+          "",
+          entryContext.scriptOrModule,
+        );
+        const barrier = enterSourceCall(agent, undefined);
+        const previousContext = agent.activeContext;
+        const previousDepth = agent.executionContextDepth;
+        agent.executionContextDepth = previousDepth + 1;
+        agent.activeContext = entryContext;
+        try {
           // InitializeInstanceElements precedes parameter defaults and the body.
-          initializeClassPrivateMethods(instance, privateMethods, realm);
-          runClassInitializers(initializers, instance, realm);
-          initializeClassFields(instance, fields, realm, hooks);
+          if (privateMethods.length !== 0)
+            initializeClassPrivateMethods(instance, privateMethods, realm);
+          if (initializers !== undefined && initializers.length !== 0)
+            runClassInitializers(initializers, instance, realm);
+          if (fields.length !== 0)
+            initializeClassFields(instance, fields, realm, hooks);
           const returned =
             body === undefined ? undefined : body(instance, args, newTarget);
           if (viewObjectValue(returned, realm.objectPrototype) === undefined) {
-            finishReadonlyClassFields(
-              instance,
-              fields,
-              realm,
-              viewObjectValue(newTarget, realm.objectPrototype),
-              constructor,
-            );
+            if (fields.length !== 0)
+              finishReadonlyClassFields(
+                instance,
+                fields,
+                realm,
+                viewObjectValue(newTarget, realm.objectPrototype),
+                constructor,
+              );
             return instance;
           }
           return returned;
-        });
+        } finally {
+          agent.executionContextDepth = previousDepth;
+          agent.activeContext = previousContext;
+          exitSourceCall(agent, barrier);
+          leaveExecutionName(agent, trace);
+        }
       },
       classConstructorContext(realm),
     );
-  initializeClassConstructor(constructor, prototype, name, length, hooks);
+  initializeClassConstructor(
+    constructor,
+    resolvedPrototype,
+    name,
+    length,
+    hooks,
+  );
+  if (scriptInvoke !== undefined) {
+    constructor.internalRegisterCall = {
+      context: entryContext,
+      traceName: name,
+      callerPolicy: "opaque",
+      constructible: true,
+      forwardingTag: 0,
+      invoke: undefined,
+      invokeWide: undefined,
+      scriptInvoke,
+    };
+  }
   return constructor;
 }
 
