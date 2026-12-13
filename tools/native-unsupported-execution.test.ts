@@ -22,16 +22,49 @@ const directEvalCatchFixture = `export function run() {
 }
 `;
 
-const eventLoopFunctionFixture = `export async function run() {
+const eventLoopEvalFixture = `export async function run() {
   Promise.allSettled([
     Promise.resolve().then(() => {
       try {
-        new Function("return 1");
+        eval("1");
       } catch (e) {
         console.log("CAUGHT");
       }
     }),
   ]).then(() => console.log("ALL_SETTLED_RAN"));
+  return 42;
+}
+`;
+
+const disallowedFunctionFixture = `export function run() {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
+  const AsyncGeneratorFunction = Object.getPrototypeOf(
+    async function* () {},
+  ).constructor;
+  let caughtCount = 0;
+  for (const Ctor of [
+    Function,
+    AsyncFunction,
+    GeneratorFunction,
+    AsyncGeneratorFunction,
+  ]) {
+    try {
+      new Ctor("return 1");
+      console.log("NO_THROW");
+      return 1;
+    } catch (e) {
+      if (
+        !(e instanceof EvalError) ||
+        e.message !== "Code generation from strings disallowed for this context"
+      ) {
+        console.log("BAD_ERROR:" + String(e));
+        return 2;
+      }
+      caughtCount++;
+    }
+  }
+  console.log("CAUGHT:" + caughtCount);
   return 42;
 }
 `;
@@ -61,10 +94,10 @@ test("native hosted program reports unsupported eval instead of letting catch sw
   }
 });
 
-test("native event-loop program reports unsupported Function constructor with dedicated exit status", () => {
+test("native event-loop program reports unsupported eval with dedicated exit status", () => {
   const image = verifyHostedFixture(
-    eventLoopFunctionFixture,
-    "unsupported-function-catch-test",
+    eventLoopEvalFixture,
+    "unsupported-eventloop-eval-catch-test",
     [],
     [],
     [],
@@ -81,10 +114,33 @@ test("native event-loop program reports unsupported Function constructor with de
     assert.equal(run.status, 70, run.session + "\nstderr=" + run.stderr);
     assert.match(
       run.stderr,
-      /Unsupported execution: dynamic code evaluation \(Function\)/,
+      /Unsupported execution: dynamic code evaluation \(direct eval\)/,
     );
     assert.doesNotMatch(run.session, /CAUGHT/);
     assert.doesNotMatch(run.session, /ALL_SETTLED_RAN/);
+  } finally {
+    rmSync(dirname(image), { recursive: true, force: true });
+  }
+});
+
+test("native program without dynamic compilation throws catchable EvalError for Function constructors", () => {
+  const image = verifyHostedFixture(
+    disallowedFunctionFixture,
+    "disallowed-function-eval-error-test",
+    [],
+    [],
+    [],
+    [],
+    {
+      managedBytes: 67108864,
+      allocationCapacity: 1048576,
+    },
+  );
+  try {
+    if (buildOnly) return;
+    const run = runCapturingStandardError(image);
+    assert.equal(run.status, 42, run.session + "\nstderr=" + run.stderr);
+    assert.match(run.session, /CAUGHT:4/);
   } finally {
     rmSync(dirname(image), { recursive: true, force: true });
   }

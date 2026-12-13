@@ -2,12 +2,15 @@ import { createSourceTextView } from "@tint/source/text";
 import {
   parseScript,
   parseEvalScript,
+  parseDynamicFunction,
+  expectedArgumentCount,
   type Module,
   type Expression,
   type DynamicFunctionSyntax,
 } from "@tint/typescript/syntax";
 import {
   collectScriptDeclarations,
+  validateJavaScriptBindings,
   type ScriptDeclarations,
 } from "@tint/typescript/binding";
 import {
@@ -15,12 +18,25 @@ import {
   type GlobalEnvironment,
 } from "@tint/js-runtime/environments/global";
 import {
+  constructorPrototype,
   createScriptRecord,
+  createSourceAsyncDispatchFunction,
+  createSourceAsyncGeneratorFunction,
+  createSourceFunction,
+  createSourceGeneratorFunction,
   enterExecutionName,
   leaveExecutionName,
   registerScriptOrigin,
+  retainFunctionSource,
+  setPrototype,
+  takeAsyncGeneratorStart,
+  takeGeneratorStart,
   viewObjectValue,
+  type AsyncGeneratorContinuation,
+  type DynamicFunctionCompiler,
+  type GeneratorContinuation,
   type OrdinaryObject,
+  type SourceFunctionCall,
   createRuntimeError,
   createRegExpLiteral,
   rejectUnsupportedExecution,
@@ -286,6 +302,170 @@ export function createDynamicFunctionBodyCompiler(
     )
       return runner.fault("completion-view");
     return carrier;
+  };
+}
+/** Creates a realm-local dynamic Function compiler backed by the shared
+ * ScriptEvaluationHost (same executable-code storage and domain as eval).
+ * Grammar/binding validation is eager; native body compilation stays lazy. */
+export function createScriptDynamicFunctionCompiler(
+  context: ScriptEvaluationContext,
+  host: ScriptEvaluationHost,
+): DynamicFunctionCompiler {
+  const realm = context.realm,
+    object = context.global.object,
+    hooks = context.global.hooks,
+    domain = host.domain(),
+    general = createDynamicFunctionBodyCompiler(context, host);
+  const ensureDomain = (): void => {
+    if (
+      !Number.isSafeInteger(domain) ||
+      domain <= 0 ||
+      host.domain() !== domain ||
+      host.storage.domain !== domain
+    )
+      rejectUnsupportedExecution(realm);
+  };
+  ensureDomain();
+  return (
+    kind,
+    parameters,
+    body,
+    target,
+  ): OrdinaryObject<ScriptPropertyKey, unknown> => {
+    ensureDomain();
+    const parsed = parseDynamicFunction(kind, parameters, body);
+    if (!parsed.ok) {
+      if (
+        parsed.error.code === "LIMIT" ||
+        parsed.error.code === "UNSUPPORTED_SYNTAX"
+      )
+        return rejectUnsupportedExecution(realm);
+      throw createRuntimeError(realm, "syntax");
+    }
+    const error = validateJavaScriptBindings(parsed.value.module, "script");
+    if (error !== undefined) {
+      if (error.code === "LIMIT" || error.code === "UNSUPPORTED")
+        return rejectUnsupportedExecution(realm);
+      throw createRuntimeError(realm, "syntax");
+    }
+    const prototype = constructorPrototype(
+      target,
+      kind === "async"
+        ? "async-function"
+        : kind === "generator"
+          ? "generator-function"
+          : kind === "async-generator"
+            ? "async-generator-function"
+            : "function",
+      realm,
+      hooks,
+    );
+    const active = realm.agent.activeContext;
+    const identity = active === undefined ? undefined : active.scriptOrModule;
+    const syntax = parsed.value;
+    const statement = syntax.module.statements[0];
+    const expression =
+      statement?.kind === "expression" ? statement.expression : undefined;
+    if (expression === undefined || expression.kind !== "function-expression")
+      throw "DYNAMIC_FUNCTION_SYNTAX_INVARIANT";
+    const strict = expression.strict ?? false;
+    const length = expectedArgumentCount(expression.parameters);
+    const state: {
+      carrier: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+    } = { carrier: undefined };
+    const ensureCarrier = (): OrdinaryObject<ScriptPropertyKey, unknown> => {
+      ensureDomain();
+      const cached = state.carrier;
+      if (cached !== undefined) return cached;
+      const carrier = general(syntax, identity);
+      ensureDomain();
+      state.carrier = carrier;
+      return carrier;
+    };
+    const callCarrier = (
+      receiver: unknown,
+      args: readonly unknown[],
+      callee: unknown,
+      newTarget: unknown,
+    ): unknown => {
+      const carrier = ensureCarrier();
+      const call = carrier.internalRareSlots?.internalCall;
+      if (call === undefined) throw "DYNAMIC_BODY_CARRIER_INVARIANT";
+      const packed: unknown[] = [callee, newTarget];
+      for (const value of args) packed.push(value);
+      return call(receiver, packed);
+    };
+    const execute: SourceFunctionCall = (
+      receiver,
+      args,
+      callee,
+      newTarget,
+    ): unknown => callCarrier(receiver, args, callee, newTarget);
+    const fn =
+      kind === "normal"
+        ? createSourceFunction(
+            execute,
+            true,
+            realm,
+            hooks,
+            "anonymous",
+            length,
+            undefined,
+            strict ? "opaque" : "legacy",
+          )
+        : kind === "async"
+          ? createSourceAsyncDispatchFunction(
+              (receiver, args, callee) => {
+                const value = viewObjectValue(
+                  callCarrier(receiver, args, callee, undefined),
+                  object,
+                );
+                if (value === undefined)
+                  throw "DYNAMIC_ASYNC_CARRIER_INVARIANT";
+                return value;
+              },
+              (_receiver, _args): unknown => {
+                throw "DYNAMIC_ASYNC_CARRIER_INVARIANT";
+              },
+              realm,
+              hooks,
+              "anonymous",
+              length,
+            )
+          : kind === "async-generator"
+            ? createSourceAsyncGeneratorFunction(
+                (
+                  receiver: unknown,
+                  args: readonly unknown[],
+                  callee: unknown,
+                ): AsyncGeneratorContinuation<unknown> =>
+                  takeAsyncGeneratorStart(
+                    callCarrier(receiver, args, callee, undefined),
+                    realm,
+                  ),
+                realm,
+                hooks,
+                "anonymous",
+                length,
+              )
+            : createSourceGeneratorFunction(
+                (
+                  receiver: unknown,
+                  args: readonly unknown[],
+                  callee: unknown,
+                ): GeneratorContinuation =>
+                  takeGeneratorStart(
+                    callCarrier(receiver, args, callee, undefined),
+                    realm,
+                  ),
+                realm,
+                hooks,
+                "anonymous",
+                length,
+              );
+    if (!setPrototype<ScriptPropertyKey, unknown>(fn, prototype))
+      throw "DYNAMIC_FUNCTION_PROTOTYPE_INVARIANT";
+    return retainFunctionSource(fn, parsed.value.sourceText);
   };
 }
 /** Exact-source eval cache bounds. A retained entry holds its key (entry

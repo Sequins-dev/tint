@@ -405,7 +405,10 @@ export async function run(): Promise<number> {
   const noEvalCtx = createContext({ outerEvalError: EvalError }, { codeGeneration: { strings: false } });
   const noEvalStatus = runInContext(
     "(() => {" +
-      "const checks = [() => eval('1+1'), () => (0, eval)('1+1'), () => eval(123), () => new Function('return 1')];" +
+      "const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;" +
+      "const GeneratorFunction = Object.getPrototypeOf(function*(){}).constructor;" +
+      "const AsyncGeneratorFunction = Object.getPrototypeOf(async function*(){}).constructor;" +
+      "const checks = [() => eval('1+1'), () => (0, eval)('1+1'), () => eval(123), () => new Function('return 1'), () => Function.prototype.constructor('return 1'), () => new AsyncFunction('return 1'), () => new GeneratorFunction('yield 1'), () => new AsyncGeneratorFunction('yield 1')];" +
       "for (let i = 0; i < checks.length; i++) {" +
       "  try { checks[i](); return 111; } catch (err) {" +
       "    if (!(err instanceof EvalError) || err instanceof outerEvalError || err.message !== 'Code generation from strings disallowed for this context') return 112;" +
@@ -416,13 +419,19 @@ export async function run(): Promise<number> {
     noEvalCtx,
   );
   if (noEvalStatus !== 0) return noEvalStatus;
-  try {
-    runInNewContext("eval('2+2')", {}, { contextCodeGeneration: { strings: false } });
-    return 113;
-  } catch (error) {
-    const err = error as Error;
-    if (err.name !== "EvalError" || err.message !== "Code generation from strings disallowed for this context") return 114;
-  }
+  const ctxGenStatus = runInNewContext(
+    "(() => {" +
+      "for (const fn of [() => eval('2+2'), () => new Function('return 2')]) {" +
+      "  try { fn(); return 113; } catch (err) {" +
+      "    if (err.name !== 'EvalError' || err.message !== 'Code generation from strings disallowed for this context') return 114;" +
+      "  }" +
+      "}" +
+      "return 0;" +
+      "})()",
+    {},
+    { contextCodeGeneration: { strings: false } },
+  );
+  if (ctxGenStatus !== 0) return ctxGenStatus as number;
 
   // microtaskMode: 'afterEvaluate' drains private microtask queue synchronously after evaluation
   const mtLog: number[] = [];
@@ -442,7 +451,7 @@ export async function run(): Promise<number> {
   };
   const finallyBox = { ran: false };
   const timeoutCtx = createContext({ D: Date, box: finallyBox });
-  if (!expectTimeout(() => runInContext("const s = D.now(); while (D.now() - s < 300) {} 'done'", timeoutCtx, { timeout: 50 }), 50)) return 116;
+  if (!expectTimeout(() => runInContext("const s = D.now(); while (D.now() - s < 5000) {} 'done'", timeoutCtx, { timeout: 50 }), 50)) return 116;
   if (!expectTimeout(() => runInContext("try { while (true) {} } catch { box.ran = true; } finally { box.ran = true; }", timeoutCtx, { timeout: 50 }), 50)) return 117;
   if (finallyBox.ran !== false) return 118;
   const loopScript = new Script("while (true) {}");
@@ -458,6 +467,42 @@ export async function run(): Promise<number> {
   nestedCtx.caughtOuter = "";
   if (!expectTimeout(() => nestedScript.runInContext(nestedCtx, { timeout: 50 }), 50)) return 122;
   if (nestedCtx.caughtOuter !== "") return 123;
+
+  // Dynamic Function constructors in main realm and vm context (batched to minimize JIT invocations).
+  const mainAdd = new Function("a", "b", "return a + b") as (a: number, b: number) => number;
+  if (mainAdd(2, 3) !== 5 || !(mainAdd instanceof Function)) return 124;
+  const MainAsyncFn = Object.getPrototypeOf(async function () {}).constructor as new (...a: string[]) => (a: number, b: number) => Promise<number>;
+  if ((await new MainAsyncFn("a", "b", "return await Promise.resolve(a + b)")(20, 22)) !== 42) return 125;
+
+  const fnCtx = createContext({ base: 10, outerFunction: Function });
+  const fnStatus = await runInContext(
+    "(async () => {" +
+      "const add = new Function('a', 'b', 'return a + b');" +
+      "if (add(2, 3) !== 5 || !(add instanceof Function) || add instanceof outerFunction) return 126;" +
+      "if (new Function('return base')() !== 10 || new Function('return this')() !== globalThis) return 127;" +
+      "const viaProto = Function.prototype.constructor('x', 'return x * 2');" +
+      "if (viaProto(21) !== 42 || !(viaProto instanceof Function) || viaProto instanceof outerFunction) return 128;" +
+      "const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;" +
+      "const af = new AsyncFunction('a', 'b', 'return await Promise.resolve(a + b)');" +
+      "if (!(af instanceof AsyncFunction) || !(af instanceof Function) || af instanceof outerFunction) return 129;" +
+      "if ((await af(20, 22)) !== 42) return 130;" +
+      "const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;" +
+      "const gf = new GeneratorFunction('a', 'yield a; yield a + 1; return a + 2;');" +
+      "if (!(gf instanceof GeneratorFunction) || !(gf instanceof Function) || gf instanceof outerFunction) return 131;" +
+      "const it = gf(10);" +
+      "const g1 = it.next(), g2 = it.next(), g3 = it.next();" +
+      "if (g1.value !== 10 || g1.done || g2.value !== 11 || g2.done || g3.value !== 12 || !g3.done) return 132;" +
+      "const AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).constructor;" +
+      "const agf = new AsyncGeneratorFunction('a', 'yield await Promise.resolve(a); yield a + 1;');" +
+      "if (!(agf instanceof AsyncGeneratorFunction) || !(agf instanceof Function) || agf instanceof outerFunction) return 133;" +
+      "const ait = agf(10);" +
+      "const a1 = await ait.next(), a2 = await ait.next(), a3 = await ait.next();" +
+      "if (a1.value !== 10 || a1.done || a2.value !== 11 || a2.done || !a3.done) return 134;" +
+      "return 0;" +
+      "})()",
+    fnCtx,
+  );
+  if (fnStatus !== 0) return fnStatus as number;
 
   return 42;
 }

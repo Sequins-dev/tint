@@ -542,6 +542,16 @@ export function createLoweredRealm(
     engineAbortForTest,
     hooks,
   );
+  const unsupportedExecutionForTest = r.createCallableObject!(
+    realm.functionPrototype,
+    () => r.rejectUnsupportedExecution!(realm, "test unsupported"),
+  );
+  r.createDataProperty!(
+    object,
+    "unsupportedExecutionForTest",
+    unsupportedExecutionForTest,
+    hooks,
+  );
   function errorName(value: unknown): string {
     const thrown = r.viewObjectValue!(value, object);
     if (thrown === undefined) return "non-object";
