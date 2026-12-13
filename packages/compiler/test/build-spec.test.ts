@@ -56,7 +56,6 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
       ],
       general: {
         nodeEventLoop: true,
-        nodeCrypto: true,
         timeZonePath: "/usr/share/zoneinfo/UTC",
       },
       managedBytes: 4194304,
@@ -106,7 +105,6 @@ test("parseCliBuildSpec decodes program and compiler specs", () => {
   ]);
   assert.deepEqual(program.value.omittedHostOperations, ["cpu-sha256"]);
   assert.equal(program.value.general?.nodeEventLoop, true);
-  assert.equal(program.value.general?.nodeCrypto, true);
   assert.equal(program.value.general?.timeZonePath, "/usr/share/zoneinfo/UTC");
 
   const compiler = parseCliBuildSpec(

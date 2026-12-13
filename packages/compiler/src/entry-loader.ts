@@ -41,7 +41,6 @@ export type EntryLoadResult =
 export interface EntryLoadOptions {
   readonly target: NativeTarget;
   readonly mappings: readonly ImportMapping[];
-  readonly syntheticCrypto?: boolean;
   readonly workspaceRoot?: string;
   readonly workspaceFileIds?: ReadonlySet<string>;
 }
@@ -272,7 +271,6 @@ function canonicalNodeBuiltinSpecifier(specifier: string): string | undefined {
 function resolveNodeBuiltinTarget(
   canonical: string,
   target: NativeTarget,
-  syntheticCrypto: boolean,
 ):
   | {
       readonly targetId: string;
@@ -312,15 +310,6 @@ function resolveNodeBuiltinTarget(
       crypto: false,
     };
   }
-  if (canonical === nodeBuiltins.crypto.specifier && syntheticCrypto) {
-    return {
-      targetId: canonical,
-      synthetic: true,
-      eventLoop: true,
-      workers: false,
-      crypto: true,
-    };
-  }
   for (const builtin of registeredNodeBuiltins) {
     if (
       builtin !== undefined &&
@@ -332,7 +321,7 @@ function resolveNodeBuiltinTarget(
         synthetic: false,
         eventLoop: eventLoopNodeBuiltins.includes(canonical),
         workers: false,
-        crypto: false,
+        crypto: canonical === nodeBuiltins.crypto.specifier,
       };
     }
   }
@@ -474,7 +463,6 @@ export function loadEntrySourceGraph(
   let usesNodeEventLoop = false;
   let usesNodeWorkers = false;
   let usesNodeCrypto = false;
-  const syntheticCrypto = options.syntheticCrypto === true;
 
   function addWorkspaceRoot(id: string): void {
     if (!workspaceRootSet.has(id)) {
@@ -541,11 +529,7 @@ export function loadEntrySourceGraph(
 
     const canonicalNode = canonicalNodeBuiltinSpecifier(specifier);
     if (canonicalNode !== undefined) {
-      const builtin = resolveNodeBuiltinTarget(
-        canonicalNode,
-        options.target,
-        syntheticCrypto,
-      );
+      const builtin = resolveNodeBuiltinTarget(canonicalNode, options.target);
       if (builtin !== undefined) {
         usesNodeBuiltins = true;
         if (builtin.eventLoop) usesNodeEventLoop = true;

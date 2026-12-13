@@ -4871,6 +4871,7 @@ const coreCases: readonly {
     text: m3p5CryptoZlibParitySource,
     deps: [
       ["node:crypto", runtime + "crypto-streams.ts"],
+      ["node:process", runtime + "process-stdio.ts"],
       ["node:zlib", runtime + "zlib-public.ts"],
       ...streamDeps,
     ],

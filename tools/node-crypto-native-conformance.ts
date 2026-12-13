@@ -163,13 +163,14 @@ export function prepareCryptoConformanceFixture(root: string):
         "node-crypto-conformance-suite",
         [
           ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
+          ["node:crypto", "packages/native-runtime/src/node/crypto-streams.ts"],
           ["node:process", "packages/native-runtime/src/node/process.ts"],
         ],
         [],
         [],
         [],
         {
-          nodeCrypto: "esm",
+          nodeEventLoop: true,
           managedBytes: 67108864,
           allocationCapacity: 1048576,
         },

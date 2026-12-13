@@ -265,7 +265,6 @@ function writeCliGeneralOptions(
   writeOptBool(w, options.nativeScriptCalls);
   writeOptBool(w, options.htmlDDAObjects);
   writeOptBool(w, options.nodeEventLoop);
-  writeOptBool(w, options.nodeCrypto);
   const vm = options.nodeVm;
   if (vm === undefined) writeByte(w, 0);
   else {
@@ -288,7 +287,6 @@ function readCliGeneralOptions(r: SyntaxBinaryReader): CliGeneralOptions {
   const nativeScriptCalls = readOptBool(r);
   const htmlDDAObjects = readOptBool(r);
   const nodeEventLoop = readOptBool(r);
-  const nodeCrypto = readOptBool(r);
   const nodeVm = readByte(r) === 0 ? undefined : { service: readStr(r) };
   let nodeWorkers:
     | {
@@ -309,7 +307,6 @@ function readCliGeneralOptions(r: SyntaxBinaryReader): CliGeneralOptions {
     nativeScriptCalls,
     htmlDDAObjects,
     nodeEventLoop,
-    nodeCrypto,
     nodeVm,
     nodeWorkers,
     timeZonePath,

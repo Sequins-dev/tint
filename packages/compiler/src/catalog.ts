@@ -3319,10 +3319,6 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
-      id: "packages/native-runtime/src/node/crypto-public.ts",
-      packageId: "native-runtime",
-    },
-    {
       id: "packages/native-runtime/src/node/crypto-stream-host.ts",
       packageId: "native-runtime",
     },

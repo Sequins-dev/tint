@@ -22,7 +22,6 @@ Target & execution options:
   --optimization <mode>        Optimization mode: basic, compact, or none.
   --require-typed              Refuse general JavaScript fallback and require typed compilation.
   --node-event-loop            Enable the Node.js event loop and Web/Node globals.
-  --node-crypto                Enable node:crypto host bindings (implies --node-event-loop).
   --node-workers               Enable node:worker_threads support (implies --node-event-loop).
   --allow-jit                  Enable executable-memory host capabilities.
   --allow-debugger             Allow attaching a debugger to the produced executable.
@@ -64,7 +63,6 @@ export interface CompilerArguments {
   readonly optimization: "none" | "basic" | "compact" | undefined;
   readonly requireTyped: boolean;
   readonly nodeEventLoop: boolean;
-  readonly nodeCrypto: boolean;
   readonly nodeWorkers: boolean;
   readonly allowJit: boolean;
   readonly allowDebugger: boolean;
@@ -201,7 +199,6 @@ export function parseCompilerArguments(
     optimization: "none" | "basic" | "compact" | undefined,
     requireTyped = false,
     nodeEventLoop = false,
-    nodeCrypto = false,
     nodeWorkers = false,
     allowJit = false,
     allowDebugger = false,
@@ -239,7 +236,6 @@ export function parseCompilerArguments(
     else if (flag === "--require-typed" && !requireTyped) requireTyped = true;
     else if (flag === "--node-event-loop" && !nodeEventLoop)
       nodeEventLoop = true;
-    else if (flag === "--node-crypto" && !nodeCrypto) nodeCrypto = true;
     else if (flag === "--node-workers" && !nodeWorkers) nodeWorkers = true;
     else if (flag === "--allow-jit" && !allowJit) allowJit = true;
     else if (flag === "--allow-debugger" && !allowDebugger)
@@ -373,7 +369,6 @@ export function parseCompilerArguments(
     optimization,
     requireTyped,
     nodeEventLoop,
-    nodeCrypto,
     nodeWorkers,
     allowJit,
     allowDebugger,

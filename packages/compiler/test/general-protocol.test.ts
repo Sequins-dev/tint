@@ -18,7 +18,6 @@ describe("general-lowering binary RPC protocol", () => {
       targetArch: "aarch64" as const,
       options: {
         nodeEventLoop: true,
-        nodeCrypto: true,
         nodeWorkers: {
           managedBytes: 67108864,
           stackBytes: 16777216,
@@ -34,7 +33,6 @@ describe("general-lowering binary RPC protocol", () => {
         nativeScriptCalls: undefined,
         htmlDDAObjects: undefined,
         nodeEventLoop: true,
-        nodeCrypto: true,
         nodeVm: undefined,
         nodeWorkers: req.options.nodeWorkers,
         timeZonePath: "/etc/localtime",

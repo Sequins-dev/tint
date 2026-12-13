@@ -1195,10 +1195,20 @@ export function verifyFinal(
   }
 }
 
-/** Node's OpenSSL bindings pass digest names as C strings. */
+/** Node's OpenSSL bindings pass digest names as C strings and map legacy dss1 to sha1. */
 export function digestName(value: string): string {
   const end = value.indexOf(String.fromCharCode(0));
-  return end === -1 ? value : value.slice(0, end);
+  const trimmed = end === -1 ? value : value.slice(0, end);
+  if (
+    trimmed.length === 4 &&
+    (trimmed.charCodeAt(0) | 32) === 100 &&
+    (trimmed.charCodeAt(1) | 32) === 115 &&
+    (trimmed.charCodeAt(2) | 32) === 115 &&
+    trimmed.charCodeAt(3) === 49
+  ) {
+    return "sha1";
+  }
+  return trimmed;
 }
 
 const errTextScratch = new Uint8Array(256);

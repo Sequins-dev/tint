@@ -26,7 +26,6 @@ test("the compiler targets its own host unless --target names another", () => {
       optimization: undefined,
       requireTyped: false,
       nodeEventLoop: false,
-      nodeCrypto: false,
       nodeWorkers: false,
       allowJit: false,
       allowDebugger: false,
@@ -80,7 +79,6 @@ test("the compiler targets its own host unless --target names another", () => {
     optimization: undefined,
     requireTyped: false,
     nodeEventLoop: false,
-    nodeCrypto: false,
     nodeWorkers: false,
     allowJit: false,
     allowDebugger: false,
@@ -169,13 +167,12 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
   assert.equal(mjs?.mode, "entry");
 
   const explicitEntry = parseCompilerArguments(
-    ["--entry", "script", "out", "--node-event-loop", "--node-crypto"],
+    ["--entry", "script", "out", "--node-event-loop"],
     host,
   );
   assert.equal(explicitEntry?.mode, "entry");
   assert.equal(explicitEntry?.root, "script");
   assert.equal(explicitEntry?.nodeEventLoop, true);
-  assert.equal(explicitEntry?.nodeCrypto, true);
 
   const spec = parseCompilerArguments(
     [

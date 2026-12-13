@@ -125,7 +125,6 @@ export interface CliBatchItem {
   readonly stackBytes?: number | undefined;
   readonly optimization?: "none" | "basic" | "compact" | undefined;
   readonly nodeEventLoop?: boolean | undefined;
-  readonly nodeCrypto?: boolean | undefined;
   readonly nodeWorkers?: boolean | undefined;
   readonly allowJit?: boolean | undefined;
 }
@@ -658,7 +657,6 @@ function parseGeneralOptions(
   );
   const htmlDDAObjects = asBoolean(objectEntry(entries, "htmlDDAObjects"));
   const nodeEventLoop = asBoolean(objectEntry(entries, "nodeEventLoop"));
-  const nodeCrypto = asBoolean(objectEntry(entries, "nodeCrypto"));
   const timeZonePath = asString(objectEntry(entries, "timeZonePath"));
   const vmNode = objectEntry(entries, "nodeVm");
   let nodeVm: { readonly service: string } | undefined;
@@ -699,7 +697,6 @@ function parseGeneralOptions(
       nativeScriptCalls,
       htmlDDAObjects,
       nodeEventLoop,
-      nodeCrypto,
       nodeVm,
       nodeWorkers,
       timeZonePath,
@@ -993,7 +990,6 @@ export function parseCliBatchSpec(text: string): CliSpecResult<CliBatchSpec> {
       stackBytes: asInteger(objectEntry(itemEntries, "stackBytes")),
       optimization,
       nodeEventLoop: asBoolean(objectEntry(itemEntries, "nodeEventLoop")),
-      nodeCrypto: asBoolean(objectEntry(itemEntries, "nodeCrypto")),
       nodeWorkers: asBoolean(objectEntry(itemEntries, "nodeWorkers")),
       allowJit: asBoolean(objectEntry(itemEntries, "allowJit")),
     });

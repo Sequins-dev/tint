@@ -10,7 +10,12 @@ import {
   type TransformOptions,
   type WritableOptions,
 } from "./stream.ts";
-import { schedulingFunction } from "./scheduling.ts";
+import { processWarningEmitter, schedulingFunction } from "./scheduling.ts";
+import {
+  determineSpecificType as describeReceived,
+  invalidArgument as invalidArg,
+  outOfRange as outOfRangeErr,
+} from "./coded-errors.ts";
 import {
   oneShotHash,
   createStreamDigest,
@@ -123,45 +128,12 @@ import {
   type DhLifetime,
   type X509Lifetime,
 } from "./crypto-stream-host.ts";
-import type { DigestLifetime } from "./crypto.ts";
 
 type Input = string | ArrayBufferView;
 type Bytes = Input | ArrayBuffer;
 type EventName = string | symbol;
 type Listener = (...args: unknown[]) => unknown;
 type WritableTarget = Writable | Duplex;
-
-function describeReceived(value: unknown): string {
-  if (value === null) return "null";
-  if (value === undefined) return "undefined";
-  if (typeof value === "string") return "type string ('" + value + "')";
-  if (typeof value === "number") return "type number (" + String(value) + ")";
-  if (typeof value === "boolean")
-    return value ? "type boolean (true)" : "type boolean (false)";
-  if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
-  if (typeof value === "symbol") return "type symbol (" + String(value) + ")";
-  if (typeof value === "function")
-    return value.name ? "[function " + value.name + "]" : "type function";
-  if (Array.isArray(value)) return "an instance of Array";
-  if (value instanceof ArrayBuffer) return "an instance of ArrayBuffer";
-  if (
-    typeof SharedArrayBuffer === "function" &&
-    value instanceof SharedArrayBuffer
-  )
-    return "an instance of SharedArrayBuffer";
-  if (value instanceof DataView) return "an instance of DataView";
-  if (typeof value === "object") {
-    const proto = Object.getPrototypeOf(value);
-    const ctor = proto !== null ? proto.constructor : undefined;
-    if (
-      typeof ctor === "function" &&
-      typeof ctor.name === "string" &&
-      ctor.name.length > 0
-    )
-      return "an instance of " + ctor.name;
-  }
-  return "an instance of Object";
-}
 
 function cryptoCodedError<E extends Error>(
   error: E,
@@ -170,36 +142,50 @@ function cryptoCodedError<E extends Error>(
   return Object.assign(error, { code });
 }
 
-function invalidArg(name: string, expected: string, value: unknown): TypeError {
-  return cryptoCodedError(
-    new TypeError(
-      'The "' +
-        name +
-        '" argument must be ' +
-        expected +
-        ". Received " +
-        describeReceived(value),
-    ),
-    "ERR_INVALID_ARG_TYPE",
+const SHAKE_DEFAULT_LENGTH_DEPRECATION_MESSAGE =
+  "Creating SHAKE128/256 digests without an explicit options.outputLength is deprecated.";
+let warnedShakeDefaultLength = false;
+
+function isShakeDefaultLengthAlgorithm(algorithm: string): boolean {
+  const len = algorithm.length;
+  if (len !== 8 && len !== 9) return false;
+  if ((algorithm.charCodeAt(0) | 32) !== 115) return false;
+  const lower = algorithm.toLowerCase();
+  return (
+    lower === "shake128" ||
+    lower === "shake256" ||
+    lower === "shake-128" ||
+    lower === "shake-256"
   );
 }
 
-function outOfRangeErr(
-  name: string,
-  range: string,
-  value: unknown,
-): RangeError {
-  return cryptoCodedError(
-    new RangeError(
-      'The value of "' +
-        name +
-        '" is out of range. It must be ' +
-        range +
-        ". Received " +
-        String(value),
-    ),
-    "ERR_OUT_OF_RANGE",
-  );
+function maybeWarnShakeDefaultLength(
+  algorithm: string,
+  outputLength: number | undefined,
+): void {
+  if (outputLength !== undefined || warnedShakeDefaultLength) return;
+  if (!isShakeDefaultLengthAlgorithm(algorithm)) return;
+  warnedShakeDefaultLength = true;
+  const sink = processWarningEmitter();
+  if (typeof sink === "function") {
+    Reflect.apply(sink, undefined, [
+      SHAKE_DEFAULT_LENGTH_DEPRECATION_MESSAGE,
+      "DeprecationWarning",
+      "DEP0198",
+    ]);
+    return;
+  }
+  const proc: unknown = Reflect.get(globalThis, "process");
+  if (typeof proc === "object" && proc !== null) {
+    const emitWarning: unknown = Reflect.get(proc, "emitWarning");
+    if (typeof emitWarning === "function") {
+      Reflect.apply(emitWarning, proc, [
+        SHAKE_DEFAULT_LENGTH_DEPRECATION_MESSAGE,
+        "DeprecationWarning",
+        "DEP0198",
+      ]);
+    }
+  }
 }
 
 function bytes(value: unknown, encoding?: string): Buffer {
@@ -691,12 +677,13 @@ export interface HashOptions extends TransformOptions {
 }
 
 class DigestStream extends LazyTransform {
-  readonly #state: DigestLifetime;
+  readonly #state: number;
   constructor(
     algorithm: string | symbol,
     key: Bytes | undefined,
     options?: HashOptions,
-    clonedFrom?: DigestLifetime,
+    clonedFrom?: number,
+    isHmac: boolean = false,
   ) {
     super(options);
     if (algorithm === copySentinel && clonedFrom !== undefined) {
@@ -704,17 +691,20 @@ class DigestStream extends LazyTransform {
       this.#state = copyStreamDigest(clonedFrom, outputLength, this);
       return;
     }
-    const outputLength =
-      key === undefined ? validateOutputLength(options) : undefined;
+    const outputLength = !isHmac ? validateOutputLength(options) : undefined;
     this.#state = createStreamDigest(
       algorithm,
       key,
       options === undefined ? undefined : options.encoding,
       outputLength,
       this,
+      isHmac,
     );
+    if (!isHmac && typeof algorithm === "string") {
+      maybeWarnShakeDefaultLength(algorithm, outputLength);
+    }
   }
-  _digestState(): DigestLifetime {
+  _digestState(): number {
     return this.#state;
   }
   update(data: Input, encoding?: string): DigestStream {
@@ -722,7 +712,8 @@ class DigestStream extends LazyTransform {
     return this;
   }
   digest(encoding?: string): Buffer | string {
-    const result = finishStreamDigest(this.#state, encoding);
+    const enc = encoding ? String(encoding) : undefined;
+    const result = finishStreamDigest(this.#state, enc);
     if (typeof result === "string" || Buffer.isBuffer(result)) return result;
     throw new Error("Invalid native crypto result");
   }
@@ -763,9 +754,9 @@ export class Hash extends DigestStream {
   constructor(
     algorithm: string | symbol,
     options?: HashOptions,
-    clonedFrom?: DigestLifetime,
+    clonedFrom?: number,
   ) {
-    super(algorithm, undefined, options, clonedFrom);
+    super(algorithm, undefined, options, clonedFrom, false);
   }
   copy(options?: HashOptions): Hash {
     return new Hash(copySentinel, options, this._digestState());
@@ -778,7 +769,13 @@ export class Hmac extends DigestStream {
     key: Bytes | KeyObject,
     options?: HashOptions,
   ) {
-    super(algorithm, unwrapSecretKey(key, "key"), options);
+    super(algorithm, unwrapSecretKey(key, "key"), options, undefined, true);
+  }
+  override digest(encoding?: string): Buffer | string {
+    const enc = encoding ? String(encoding) : undefined;
+    const result = finishStreamDigest(this._digestState(), enc, true);
+    if (typeof result === "string" || Buffer.isBuffer(result)) return result;
+    throw new Error("Invalid native crypto result");
   }
 }
 
@@ -808,6 +805,9 @@ export function hash(
       ? validateOutputLength({ outputLength: output.outputLength })
       : undefined;
   const result = oneShotHash(algorithm, data, encoding, outputLength);
+  if (typeof algorithm === "string") {
+    maybeWarnShakeDefaultLength(algorithm, outputLength);
+  }
   if (typeof result === "string" || Buffer.isBuffer(result)) return result;
   throw new Error("Invalid native crypto result");
 }
@@ -1270,7 +1270,7 @@ function resolveKeyInput(value: Key, isPrivate: boolean): ResolvedKey {
 }
 
 class SignatureStream extends LazyWritable {
-  readonly #state: DigestLifetime;
+  readonly #state: number;
   readonly #algorithm: string;
   constructor(algorithm: string, options?: WritableOptions) {
     super(options, false);
@@ -1282,7 +1282,7 @@ class SignatureStream extends LazyWritable {
     writeSignatureState(this.#state, data, encoding);
     return this;
   }
-  _signatureState(): DigestLifetime {
+  _signatureState(): number {
     return this.#state;
   }
   _signatureAlgorithm(): string {
@@ -1661,6 +1661,8 @@ export function pbkdf2(
   digest: string,
   callback: (error: Error | null, data?: Buffer) => void,
 ): void {
+  if (typeof digest === "function")
+    throw invalidArg("digest", "of type string", undefined);
   const name = algorithmName(digest, "digest");
   requireInt32Range(iterations, "iterations", 1, 2147483647);
   requireInt32Range(keylen, "keylen", 0, 2147483647);

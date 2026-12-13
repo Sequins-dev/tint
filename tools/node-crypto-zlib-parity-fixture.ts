@@ -79,6 +79,7 @@ import {
   createZstdDecompress,
 } from "node:zlib";
 import { Buffer } from "node:buffer";
+import process from "node:process";
 import { Readable, Writable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -327,21 +328,86 @@ export async function run(): Promise<number> {
     !eAb.message.includes("ArrayBuffer")
   ) return fail(36, "hash update(ArrayBuffer): " + eAb?.message);
 
-  // XOF shake128 / shake256 + outputLength + copy({ outputLength })
-  if (createHash("shake256").update("a").digest("hex") !== "867e2cb04f5a04dcbd592501a5e8fe9ceaafca50255626ca736c138042530ba4")
-    return fail(37, "shake256 default");
-  if (createHash("shake128").update("a").digest("hex") !== "85c8de88d28866bf0868090b3961162b")
-    return fail(38, "shake128 default");
+  // XOF shake128 / shake256 + DEP0198 warning + outputLength + copy({ outputLength })
+  const dep198Warnings: { name: string; code: unknown; message: string; isError: boolean }[] = [];
+  const onDep198 = (w: any) => {
+    if (w && w.code === "DEP0198") {
+      dep198Warnings.push({
+        name: w.name,
+        code: w.code,
+        message: w.message,
+        isError: w instanceof Error,
+      });
+    }
+  };
+  process.on("warning", onDep198);
+  // Explicit outputLength (including 0) and invalid outputLength must NOT emit DEP0198.
   if (createHash("shake256", { outputLength: 10 }).update("a").digest("hex") !== "867e2cb04f5a04dcbd59")
     return fail(39, "shake256 outputLength 10");
-  if (createHash("shake256").update("a").copy({ outputLength: 8 }).digest("hex") !== "867e2cb04f5a04dc")
-    return fail(40, "shake256 copy outputLength 8");
   if (createHash("shake256", { outputLength: 100 }).update("a").digest().length !== 100)
     return fail(41, "shake256 outputLength 100");
   if (createHash("shake256", { outputLength: 0 }).update("a").digest().length !== 0)
     return fail(43, "shake256 outputLength 0");
   if (hash("shake256", "a", { outputEncoding: "hex", outputLength: 10 }) !== "867e2cb04f5a04dcbd59")
     return fail(44, "one-shot hash shake256");
+  if (createHash("shake128", { outputLength: 16 }).copy().update("a").digest("hex") !== "85c8de88d28866bf0868090b3961162b")
+    return fail(336, "shake128 explicit outputLength copy");
+  captureError(() => createHash("shake128", { outputLength: -1 }));
+  await new Promise<void>((r) => setImmediate(r));
+  if (dep198Warnings.length !== 0)
+    return fail(337, "DEP0198 emitted when outputLength was explicit: " + JSON.stringify(dep198Warnings));
+
+  // Default-length XOF emits DEP0198 once on Node 26+ / Tint.
+  if (createHash("shake256").update("a").digest("hex") !== "867e2cb04f5a04dcbd592501a5e8fe9ceaafca50255626ca736c138042530ba4")
+    return fail(37, "shake256 default");
+  if (createHash("shake128").update("a").digest("hex") !== "85c8de88d28866bf0868090b3961162b")
+    return fail(38, "shake128 default");
+  if (createHash("SHAKE128").update("a").digest("hex") !== "85c8de88d28866bf0868090b3961162b")
+    return fail(338, "SHAKE128 default");
+  if (hash("shake128", "a") !== "85c8de88d28866bf0868090b3961162b")
+    return fail(339, "one-shot hash shake128 default");
+  if (createHash("shake256").update("a").copy({ outputLength: 8 }).digest("hex") !== "867e2cb04f5a04dc")
+    return fail(40, "shake256 copy outputLength 8");
+  await new Promise<void>((r) => setImmediate(r));
+  process.removeListener("warning", onDep198);
+  const majorNode = Number(String(process.versions.node).split(".")[0]);
+  if (majorNode >= 26) {
+    if (dep198Warnings.length !== 1)
+      return fail(340, "expected 1 DEP0198 warning, got " + dep198Warnings.length);
+    const w = dep198Warnings[0];
+    if (
+      !w.isError ||
+      w.name !== "DeprecationWarning" ||
+      w.code !== "DEP0198" ||
+      w.message !== "Creating SHAKE128/256 digests without an explicit options.outputLength is deprecated."
+    ) return fail(341, "DEP0198 payload mismatch: " + JSON.stringify(w));
+  }
+
+  // determineSpecificType parity on crypto validation errors (functions, null-proto, symbols, bigints, long strings)
+  const eFn = captureError(() => (randomBytes as any)(function myFn() {}));
+  if (!(eFn instanceof TypeError) || eFn.code !== "ERR_INVALID_ARG_TYPE" ||
+      eFn.message !== 'The "size" argument must be of type number. Received function myFn')
+    return fail(342, "randomBytes(named fn): " + eFn?.message);
+  const eAnon = captureError(() => (randomBytes as any)(() => {}));
+  if (!(eAnon instanceof TypeError) || eAnon.code !== "ERR_INVALID_ARG_TYPE" ||
+      eAnon.message !== 'The "size" argument must be of type number. Received function ')
+    return fail(343, "randomBytes(anon fn): " + eAnon?.message);
+  const eNullProto = captureError(() => (randomBytes as any)(Object.create(null)));
+  if (!(eNullProto instanceof TypeError) || eNullProto.code !== "ERR_INVALID_ARG_TYPE" ||
+      eNullProto.message !== 'The "size" argument must be of type number. Received [Object: null prototype] {}')
+    return fail(344, "randomBytes(null-proto): " + eNullProto?.message);
+  const eSym = captureError(() => (randomBytes as any)(Symbol("k")));
+  if (!(eSym instanceof TypeError) || eSym.code !== "ERR_INVALID_ARG_TYPE" ||
+      eSym.message !== 'The "size" argument must be of type number. Received type symbol (Symbol(k))')
+    return fail(345, "randomBytes(symbol): " + eSym?.message);
+  const eBig = captureError(() => (randomBytes as any)(42n));
+  if (!(eBig instanceof TypeError) || eBig.code !== "ERR_INVALID_ARG_TYPE" ||
+      eBig.message !== 'The "size" argument must be of type number. Received type bigint (42n)')
+    return fail(346, "randomBytes(bigint): " + eBig?.message);
+  const eLongStr = captureError(() => (randomBytes as any)("x".repeat(30)));
+  if (!(eLongStr instanceof TypeError) || eLongStr.code !== "ERR_INVALID_ARG_TYPE" ||
+      eLongStr.message !== 'The "size" argument must be of type number. Received type string (\\'' + "x".repeat(25) + "...')")
+    return fail(347, "randomBytes(long string): " + eLongStr?.message);
 
   const eNotXof = captureError(() => createHash("sha256", { outputLength: 16 }));
   if (

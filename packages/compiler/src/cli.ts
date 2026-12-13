@@ -275,8 +275,6 @@ function createSubprocessGeneralLoweringFactory(
       ":" +
       String(options.nodeEventLoop === true) +
       ":" +
-      String(options.nodeCrypto === true) +
-      ":" +
       (options.nodeVm?.service ?? "") +
       ":" +
       (options.nodeWorkers === undefined
@@ -1076,8 +1074,7 @@ function prepareProgramSpecRequest(
   }
   const needsNodeLoop =
     generalSpec?.nodeEventLoop === true ||
-    generalSpec?.nodeWorkers !== undefined ||
-    generalSpec?.nodeCrypto === true;
+    generalSpec?.nodeWorkers !== undefined;
   const eventLoop = needsNodeLoop && general !== undefined;
 
   const allLocalDependencies: string[] = [];
@@ -1148,22 +1145,21 @@ function prepareProgramSpecRequest(
     (prelude) => prelude !== undefined && prelude.module === webNetworkModule,
   );
   let usesBlockingJobs =
-    generalSpec?.nodeCrypto === true ||
-    (eventLoop &&
-      spec.threaded !== false &&
-      (allLocalDependencies.includes(cryptoStreamsModule) ||
-        allLocalDependencies.includes(zlibPublicModule) ||
-        allLocalDependencies.includes(
-          "packages/native-runtime/src/node/web-fetch.ts",
-        ) ||
-        allLocalDependencies.includes(
-          "packages/native-runtime/src/node/web-socket.ts",
-        ) ||
-        allLocalDependencies.includes(webNetworkModule) ||
-        (networkPrelude !== undefined &&
-          localModules.some(
-            (mod) => mod !== undefined && networkPrelude.neededBy(mod),
-          ))));
+    eventLoop &&
+    spec.threaded !== false &&
+    (allLocalDependencies.includes(cryptoStreamsModule) ||
+      allLocalDependencies.includes(zlibPublicModule) ||
+      allLocalDependencies.includes(
+        "packages/native-runtime/src/node/web-fetch.ts",
+      ) ||
+      allLocalDependencies.includes(
+        "packages/native-runtime/src/node/web-socket.ts",
+      ) ||
+      allLocalDependencies.includes(webNetworkModule) ||
+      (networkPrelude !== undefined &&
+        localModules.some(
+          (mod) => mod !== undefined && networkPrelude.neededBy(mod),
+        )));
   // Check transitive workspace dependencies of application modules only
   // (excluding general.runtimeModules so unrequested globalPreludes like
   // web-network.ts do not falsely enable threaded startup).
@@ -1942,11 +1938,9 @@ function buildEntryFile(
   shareRuntimeUnits: boolean,
   overrides?: CliBatchItem,
 ): number {
-  const syntheticCrypto = parsed.nodeCrypto || overrides?.nodeCrypto === true;
   const loaded = loadEntrySourceGraph(host, entryPath, {
     target: workspace.target,
     mappings: workspace.mappings,
-    syntheticCrypto,
     workspaceRoot: workspace.root,
     workspaceFileIds: workspace.fileIds,
   });
@@ -1957,7 +1951,6 @@ function buildEntryFile(
   const needsEventLoop =
     parsed.nodeEventLoop ||
     overrides?.nodeEventLoop === true ||
-    syntheticCrypto ||
     parsed.nodeWorkers ||
     overrides?.nodeWorkers === true ||
     loaded.value.usesNodeEventLoop ||
@@ -1967,7 +1960,7 @@ function buildEntryFile(
     parsed.nodeWorkers ||
     overrides?.nodeWorkers === true ||
     loaded.value.usesNodeWorkers;
-  const needsCrypto = syntheticCrypto || loaded.value.usesNodeCrypto;
+  const needsCrypto = loaded.value.usesNodeCrypto;
   const managedBytes =
     parsed.managedBytes ?? overrides?.managedBytes ?? 4294967296;
   const capacity = Math.floor(managedBytes / 1024) * 512;
@@ -1987,7 +1980,6 @@ function buildEntryFile(
     ? null
     : {
         nodeEventLoop: needsEventLoop,
-        nodeCrypto: needsCrypto ? true : undefined,
         nodeWorkers: needsWorkers
           ? {
               managedBytes,

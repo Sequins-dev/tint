@@ -608,6 +608,7 @@
       "packages/js-engine/test/unsupported-execution.test.ts"
     ],
     "trustedRuntimeInternals": [
+      "packages/native-runtime/test/coded-errors.test.ts",
       "packages/native-runtime/test/event-loop.test.ts",
       "packages/native-runtime/test/primitive-value-value.test.ts",
       "packages/native-runtime/test/processors.test.ts",

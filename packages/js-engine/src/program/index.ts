@@ -229,10 +229,6 @@ export interface GeneralLoweringOptions {
     readonly webNetwork?: string;
   };
   readonly nodeWorkers?: GeneralNodeWorkers;
-  readonly nodeCrypto?: {
-    readonly module: string;
-    readonly jobs: string;
-  };
   /** Set false to disable auto-enabling the blocking helper pool for
    * source-backed node:crypto, node:zlib and DNS when threaded startup is disabled. */
   readonly blockingPool?: boolean;
@@ -294,14 +290,6 @@ const workerExports: readonly string[] = [
   "threadId",
   "resourceLimits",
 ];
-const cryptoExports: readonly string[] = [
-  "createHash",
-  "createHmac",
-  "randomBytes",
-  "pbkdf2",
-  "hash",
-  "randomUUID",
-];
 const vmExports: readonly string[] = [
   "Script",
   "compileFunction",
@@ -351,11 +339,6 @@ export function createGeneralLowering(
     );
     if (workers.typedBindings !== undefined)
       runtimeModules.push(workers.typedBindings);
-  }
-  const crypto = options.nodeCrypto;
-  if (crypto !== undefined) {
-    if (eventLoop === undefined) throw "node:crypto requires a Node event loop";
-    runtimeModules.push(crypto.module, crypto.jobs);
   }
   if (options.weakStorage !== undefined)
     runtimeModules.push(options.weakStorage);
@@ -412,8 +395,6 @@ export function createGeneralLowering(
   const syntheticModules: string[] = [];
   if (workers !== undefined)
     syntheticModules.push(nodeBuiltins.workers.specifier);
-  if (crypto !== undefined)
-    syntheticModules.push(nodeBuiltins.crypto.specifier);
   const optNodeVm = options.nodeVm;
   if (optNodeVm !== undefined) {
     runtimeModules.push(optNodeVm.module);
@@ -451,11 +432,6 @@ export function createGeneralLowering(
     });
   for (const name of referrerViews)
     recordBindings.push({ module: runtime.modules, name, operation: "view" });
-  // node:crypto objects hold their OpenSSL state as a checked record view.
-  const cryptoViews = ["viewDigestLifetime"];
-  if (crypto !== undefined)
-    for (const name of cryptoViews)
-      recordBindings.push({ module: crypto.module, name, operation: "view" });
   const globalExports: string[] = [];
   for (const name of globalCellNames)
     if (name !== undefined) globalExports.push(name);
@@ -489,12 +465,6 @@ export function createGeneralLowering(
       retainedExports: objectExports,
     },
   ];
-  if (crypto !== undefined)
-    loweringRuntimes.push({
-      module: crypto.module,
-      namespace: "general-node-crypto-views",
-      retainedExports: cryptoViews,
-    });
   let lowering: GeneralLowering = {
     runtimeModules,
     recordBindings,
@@ -857,29 +827,6 @@ function lowerGeneralProgram(
     if (index === undefined) throw "general module invariant";
     const source = request.modules[index];
     if (source === undefined) throw "general module invariant";
-    if (options.nodeCrypto !== undefined) {
-      for (const declaration of source.module.imports) {
-        const name = declaration.specifier;
-        if (declaration.typeOnly || name !== nodeBuiltins.crypto.specifier)
-          continue;
-        for (const binding of declaration.bindings) {
-          if (
-            binding.typeOnly ||
-            binding.namespace ||
-            binding.imported === "default" ||
-            cryptoExports.includes(binding.imported)
-          )
-            continue;
-          return {
-            ok: false,
-            error:
-              "node:crypto " +
-              binding.imported +
-              " is outside Tint's crypto proof of concept",
-          };
-        }
-      }
-    }
     const erased = eraseTypeSyntax(source.module, {
       typeExport: (specifier: string, name: string): boolean => {
         const target = source.dependencies.get(specifier);
@@ -1093,7 +1040,7 @@ function lowerGeneralProgram(
   const nodeTypeErrorModule = "packages/native-runtime/src/node/type-error.ts";
   const hasNodeTypeErrors = available.has(nodeTypeErrorModule);
   const errors = errorAdapters(
-    request.boundaries.length !== 0 || options.nodeCrypto !== undefined,
+    request.boundaries.length !== 0,
     hasNodeErrors,
     hasNodeTypeErrors,
   );
@@ -1206,9 +1153,7 @@ function lowerGeneralProgram(
       if (module !== undefined) names.push(module.id);
   }
   const moduleCount = request.modules.length + request.boundaries.length;
-  const crypto = options.nodeCrypto;
-  const builtinStart = moduleCount + (workers === undefined ? 0 : 1);
-  const vmIndex = builtinStart + (crypto === undefined ? 0 : 1);
+  const vmIndex = moduleCount + (workers === undefined ? 0 : 1);
   if (workers !== undefined) {
     let exports = "";
     for (const name of workerExports) {
@@ -1235,43 +1180,6 @@ function lowerGeneralProgram(
       ",(module:ModuleRecord):void=>{const defaultWorkers=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);" +
       exports +
       'setSyntheticModuleExport(module,"default",defaultWorkers);},undefined);\n';
-  }
-  if (crypto !== undefined) {
-    const addBuiltin = (
-      id: number,
-      name: string,
-      names: readonly string[],
-    ): string => {
-      const exportNames: string[] = ["default"];
-      let setters = "";
-      for (const key of names) {
-        if (key === undefined) continue;
-        exportNames.push(key);
-        setters +=
-          "setSyntheticModuleExport(module," +
-          quoteString(key) +
-          ",nodeCrypto.exportValue(nodeCrypto." +
-          name +
-          "," +
-          quoteString(key) +
-          "));";
-      }
-      return (
-        "  case " +
-        id +
-        ": return createSyntheticModule(realm," +
-        quoteStringArray(exportNames) +
-        ",(module:ModuleRecord):void=>{" +
-        'setSyntheticModuleExport(module,"default",nodeCrypto.' +
-        name +
-        ");" +
-        setters +
-        "},undefined" +
-        (name === "crypto" ? ",nodeCrypto.reportMissingExport" : "") +
-        ");\n"
-      );
-    };
-    creates += addBuiltin(builtinStart, "crypto", cryptoExports);
   }
   if (options.nodeVm !== undefined) {
     const vmExportNames: string[] = ["default"];
@@ -1300,7 +1208,7 @@ function lowerGeneralProgram(
   }
   const selectedInstallers = installers.installers().slice();
   if (
-    (workers !== undefined || crypto !== undefined) &&
+    workers !== undefined &&
     !selectedInstallers.includes("installPromiseIntrinsics")
   )
     selectedInstallers.push("installPromiseIntrinsics");
@@ -1394,15 +1302,11 @@ function lowerGeneralProgram(
     ? moduleHookUrls(
         request,
         workers !== undefined,
-        crypto !== undefined,
         options.nodeVm !== undefined,
       )
     : undefined;
   const importMetaUrls = usesImportMeta
-    ? moduleHookUrls(request, false, false, false).slice(
-        0,
-        request.modules.length,
-      )
+    ? moduleHookUrls(request, false, false).slice(0, request.modules.length)
     : undefined;
   const useDynamicFunctionService = options.evalService !== undefined;
   const useEvalService =
@@ -1434,17 +1338,16 @@ function lowerGeneralProgram(
     (source) => source?.id === fsPromisesModule,
   );
   const blockingJobs =
-    crypto !== undefined ||
-    (eventLoop !== undefined &&
-      options.blockingPool !== false &&
-      (usesCryptoStreams || usesZlibPublic || usesDns || usesFs))
+    eventLoop !== undefined &&
+    options.blockingPool !== false &&
+    (usesCryptoStreams || usesZlibPublic || usesDns || usesFs)
       ? {
-          jobs: crypto !== undefined ? crypto.jobs : blockingModule,
+          jobs: blockingModule,
           dns: usesDns,
           fs: usesFs,
           compression: usesZlibPublic,
           cipherCleanup: usesCryptoStreams,
-          digestCleanup: crypto !== undefined || usesCryptoStreams,
+          digestCleanup: usesCryptoStreams,
         }
       : undefined;
   const useIdleMemory =
@@ -1468,11 +1371,6 @@ function lowerGeneralProgram(
     mixed,
     typedWorkerEntry,
     typedGuestPlans.length,
-    crypto === undefined
-      ? undefined
-      : {
-          crypto: builtinStart,
-        },
     useWeakStorage,
     useSharedMemory,
     useDateTime ? options.dateTime?.timeZonePath : undefined,
@@ -1506,7 +1404,6 @@ function lowerGeneralProgram(
     { key: "global", value: runtime.globalEnvironment },
   ]);
   if (output !== undefined) hostDependencies.set("output", output.module);
-  if (crypto !== undefined) hostDependencies.set("node-crypto", crypto.module);
   if (blockingJobs !== undefined) {
     hostDependencies.set("node-crypto-jobs", blockingJobs.jobs);
     if (blockingJobs.dns) hostDependencies.set("node-dns-jobs", dnsModule);
@@ -1521,7 +1418,7 @@ function lowerGeneralProgram(
         "node-crypto-cleanup",
         "packages/native-runtime/src/node/crypto-stream-host.ts",
       );
-    if (blockingJobs.digestCleanup && crypto === undefined)
+    if (blockingJobs.digestCleanup)
       hostDependencies.set(
         "node-crypto-digests",
         "packages/native-runtime/src/node/crypto.ts",
@@ -2328,7 +2225,6 @@ function typedGuestDispatch(count: number): string {
 function moduleHookUrls(
   request: GeneralProgramRequest,
   workers: boolean,
-  crypto: boolean,
   vm: boolean,
 ): string[] {
   const builtinById = new Map<string, string>();
@@ -2362,7 +2258,6 @@ function moduleHookUrls(
     );
   }
   if (workers) urls.push(nodeBuiltins.workers.specifier);
-  if (crypto) urls.push(nodeBuiltins.crypto.specifier);
   if (vm) urls.push(nodeBuiltins.vm.specifier);
   return urls;
 }
@@ -2385,9 +2280,6 @@ function generalHostSource(
   mixed?: FunctionFallbackPlan,
   typedWorkerEntry: boolean = false,
   typedGuests: number = 0,
-  crypto?: {
-    readonly crypto: number;
-  },
   useWeakStorage: boolean = false,
   useSharedMemory: boolean = false,
   dateTimeZonePath?: string,
@@ -2622,9 +2514,6 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     : `} catch(error){if(failed){${rethrowWorkerFailure}notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();handleUncaught(error,"uncaughtException");const s=failed?fatalStatus:1;notifyExit(s);return s;}`;
   const supportsAsyncEntry = nodeEventLoop;
   const nodeCryptoImport =
-    (crypto === undefined
-      ? ""
-      : `import {createNodeCryptoModules,closeDigestContexts} from "node-crypto";\n`) +
     (!hasJobs
       ? ""
       : `import {createCryptoJobHost,runCryptoBlockingHelper,type CryptoJobs} from "node-crypto-jobs";\n`) +
@@ -2640,15 +2529,9 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     (blockingJobs !== undefined && blockingJobs.cipherCleanup
       ? `import {closeCipherContexts} from "node-crypto-cleanup";\n`
       : "") +
-    (blockingJobs !== undefined &&
-    blockingJobs.digestCleanup &&
-    crypto === undefined
+    (blockingJobs !== undefined && blockingJobs.digestCleanup
       ? `import {closeDigestContexts} from "node-crypto-digests";\n`
       : "");
-  const nodeCryptoSetup =
-    crypto === undefined
-      ? ""
-      : `const nodeCrypto=createNodeCryptoModules(programRealmCore(),toRealmError);`;
   const moduleHooksImport =
     hookUrls === undefined
       ? ""
@@ -2690,11 +2573,6 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
    finishCustomizedDynamicImport(referrer,payload,{ok:true,module:record(target)});return;
   }`;
   const builtinResolution =
-    (crypto === undefined
-      ? ""
-      : `if(request.specifier===${quoteString(nodeBuiltins.crypto.specifier)}){
-   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(${crypto.crypto})});return;
-  }`) +
     (vmIndex === undefined
       ? ""
       : `if(request.specifier===${quoteString(nodeBuiltins.vm.specifier)}){
@@ -3084,7 +2962,6 @@ ${adapters}${mixedAdapter}${entryWrapper}
   return !failed;
  }`
  }
- ${nodeCryptoSetup}
  function create(index:number):ModuleRecord{
   switch(index){
 ${creates}  }

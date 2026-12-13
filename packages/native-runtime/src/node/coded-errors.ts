@@ -78,17 +78,80 @@ export function codedError<Failure extends Error, Code extends NodeErrorCode>(
   return Object.assign(error, { code });
 }
 
-export function describeReceived(value: unknown): string {
-  if (value === null || value === undefined) return String(value);
-  if (typeof value === "string") return "type string ('" + value + "')";
+function formatStringSpecificType(value: string): string {
+  const truncated = value.length > 28 ? value.slice(0, 25) + "..." : value;
+  if (truncated.includes("'")) {
+    return "type string (" + JSON.stringify(truncated) + ")";
+  }
+  return "type string ('" + truncated + "')";
+}
+
+function hasEnumerableOwnKeys(value: object): boolean {
+  const keys = Reflect.ownKeys(value);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (key === undefined) continue;
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (desc !== undefined && desc.enumerable === true) return true;
+  }
+  return false;
+}
+
+/** Format an invalid value matching Node's `determineSpecificType`. */
+export function determineSpecificType(value: unknown): string {
+  if (value === null) return "null";
+  if (value === undefined) return "undefined";
+  if (typeof value === "string") return formatStringSpecificType(value);
+  if (typeof value === "number") {
+    return (
+      "type number (" +
+      (value === 0 && 1 / value < 0 ? "-0" : String(value)) +
+      ")"
+    );
+  }
+  if (typeof value === "boolean")
+    return value ? "type boolean (true)" : "type boolean (false)";
+  if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
+  if (typeof value === "symbol") return "type symbol (" + String(value) + ")";
   if (typeof value === "function") {
     const name: unknown = Reflect.get(value, "name");
-    return typeof name === "string" && name.length > 0
-      ? "[Function " + name + "]"
-      : "type function";
+    return "function " + String(name);
   }
-  if (typeof value === "object") return "an instance of Object";
+  if (typeof value === "object") {
+    const ctor: unknown = Reflect.get(value, "constructor");
+    if (
+      ctor !== null &&
+      ctor !== undefined &&
+      (typeof ctor === "function" || typeof ctor === "object")
+    ) {
+      const ctorName: unknown = Reflect.get(ctor, "name");
+      if (typeof ctorName === "string" && ctorName.length > 0) {
+        return "an instance of " + ctorName;
+      }
+    }
+    const proto: unknown = Object.getPrototypeOf(value);
+    const rawTag: unknown = Reflect.get(value, Symbol.toStringTag);
+    const tag =
+      typeof rawTag === "string" && rawTag.length > 0 ? rawTag : undefined;
+    const hasKeys = hasEnumerableOwnKeys(value);
+    if (proto === null) {
+      if (hasKeys) {
+        return "[" + (tag ?? "Object") + ": null prototype]";
+      }
+      return tag !== undefined
+        ? "[Object: null prototype] [" + tag + "] {}"
+        : "[Object: null prototype] {}";
+    }
+    if (hasKeys) {
+      return tag !== undefined ? "[Object [" + tag + "]]" : "[Object]";
+    }
+    return tag !== undefined ? "Object [" + tag + "] {}" : "{}";
+  }
   return "type " + typeof value + " (" + String(value) + ")";
+}
+
+export function describeReceived(value: unknown): string {
+  return determineSpecificType(value);
 }
 
 export function invalidArgument(
@@ -103,7 +166,7 @@ export function invalidArgument(
         '" argument must be ' +
         expected +
         ". Received " +
-        describeReceived(value),
+        determineSpecificType(value),
     ),
     "ERR_INVALID_ARG_TYPE",
   );
@@ -121,13 +184,13 @@ export function invalidProperty(
         '" property must be ' +
         expected +
         ". Received " +
-        describeReceived(value),
+        determineSpecificType(value),
     ),
     "ERR_INVALID_ARG_TYPE",
   );
 }
 
-export function outOfRange(name: string, range: string, value: number) {
+export function outOfRange(name: string, range: string, value: unknown) {
   return codedError(
     new RangeError(
       'The value of "' +
