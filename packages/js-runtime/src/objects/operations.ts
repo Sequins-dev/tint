@@ -550,7 +550,7 @@ interface IndexedPropertyLayout<Value> {
 interface ScriptPropertyCacheEntry {
   name: string;
   receiver: ScriptShape | undefined;
-  /** Non-undefined for inherited properties; validated by epoch === propertyEpoch.value. */
+  /** Non-undefined for inherited properties; validated by epoch === propertyEpoch.propertyEpochTick. */
   holderObject: ScriptObject | undefined;
   /** Value cached directly when holderObject !== undefined (works for any
    * depth, spilled slots, and dictionary-mode prototypes). */
@@ -562,14 +562,14 @@ interface ScriptPropertyCacheEntry {
  * used as a prototype, so cached transitions and direct inherited value caches
  * stay valid while the epoch is unchanged. */
 export interface PropertyEpoch {
-  value: number;
+  propertyEpochTick: number;
 }
-export const propertyEpoch: PropertyEpoch = { value: 1 };
+export const propertyEpoch: PropertyEpoch = { propertyEpochTick: 1 };
 /** Shared epoch bumped ONLY when a watched global constant binding, a watched
  * constant root object, or a global lexical scope changes. Isolated from
  * `propertyEpoch` so unrelated prototype definitions or new global `var`s in
  * later scripts never disarm an earlier script's watched constant fold. */
-export const globalConstantEpoch: PropertyEpoch = { value: 1 };
+export const globalConstantEpoch: PropertyEpoch = { propertyEpochTick: 1 };
 /** Inline entries per site for own reads and stores (IR property-load /
  * property-store `entries`). */
 export const propertyCacheEntries = 4;
@@ -1522,7 +1522,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
               noteObservedObjectMutation<Key, Value>(object);
             }
             if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-              propertyEpoch.value++;
+              propertyEpoch.propertyEpochTick++;
             return "accepted";
           }
           if (
@@ -1555,7 +1555,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
             writeArrayElement<Key, Value>(contracted, index, nextValue);
             noteObservedObjectMutation<Key, Value>(object);
             if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-              propertyEpoch.value++;
+              propertyEpoch.propertyEpochTick++;
             return "accepted";
           }
         }
@@ -1582,7 +1582,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
               if ((object.internalFlags & objectFlagContractObserved) !== 0)
                 noteObservedObjectMutation<Key, Value>(object);
               if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-                propertyEpoch.value++;
+                propertyEpoch.propertyEpochTick++;
             }
             return "accepted";
           }
@@ -1625,7 +1625,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
         if ((update.fields & valueField) !== 0) {
           writeArrayElement<Key, Value>(elements, index, update.value);
           if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-            propertyEpoch.value++;
+            propertyEpoch.propertyEpochTick++;
         }
         return "accepted";
       }
@@ -1642,7 +1642,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
             : hooks.undefinedValue,
         );
         if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-          propertyEpoch.value++;
+          propertyEpoch.propertyEpochTick++;
         return "accepted";
       }
       unpackArrayElements<Key, Value>(object, elements);
@@ -1700,7 +1700,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
     noteObservedObjectMutation<Key, Value>(object);
     const currentWatch = current === undefined ? undefined : current.watchState;
     if (currentWatch !== undefined && (currentWatch & 1) !== 0)
-      globalConstantEpoch.value++;
+      globalConstantEpoch.propertyEpochTick++;
     noteStructureChange<Key, Value>(object);
     return "accepted";
   }
@@ -1742,7 +1742,7 @@ export function ordinaryDefineOwnProperty<Key, Value>(
     noteObservedObjectMutation<Key, Value>(object);
     const currentWatch = current === undefined ? undefined : current.watchState;
     if (currentWatch !== undefined && (currentWatch & 1) !== 0)
-      globalConstantEpoch.value++;
+      globalConstantEpoch.propertyEpochTick++;
     noteStructureChange<Key, Value>(object);
     if (aliases !== undefined && alias !== undefined) {
       if (descriptor.accessor) aliases.delete(key);
@@ -2071,7 +2071,7 @@ export function createConstructSite(
 }
 /** A site record for an epoch-guarded static global-root member chain
  * (`A.B` .. `A.B.C.D`). Native code binds `cachedGlobalChain` to IR
- * `global-chain`, which checks `chainEpoch === chainEpochRef.value` and
+ * `global-chain`, which checks `chainEpoch === chainEpochRef.propertyEpochTick` and
  * `chainCell.value === chainRoot` before returning `chainValue`. */
 export interface GlobalChainCache {
   readonly chainEpochRef: PropertyEpoch;
@@ -2096,7 +2096,7 @@ export function createGlobalChainCache(): GlobalChainCache {
  * disarmed (`constEpoch = -1`) until every watched constant initializer has
  * executed and verified cleanly; any subsequent mutation, deletion,
  * `defineProperty`, or global lexical shadowing bumps
- * `globalConstantEpoch.value`, invalidating `constEpoch === constEpochRef.value`
+ * `globalConstantEpoch.propertyEpochTick`, invalidating `constEpoch === constEpochRef.propertyEpochTick`
  * in one check. */
 export interface GlobalConstantEpoch {
   readonly constEpochRef: PropertyEpoch;
@@ -2116,8 +2116,8 @@ export function createGlobalConstantEpoch(): GlobalConstantEpoch {
  * lexical declaration/deletion so `GlobalChainCache` and `GlobalConstantEpoch`
  * invalidate immediately). */
 export function bumpPropertyEpoch(): void {
-  propertyEpoch.value++;
-  globalConstantEpoch.value++;
+  propertyEpoch.propertyEpochTick++;
+  globalConstantEpoch.propertyEpochTick++;
 }
 /** A 2-entry per-site cache mapping fast-mode `ScriptShape`s to packed 4-bit
  * inline slot indices (`0..7`) for up to 8 own data properties of an object. */
@@ -2490,7 +2490,7 @@ export function ordinaryDeleteProperty<Key, Value>(
   noteObservedObjectMutation<Key, Value>(object);
   const deletedWatch = descriptor.watchState;
   if (deletedWatch !== undefined && (deletedWatch & 1) !== 0)
-    globalConstantEpoch.value++;
+    globalConstantEpoch.propertyEpochTick++;
   noteStructureChange<Key, Value>(object);
   const aliases = rare === undefined ? undefined : rare.internalDataAliases;
   if (aliases !== undefined) aliases.delete(key);
@@ -2690,8 +2690,8 @@ export function writePropertyCell<Value>(
   const state = cell.watchState;
   if (state !== undefined && (state & 1) !== 0) {
     cell.watchState = state + 1;
-    propertyEpoch.value++;
-    globalConstantEpoch.value++;
+    propertyEpoch.propertyEpochTick++;
+    globalConstantEpoch.propertyEpochTick++;
   }
 }
 
@@ -2783,7 +2783,7 @@ function noteStructureChange<Key, Value>(
       (objectFlagUsedAsPrototype | objectFlagGlobalStructure)) !==
     0
   )
-    propertyEpoch.value++;
+    propertyEpoch.propertyEpochTick++;
 }
 /** In-place value slots per object (internalValue0..7). storedValue and
  * setFastValue are the only places that locate a key's value from its
@@ -2960,7 +2960,7 @@ export function setFastValue<Key, Value>(
   value: Value,
 ): void {
   if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-    propertyEpoch.value++;
+    propertyEpoch.propertyEpochTick++;
   switch (index) {
     case 0:
       object.internalValue0 = value;
@@ -3484,7 +3484,7 @@ function cachedScriptPropertyHolder(
       ? undefined
       : object;
   }
-  if (own || entry.epoch !== propertyEpoch.value) return undefined;
+  if (own || entry.epoch !== propertyEpoch.propertyEpochTick) return undefined;
   return entry.holderObject;
 }
 /** A cached value's word index as generated code reads it: the binary64
@@ -3696,7 +3696,7 @@ function ownSlotBits(offset: number, slotWord: number): number {
 /** Clear stale inherited entries when propertyEpoch has advanced. Returns true
  * if an entry may be inserted (site is not full under the current epoch). */
 function prepareInheritedEpoch(cache: ScriptPropertyCache): boolean {
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (cache.inheritedEpoch !== epoch) {
     for (let index = 0; index < propertyInheritedCacheEntries; index++)
       setInheritedEntry(cache, index, unusedPropertyShape, 0, undefined);
@@ -3733,14 +3733,14 @@ function sampleEvictInlineEntry(
         : (tick >>> 6) & (propertyCacheEntries - 1);
       setOwnEntry(cache, slotIndex, shape, bits);
     } else {
-      if (cache.inheritedEpoch !== propertyEpoch.value) return;
+      if (cache.inheritedEpoch !== propertyEpoch.propertyEpochTick) return;
       if (inlineEntryIndex(cache, true, shape, 0) >= 0) return;
       const slotIndex = (tick >>> 6) & (propertyInheritedCacheEntries - 1);
       setInheritedEntry(cache, slotIndex, shape, bits, undefined);
     }
     return;
   }
-  if (cache.inheritedEpoch !== propertyEpoch.value) return;
+  if (cache.inheritedEpoch !== propertyEpoch.propertyEpochTick) return;
   if (inlineEntryIndex(cache, true, shape, 0) >= 0) return;
   const slotIndex = (tick >>> 6) & (propertyInheritedCacheEntries - 1);
   setInheritedEntry(cache, slotIndex, shape, 0, directValue);
@@ -3858,7 +3858,7 @@ export function lookupCachedScriptProperty(
               (stub.offset < propertySlots &&
                 cache.ownShape === unusedPropertyShape))) ||
           (cache.method &&
-            (cache.inheritedEpoch !== propertyEpoch.value ||
+            (cache.inheritedEpoch !== propertyEpoch.propertyEpochTick ||
               cache.inheritedShape7 === unusedPropertyShape))
         )
           addInlineEntry(
@@ -3884,7 +3884,7 @@ export function lookupCachedScriptProperty(
         cache.foundIndex = -1;
         cache.foundValue = stub.directValue;
         if (
-          cache.inheritedEpoch !== propertyEpoch.value ||
+          cache.inheritedEpoch !== propertyEpoch.propertyEpochTick ||
           cache.inheritedShape === unusedPropertyShape ||
           cache.inheritedShape7 === unusedPropertyShape
         )
@@ -4029,7 +4029,7 @@ export function lookupCachedScriptProperty(
   entry.receiver = shape;
   entry.holderObject = holder === object ? undefined : holder;
   entry.directValue = holder === object ? undefined : directValue;
-  entry.epoch = holder === object ? -1 : propertyEpoch.value;
+  entry.epoch = holder === object ? -1 : propertyEpoch.propertyEpochTick;
   entry.offset = offset;
   if (holder === object) {
     cache.foundIndex = offset;
@@ -4152,7 +4152,7 @@ function recordStoreCache(
   transition: ScriptShape | undefined,
   epoch: number,
 ): void {
-  const liveEpoch = propertyEpoch.value;
+  const liveEpoch = propertyEpoch.propertyEpochTick;
   if (
     cache.storeShape === shape ||
     cache.storeShape === unusedPropertyShape ||
@@ -4237,7 +4237,7 @@ export function storeCachedScriptProperty(
     !fastKey<string>(key)
   )
     return false;
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (!chainAddsOwnProperty(object, key)) return false;
   const base =
     shape === undefined
@@ -4425,7 +4425,7 @@ export function setProperty<Key, Value>(
         if ((object.internalFlags & objectFlagContractObserved) !== 0)
           noteObservedObjectMutation<Key, Value>(object);
         if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-          propertyEpoch.value++;
+          propertyEpoch.propertyEpochTick++;
         return true;
       }
       setFastValue<Key, Value>(object, index, value);
@@ -4452,7 +4452,7 @@ export function setProperty<Key, Value>(
         if (receiver.object !== cursor) break;
         writeArrayElement<Key, Value>(elements, index, value);
         if ((cursor.internalFlags & objectFlagUsedAsPrototype) !== 0)
-          propertyEpoch.value++;
+          propertyEpoch.propertyEpochTick++;
         return true;
       }
     }
@@ -4481,7 +4481,7 @@ export function setProperty<Key, Value>(
         // copy), so the value is replaced in place and caches stay valid.
         writePropertyCell<Value>(descriptor, value);
         if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-          propertyEpoch.value++;
+          propertyEpoch.propertyEpochTick++;
         return true;
       }
       break;

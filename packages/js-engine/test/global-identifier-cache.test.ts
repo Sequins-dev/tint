@@ -505,7 +505,7 @@ test("watched global constant folding preserves pre-init reads, derived bitwise 
     },
   });
   assert.equal(createEpochCount, 1);
-  assert.equal(watchVarCount, 6);
+  assert.equal(watchVarCount, 9);
   const realm = createLoweredRealm(lowerWithInline);
   assert.equal(realm.run(source), "none");
   assert.deepEqual(realm.printed, [
@@ -557,8 +557,8 @@ test("watched global constant epoch survives unrelated prototypes and later scri
     "function readWatched() { return STATE_HELD + Direction.FORWARD; }",
   ].join("\n");
   assert.equal(realm.run(script1), "none");
-  const constEpochAfterScript1 = globalConstantEpoch.value;
-  const propEpochBeforeScript2 = propertyEpoch.value;
+  const constEpochAfterScript1 = globalConstantEpoch.propertyEpochTick;
+  const propEpochBeforeScript2 = propertyEpoch.propertyEpochTick;
   // A second script defining new constructors, prototypes, and unrelated vars
   // bumps propertyEpoch (prototype mutations) but MUST NOT bump globalConstantEpoch.
   const script2 = [
@@ -571,25 +571,25 @@ test("watched global constant epoch survives unrelated prototypes and later scri
   ].join("\n");
   assert.equal(realm.run(script2), "none");
   assert.ok(
-    propertyEpoch.value > propEpochBeforeScript2,
+    propertyEpoch.propertyEpochTick > propEpochBeforeScript2,
     "expected later script prototype edits to bump propertyEpoch",
   );
   assert.equal(
-    globalConstantEpoch.value,
+    globalConstantEpoch.propertyEpochTick,
     constEpochAfterScript1,
     "expected unrelated prototypes and new global vars to leave globalConstantEpoch untouched",
   );
   // Mutating a watched constant from a later script MUST bump globalConstantEpoch.
   assert.equal(realm.run("STATE_HELD = 10; print(readWatched());"), "none");
   assert.ok(
-    globalConstantEpoch.value > constEpochAfterScript1,
+    globalConstantEpoch.propertyEpochTick > constEpochAfterScript1,
     "expected mutating STATE_HELD to bump globalConstantEpoch",
   );
   // Global lexical shadowing in a later script MUST also bump globalConstantEpoch.
-  const epochBeforeLex = globalConstantEpoch.value;
+  const epochBeforeLex = globalConstantEpoch.propertyEpochTick;
   assert.equal(realm.run("let UnrelatedLex = 1;"), "none");
   assert.ok(
-    globalConstantEpoch.value > epochBeforeLex,
+    globalConstantEpoch.propertyEpochTick > epochBeforeLex,
     "expected global lexical declaration to bump globalConstantEpoch",
   );
   assert.deepEqual(realm.printed, ["5:7:123", "11"]);
@@ -625,4 +625,171 @@ test("watched string global constant strict equality widens literal to unknown f
   const realm = createLoweredRealm(lowerWithInline);
   assert.equal(realm.run(source), "none");
   assert.deepEqual(realm.printed, ["1", "2", "2", "1"]);
+});
+
+test("watched namespace constants support object literals, aliasing, getters, delete, shadowing, and safety guards", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+
+  // Part A: object-literal + new Object() watched namespaces with derived values,
+  // ternary/standalone/strict/loose/assignment uses, aliasing, delete, getter,
+  // global reassignment, and local parameter shadowing.
+  const source = [
+    "var Dir = new Object();",
+    "Dir.NONE = 0;",
+    "Dir.FORWARD = 1;",
+    "Dir.BACKWARD = -1;",
+    "Dir.BOTH = Dir.FORWARD | 2;",
+    'var Mode = { IDLE: 0, RUN: 1, TAG: "fast", FLAG: true, EMPTY: null };',
+    "function readLocal(Dir) { return Dir.FORWARD; }",
+    "function choose(c) { return c ? Dir.FORWARD : Dir.BACKWARD; }",
+    "function checkMode(m, t) { return (m === Mode.RUN ? 10 : 0) + (t === Mode.TAG ? 20 : 0) + (Mode.FLAG ? 1 : 0) + (Mode.EMPTY === null ? 2 : 0); }",
+    "function Node(d) { this.d = d; }",
+    "Node.prototype.isFwd = function() { return this.d === Dir.FORWARD; };",
+    "Node.prototype.reset = function() { this.d = Dir.NONE; };",
+    "var n = new Node(Dir.FORWARD);",
+    "print(Dir.NONE + ':' + Dir.FORWARD + ':' + Dir.BACKWARD + ':' + Dir.BOTH);",
+    "print(choose(true) + ':' + choose(false) + ':' + readLocal({ FORWARD: 777 }));",
+    "print(checkMode(1, 'fast') + ':' + n.isFwd());",
+    "n.reset();",
+    "print(n.d + ':' + n.isFwd());",
+    // Aliased mutation on watched namespace object invalidates immediately.
+    "var alias = Dir;",
+    "alias.FORWARD = 42;",
+    "print(choose(true) + ':' + (42 === Dir.FORWARD));",
+    // Redefine watched object-literal property as getter runs on every read.
+    "var hits = 0;",
+    "Object.defineProperty(Mode, 'RUN', { get: function() { hits++; return 9; }, configurable: true });",
+    "print(checkMode(9, 'fast') + ':' + hits);",
+    // Deleting watched namespace property observes undefined.
+    "delete Mode['TA' + 'G'];",
+    "print(String(Mode.TAG));",
+    // Reassigning and deleting global namespace binding invalidates immediately.
+    "globalThis.Dir = { NONE: 5, FORWARD: 6, BACKWARD: 7, BOTH: 8 };",
+    "print(choose(true) + ':' + choose(false) + ':' + Dir.NONE);",
+  ].join("\n");
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowerWithInline(parsed.value, source);
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  let watchCount = 0;
+  rewriteModule(lowered.value, {
+    expression(node) {
+      if (
+        node.kind === "call" &&
+        node.callee.kind === "identifier" &&
+        node.callee.name === "watchGlobalConstant"
+      )
+        watchCount++;
+      return node;
+    },
+  });
+  assert.equal(watchCount, 9);
+  const realm = createLoweredRealm(lowerWithInline);
+  assert.equal(realm.run(source), "none");
+  assert.deepEqual(realm.printed, [
+    "0:1:-1:3",
+    "1:-1:777",
+    "33:true",
+    "0:false",
+    "42:true",
+    "33:1",
+    "undefined",
+    "6:7:5",
+  ]);
+
+  // Part B: prototype setter intercepting `NS.K = 1` stays disarmed and sound.
+  const protoTrapSource = [
+    "var setterHits = 0;",
+    "Object.defineProperty(Object.prototype, 'TRAP', { set: function(v) { setterHits += v; }, get: function() { return 555; }, configurable: true });",
+    "var NS = new Object();",
+    "NS.TRAP = 3;",
+    "function readTrap() { return NS.TRAP; }",
+    "print(readTrap() + ':' + setterHits);",
+  ].join("\n");
+  const realm2 = createLoweredRealm(lowerWithInline);
+  assert.equal(realm2.run(protoTrapSource), "none");
+  assert.deepEqual(realm2.printed, ["555:3"]);
+
+  // Part C: overwritten Object constructor and __proto__ / spread literals stay sound.
+  const unsafeSource = [
+    "var extra = { A: 11 };",
+    "var S1 = { ...extra, A: 22 };",
+    "var S2 = { __proto__: { A: 33 }, B: 44 };",
+    "function readUnsafe() { return S1.A + ':' + S2.A + ':' + S2.B; }",
+    "print(readUnsafe());",
+    "S1.A = 99; S2.B = 88;",
+    "print(readUnsafe());",
+  ].join("\n");
+  const realm3 = createLoweredRealm(lowerWithInline);
+  assert.equal(realm3.run(unsafeSource), "none");
+  assert.deepEqual(realm3.printed, ["22:33:44", "99:33:88"]);
+});
+
+test("mid-loop cross-function, getter, and exception-path invalidations of watched global and namespace constants", () => {
+  const lowerWithInline = (
+    script: Parameters<typeof lowerScript>[0],
+    src?: string,
+  ) => lowerScript(script, src, { nativeScriptCalls: true });
+  const source = [
+    "var K = 4;",
+    "var NS = new Object();",
+    "NS.STEP = 10;",
+    "function mutateCrossFn() { globalThis.K = 7; NS['ST' + 'EP'] = 20; }",
+    "function loopWithCall() {",
+    "  var sum = 0;",
+    "  for (var i = 0; i < 4; i++) {",
+    "    if (i === 2) mutateCrossFn();",
+    "    sum = sum + (i + K) + (i + NS.STEP);",
+    "  }",
+    "  return sum;",
+    "}",
+    "print(loopWithCall());",
+    // Re-arm in a fresh test via second realm for getter-driven mid-loop invalidation
+  ].join("\n");
+  const realm1 = createLoweredRealm(lowerWithInline);
+  assert.equal(realm1.run(source), "none");
+  // i=0: (0+4)+(0+10)=14; i=1: (1+4)+(1+10)=16; i=2: (2+7)+(2+20)=31; i=3: (3+7)+(3+20)=33 => 94
+  assert.deepEqual(realm1.printed, ["94"]);
+
+  const getterSource = [
+    "var K = 5;",
+    "var NS = { V: 2 };",
+    "var carrier = { n: 0 };",
+    "Object.defineProperty(carrier, 'x', { get: function() { this.n++; if (this.n === 2) { globalThis.K = 50; NS['V'] = 20; } return 1; } });",
+    "function runGetterLoop(o) {",
+    "  var total = 0;",
+    "  for (var i = 0; i < 3; i++) {",
+    "    total = total + o.x;",
+    "    total = total + (K === 5 ? 100 : K) + (NS.V === 2 ? 10 : NS.V);",
+    "  }",
+    "  return total;",
+    "}",
+    "print(runGetterLoop(carrier));",
+  ].join("\n");
+  const realm2 = createLoweredRealm(lowerWithInline);
+  assert.equal(realm2.run(getterSource), "none");
+  // i=0: 1 + 100 + 10 = 111; i=1: 1 + 50 + 20 = 71; i=2: 1 + 50 + 20 = 71 => 253
+  assert.deepEqual(realm2.printed, ["253"]);
+
+  const tryCatchSource = [
+    "var K = 3;",
+    "var NS = new Object();",
+    "NS.C = 9;",
+    "function mutateAndThrow() { globalThis.K = 30; NS['C'] = 90; throw 'boom'; }",
+    "function runTry() {",
+    "  var a = (K === 3 ? 1 : 0) + (NS.C === 9 ? 2 : 0);",
+    "  try {",
+    "    mutateAndThrow();",
+    "  } catch (e) {",
+    "    return a + ':' + K + ':' + NS.C;",
+    "  }",
+    "}",
+    "print(runTry());",
+  ].join("\n");
+  const realm3 = createLoweredRealm(lowerWithInline);
+  assert.equal(realm3.run(tryCatchSource), "none");
+  assert.deepEqual(realm3.printed, ["3:30:90"]);
 });

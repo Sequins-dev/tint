@@ -46,7 +46,7 @@ const firstPushCapacity = 8;
 const queueShiftThreshold = 16;
 
 function hasCleanArrayPushPrototypes(realm: ErrorRealm): boolean {
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (realm.cleanArrayPushEpoch === epoch) return true;
   const arrayPrototype = realm.arrayPrototype;
   const inherited = arrayPrototype.internalArrayElements;
@@ -72,7 +72,7 @@ function hasCleanArraySpecies(realm: ErrorRealm): boolean {
   const ctor = realm.arrayConstructor;
   const speciesGetter = realm.arraySpeciesGetter;
   if (ctor === undefined || speciesGetter === undefined) return false;
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   const ctorEpoch = ctor.internalPropertyEpoch;
   if (
     realm.cleanArraySpeciesEpoch === epoch &&
@@ -327,7 +327,7 @@ export function appendPackedElement(
     noteObservedObjectMutation<ScriptPropertyKey, unknown>(object);
   }
   if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-    propertyEpoch.value++;
+    propertyEpoch.propertyEpochTick++;
   return true;
 }
 
@@ -858,7 +858,7 @@ export function scriptArrayPush(
   if (arrayPrototype === undefined || arrayPrototype !== realm.arrayPrototype)
     return -1;
   if (
-    propertyEpoch.value !== realm.cleanArrayPushEpoch &&
+    propertyEpoch.propertyEpochTick !== realm.cleanArrayPushEpoch &&
     !hasCleanArrayPushPrototypes(realm)
   )
     return -1;
@@ -980,7 +980,7 @@ export function scriptArrayPushFast(
   if (
     object !== undefined &&
     object.internalShape === realm.arrayChildShape &&
-    realm.propertyEpoch.value === realm.cleanArrayPushEpoch
+    realm.propertyEpoch.propertyEpochTick === realm.cleanArrayPushEpoch
   ) {
     const elements = object.internalArrayElements;
     if (elements !== undefined && elements.lengthWritable) {

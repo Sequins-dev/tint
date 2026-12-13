@@ -262,7 +262,7 @@ export function writeObjectValuePropertyKey(
           if (key < count) {
             writeArrayElement<ScriptPropertyKey, unknown>(elements, key, value);
             if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-              propertyEpoch.value++;
+              propertyEpoch.propertyEpochTick++;
             return;
           }
           if (key === count && appendPackedElement(object, value, realm, true))
@@ -283,7 +283,7 @@ export function writeObjectValuePropertyKey(
                 );
                 restoreObservedPackedArray<ScriptPropertyKey, unknown>(object);
                 if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-                  propertyEpoch.value++;
+                  propertyEpoch.propertyEpochTick++;
                 return;
               }
               const beforeElementWrite = contract.beforeElementWrite;
@@ -299,7 +299,7 @@ export function writeObjectValuePropertyKey(
                     object,
                   );
                 if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-                  propertyEpoch.value++;
+                  propertyEpoch.propertyEpochTick++;
                 return;
               }
             } else if (
@@ -327,7 +327,7 @@ export function writeObjectValuePropertyKey(
             if (cell.writable) {
               writePropertyCell<unknown>(cell, value);
               if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-                propertyEpoch.value++;
+                propertyEpoch.propertyEpochTick++;
             } else if (strict)
               throw createRuntimeError(
                 realm,

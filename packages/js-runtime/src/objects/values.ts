@@ -358,7 +358,7 @@ export function warmConstructSite(
   site.constructProto = proto;
   site.constructRoot = proto.internalRareSlots?.internalChildShape;
   site.constructShape = reached;
-  site.constructEpoch = propertyEpoch.value;
+  site.constructEpoch = propertyEpoch.propertyEpochTick;
   return true;
 }
 
@@ -373,7 +373,8 @@ export function warmConstructSite(
 /** Fast inline probe for a `GlobalChainCache`. Native code binds this to IR
  * `global-chain`; on miss it returns `site` (or the IR absent sentinel). */
 export function cachedGlobalChain(site: GlobalChainCache): unknown {
-  if (site.chainEpoch === site.chainEpochRef.value) return site.chainValue;
+  if (site.chainEpoch === site.chainEpochRef.propertyEpochTick)
+    return site.chainValue;
   return site;
 }
 
@@ -483,7 +484,7 @@ export function warmGlobalChain(
   site.chainCell = cell;
   site.chainRoot = root;
   site.chainValue = current;
-  site.chainEpoch = propertyEpoch.value;
+  site.chainEpoch = propertyEpoch.propertyEpochTick;
   return true;
 }
 
@@ -501,7 +502,8 @@ export function createConstructedObject1(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -535,7 +537,8 @@ export function createConstructedObject2(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -570,7 +573,8 @@ export function createConstructedObject3(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -606,7 +610,8 @@ export function createConstructedObject4(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -643,7 +648,8 @@ export function createConstructedObject5(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -681,7 +687,8 @@ export function createConstructedObject6(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -720,7 +727,8 @@ export function createConstructedObject7(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -760,7 +768,8 @@ export function createConstructedObject8(
   if (
     proto !== undefined &&
     shape !== undefined &&
-    (!recheckEpoch || site.constructEpoch === site.constructEpochRef.value)
+    (!recheckEpoch ||
+      site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
     return {
       internalShape: shape,
@@ -974,7 +983,7 @@ export function probeMethodDispatch(
   receiver: unknown,
   site: MethodDispatchSite,
 ): number {
-  if (site.dispatchEpoch !== site.dispatchEpochRef.value) return -1;
+  if (site.dispatchEpoch !== site.dispatchEpochRef.propertyEpochTick) return -1;
   const object = viewObjectValue(receiver);
   if (object === undefined) return -1;
   const shape = object.internalShape;
@@ -1035,7 +1044,7 @@ export function warmMethodDispatch(
     }
   }
   const targetBits = inlineSlotBits(targetIndex);
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (site.dispatchEpoch !== epoch) {
     site.dispatchShape0 = shape;
     site.dispatchTarget0 = targetBits;
@@ -1088,7 +1097,7 @@ export function probeCallDispatch(
   receiver: unknown,
   site: CallDispatchSite,
 ): number {
-  if (site.dispatchEpoch !== site.dispatchEpochRef.value) return -1;
+  if (site.dispatchEpoch !== site.dispatchEpochRef.propertyEpochTick) return -1;
   const object = viewObjectValue(receiver);
   if (object === undefined) return -1;
   const shape = object.internalShape;
@@ -1165,7 +1174,7 @@ export function warmCallDispatch(
     site.dispatchMisses++;
     return entry;
   }
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (site.dispatchEpoch !== epoch) {
     site.dispatchShape0 = shape;
     site.callCallee0 = calleeObj;
@@ -1440,7 +1449,10 @@ export function cachedInheritedPropertyValue(
       : typeof value === "string"
         ? site.stringShape
         : undefined;
-  if (shape === undefined || site.inheritedEpochs.value !== site.inheritedEpoch)
+  if (
+    shape === undefined ||
+    site.inheritedEpochs.propertyEpochTick !== site.inheritedEpoch
+  )
     return site;
   let slot = 0,
     direct: unknown = undefined;
@@ -1523,7 +1535,7 @@ export function cachedPropertyStore(
     epoch = site.storeEpoch3;
   } else return false;
   if (transition !== undefined) {
-    if (site.epoch.value !== epoch) return false;
+    if (site.epoch.propertyEpochTick !== epoch) return false;
     object.internalShape = transition;
   }
   writePropertyValueSlot(object, (slot / Number.MIN_VALUE - 2) / 2, value);

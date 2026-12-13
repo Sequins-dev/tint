@@ -6035,3 +6035,102 @@ test("direct-mode global-cell emits a compact single-epoch probe and fuses null 
   const fnBytes = result.value.functions[0]!.byteLength;
   assert.ok(fnBytes > 0 && fnBytes <= 220, "unexpected size: " + fnBytes);
 });
+
+test("PropertyEpoch check and spilled number record read emit direct FP loads without descriptor cascade", () => {
+  const result = emitModule({
+    records: [
+      // 0: PropertyEpoch { propertyEpochTick: number }
+      {
+        byteLength: 16,
+        fields: [{ offset: 8, type: "number", mutable: true }],
+      },
+      // 1: GlobalConstantEpoch { constEpochRef: ref, constEpoch: number }
+      {
+        byteLength: 24,
+        fields: [
+          { offset: 8, type: "reference", mutable: false },
+          { offset: 16, type: "number", mutable: true },
+        ],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "checkEpochDirect",
+        exported: true,
+        parameters: [0],
+        slots: ["reference", "number", "reference", "number"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 0,
+              record: 1,
+              field: 1,
+              slot: 1,
+              consequent: 1,
+              alternate: 4,
+              ...span,
+            },
+          },
+          {
+            id: 1,
+            instructions: [{ kind: "load", id: 1, slot: 0, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 1,
+              record: 1,
+              field: 0,
+              slot: 2,
+              consequent: 2,
+              alternate: 4,
+              ...span,
+            },
+          },
+          {
+            id: 2,
+            instructions: [{ kind: "load", id: 2, slot: 2, ...span }],
+            terminator: {
+              kind: "record",
+              operation: "read",
+              object: 2,
+              record: 0,
+              field: 0,
+              slot: 3,
+              consequent: 3,
+              alternate: 4,
+              ...span,
+            },
+          },
+          {
+            id: 3,
+            instructions: [
+              { kind: "load", id: 3, slot: 1, ...span },
+              { kind: "load", id: 4, slot: 3, ...span },
+              {
+                kind: "binary",
+                id: 5,
+                operator: "===",
+                left: 3,
+                right: 4,
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 5, ...span },
+          },
+          { id: 4, instructions: [], terminator: { kind: "trap", ...span } },
+        ],
+      },
+    ],
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  const fnBytes = result.value.functions[0]!.byteLength;
+  // Direct epoch comparison stays compact (well below a 5-way 46-insn switch).
+  assert.ok(fnBytes > 0 && fnBytes <= 180, "unexpected size: " + fnBytes);
+});

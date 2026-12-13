@@ -138,10 +138,10 @@ test("GlobalChainCache invalidates on watched global root mutation via propertyE
 
   // Overwriting the global root in place via putBindingReference bumps
   // propertyEpoch through Descriptor.watchState and invalidates the chain cache.
-  const epochBefore = propertyEpoch.value;
+  const epochBefore = propertyEpoch.propertyEpochTick;
   const ref = runtime.resolveBinding(scope, "NS", false);
   assert.equal(runtime.putBindingReference(ref, ns2), "none");
-  assert.ok(propertyEpoch.value > epochBefore);
+  assert.ok(propertyEpoch.propertyEpochTick > epochBefore);
   assert.equal(cachedGlobalChain(site), site);
   assert.equal(
     runtime.resolveGlobalChain(scope, "NS", ["X"], false, realm, site),
@@ -162,9 +162,9 @@ test("GlobalChainCache invalidates on watched global root mutation via propertyE
     runtime.resolveGlobalChain(scope, "NS", ["X"], false, realm, site);
   }
   assert.equal(site.chainEpoch, -2);
-  const stableEpoch = propertyEpoch.value;
+  const stableEpoch = propertyEpoch.propertyEpochTick;
   setProperty(object, "NS", ns1, { value: object, object }, realm.objectHooks);
-  assert.equal(propertyEpoch.value, stableEpoch);
+  assert.equal(propertyEpoch.propertyEpochTick, stableEpoch);
 });
 
 test("Number operators dispatch by spelling with JavaScript results", () => {

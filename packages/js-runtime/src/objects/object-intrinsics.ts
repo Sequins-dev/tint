@@ -70,7 +70,7 @@ const standardDescriptorKeys: DescriptorKeys<ScriptPropertyKey> = {
 };
 
 function isDescriptorProtoClean(realm: ErrorRealm): boolean {
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (cachedDescriptorRealm === realm && cachedDescriptorProtoEpoch === epoch)
     return true;
   let cursor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined =

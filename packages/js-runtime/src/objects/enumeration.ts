@@ -33,7 +33,7 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
   proto: OrdinaryObject<Key, Value> | undefined,
 ): boolean {
   if (proto === undefined) return true;
-  const globalEpoch = propertyEpoch.value;
+  const globalEpoch = propertyEpoch.propertyEpochTick;
   if (
     proto === cachedNoEnumProto &&
     proto.internalPropertyEpoch === cachedNoEnumProtoEpoch &&
@@ -134,7 +134,7 @@ export function nextEnumerableProperty<Key, Value>(
     if (iterator.fastSnapshot) {
       if (
         object.internalPropertyEpoch === iterator.snapshotEpoch &&
-        propertyEpoch.value === iterator.snapshotGlobalEpoch
+        propertyEpoch.propertyEpochTick === iterator.snapshotGlobalEpoch
       ) {
         if (iterator.position < iterator.keys.length) {
           const key = iterator.keys[iterator.position++];
@@ -199,7 +199,7 @@ export function nextEnumerableProperty<Key, Value>(
             iterator.started = true;
             iterator.fastSnapshot = true;
             iterator.snapshotEpoch = object.internalPropertyEpoch;
-            iterator.snapshotGlobalEpoch = propertyEpoch.value;
+            iterator.snapshotGlobalEpoch = propertyEpoch.propertyEpochTick;
             continue;
           }
         } else {
@@ -228,7 +228,7 @@ export function nextEnumerableProperty<Key, Value>(
             iterator.started = true;
             iterator.fastSnapshot = true;
             iterator.snapshotEpoch = object.internalPropertyEpoch;
-            iterator.snapshotGlobalEpoch = propertyEpoch.value;
+            iterator.snapshotGlobalEpoch = propertyEpoch.propertyEpochTick;
             continue;
           }
         }

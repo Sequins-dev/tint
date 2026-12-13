@@ -33,11 +33,14 @@ export { cacheElementStorage } from "./element-cache.ts";
 import {
   analyzeModulePropertySites,
   cacheLoopProperties,
+  deduplicateEpochChecks,
   forwardDominatingProperties,
 } from "./property-cache.ts";
 export {
   cacheLoopProperties,
+  deduplicateEpochChecks,
   forwardDominatingProperties,
+  type EpochCheckDeduplication,
 } from "./property-cache.ts";
 export { propagateSlotCopies } from "./slot-copies.ts";
 export { forwardLocalLoads, type ForwardedLoads } from "./forward-loads.ts";
@@ -3211,6 +3214,40 @@ export function optimizeModuleVersion(
     );
   used += forwardedProperties.visited;
   if (completed("forward-dominating-properties", forwardedProperties, false))
+    return stop();
+  // Hoist and deduplicate repeated epoch-box equality checks (such as
+  // `$gce0.constEpoch === $gce0.constEpochRef.propertyEpochTick`) across loops
+  // and dominating paths, refreshing only after potentially-invalidating calls.
+  const deduplicatedEpochs = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = deduplicateEpochChecks(
+        fn,
+        version.module,
+        budget,
+        propertySites,
+        remarks,
+      );
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.rewritten,
+            refused: false,
+          };
+    },
+  );
+  if (deduplicatedEpochs.exhausted)
+    return exhausted(
+      "deduplicate-epoch-checks",
+      maxInstructions - used - accessVisited,
+    );
+  used += deduplicatedEpochs.visited;
+  if (completed("deduplicate-epoch-checks", deduplicatedEpochs, false))
     return stop();
   // Thread branches on slot-carried booleans before the sweep, which then
   // forwards the copied reloads and removes the carriers' stores.

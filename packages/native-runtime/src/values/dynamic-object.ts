@@ -438,7 +438,7 @@ export function objectConstructor(): unknown {
   if (
     cachedObjectCore === core &&
     core.object.internalPropertyEpoch === cachedObjectGlobalEpoch &&
-    propertyEpoch.value === cachedObjectPropEpoch
+    propertyEpoch.propertyEpochTick === cachedObjectPropEpoch
   )
     return cachedObjectValue;
   const ctor = readObjectValueProperty(
@@ -450,7 +450,7 @@ export function objectConstructor(): unknown {
   cachedObjectCore = core;
   cachedObjectValue = ctor;
   cachedObjectGlobalEpoch = core.object.internalPropertyEpoch;
-  cachedObjectPropEpoch = propertyEpoch.value;
+  cachedObjectPropEpoch = propertyEpoch.propertyEpochTick;
   cachedObjectCtorObj = undefined;
   cachedObjectCtorShape = undefined;
   cachedObjectKeysSlot = -1;

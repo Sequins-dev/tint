@@ -148,7 +148,7 @@ function objectSkipsToJSON(
   arrayProtoClean: boolean,
   initialEpoch: number,
 ): boolean {
-  if (propertyEpoch.value !== initialEpoch) return false;
+  if (propertyEpoch.propertyEpochTick !== initialEpoch) return false;
   const rare = object.internalRareSlots;
   if (rare !== undefined && rare.internalDataAliases !== undefined)
     return false;
@@ -332,7 +332,7 @@ export function stringifyJSON(
     if (spacing > 0) gap = " ".repeat(Math.min(Math.trunc(spacing), 10));
   } else if (typeof spacing === "string") gap = spacing.slice(0, 10);
 
-  const initialEpoch = propertyEpoch.value;
+  const initialEpoch = propertyEpoch.propertyEpochTick;
   if (cachedToJSONRealm !== realm || cachedToJSONEpoch !== initialEpoch) {
     const objClean = !prototypeChainHasToJSON(realm.objectPrototype);
     cachedObjectProtoClean = objClean;
@@ -690,7 +690,7 @@ export function stringifyJSON(
       packed !== undefined &&
       object.prototype === realm.arrayPrototype &&
       arrayProtoClean &&
-      propertyEpoch.value === initialEpoch &&
+      propertyEpoch.propertyEpochTick === initialEpoch &&
       arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
     ) {
       const length = packed.length;
@@ -748,7 +748,7 @@ export function stringifyJSON(
       nativeList !== undefined &&
       object.prototype === realm.arrayPrototype &&
       arrayProtoClean &&
-      propertyEpoch.value === initialEpoch
+      propertyEpoch.propertyEpochTick === initialEpoch
     ) {
       const length = nativeList.length();
       if (length === 0) {
@@ -792,7 +792,7 @@ export function stringifyJSON(
       props !== undefined &&
       object.prototype === realm.arrayPrototype &&
       arrayProtoClean &&
-      propertyEpoch.value === initialEpoch
+      propertyEpoch.propertyEpochTick === initialEpoch
     ) {
       const lenDesc = props.get("length");
       const rawLength =

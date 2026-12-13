@@ -57,6 +57,7 @@ import {
   defineOwnProperty,
   ownKeys,
   propertyEpoch,
+  type PropertyEpoch,
   type OrdinaryObject,
   type OrdinaryPropertyShape,
   type ObjectHooks,
@@ -303,7 +304,7 @@ export interface ErrorRealm {
   arraySpeciesGetter: unknown;
   /** Shared property structure epoch cell, exposed on the realm so inlineable
    * fast helpers can validate epochs without capturing module globals. */
-  readonly propertyEpoch: { value: number };
+  readonly propertyEpoch: PropertyEpoch;
   readonly throwTypeError: OrdinaryObject<ScriptPropertyKey, unknown>;
   readonly functionPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   ordinaryHasInstanceMethod: unknown;

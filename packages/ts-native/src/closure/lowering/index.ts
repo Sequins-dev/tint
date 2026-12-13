@@ -6013,7 +6013,7 @@ function lowerEntries(
           const epochValueField =
             epochBoxRecord === undefined
               ? undefined
-              : recordContracts.fieldIndex(epochBoxRecord, "value");
+              : recordContracts.fieldIndex(epochBoxRecord, "propertyEpochTick");
           const epochField =
             siteRecord === undefined
               ? undefined
@@ -6102,7 +6102,7 @@ function lowerEntries(
           const epochValueField =
             epochBoxRecord === undefined
               ? undefined
-              : recordContracts.fieldIndex(epochBoxRecord, "value");
+              : recordContracts.fieldIndex(epochBoxRecord, "propertyEpochTick");
           const epochField =
             cacheRecord === undefined
               ? undefined
@@ -6347,7 +6347,7 @@ function lowerEntries(
           epochField =
             epochRecord === undefined
               ? undefined
-              : recordContracts.fieldIndex(epochRecord, "value");
+              : recordContracts.fieldIndex(epochRecord, "propertyEpochTick");
         }
         let spillRecord: number | undefined = undefined,
           spillField: number | undefined = undefined;
@@ -7077,7 +7077,7 @@ function lowerEntries(
         const epochValueField =
           epochBoxRecord === undefined
             ? undefined
-            : recordContracts.fieldIndex(epochBoxRecord, "value");
+            : recordContracts.fieldIndex(epochBoxRecord, "propertyEpochTick");
         const epochField =
           siteRecord === undefined
             ? undefined

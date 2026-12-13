@@ -357,7 +357,7 @@ export const regexpFlagNames = [
 ];
 
 function hasUnmodifiedRegExpPrototype(realm: ErrorRealm): boolean {
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   if (realm.cleanRegExpPrototypeEpoch === epoch) return true;
   const prototype = realm.regexpPrototype;
   const builtinExec = realm.regexpPrototypeExec;

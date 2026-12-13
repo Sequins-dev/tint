@@ -41,6 +41,7 @@ export interface PassStatistics {
     | "cache-element-storage"
     | "cache-loop-properties"
     | "forward-dominating-properties"
+    | "deduplicate-epoch-checks"
     | "remove-unread-stores"
     | "remove-dead-scalars"
     | "scalar-replace-records"

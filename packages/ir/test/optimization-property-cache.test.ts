@@ -10,6 +10,7 @@ import {
 import {
   analyzeModulePropertySites,
   cacheLoopProperties,
+  deduplicateEpochChecks,
   forwardDominatingProperties,
 } from "../src/optimization/property-cache.ts";
 
@@ -4784,4 +4785,572 @@ test("cacheLoopProperties does not rewrite bypassed GlobalCell.value reads for l
     "record",
     "dropped Loop A GlobalCell.value record-read terminator must not be rewritten",
   );
+});
+
+test("deduplicateEpochChecks hoists repeated loop epoch checks to preheader and refreshes only after mutating calls", () => {
+  // Record 0: ClosureEnv { gce: ref }
+  // Record 1: GlobalConstantEpoch { constEpochRef: ref (immutable), constEpoch: number (mutable) }
+  // Record 2: PropertyEpoch { propertyEpochTick: number (mutable) }
+  const epochRecords: readonly RecordLayout[] = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "number", mutable: true },
+      ],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: true }],
+    },
+  ];
+  // Callee 1: mutates PropertyEpoch.propertyEpochTick (record 2 field 0).
+  const mutatorFn: FunctionIR = {
+    id: 1,
+    name: "bumpEpoch",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 2, ...s },
+          { kind: "store", slot: 1, value: 0, ...s },
+          { kind: "load", id: 1, slot: 0, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "write",
+          object: 1,
+          record: 2,
+          field: 0,
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  // Callee 2: pure helper that never writes GlobalConstantEpoch or PropertyEpoch.
+  const pureFn: FunctionIR = {
+    id: 2,
+    name: "pureHelper",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 1, ...s },
+          { kind: "binary", id: 2, operator: "+", left: 0, right: 1, ...s },
+        ],
+        terminator: { kind: "return", value: 2, ...s },
+      },
+    ],
+  };
+  // Function 0: loop with 2 epoch checks, 1 pure call (must NOT refresh),
+  // and 1 conditional mutator call (MUST refresh on cold branch only).
+  // Slots: 0=n(num), 1=ep(ref), 2=i(num), 3=acc(num), 4=gce(ref), 5=ce(num),
+  //        6=ref(ref), 7=tck1(num), 8=tck2(num), 9=flag(bool)
+  const loopFn: FunctionIR = {
+    id: 0,
+    name: "loopEpochChecks",
+    exported: true,
+    closureEnvironment: 0,
+    parameters: [0, 1, 9],
+    slots: [
+      "number",
+      "reference",
+      "number",
+      "number",
+      "reference",
+      "number",
+      "reference",
+      "number",
+      "number",
+      "boolean",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      // b0: entry reads $gce0 from closure-env and jumps to preheader b1
+      {
+        id: 0,
+        instructions: [
+          { kind: "closure-environment", id: 0, ...s },
+          { kind: "constant", id: 1, value: 0, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+          { kind: "store", slot: 3, value: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 0,
+          record: 0,
+          field: 0,
+          slot: 4,
+          consequent: 1,
+          alternate: 13,
+          ...s,
+        },
+      },
+      // b1: loop preheader
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "jump", target: 2, ...s },
+      },
+      // b2: loop header (i < n)
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 2, slot: 2, ...s },
+          { kind: "load", id: 3, slot: 0, ...s },
+          { kind: "binary", id: 4, operator: "<", left: 2, right: 3, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 4,
+          consequent: 3,
+          alternate: 12,
+          ...s,
+        },
+      },
+      // b3: read gce.constEpoch -> s5
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 5, slot: 4, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 5,
+          record: 1,
+          field: 1,
+          slot: 5,
+          consequent: 4,
+          alternate: 13,
+          ...s,
+        },
+      },
+      // b4: read gce.constEpochRef -> s6
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 6, slot: 4, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 6,
+          record: 1,
+          field: 0,
+          slot: 6,
+          consequent: 5,
+          alternate: 13,
+          ...s,
+        },
+      },
+      // b5: read s6.propertyEpochTick -> s7
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 7, slot: 6, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 7,
+          record: 2,
+          field: 0,
+          slot: 7,
+          consequent: 6,
+          alternate: 13,
+          ...s,
+        },
+      },
+      // b6: check 1 (s5 === s7) + pure call + jump to b7
+      {
+        id: 6,
+        instructions: [
+          { kind: "load", id: 8, slot: 5, ...s },
+          { kind: "load", id: 9, slot: 7, ...s },
+          { kind: "binary", id: 10, operator: "===", left: 8, right: 9, ...s },
+          { kind: "load", id: 11, slot: 3, ...s },
+          { kind: "call", id: 12, target: 2, arguments: [11], ...s },
+          { kind: "store", slot: 3, value: 12, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 10,
+          consequent: 7,
+          alternate: 10,
+          ...s,
+        },
+      },
+      // b7: second check reads s6.propertyEpochTick -> s8
+      {
+        id: 7,
+        instructions: [{ kind: "load", id: 13, slot: 6, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 13,
+          record: 2,
+          field: 0,
+          slot: 8,
+          consequent: 8,
+          alternate: 13,
+          ...s,
+        },
+      },
+      // b8: check 2 (s5 !== s8)
+      {
+        id: 8,
+        instructions: [
+          { kind: "load", id: 14, slot: 5, ...s },
+          { kind: "load", id: 15, slot: 8, ...s },
+          {
+            kind: "binary",
+            id: 16,
+            operator: "!==",
+            left: 14,
+            right: 15,
+            ...s,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 16,
+          consequent: 10,
+          alternate: 9,
+          ...s,
+        },
+      },
+      // b9: conditional mutating call guard
+      {
+        id: 9,
+        instructions: [{ kind: "load", id: 17, slot: 9, ...s }],
+        terminator: {
+          kind: "branch",
+          condition: 17,
+          consequent: 10,
+          alternate: 11,
+          ...s,
+        },
+      },
+      // b10: cold mutating call
+      {
+        id: 10,
+        instructions: [
+          { kind: "load", id: 18, slot: 1, ...s },
+          { kind: "call", id: undefined, target: 1, arguments: [18], ...s },
+        ],
+        terminator: { kind: "jump", target: 11, ...s },
+      },
+      // b11: latch i++
+      {
+        id: 11,
+        instructions: [
+          { kind: "load", id: 19, slot: 2, ...s },
+          { kind: "constant", id: 20, value: 1, ...s },
+          { kind: "binary", id: 21, operator: "+", left: 19, right: 20, ...s },
+          { kind: "store", slot: 2, value: 21, ...s },
+        ],
+        terminator: { kind: "jump", target: 2, ...s },
+      },
+      // b12: return acc
+      {
+        id: 12,
+        instructions: [{ kind: "load", id: 22, slot: 3, ...s }],
+        terminator: { kind: "return", value: 22, ...s },
+      },
+      // b13: trap
+      { id: 13, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+
+  const mod: ModuleIR = {
+    records: epochRecords,
+    functions: [loopFn, mutatorFn, pureFn],
+  };
+  assert.deepEqual(verify(mod), { ok: true });
+  const sites = {
+    mutatedRecordFields: new Set(["2:0"]),
+    siteFieldName: new Map<string, string>(),
+    visited: 0,
+  };
+  const result = deduplicateEpochChecks(
+    loopFn,
+    mod,
+    100_000,
+    sites,
+    undefined,
+    false,
+  );
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 2);
+  const rewrittenMod: ModuleIR = {
+    records: epochRecords,
+    functions: [result.fn, mutatorFn, pureFn],
+  };
+  assert.deepEqual(verify(rewrittenMod), { ok: true });
+  // Neither b3, b5, nor b7 should remain as `record` reads inside the hot loop;
+  // only the preheader init and post-mutator cold refresh read (record 2, field 0).
+  const tickReads = result.fn.blocks.filter(
+    (b) =>
+      b.terminator.kind === "record" &&
+      b.terminator.operation === "read" &&
+      b.terminator.record === 2 &&
+      b.terminator.field === 0,
+  );
+  assert.equal(
+    tickReads.length,
+    2,
+    "expected exactly 1 preheader init read + 1 post-mutator refresh read of PropertyEpoch.propertyEpochTick",
+  );
+});
+
+test("deduplicateEpochChecks refreshes at exception handler entry when a throwing call may mutate the epoch", () => {
+  const epochRecords: readonly RecordLayout[] = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "number", mutable: true },
+      ],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: true }],
+    },
+  ];
+  // Callee 1: may mutate epoch and throw (import/opaque or writes record 2 field 0).
+  const throwingMutator: FunctionIR = {
+    id: 1,
+    name: "mutateAndThrow",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 9, ...s },
+          { kind: "store", slot: 1, value: 0, ...s },
+          { kind: "load", id: 1, slot: 0, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "write",
+          object: 1,
+          record: 2,
+          field: 0,
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+      { id: 2, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  // Function 0: checks epoch before try, calls throwingMutator inside try
+  // with exception -> catchBlock (b7), and checks epoch again in both normal
+  // continuation (b6) and catchBlock (b7).
+  // Slots: 0=ep(ref), 1=gce(ref), 2=ce(num), 3=ref(ref), 4=t1(num), 5=t2(num), 6=exc(gen), 7=res(bool)
+  const tryFn: FunctionIR = {
+    id: 0,
+    name: "tryCatchEpoch",
+    exported: true,
+    closureEnvironment: 0,
+    parameters: [0],
+    slots: [
+      "reference",
+      "reference",
+      "number",
+      "reference",
+      "number",
+      "number",
+      "general",
+      "boolean",
+    ],
+    returnType: "boolean",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "closure-environment", id: 0, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 0,
+          record: 0,
+          field: 0,
+          slot: 1,
+          consequent: 1,
+          alternate: 9,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 1, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 1,
+          record: 1,
+          field: 1,
+          slot: 2,
+          consequent: 2,
+          alternate: 9,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 2, slot: 1, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 2,
+          record: 1,
+          field: 0,
+          slot: 3,
+          consequent: 3,
+          alternate: 9,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 3, slot: 3, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 3,
+          record: 2,
+          field: 0,
+          slot: 4,
+          consequent: 4,
+          alternate: 9,
+          ...s,
+        },
+      },
+      // b4: first check + throwing call with exception -> b6
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 4, slot: 2, ...s },
+          { kind: "load", id: 5, slot: 4, ...s },
+          { kind: "binary", id: 6, operator: "===", left: 4, right: 5, ...s },
+          { kind: "store", slot: 7, value: 6, ...s },
+          { kind: "load", id: 7, slot: 0, ...s },
+          { kind: "call", id: undefined, target: 1, arguments: [7], ...s },
+        ],
+        terminator: { kind: "jump", target: 8, ...s },
+        exception: { target: 5, slot: 6 },
+      },
+      // b5: catch handler reads s3.propertyEpochTick -> s5
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 8, slot: 3, ...s }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 8,
+          record: 2,
+          field: 0,
+          slot: 5,
+          consequent: 6,
+          alternate: 9,
+          ...s,
+        },
+      },
+      // b6: second check inside catch handler (s2 === s5)
+      {
+        id: 6,
+        instructions: [
+          { kind: "load", id: 9, slot: 2, ...s },
+          { kind: "load", id: 10, slot: 5, ...s },
+          { kind: "binary", id: 11, operator: "===", left: 9, right: 10, ...s },
+          { kind: "store", slot: 7, value: 11, ...s },
+        ],
+        terminator: { kind: "jump", target: 8, ...s },
+      },
+      // b7: unused placeholder kept reachable via branch? No, keep dense: b7 is normal return
+      {
+        id: 7,
+        instructions: [{ kind: "load", id: 12, slot: 7, ...s }],
+        terminator: { kind: "return", value: 12, ...s },
+      },
+      // b8: merge -> return
+      {
+        id: 8,
+        instructions: [],
+        terminator: { kind: "jump", target: 7, ...s },
+      },
+      { id: 9, instructions: [], terminator: { kind: "trap", ...s } },
+    ],
+  };
+  const mod: ModuleIR = {
+    records: epochRecords,
+    functions: [tryFn, throwingMutator],
+  };
+  assert.deepEqual(verify(mod), { ok: true });
+  const sites = {
+    mutatedRecordFields: new Set(["2:0"]),
+    siteFieldName: new Map<string, string>(),
+    visited: 0,
+  };
+  const result = deduplicateEpochChecks(
+    tryFn,
+    mod,
+    100_000,
+    sites,
+    undefined,
+    false,
+  );
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 2);
+  assert.deepEqual(
+    verify({ records: epochRecords, functions: [result.fn, throwingMutator] }),
+    { ok: true },
+  );
+  // Catch entry (exception target of the calling block) must begin a refresh
+  // chain (reading record 1 field 1 then record 2 field 0).
+  const callBlk = result.fn.blocks.find((b) =>
+    b.instructions.some((op) => op.kind === "call" && op.target === 1),
+  );
+  assert.ok(callBlk !== undefined && callBlk.exception !== undefined);
+  const catchEntry = result.fn.blocks[callBlk.exception.target];
+  assert.ok(catchEntry !== undefined);
+  assert.equal(catchEntry.terminator.kind, "record");
+  assert.equal(catchEntry.terminator.record, 1);
+  assert.equal(catchEntry.terminator.field, 1);
 });

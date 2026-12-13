@@ -1,5 +1,6 @@
 import {
   activationFieldType,
+  analyzeRecordAccesses,
   blockSuccessors,
   instructionResult,
   naturalLoops,
@@ -7,6 +8,7 @@ import {
   stableDescriptors,
   substituteInstructionValues,
   substituteTerminatorValues,
+  verifierRecordBudget,
   verifierRecordWork,
   visitInstructionOperands,
   visitTerminatorOperands,
@@ -19,7 +21,7 @@ import {
 } from "../scalar/index.ts";
 import { foreignCallTypes, foreignMemoryTypes } from "../scalar/foreign.ts";
 import { hostReturnType } from "../scalar/host.ts";
-import { hasScriptOperations } from "./control-flow.ts";
+import { compactReachableBlocks, hasScriptOperations } from "./control-flow.ts";
 import type { RemarkSink } from "./observer.ts";
 
 export interface LoopPropertyCaching {
@@ -8912,4 +8914,2231 @@ function repairUnprovenRecordReads(
     }
   }
   return updated;
+}
+
+export interface EpochCheckDeduplication {
+  readonly fn: FunctionIR;
+  readonly visited: number;
+  readonly rewritten: number;
+}
+
+/** Cap hoisted epoch-check groups per function to keep register pressure small. */
+const maxEpochGroupsPerFunction = 8;
+const maxOriginChainDepth = 8;
+
+type RefOrigin =
+  | { readonly kind: "closure-env" }
+  | {
+      readonly kind: "record-read";
+      readonly object: RefOrigin;
+      readonly record: number;
+      readonly field: number;
+      readonly fieldType: "reference" | "optional-reference";
+    };
+
+function originKey(expr: RefOrigin): string {
+  if (expr.kind === "closure-env") return "ce";
+  return (
+    originKey(expr.object) +
+    ".r" +
+    String(expr.record) +
+    "f" +
+    String(expr.field)
+  );
+}
+
+interface NumberReadInfo {
+  readonly object: RefOrigin;
+  readonly objectKey: string;
+  readonly record: number;
+  readonly field: number;
+}
+
+interface EpochCheckUse {
+  readonly blockId: number;
+  readonly opIndex: number;
+  readonly opId: number;
+  readonly negated: boolean;
+  readonly start: number;
+  readonly end: number;
+  readonly inline?: number | undefined;
+}
+
+interface EpochCheckGroup {
+  readonly key: string;
+  readonly objA: RefOrigin;
+  readonly recA: number;
+  readonly fieldA: number;
+  readonly refField: number;
+  readonly refFieldType: "reference" | "optional-reference";
+  readonly recB: number;
+  readonly fieldB: number;
+  readonly uses: EpochCheckUse[];
+}
+
+interface SpillPlan {
+  readonly liveIds: readonly number[];
+  readonly types: readonly ScalarType[];
+}
+
+function buildCfg(fn: FunctionIR): {
+  readonly rpo: readonly number[];
+  readonly rpoIndex: Int32Array;
+  readonly preds: readonly (readonly number[])[];
+  readonly idom: Int32Array;
+} {
+  const n = fn.blocks.length;
+  const seen = new Uint8Array(n);
+  const post: number[] = [];
+  const stackB: number[] = [fn.entry];
+  const stackI: number[] = [0];
+  seen[fn.entry] = 1;
+  while (stackB.length > 0) {
+    const top = stackB.length - 1;
+    const bid = stackB[top];
+    const ni = stackI[top];
+    if (bid === undefined || ni === undefined) break;
+    const blk = fn.blocks[bid];
+    if (blk === undefined) {
+      stackB.pop();
+      stackI.pop();
+      continue;
+    }
+    const succs = blockSuccessors(blk);
+    const handler = blk.exception?.target;
+    const total = succs.length + (handler !== undefined ? 1 : 0);
+    if (ni < total) {
+      stackI[top] = ni + 1;
+      const next = ni < succs.length ? succs[ni] : handler;
+      if (next !== undefined && next >= 0 && next < n && seen[next] === 0) {
+        seen[next] = 1;
+        stackB.push(next);
+        stackI.push(0);
+      }
+    } else {
+      stackB.pop();
+      stackI.pop();
+      post.push(bid);
+    }
+  }
+  const rpo: number[] = [];
+  const rpoIndex = new Int32Array(n);
+  for (let i = 0; i < n; i++) rpoIndex[i] = -1;
+  for (let i = post.length - 1; i >= 0; i--) {
+    const bid = post[i];
+    if (bid !== undefined) {
+      rpoIndex[bid] = rpo.length;
+      rpo.push(bid);
+    }
+  }
+  const preds: number[][] = [];
+  for (let i = 0; i < n; i++) preds.push([]);
+  for (const bid of rpo) {
+    const blk = fn.blocks[bid];
+    if (blk === undefined) continue;
+    for (const s of blockSuccessors(blk)) {
+      if (s !== undefined && (rpoIndex[s] ?? -1) >= 0) {
+        const list = preds[s];
+        if (list !== undefined && list.indexOf(bid) < 0) list.push(bid);
+      }
+    }
+    const handler = blk.exception?.target;
+    if (handler !== undefined && (rpoIndex[handler] ?? -1) >= 0) {
+      const list = preds[handler];
+      if (list !== undefined && list.indexOf(bid) < 0) list.push(bid);
+    }
+  }
+  const idom = new Int32Array(n);
+  for (let i = 0; i < n; i++) idom[i] = -1;
+  idom[fn.entry] = fn.entry;
+  function intersect(a: number, b: number): number {
+    let f1 = a;
+    let f2 = b;
+    while (f1 !== f2) {
+      while ((rpoIndex[f1] ?? -1) > (rpoIndex[f2] ?? -1)) f1 = idom[f1] ?? -1;
+      while ((rpoIndex[f2] ?? -1) > (rpoIndex[f1] ?? -1)) f2 = idom[f2] ?? -1;
+    }
+    return f1;
+  }
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 1; i < rpo.length; i++) {
+      const bid = rpo[i];
+      if (bid === undefined) continue;
+      const ps = preds[bid];
+      if (ps === undefined) continue;
+      let next = -1;
+      for (const p of ps) {
+        if (p !== undefined && (idom[p] ?? -1) >= 0)
+          next = next < 0 ? p : intersect(p, next);
+      }
+      if (next >= 0 && idom[bid] !== next) {
+        idom[bid] = next;
+        changed = true;
+      }
+    }
+  }
+  return { rpo, rpoIndex, preds, idom };
+}
+
+function dominates(
+  idom: Int32Array,
+  entry: number,
+  a: number,
+  b: number,
+): boolean {
+  if (a === b) return true;
+  let cur = b;
+  while (cur !== entry && cur >= 0) {
+    const next = idom[cur] ?? -1;
+    if (next === a) return true;
+    if (next === cur) break;
+    cur = next;
+  }
+  return a === entry;
+}
+
+function lowestCommonDominator(
+  idom: Int32Array,
+  rpoIndex: Int32Array,
+  a: number,
+  b: number,
+): number {
+  let f1 = a;
+  let f2 = b;
+  while (f1 !== f2) {
+    while ((rpoIndex[f1] ?? -1) > (rpoIndex[f2] ?? -1)) f1 = idom[f1] ?? -1;
+    while ((rpoIndex[f2] ?? -1) > (rpoIndex[f1] ?? -1)) f2 = idom[f2] ?? -1;
+    if (f1 < 0 || f2 < 0) return -1;
+  }
+  return f1;
+}
+
+function inferInstructionType(
+  op: Instruction,
+  fn: FunctionIR,
+  module: ModuleIR,
+): ScalarType | undefined {
+  switch (op.kind) {
+    case "load":
+      return fn.slots[op.slot];
+    case "constant":
+      return typeof op.value === "number" ? "number" : "boolean";
+    case "undefined":
+      return "optional-number";
+    case "boolean-none":
+    case "boolean-wrap":
+      return "optional-boolean";
+    case "boolean-value":
+    case "boolean-present":
+    case "optional-present":
+    case "string-present":
+    case "string-two-byte":
+    case "general-is":
+    case "general-equal":
+    case "general-record-is":
+    case "property-store":
+    case "element-store":
+    case "general-element-store":
+    case "general-slot-store":
+    case "record-has":
+      return "boolean";
+    case "optional-wrap":
+      return "optional-number";
+    case "optional-value":
+    case "optional-value-or":
+    case "array-length":
+    case "string-length":
+    case "element-count":
+    case "shape-dispatch":
+    case "word64-to-number":
+    case "word64-part":
+      return "number";
+    case "unary":
+      return op.operator === "!" ||
+        op.operator === "truthy" ||
+        op.operator === "is-integer"
+        ? "boolean"
+        : "number";
+    case "binary":
+      return op.operator === "===" ||
+        op.operator === "!==" ||
+        op.operator === "<" ||
+        op.operator === "<=" ||
+        op.operator === ">" ||
+        op.operator === ">="
+        ? "boolean"
+        : "number";
+    case "reference-none":
+    case "reference-wrap":
+    case "function-environment":
+    case "global-cell":
+    case "element-storage":
+      return "optional-reference";
+    case "reference-value":
+      return op.type ?? "reference";
+    case "closure-environment":
+    case "record-new":
+    case "function-new":
+    case "error-new":
+      return "reference";
+    case "string-none":
+    case "string-wrap":
+      return "optional-string";
+    case "string-literal":
+    case "string-concat":
+    case "string-slice":
+    case "string-value":
+      return "string";
+    case "general-none":
+    case "general-null":
+    case "general-wrap":
+    case "property-load":
+    case "global-chain":
+    case "element-load":
+    case "element-length":
+    case "general-element-load":
+    case "general-slot-load":
+      return "general";
+    case "general-value":
+      return op.type;
+    case "record-read":
+      return module.records?.[op.record]?.fields[op.field]?.type;
+    case "record-slot-read":
+      return module.records?.[op.record]?.fields[op.field]?.type;
+    case "word64-constant":
+    case "word64-from-number":
+    case "word64-binary":
+    case "word64-unary":
+    case "word64-from-parts":
+      return "word64";
+    case "call": {
+      const rt = module.functions[op.target]?.returnType;
+      return rt === "void" ? undefined : rt;
+    }
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Hoist and deduplicate repeated epoch-equality checks of the form
+ * `objA.(recA, fieldA) === objA.(recA, refField).(recB, fieldB)` (or `!==`)
+ * where `objA` is rooted at `closure-environment` via immutable fields and
+ * `refField` is an immutable reference field (e.g.
+ * `$gce0.constEpoch === $gce0.constEpochRef.propertyEpochTick`).
+ *
+ * The comparison is evaluated into a dedicated `boolean` slot once at a
+ * dominating preheader / lowest common dominator and refreshed only after
+ * operations that may mutate `(recA, fieldA)` or `(recB, fieldB)` (direct
+ * writes to those fields, indirect/host/callback calls, or direct calls that
+ * transitively write those fields). Hot fast-path operations (`property-load`,
+ * `property-store`, `element-*`, `global-cell`, `global-chain`,
+ * `shape-dispatch`, arithmetic, allocations) never write epoch boxes and
+ * therefore never trigger a refresh.
+ */
+export function deduplicateEpochChecks(
+  fn: FunctionIR,
+  module: ModuleIR,
+  budget: number,
+  sites: ModulePropertySites,
+  remarks?: RemarkSink,
+  requireScript: boolean = true,
+): EpochCheckDeduplication | undefined {
+  if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
+  if (
+    fn.import === true ||
+    fn.blocks.length === 0 ||
+    (requireScript && !hasScriptOperations(fn))
+  )
+    return { fn, visited: 0, rewritten: 0 };
+
+  let visited = 0;
+  let nextValue = 0;
+  let hasBinaryEq = false;
+  let hasRecordRead = false;
+  for (let i = 0; i < fn.blocks.length; i++) {
+    const block = fn.blocks[i];
+    if (block === undefined || block.id !== i)
+      return { fn, visited, rewritten: 0 };
+    for (const op of block.instructions) {
+      if (op === undefined) throw "epoch check instruction invariant";
+      if (++visited > budget) return undefined;
+      const id = instructionResult(op);
+      if (id !== undefined && id >= nextValue) nextValue = id + 1;
+      if (
+        op.kind === "binary" &&
+        (op.operator === "===" || op.operator === "!==")
+      )
+        hasBinaryEq = true;
+      else if (op.kind === "record-read") hasRecordRead = true;
+    }
+  }
+  if (!hasBinaryEq) return { fn, visited, rewritten: 0 };
+
+  const cfg = buildCfg(fn);
+  const { rpo, rpoIndex, preds, idom } = cfg;
+
+  // Forward must-dataflow of:
+  //  - immutable reference slot origins rooted at `closure-environment`
+  //  - live `number` record-read results held in slots (cleared on calls or
+  //    matching field writes, intersected across joins), so epoch reads split
+  //    across multiple `record` terminator blocks resolve cleanly at `===`/`!==`.
+  const outSlotOrigin = new Map<number, Map<number, RefOrigin>>();
+  const blockInOrigin = new Map<number, Map<number, RefOrigin>>();
+  const outSlotNumRead = new Map<number, Map<number, NumberReadInfo>>();
+  const blockInNumRead = new Map<number, Map<number, NumberReadInfo>>();
+  const mutated = sites.mutatedRecordFields;
+
+  function cloneOriginMap(
+    src: ReadonlyMap<number, RefOrigin>,
+  ): Map<number, RefOrigin> {
+    const out = new Map<number, RefOrigin>();
+    for (const [k, v] of src) out.set(k, v);
+    return out;
+  }
+
+  function originMapsEqual(
+    a: ReadonlyMap<number, RefOrigin> | undefined,
+    b: ReadonlyMap<number, RefOrigin>,
+  ): boolean {
+    if (a === undefined || a.size !== b.size) return false;
+    for (const [k, v] of a) {
+      const bv = b.get(k);
+      if (bv === undefined || originKey(v) !== originKey(bv)) return false;
+    }
+    return true;
+  }
+
+  function numReadKey(nr: NumberReadInfo): string {
+    return nr.objectKey + "|r" + String(nr.record) + "f" + String(nr.field);
+  }
+
+  function cloneNumReadMap(
+    src: ReadonlyMap<number, NumberReadInfo>,
+  ): Map<number, NumberReadInfo> {
+    const out = new Map<number, NumberReadInfo>();
+    for (const [k, v] of src) out.set(k, v);
+    return out;
+  }
+
+  function numReadMapsEqual(
+    a: ReadonlyMap<number, NumberReadInfo> | undefined,
+    b: ReadonlyMap<number, NumberReadInfo>,
+  ): boolean {
+    if (a === undefined || a.size !== b.size) return false;
+    for (const [k, v] of a) {
+      const bv = b.get(k);
+      if (bv === undefined || numReadKey(v) !== numReadKey(bv)) return false;
+    }
+    return true;
+  }
+
+  // Per-(callee, record:field) memoized transitive mutation check used by both
+  // the `slotNumRead` dataflow and invalidation analysis.
+  const fieldCallState = new Map<string, number>();
+  function calleeMutatesField(
+    targetId: number,
+    rec: number,
+    field: number,
+  ): boolean {
+    const key = String(targetId) + "|" + String(rec) + ":" + String(field);
+    const cached = fieldCallState.get(key);
+    if (cached === 1) return false;
+    if (cached === 2) return true;
+    if (cached === 0) return false;
+    const target = module.functions[targetId];
+    if (target === undefined || target.import === true) {
+      fieldCallState.set(key, 2);
+      return true;
+    }
+    fieldCallState.set(key, 0);
+    const subCalls: number[] = [];
+    for (const blk of target.blocks) {
+      if (blk === undefined) continue;
+      if (++visited > budget) {
+        fieldCallState.set(key, 2);
+        return true;
+      }
+      const term = blk.terminator;
+      if (
+        (term.kind === "record" || term.kind === "record-cell") &&
+        term.operation !== "read" &&
+        term.record === rec &&
+        term.field === field
+      ) {
+        fieldCallState.set(key, 2);
+        return true;
+      }
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        if (
+          op.kind === "call-indirect" ||
+          op.kind === "host-call" ||
+          (op.kind === "c-call" && op.call.mayCallback === true) ||
+          (op.kind === "record-slot-write" &&
+            op.record === rec &&
+            op.field === field)
+        ) {
+          fieldCallState.set(key, 2);
+          return true;
+        }
+        if (op.kind === "call") subCalls.push(op.target);
+      }
+    }
+    for (const sub of subCalls) {
+      if (sub !== undefined && calleeMutatesField(sub, rec, field)) {
+        fieldCallState.set(key, 2);
+        return true;
+      }
+    }
+    fieldCallState.set(key, 1);
+    return false;
+  }
+
+  function invalidateNumReadsForOp(
+    curNum: Map<number, NumberReadInfo>,
+    op: Instruction,
+  ): void {
+    if (curNum.size === 0) return;
+    if (op.kind === "call") {
+      for (const [s, nr] of curNum) {
+        if (calleeMutatesField(op.target, nr.record, nr.field))
+          curNum.delete(s);
+      }
+    } else if (op.kind === "record-slot-write") {
+      for (const [s, nr] of curNum) {
+        if (nr.record === op.record && nr.field === op.field) curNum.delete(s);
+      }
+    } else if (
+      op.kind === "call-indirect" ||
+      op.kind === "host-call" ||
+      (op.kind === "c-call" && op.call.mayCallback === true)
+    ) {
+      for (const [s, nr] of curNum) {
+        if (mutated.has(String(nr.record) + ":" + String(nr.field)))
+          curNum.delete(s);
+      }
+    }
+  }
+
+  for (let round = 0; round < 6; round++) {
+    let anyChanged = false;
+    for (const bid of rpo) {
+      const blk = fn.blocks[bid];
+      if (blk === undefined) continue;
+      if (++visited > budget) return undefined;
+      const cur = new Map<number, RefOrigin>();
+      const curNum = new Map<number, NumberReadInfo>();
+      const ps = preds[bid];
+      if (bid !== fn.entry && ps !== undefined && ps.length > 0) {
+        const ready: number[] = [];
+        for (const p of ps)
+          if (p !== undefined && outSlotOrigin.has(p)) ready.push(p);
+        const first = ready[0];
+        if (first !== undefined) {
+          const fMap = outSlotOrigin.get(first);
+          if (fMap !== undefined) {
+            for (const [slot, orig] of fMap) {
+              const key = originKey(orig);
+              let ok = true;
+              for (let j = 1; j < ready.length; j++) {
+                const p = ready[j];
+                const pOrig =
+                  p === undefined ? undefined : outSlotOrigin.get(p)?.get(slot);
+                if (pOrig === undefined || originKey(pOrig) !== key) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) cur.set(slot, orig);
+            }
+          }
+          const fNumMap = outSlotNumRead.get(first);
+          if (fNumMap !== undefined) {
+            for (const [slot, nr] of fNumMap) {
+              const key = numReadKey(nr);
+              let ok = true;
+              for (let j = 1; j < ready.length; j++) {
+                const p = ready[j];
+                const pNr =
+                  p === undefined
+                    ? undefined
+                    : outSlotNumRead.get(p)?.get(slot);
+                if (pNr === undefined || numReadKey(pNr) !== key) {
+                  ok = false;
+                  break;
+                }
+              }
+              if (ok) curNum.set(slot, nr);
+            }
+          }
+        }
+      }
+      blockInOrigin.set(bid, cloneOriginMap(cur));
+      blockInNumRead.set(bid, cloneNumReadMap(curNum));
+      const valOrig = new Map<number, RefOrigin>();
+      const valNum = new Map<number, NumberReadInfo>();
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        if (op.kind === "closure-environment") {
+          valOrig.set(op.id, { kind: "closure-env" });
+        } else if (op.kind === "load") {
+          const o = cur.get(op.slot);
+          if (o !== undefined) valOrig.set(op.id, o);
+          const nr = curNum.get(op.slot);
+          if (nr !== undefined) valNum.set(op.id, nr);
+        } else if (
+          op.kind === "reference-value" ||
+          op.kind === "reference-wrap"
+        ) {
+          const o = valOrig.get(op.value);
+          if (o !== undefined) valOrig.set(op.id, o);
+        } else if (op.kind === "record-read") {
+          const o = valOrig.get(op.object);
+          const fk = String(op.record) + ":" + String(op.field);
+          const ft = module.records?.[op.record]?.fields[op.field]?.type;
+          if (o !== undefined) {
+            if (
+              !mutated.has(fk) &&
+              (ft === "reference" || ft === "optional-reference")
+            ) {
+              valOrig.set(op.id, {
+                kind: "record-read",
+                object: o,
+                record: op.record,
+                field: op.field,
+                fieldType: ft,
+              });
+            } else if (ft === "number") {
+              valNum.set(op.id, {
+                object: o,
+                objectKey: originKey(o),
+                record: op.record,
+                field: op.field,
+              });
+            }
+          }
+        } else if (op.kind === "store") {
+          const o = valOrig.get(op.value);
+          if (o !== undefined) cur.set(op.slot, o);
+          else cur.delete(op.slot);
+          const nr = valNum.get(op.value);
+          if (nr !== undefined) curNum.set(op.slot, nr);
+          else curNum.delete(op.slot);
+        } else if (
+          op.kind === "call" ||
+          op.kind === "call-indirect" ||
+          op.kind === "host-call" ||
+          (op.kind === "c-call" && op.call.mayCallback === true) ||
+          op.kind === "record-slot-write"
+        ) {
+          invalidateNumReadsForOp(curNum, op);
+        }
+      }
+      const term = blk.terminator;
+      if (term.kind === "record" && term.operation === "read") {
+        const o = valOrig.get(term.object);
+        const fk = String(term.record) + ":" + String(term.field);
+        const ft = module.records?.[term.record]?.fields[term.field]?.type;
+        if (o !== undefined) {
+          if (
+            !mutated.has(fk) &&
+            (ft === "reference" || ft === "optional-reference")
+          ) {
+            cur.set(term.slot, {
+              kind: "record-read",
+              object: o,
+              record: term.record,
+              field: term.field,
+              fieldType: ft,
+            });
+            curNum.delete(term.slot);
+          } else if (ft === "number") {
+            cur.delete(term.slot);
+            curNum.set(term.slot, {
+              object: o,
+              objectKey: originKey(o),
+              record: term.record,
+              field: term.field,
+            });
+          } else {
+            cur.delete(term.slot);
+            curNum.delete(term.slot);
+          }
+        } else {
+          cur.delete(term.slot);
+          curNum.delete(term.slot);
+        }
+      } else if (
+        (term.kind === "record" ||
+          term.kind === "record-cell" ||
+          term.kind === "cell") &&
+        term.operation !== "write"
+      ) {
+        cur.delete(term.slot);
+        curNum.delete(term.slot);
+      } else if (
+        (term.kind === "record" || term.kind === "record-cell") &&
+        term.operation === "write"
+      ) {
+        for (const [s, nr] of curNum) {
+          if (nr.record === term.record && nr.field === term.field)
+            curNum.delete(s);
+        }
+      }
+      if (!originMapsEqual(outSlotOrigin.get(bid), cur)) {
+        outSlotOrigin.set(bid, cur);
+        anyChanged = true;
+      }
+      if (!numReadMapsEqual(outSlotNumRead.get(bid), curNum)) {
+        outSlotNumRead.set(bid, curNum);
+        anyChanged = true;
+      }
+    }
+    if (!anyChanged) break;
+  }
+
+  function originDepth(expr: RefOrigin): number {
+    let depth = 0;
+    let cur: RefOrigin = expr;
+    while (cur.kind === "record-read") {
+      depth++;
+      cur = cur.object;
+    }
+    return depth;
+  }
+
+  function matchEpochPair(
+    left: NumberReadInfo,
+    right: NumberReadInfo,
+  ):
+    | {
+        readonly objA: RefOrigin;
+        readonly recA: number;
+        readonly fieldA: number;
+        readonly refField: number;
+        readonly refFieldType: "reference" | "optional-reference";
+        readonly recB: number;
+        readonly fieldB: number;
+      }
+    | undefined {
+    // Match `objA.(recA, fieldA)` vs `objA.(recA, refField).(recB, fieldB)` in either order.
+    const rightObj = right.object;
+    if (
+      rightObj.kind === "record-read" &&
+      rightObj.record === left.record &&
+      originKey(rightObj.object) === left.objectKey &&
+      originDepth(left.object) <= maxOriginChainDepth
+    ) {
+      return {
+        objA: left.object,
+        recA: left.record,
+        fieldA: left.field,
+        refField: rightObj.field,
+        refFieldType: rightObj.fieldType,
+        recB: right.record,
+        fieldB: right.field,
+      };
+    }
+    const leftObj = left.object;
+    if (
+      leftObj.kind === "record-read" &&
+      leftObj.record === right.record &&
+      originKey(leftObj.object) === right.objectKey &&
+      originDepth(right.object) <= maxOriginChainDepth
+    ) {
+      return {
+        objA: right.object,
+        recA: right.record,
+        fieldA: right.field,
+        refField: leftObj.field,
+        refFieldType: leftObj.fieldType,
+        recB: left.record,
+        fieldB: left.field,
+      };
+    }
+    return undefined;
+  }
+
+  // Scan RPO blocks for matching epoch-equality comparisons.
+  const groups = new Map<string, EpochCheckGroup>();
+  for (const bid of rpo) {
+    const blk = fn.blocks[bid];
+    if (blk === undefined) continue;
+    const slotOrig = cloneOriginMap(
+      blockInOrigin.get(bid) ?? new Map<number, RefOrigin>(),
+    );
+    const valOrig = new Map<number, RefOrigin>();
+    const valNumRead = new Map<number, NumberReadInfo>();
+    const slotNumRead = cloneNumReadMap(
+      blockInNumRead.get(bid) ?? new Map<number, NumberReadInfo>(),
+    );
+    for (let i = 0; i < blk.instructions.length; i++) {
+      const op = blk.instructions[i];
+      if (op === undefined) continue;
+      if (++visited > budget) return undefined;
+      if (op.kind === "closure-environment") {
+        valOrig.set(op.id, { kind: "closure-env" });
+      } else if (op.kind === "load") {
+        const o = slotOrig.get(op.slot);
+        if (o !== undefined) valOrig.set(op.id, o);
+        const nr = slotNumRead.get(op.slot);
+        if (nr !== undefined) valNumRead.set(op.id, nr);
+      } else if (
+        op.kind === "reference-value" ||
+        op.kind === "reference-wrap"
+      ) {
+        const o = valOrig.get(op.value);
+        if (o !== undefined) valOrig.set(op.id, o);
+      } else if (op.kind === "record-read") {
+        const o = valOrig.get(op.object);
+        const ft = module.records?.[op.record]?.fields[op.field]?.type;
+        if (o !== undefined) {
+          const fk = String(op.record) + ":" + String(op.field);
+          if (
+            !mutated.has(fk) &&
+            (ft === "reference" || ft === "optional-reference")
+          ) {
+            valOrig.set(op.id, {
+              kind: "record-read",
+              object: o,
+              record: op.record,
+              field: op.field,
+              fieldType: ft,
+            });
+          } else if (ft === "number") {
+            valNumRead.set(op.id, {
+              object: o,
+              objectKey: originKey(o),
+              record: op.record,
+              field: op.field,
+            });
+          }
+        }
+      } else if (op.kind === "store") {
+        const o = valOrig.get(op.value);
+        if (o !== undefined) slotOrig.set(op.slot, o);
+        else slotOrig.delete(op.slot);
+        const nr = valNumRead.get(op.value);
+        if (nr !== undefined) slotNumRead.set(op.slot, nr);
+        else slotNumRead.delete(op.slot);
+      } else if (
+        op.kind === "call" ||
+        op.kind === "call-indirect" ||
+        op.kind === "host-call" ||
+        (op.kind === "c-call" && op.call.mayCallback === true) ||
+        op.kind === "record-slot-write"
+      ) {
+        invalidateNumReadsForOp(slotNumRead, op);
+      } else if (
+        op.kind === "binary" &&
+        (op.operator === "===" || op.operator === "!==")
+      ) {
+        const left = valNumRead.get(op.left);
+        const right = valNumRead.get(op.right);
+        if (left !== undefined && right !== undefined) {
+          const matched = matchEpochPair(left, right);
+          if (matched !== undefined) {
+            const key =
+              originKey(matched.objA) +
+              "|r" +
+              String(matched.recA) +
+              "f" +
+              String(matched.fieldA) +
+              "|ref" +
+              String(matched.refField) +
+              "|r" +
+              String(matched.recB) +
+              "f" +
+              String(matched.fieldB);
+            let group = groups.get(key);
+            if (group === undefined) {
+              group = {
+                key,
+                objA: matched.objA,
+                recA: matched.recA,
+                fieldA: matched.fieldA,
+                refField: matched.refField,
+                refFieldType: matched.refFieldType,
+                recB: matched.recB,
+                fieldB: matched.fieldB,
+                uses: [],
+              };
+              groups.set(key, group);
+            }
+            group.uses.push({
+              blockId: bid,
+              opIndex: i,
+              opId: op.id,
+              negated: op.operator === "!==",
+              start: op.start,
+              end: op.end,
+              inline: op.inline,
+            });
+          }
+        }
+      }
+    }
+  }
+  if (groups.size === 0) return { fn, visited, rewritten: 0 };
+
+  const forest = naturalLoops(fn, Math.max(1, budget - visited));
+  if (forest === undefined) return undefined;
+  visited += forest.visited;
+
+  const loopBlocks = new Set<number>();
+  for (const loop of forest.loops) {
+    if (loop === undefined) continue;
+    for (const bid of loop.body) loopBlocks.add(bid);
+  }
+
+  const eligible: EpochCheckGroup[] = [];
+  for (const [, group] of groups) {
+    const inLoop = group.uses.some((u) => loopBlocks.has(u.blockId));
+    if (group.uses.length >= 2 || inLoop) {
+      eligible.push(group);
+      if (eligible.length >= maxEpochGroupsPerFunction) break;
+    }
+  }
+  if (eligible.length === 0) return { fn, visited, rewritten: 0 };
+
+  // Find a valid unique `jump` preheader for a loop (strictly dominating the loop).
+  function loopPreheader(loop: NaturalLoop): number | undefined {
+    if (loop.body.has(fn.entry)) return undefined;
+    for (const bid of loop.body) {
+      if (bid === loop.header) continue;
+      for (const p of preds[bid] ?? []) {
+        if (p !== undefined && !loop.body.has(p)) return undefined;
+      }
+    }
+    const outside: number[] = [];
+    for (const p of preds[loop.header] ?? []) {
+      if (p !== undefined && !loop.body.has(p)) outside.push(p);
+    }
+    if (outside.length !== 1) return undefined;
+    const preId = outside[0];
+    if (preId === undefined) return undefined;
+    const pre = fn.blocks[preId];
+    if (pre === undefined || pre.exception !== undefined) return undefined;
+    const preTerm = pre.terminator;
+    if (preTerm.kind !== "jump" || preTerm.target !== loop.header)
+      return undefined;
+    return preId;
+  }
+
+  // Whole-module call-graph check for whether an instruction/terminator may
+  // transitively write either `(recA, fieldA)` or `(recB, fieldB)`.
+  function makeInvalidationChecker(
+    recA: number,
+    fieldA: number,
+    recB: number,
+    fieldB: number,
+  ): {
+    readonly opInvalidates: (op: Instruction) => boolean;
+    readonly termInvalidates: (term: Block["terminator"]) => boolean;
+  } {
+    function opInvalidates(op: Instruction): boolean {
+      if (
+        op.kind === "call-indirect" ||
+        op.kind === "host-call" ||
+        (op.kind === "c-call" && op.call.mayCallback === true) ||
+        (op.kind === "record-slot-write" &&
+          ((op.record === recA && op.field === fieldA) ||
+            (op.record === recB && op.field === fieldB)))
+      )
+        return true;
+      if (op.kind === "call")
+        return (
+          calleeMutatesField(op.target, recA, fieldA) ||
+          calleeMutatesField(op.target, recB, fieldB)
+        );
+      return false;
+    }
+
+    function termInvalidates(term: Block["terminator"]): boolean {
+      return (
+        (term.kind === "record" || term.kind === "record-cell") &&
+        term.operation !== "read" &&
+        ((term.record === recA && term.field === fieldA) ||
+          (term.record === recB && term.field === fieldB))
+      );
+    }
+
+    return { opInvalidates, termInvalidates };
+  }
+
+  // Sort eligible groups so the highest-leverage group (most uses, then in-loop)
+  // is attempted first, and fall back to later groups if an earlier one bails.
+  eligible.sort((a: EpochCheckGroup, b: EpochCheckGroup): number => {
+    if (b.uses.length !== a.uses.length) return b.uses.length - a.uses.length;
+    const aLoop = a.uses.some((u) => loopBlocks.has(u.blockId)) ? 1 : 0;
+    const bLoop = b.uses.some((u) => loopBlocks.has(u.blockId)) ? 1 : 0;
+    return bLoop - aLoop;
+  });
+
+  // Apply eligible groups one at a time cleanly, updating blocks/slots only
+  // when a group transforms cleanly and preserves all record-read proofs.
+  const stable = stableDescriptors(module);
+  const loopForest = forest;
+  let budgetExhausted = false;
+
+  function applyGroup(
+    group: EpochCheckGroup,
+  ): EpochCheckDeduplication | undefined {
+    let currentFn = fn;
+    let totalRewritten = 0;
+    let groupNextValue = nextValue;
+    let groupHasRecordRead = hasRecordRead;
+
+    // Step A: Choose `initBlock` and placement (`"at-end"` for a loop preheader
+    // ending in `jump`, or `"at-start"` for a dominating block).
+    const firstUse = group.uses[0];
+    if (firstUse === undefined) return undefined;
+    let lcd = firstUse.blockId;
+    for (let i = 1; i < group.uses.length; i++) {
+      const u = group.uses[i];
+      if (u === undefined) continue;
+      lcd = lowestCommonDominator(idom, rpoIndex, lcd, u.blockId);
+      if (lcd < 0) return undefined;
+    }
+    let initBlock = lcd;
+    let initAtEnd = false;
+
+    // Walk out of enclosing loops via valid jump preheaders so loop-body checks
+    // hoist out of the outermost enclosing loop.
+    for (let step = 0; step < 16; step++) {
+      let enclosing: NaturalLoop | undefined;
+      for (const loop of loopForest.loops) {
+        if (loop === undefined || !loop.body.has(initBlock)) continue;
+        if (enclosing === undefined || loop.body.size > enclosing.body.size) {
+          if (loopPreheader(loop) !== undefined) enclosing = loop;
+        }
+      }
+      if (enclosing === undefined) break;
+      const pre = loopPreheader(enclosing);
+      if (pre === undefined) break;
+      initBlock = pre;
+      initAtEnd = true;
+    }
+
+    // Compute backward reachability of blocks that can reach any use of `group`.
+    const useBlocks = new Set<number>();
+    const usesByBlock = new Map<number, EpochCheckUse[]>();
+    for (const u of group.uses) {
+      useBlocks.add(u.blockId);
+      let list = usesByBlock.get(u.blockId);
+      if (list === undefined) {
+        list = [];
+        usesByBlock.set(u.blockId, list);
+      }
+      list.push(u);
+    }
+
+    function computeCanReachUse(
+      stopBlock: number,
+      stopAtEnd: boolean,
+    ): Uint8Array {
+      const reach = new Uint8Array(currentFn.blocks.length);
+      const queue: number[] = [];
+      for (const bid of useBlocks) {
+        if (reach[bid] === 0) {
+          reach[bid] = 1;
+          queue.push(bid);
+        }
+      }
+      for (let q = 0; q < queue.length; q++) {
+        const bid = queue[q];
+        if (bid === undefined) continue;
+        if (bid === stopBlock && !stopAtEnd) continue;
+        for (const p of preds[bid] ?? []) {
+          if (p === undefined) continue;
+          if (p === stopBlock && stopAtEnd) continue;
+          if (reach[p] === 0) {
+            reach[p] = 1;
+            queue.push(p);
+          }
+        }
+      }
+      return reach;
+    }
+
+    // Ensure `initBlock` dominates every block reachable from `initBlock` that
+    // can reach a use (including exception handlers jumped to from dominated blocks).
+    for (let fix = 0; fix < 16; fix++) {
+      const reach = computeCanReachUse(initBlock, initAtEnd);
+      let lifted = false;
+      for (const bid of rpo) {
+        if (!dominates(idom, currentFn.entry, initBlock, bid)) continue;
+        if (initAtEnd && bid === initBlock) continue;
+        const blk = currentFn.blocks[bid];
+        if (blk === undefined) continue;
+        const handler = blk.exception?.target;
+        if (
+          handler !== undefined &&
+          reach[handler] === 1 &&
+          !dominates(idom, currentFn.entry, initBlock, handler)
+        ) {
+          const nextLcd = lowestCommonDominator(
+            idom,
+            rpoIndex,
+            initBlock,
+            handler,
+          );
+          if (nextLcd < 0) return undefined;
+          initBlock = nextLcd;
+          initAtEnd = false;
+          lifted = true;
+          break;
+        }
+      }
+      if (!lifted) break;
+    }
+
+    const canReachUse = computeCanReachUse(initBlock, initAtEnd);
+    const { opInvalidates, termInvalidates } = makeInvalidationChecker(
+      group.recA,
+      group.fieldA,
+      group.recB,
+      group.fieldB,
+    );
+    if (visited > budget) {
+      budgetExhausted = true;
+      return undefined;
+    }
+
+    // Step B: Find exact refresh points (instruction indices inside blocks,
+    // block-end refreshes before `jump` terminators, and block-start refreshes
+    // for exception handlers / post-write consequents).
+    const refreshAfterInBlock = new Map<number, number[]>();
+    const refreshAtBlockEnd = new Set<number>();
+    const refreshAtBlockStart = new Set<number>();
+
+    for (const bid of rpo) {
+      if (!dominates(idom, currentFn.entry, initBlock, bid)) continue;
+      if (initAtEnd && bid === initBlock) continue;
+      if (canReachUse[bid] !== 1) continue;
+      const blk = currentFn.blocks[bid];
+      if (blk === undefined) continue;
+
+      // Determine whether any normal successor can reach a use.
+      let succCanReach = false;
+      for (const s of blockSuccessors(blk)) {
+        if (s !== undefined && canReachUse[s] === 1) {
+          succCanReach = true;
+          break;
+        }
+      }
+      const blockUses = usesByBlock.get(bid);
+      const useIndexSet = new Set<number>();
+      if (blockUses !== undefined) {
+        for (const u of blockUses) useIndexSet.add(u.opIndex);
+      }
+
+      let lastInv = -1;
+      let sawInvInBlock = false;
+      const points: number[] = [];
+      for (let i = 0; i < blk.instructions.length; i++) {
+        const op = blk.instructions[i];
+        if (op === undefined) continue;
+        if (useIndexSet.has(i) && lastInv >= 0) {
+          points.push(lastInv);
+          lastInv = -1;
+        }
+        if (opInvalidates(op)) {
+          lastInv = i;
+          sawInvInBlock = true;
+        }
+      }
+      if (lastInv >= 0 && succCanReach) {
+        if (blk.terminator.kind === "jump") {
+          refreshAtBlockEnd.add(bid);
+        } else {
+          points.push(lastInv);
+        }
+      }
+      if (points.length > 0) {
+        refreshAfterInBlock.set(bid, points);
+      }
+      if (
+        sawInvInBlock &&
+        blk.exception !== undefined &&
+        canReachUse[blk.exception.target] === 1
+      ) {
+        refreshAtBlockStart.add(blk.exception.target);
+      }
+      if (termInvalidates(blk.terminator)) {
+        const t = blk.terminator;
+        if (
+          (t.kind === "record" || t.kind === "record-cell") &&
+          canReachUse[t.consequent] === 1
+        ) {
+          if (!dominates(idom, currentFn.entry, initBlock, t.consequent))
+            return undefined;
+          refreshAtBlockStart.add(t.consequent);
+        }
+      }
+    }
+
+    // Bail cleanly if `initBlock` itself is in `refreshAtBlockStart` while
+    // `initAtEnd` is true (would mean a refresh before init).
+    if (initAtEnd && refreshAtBlockStart.has(initBlock)) {
+      return undefined;
+    }
+
+    // Step C: Verify that every mid-block refresh point has spillable live SSA
+    // values across the split point (if any).
+    const spillPlans = new Map<string, SpillPlan>();
+    for (const [bid, points] of refreshAfterInBlock) {
+      const blk = currentFn.blocks[bid];
+      if (blk === undefined) continue;
+      const defIdx = new Map<number, number>();
+      const defType = new Map<number, ScalarType>();
+      for (let i = 0; i < blk.instructions.length; i++) {
+        const op = blk.instructions[i];
+        if (op === undefined) continue;
+        const id = instructionResult(op);
+        if (id !== undefined) {
+          defIdx.set(id, i);
+          const t = inferInstructionType(op, currentFn, module);
+          if (t !== undefined) defType.set(id, t);
+        }
+      }
+      for (const splitAfter of points) {
+        const liveSet = new Set<number>();
+        const checkUse = (valId: number): void => {
+          const d = defIdx.get(valId);
+          if (d !== undefined && d <= splitAfter) liveSet.add(valId);
+        };
+        for (let j = splitAfter + 1; j < blk.instructions.length; j++) {
+          const op = blk.instructions[j];
+          if (op !== undefined) visitInstructionOperands(op, checkUse);
+        }
+        visitTerminatorOperands(blk.terminator, checkUse);
+        const liveIds: number[] = [];
+        const types: ScalarType[] = [];
+        for (const vid of liveSet) {
+          const t = defType.get(vid);
+          if (t === undefined) return undefined;
+          liveIds.push(vid);
+          types.push(t);
+        }
+        spillPlans.set(String(bid) + ":" + String(splitAfter), {
+          liveIds,
+          types,
+        });
+      }
+    }
+
+    // Step D: Build rewritten blocks with fresh slots `slotA`, `slotB`, `tmpA`,
+    // `tmpB`, `checkSlot`.
+    const slots: ScalarType[] = currentFn.slots.slice();
+    const slotA = slots.length;
+    slots.push("reference");
+    const slotB = slots.length;
+    slots.push("reference");
+    const tmpA = slots.length;
+    slots.push("number");
+    const tmpB = slots.length;
+    slots.push("number");
+    const checkSlot = slots.length;
+    slots.push("boolean");
+
+    let nextBlock = currentFn.blocks.length;
+    const allocBlock = (): number => nextBlock++;
+    const allocValue = (): number => groupNextValue++;
+    const added: Block[] = [];
+
+    function appendCheckedRead(
+      blockId: number,
+      prefix: Instruction[],
+      objectVal: number,
+      record: number,
+      field: number,
+      destSlot: number,
+      consequent: number,
+      exception?: Block["exception"],
+    ): void {
+      const trapId = allocBlock();
+      added.push({
+        id: blockId,
+        instructions: prefix,
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: objectVal,
+          record,
+          field,
+          slot: destSlot,
+          consequent,
+          alternate: trapId,
+          start: 0,
+          end: 0,
+        },
+        ...(exception === undefined ? {} : { exception }),
+      });
+      added.push({
+        id: trapId,
+        instructions: [],
+        terminator: { kind: "trap", start: 0, end: 0 },
+      });
+    }
+
+    /** Build a refresh sequence `(slotA.fieldA === slotB.fieldB) -> checkSlot`
+     * starting at `entryId` (with optional `prefixOps`) and jumping to `contId`. */
+    function buildRefreshChain(
+      entryId: number,
+      prefixOps: Instruction[],
+      contId: number,
+      exception?: Block["exception"],
+    ): void {
+      const readBId = allocBlock();
+      const cmpId = allocBlock();
+      const loadA = allocValue();
+      prefixOps.push({
+        kind: "load",
+        id: loadA,
+        slot: slotA,
+        start: 0,
+        end: 0,
+      });
+      const targetGroup = group;
+      appendCheckedRead(
+        entryId,
+        prefixOps,
+        loadA,
+        targetGroup.recA,
+        targetGroup.fieldA,
+        tmpA,
+        readBId,
+        exception,
+      );
+      const loadB = allocValue();
+      appendCheckedRead(
+        readBId,
+        [{ kind: "load", id: loadB, slot: slotB, start: 0, end: 0 }],
+        loadB,
+        targetGroup.recB,
+        targetGroup.fieldB,
+        tmpB,
+        cmpId,
+        exception,
+      );
+      const va = allocValue();
+      const vb = allocValue();
+      const eq = allocValue();
+      added.push({
+        id: cmpId,
+        instructions: [
+          { kind: "load", id: va, slot: tmpA, start: 0, end: 0 },
+          { kind: "load", id: vb, slot: tmpB, start: 0, end: 0 },
+          {
+            kind: "binary",
+            id: eq,
+            operator: "===",
+            left: va,
+            right: vb,
+            start: 0,
+            end: 0,
+          },
+          { kind: "store", slot: checkSlot, value: eq, start: 0, end: 0 },
+        ],
+        terminator: { kind: "jump", target: contId, start: 0, end: 0 },
+        ...(exception === undefined ? {} : { exception }),
+      });
+    }
+
+    /** Materialize `objA -> slotA`, `slotA.refField -> slotB`, and compute
+     * initial `checkSlot`, starting at `entryId` with `prefixOps` and continuing
+     * at `contId`. */
+    function buildInitChain(
+      entryId: number,
+      prefixOps: Instruction[],
+      contId: number,
+      exception?: Block["exception"],
+    ): void {
+      // Flatten `group.objA` from root `closure-env` down to leaf.
+      const steps: {
+        readonly record: number;
+        readonly field: number;
+        readonly fieldType: "reference" | "optional-reference";
+      }[] = [];
+      const targetGroup = group;
+      let cur: RefOrigin = targetGroup.objA;
+      while (cur.kind === "record-read") {
+        steps.push({
+          record: cur.record,
+          field: cur.field,
+          fieldType: cur.fieldType,
+        });
+        cur = cur.object;
+      }
+      steps.reverse();
+
+      let curId = entryId;
+      let curOps = prefixOps;
+      const ceVal = allocValue();
+      curOps.push({
+        kind: "closure-environment",
+        id: ceVal,
+        start: 0,
+        end: 0,
+      });
+      let curVal = ceVal;
+
+      for (let s = 0; s < steps.length; s++) {
+        const st = steps[s];
+        if (st === undefined) throw "epoch check step invariant";
+        const isLast = s === steps.length - 1;
+        let dstSlot: number;
+        if (isLast && st.fieldType === "reference") {
+          dstSlot = slotA;
+        } else {
+          dstSlot = slots.length;
+          slots.push(st.fieldType);
+        }
+        const nextId = allocBlock();
+        appendCheckedRead(
+          curId,
+          curOps,
+          curVal,
+          st.record,
+          st.field,
+          dstSlot,
+          nextId,
+          exception,
+        );
+        curId = nextId;
+        curOps = [];
+        const loaded = allocValue();
+        curOps.push({
+          kind: "load",
+          id: loaded,
+          slot: dstSlot,
+          start: 0,
+          end: 0,
+        });
+        if (st.fieldType === "optional-reference") {
+          const unwrapped = allocValue();
+          curOps.push({
+            kind: "reference-value",
+            id: unwrapped,
+            value: loaded,
+            start: 0,
+            end: 0,
+          });
+          curVal = unwrapped;
+          if (isLast) {
+            curOps.push({
+              kind: "store",
+              slot: slotA,
+              value: unwrapped,
+              start: 0,
+              end: 0,
+            });
+          }
+        } else {
+          curVal = loaded;
+        }
+      }
+      if (steps.length === 0) {
+        curOps.push({
+          kind: "store",
+          slot: slotA,
+          value: curVal,
+          start: 0,
+          end: 0,
+        });
+      }
+
+      // Read `slotA.refField -> slotB`.
+      let dstBSlot: number;
+      if (targetGroup.refFieldType === "reference") {
+        dstBSlot = slotB;
+      } else {
+        dstBSlot = slots.length;
+        slots.push("optional-reference");
+      }
+      const afterBId = allocBlock();
+      appendCheckedRead(
+        curId,
+        curOps,
+        curVal,
+        targetGroup.recA,
+        targetGroup.refField,
+        dstBSlot,
+        afterBId,
+        exception,
+      );
+      const refreshPrefix: Instruction[] = [];
+      if (targetGroup.refFieldType === "optional-reference") {
+        const lb = allocValue();
+        const ub = allocValue();
+        refreshPrefix.push(
+          { kind: "load", id: lb, slot: dstBSlot, start: 0, end: 0 },
+          { kind: "reference-value", id: ub, value: lb, start: 0, end: 0 },
+          { kind: "store", slot: slotB, value: ub, start: 0, end: 0 },
+        );
+      }
+      buildRefreshChain(afterBId, refreshPrefix, contId, exception);
+    }
+
+    // Prepare rewritten blocks array.
+    const replaced = new Map<number, Block>();
+
+    for (let bid = 0; bid < currentFn.blocks.length; bid++) {
+      const blk = currentFn.blocks[bid];
+      if (blk === undefined) throw "epoch check block invariant";
+
+      const blockUses = usesByBlock.get(bid);
+      const useByIndex = new Map<number, EpochCheckUse>();
+      if (blockUses !== undefined) {
+        for (const u of blockUses) useByIndex.set(u.opIndex, u);
+      }
+      const splitPoints = refreshAfterInBlock.get(bid);
+      const needsStartInit = bid === initBlock && !initAtEnd;
+      const needsEndInit = bid === initBlock && initAtEnd;
+      const needsEndRefresh = refreshAtBlockEnd.has(bid);
+      const needsStartRefresh = refreshAtBlockStart.has(bid);
+
+      if (
+        useByIndex.size === 0 &&
+        splitPoints === undefined &&
+        !needsStartInit &&
+        !needsEndInit &&
+        !needsEndRefresh &&
+        !needsStartRefresh
+      ) {
+        continue;
+      }
+
+      // If a negated (`!==`) epoch check in the final segment feeds ONLY this
+      // block's `branch` terminator, emit a plain `load(checkSlot)` and swap
+      // `consequent` and `alternate` so the valid-epoch fast path becomes the
+      // preferred fall-through successor in block layout.
+      let invertedBranchOpId = -1;
+      const origTerm = blk.terminator;
+      if (origTerm.kind === "branch") {
+        const lastSplit =
+          splitPoints !== undefined && splitPoints.length > 0
+            ? (splitPoints[splitPoints.length - 1] ?? -1)
+            : -1;
+        for (const [, u] of useByIndex) {
+          if (
+            u.negated &&
+            u.opIndex > lastSplit &&
+            u.opId === origTerm.condition
+          ) {
+            let usedElsewhere = false;
+            for (let k = u.opIndex + 1; k < blk.instructions.length; k++) {
+              const later = blk.instructions[k];
+              if (later !== undefined) {
+                visitInstructionOperands(later, (v: number): void => {
+                  if (v === u.opId) usedElsewhere = true;
+                });
+              }
+            }
+            if (!usedElsewhere) {
+              invertedBranchOpId = u.opId;
+              break;
+            }
+          }
+        }
+      }
+      const effectiveTerm: Block["terminator"] =
+        invertedBranchOpId >= 0 && origTerm.kind === "branch"
+          ? {
+              ...origTerm,
+              consequent: origTerm.alternate,
+              alternate: origTerm.consequent,
+            }
+          : origTerm;
+
+      // Step 1: Rewrite uses inside `blk.instructions` (preserving exact indices
+      // for split points by tracking an index map from old index -> new segment).
+      const segments: Instruction[][] = [[]];
+      const splitSpills: SpillPlan[] = [];
+      const splitSet = new Set<number>();
+      if (splitPoints !== undefined) {
+        for (const sp of splitPoints) splitSet.add(sp);
+      }
+
+      for (let i = 0; i < blk.instructions.length; i++) {
+        const op = blk.instructions[i];
+        if (op === undefined) continue;
+        const curSeg = segments[segments.length - 1];
+        if (curSeg === undefined) throw "epoch check segment invariant";
+        const u = useByIndex.get(i);
+        if (u !== undefined) {
+          if (!u.negated || u.opId === invertedBranchOpId) {
+            curSeg.push({
+              kind: "load",
+              id: u.opId,
+              slot: checkSlot,
+              start: u.start,
+              end: u.end,
+              ...(u.inline === undefined ? {} : { inline: u.inline }),
+            });
+          } else {
+            const loaded = allocValue();
+            curSeg.push(
+              {
+                kind: "load",
+                id: loaded,
+                slot: checkSlot,
+                start: u.start,
+                end: u.end,
+                ...(u.inline === undefined ? {} : { inline: u.inline }),
+              },
+              {
+                kind: "unary",
+                id: u.opId,
+                operator: "!",
+                operand: loaded,
+                start: u.start,
+                end: u.end,
+                ...(u.inline === undefined ? {} : { inline: u.inline }),
+              },
+            );
+          }
+          totalRewritten++;
+        } else {
+          curSeg.push(op);
+        }
+        if (splitSet.has(i)) {
+          const plan = spillPlans.get(String(bid) + ":" + String(i));
+          if (plan === undefined) throw "epoch check spill plan invariant";
+          splitSpills.push(plan);
+          segments.push([]);
+        }
+      }
+
+      // Step 2: Emit chained blocks for `blk` (start init/refresh -> segments
+      // with mid-block refreshes -> optional end init -> original terminator).
+      let entryForBody = bid;
+      if (needsStartInit || needsStartRefresh) {
+        const bodyStartId = allocBlock();
+        // Keep original block ID `bid` as the entry so all incoming edges stay valid.
+        if (needsStartInit) {
+          buildInitChain(bid, [], bodyStartId, undefined);
+        } else {
+          buildRefreshChain(bid, [], bodyStartId, undefined);
+        }
+        // Remove `bid` from `added` and place into `replaced`.
+        let entryIdx = -1;
+        for (let k = 0; k < added.length; k++) {
+          const ab = added[k];
+          if (ab !== undefined && ab.id === bid) {
+            entryIdx = k;
+            break;
+          }
+        }
+        if (entryIdx >= 0) {
+          const entryBlk = added[entryIdx];
+          if (entryBlk === undefined) throw "epoch check entry block invariant";
+          replaced.set(bid, entryBlk);
+          added.splice(entryIdx, 1);
+        }
+        entryForBody = bodyStartId;
+      }
+
+      // Emit each segment, inserting spill + refresh chain between segments.
+      const activeSubst = new Map<number, number>();
+      let curBlockId = entryForBody;
+      for (let segIdx = 0; segIdx < segments.length; segIdx++) {
+        const segOps0 = segments[segIdx];
+        if (segOps0 === undefined) throw "epoch check segment invariant";
+        let segOps: Instruction[] = segOps0;
+        if (activeSubst.size > 0) {
+          const reloadPrefix: Instruction[] = [];
+          const nextSubst = new Map<number, number>();
+          let maxOldId = 0;
+          for (const [oldId, spillSlot] of activeSubst) {
+            const fresh = allocValue();
+            reloadPrefix.push({
+              kind: "load",
+              id: fresh,
+              slot: spillSlot,
+              start: 0,
+              end: 0,
+            });
+            nextSubst.set(oldId, fresh);
+            if (oldId > maxOldId) maxOldId = oldId;
+          }
+          const substTable = new Uint32Array(maxOldId + 1);
+          for (const [oldId, fresh] of nextSubst) {
+            substTable[oldId] = fresh + 1;
+          }
+          for (const op of segOps) {
+            if (op !== undefined)
+              reloadPrefix.push(substituteInstructionValues(op, substTable));
+          }
+          segOps = reloadPrefix;
+          if (segIdx === segments.length - 1) {
+            const finalTerm = substituteTerminatorValues(
+              effectiveTerm,
+              substTable,
+            );
+            if (
+              (needsEndInit || needsEndRefresh) &&
+              finalTerm.kind === "jump"
+            ) {
+              const tailEntry = allocBlock();
+              const blockObj: Block = {
+                id: curBlockId,
+                instructions: segOps,
+                terminator: {
+                  kind: "jump",
+                  target: tailEntry,
+                  start: finalTerm.start,
+                  end: finalTerm.end,
+                },
+                ...(blk.exception === undefined
+                  ? {}
+                  : { exception: blk.exception }),
+              };
+              if (curBlockId === bid) replaced.set(bid, blockObj);
+              else added.push(blockObj);
+              if (needsEndInit)
+                buildInitChain(tailEntry, [], finalTerm.target, undefined);
+              else
+                buildRefreshChain(tailEntry, [], finalTerm.target, undefined);
+            } else {
+              const blockObj: Block = {
+                id: curBlockId,
+                instructions: segOps,
+                terminator: finalTerm,
+                ...(blk.exception === undefined
+                  ? {}
+                  : { exception: blk.exception }),
+              };
+              if (curBlockId === bid) replaced.set(bid, blockObj);
+              else added.push(blockObj);
+            }
+            break;
+          }
+          // Apply `nextSubst` to spill stores if needed below.
+          const plan = splitSpills[segIdx];
+          if (plan === undefined) throw "epoch check spill plan invariant";
+          const spillOps: Instruction[] = [];
+          for (let k = 0; k < plan.liveIds.length; k++) {
+            const oldId = plan.liveIds[k];
+            const t = plan.types[k];
+            if (oldId === undefined || t === undefined)
+              throw "epoch check spill slot invariant";
+            if (!activeSubst.has(oldId)) {
+              const sIdx = slots.length;
+              slots.push(t);
+              activeSubst.set(oldId, sIdx);
+              spillOps.push({
+                kind: "store",
+                slot: sIdx,
+                value: nextSubst.get(oldId) ?? oldId,
+                start: 0,
+                end: 0,
+              });
+            }
+          }
+          const nextSegId = allocBlock();
+          const refreshStartId = allocBlock();
+          const combined: Instruction[] = segOps.slice();
+          for (const so of spillOps) combined.push(so);
+          const blockObj: Block = {
+            id: curBlockId,
+            instructions: combined,
+            terminator: {
+              kind: "jump",
+              target: refreshStartId,
+              start: 0,
+              end: 0,
+            },
+            ...(blk.exception === undefined
+              ? {}
+              : { exception: blk.exception }),
+          };
+          if (curBlockId === bid) replaced.set(bid, blockObj);
+          else added.push(blockObj);
+          buildRefreshChain(refreshStartId, [], nextSegId, undefined);
+          curBlockId = nextSegId;
+          continue;
+        }
+
+        if (segIdx === segments.length - 1) {
+          const blkTerm = effectiveTerm;
+          if ((needsEndInit || needsEndRefresh) && blkTerm.kind === "jump") {
+            const tailEntry = allocBlock();
+            const blockObj: Block = {
+              id: curBlockId,
+              instructions: segOps,
+              terminator: {
+                kind: "jump",
+                target: tailEntry,
+                start: blkTerm.start,
+                end: blkTerm.end,
+              },
+              ...(blk.exception === undefined
+                ? {}
+                : { exception: blk.exception }),
+            };
+            if (curBlockId === bid) replaced.set(bid, blockObj);
+            else added.push(blockObj);
+            if (needsEndInit)
+              buildInitChain(tailEntry, [], blkTerm.target, undefined);
+            else buildRefreshChain(tailEntry, [], blkTerm.target, undefined);
+          } else {
+            const blockObj: Block = {
+              id: curBlockId,
+              instructions: segOps,
+              terminator: effectiveTerm,
+              ...(blk.exception === undefined
+                ? {}
+                : { exception: blk.exception }),
+            };
+            if (curBlockId === bid) replaced.set(bid, blockObj);
+            else added.push(blockObj);
+          }
+        } else {
+          const plan = splitSpills[segIdx];
+          if (plan === undefined) throw "epoch check spill plan invariant";
+          const spillOps: Instruction[] = [];
+          for (let k = 0; k < plan.liveIds.length; k++) {
+            const oldId = plan.liveIds[k];
+            const t = plan.types[k];
+            if (oldId === undefined || t === undefined)
+              throw "epoch check spill slot invariant";
+            const sIdx = slots.length;
+            slots.push(t);
+            activeSubst.set(oldId, sIdx);
+            spillOps.push({
+              kind: "store",
+              slot: sIdx,
+              value: oldId,
+              start: 0,
+              end: 0,
+            });
+          }
+          const nextSegId = allocBlock();
+          const refreshStartId = allocBlock();
+          const combined: Instruction[] = segOps.slice();
+          for (const so of spillOps) combined.push(so);
+          const blockObj: Block = {
+            id: curBlockId,
+            instructions: combined,
+            terminator: {
+              kind: "jump",
+              target: refreshStartId,
+              start: 0,
+              end: 0,
+            },
+            ...(blk.exception === undefined
+              ? {}
+              : { exception: blk.exception }),
+          };
+          if (curBlockId === bid) replaced.set(bid, blockObj);
+          else added.push(blockObj);
+          buildRefreshChain(refreshStartId, [], nextSegId, undefined);
+          curBlockId = nextSegId;
+        }
+      }
+    }
+
+    if (totalRewritten === 0) return undefined;
+
+    const blocks: Block[] = [];
+    for (let i = 0; i < currentFn.blocks.length; i++) {
+      const orig = currentFn.blocks[i];
+      if (orig === undefined) throw "epoch check block invariant";
+      blocks.push(replaced.get(orig.id) ?? orig);
+    }
+    added.sort((a: Block, b: Block): number => a.id - b.id);
+    for (const b of added) blocks.push(b);
+
+    // Drop dead `record` read terminators for `(objA, recA, fieldA)` and
+    // `(objB, recB, fieldB)` whose destination slots now have zero reads, along
+    // with any now-dead `record-read(objA, recA, refField)` + `store` pairs
+    // that only fed those dead reads. Sound when `stableDescriptors` holds
+    // because `initBlock` dominates `bid` and already verified `objA: recA` and
+    // `objB: recB` (trapping otherwise).
+    if (stable) {
+      // First drop dead `load` / `record-read` instructions in rewritten blocks
+      // (such as the now-unused operands of the replaced `===`/`!==`), so
+      // `collectSlotReads()` sees those epoch slots as unread immediately.
+      for (const bid of useBlocks) {
+        const curBlk = blocks[bid];
+        if (curBlk === undefined || curBlk.instructions.length === 0) continue;
+        const uses = new Set<number>();
+        const addUse = (id: number): void => {
+          uses.add(id);
+        };
+        for (const op of curBlk.instructions) {
+          if (op !== undefined) visitInstructionOperands(op, addUse);
+        }
+        visitTerminatorOperands(curBlk.terminator, addUse);
+        let changed = false;
+        const kept: Instruction[] = [];
+        for (const op of curBlk.instructions) {
+          if (op === undefined) continue;
+          if (
+            (op.kind === "load" || op.kind === "record-read") &&
+            !uses.has(op.id)
+          ) {
+            changed = true;
+            continue;
+          }
+          kept.push(op);
+        }
+        if (changed) blocks[bid] = { ...curBlk, instructions: kept };
+      }
+      const objAKey = originKey(group.objA);
+      const objBKey =
+        objAKey + ".r" + String(group.recA) + "f" + String(group.refField);
+      const collectSlotReads = (): Uint8Array => {
+        const read = new Uint8Array(slots.length);
+        for (const b of blocks) {
+          if (b === undefined) continue;
+          for (const op of b.instructions) {
+            if (op !== undefined && op.kind === "load") read[op.slot] = 1;
+          }
+          const t = b.terminator;
+          if (
+            (t.kind === "record" ||
+              t.kind === "record-cell" ||
+              t.kind === "cell") &&
+            t.operation !== "read"
+          ) {
+            read[t.slot] = 1;
+          }
+        }
+        return read;
+      };
+      const dropDeadRecordTerm = (
+        matchRec: number,
+        matchField: number,
+        expectedObjKey: string,
+      ): void => {
+        const slotRead = collectSlotReads();
+        for (let origBid = 0; origBid < currentFn.blocks.length; origBid++) {
+          if (origBid === initBlock) continue;
+          if (!dominates(idom, currentFn.entry, initBlock, origBid)) continue;
+          const origBlk = currentFn.blocks[origBid];
+          if (origBlk === undefined) continue;
+          const t = origBlk.terminator;
+          if (
+            t.kind !== "record" ||
+            t.operation !== "read" ||
+            t.record !== matchRec ||
+            t.field !== matchField ||
+            slotRead[t.slot] === 1
+          )
+            continue;
+          const altBlk = currentFn.blocks[t.alternate];
+          if (
+            altBlk === undefined ||
+            altBlk.instructions.length !== 0 ||
+            altBlk.terminator.kind !== "trap"
+          )
+            continue;
+          const sMap = cloneOriginMap(
+            blockInOrigin.get(origBid) ?? new Map<number, RefOrigin>(),
+          );
+          const vMap = new Map<number, RefOrigin>();
+          for (const op of origBlk.instructions) {
+            if (op === undefined) continue;
+            if (op.kind === "closure-environment") {
+              vMap.set(op.id, { kind: "closure-env" });
+            } else if (op.kind === "load") {
+              const o = sMap.get(op.slot);
+              if (o !== undefined) vMap.set(op.id, o);
+            } else if (
+              op.kind === "reference-value" ||
+              op.kind === "reference-wrap"
+            ) {
+              const o = vMap.get(op.value);
+              if (o !== undefined) vMap.set(op.id, o);
+            } else if (op.kind === "record-read") {
+              const o = vMap.get(op.object);
+              const fk = String(op.record) + ":" + String(op.field);
+              const ft = module.records?.[op.record]?.fields[op.field]?.type;
+              if (
+                o !== undefined &&
+                !mutated.has(fk) &&
+                (ft === "reference" || ft === "optional-reference")
+              ) {
+                vMap.set(op.id, {
+                  kind: "record-read",
+                  object: o,
+                  record: op.record,
+                  field: op.field,
+                  fieldType: ft,
+                });
+              }
+            } else if (op.kind === "store") {
+              const o = vMap.get(op.value);
+              if (o !== undefined) sMap.set(op.slot, o);
+              else sMap.delete(op.slot);
+            }
+          }
+          const objOrig = vMap.get(t.object);
+          if (objOrig === undefined || originKey(objOrig) !== expectedObjKey)
+            continue;
+          const curBlk = blocks[origBid];
+          const curTerm = curBlk?.terminator;
+          if (
+            curBlk !== undefined &&
+            curTerm !== undefined &&
+            curTerm.kind === "record" &&
+            curTerm.operation === "read" &&
+            curTerm.record === matchRec &&
+            curTerm.field === matchField &&
+            slotRead[curTerm.slot] !== 1
+          ) {
+            // Drop the terminator (and if its `object` load is now unused,
+            // remove it too so the slot feeding `objB` becomes unread).
+            const deadObjId = curTerm.object;
+            let objUsedElsewhere = false;
+            const markUse = (id: number): void => {
+              if (id === deadObjId) objUsedElsewhere = true;
+            };
+            for (const op of curBlk.instructions) {
+              if (op !== undefined) visitInstructionOperands(op, markUse);
+            }
+            let nextOps: readonly Instruction[] = curBlk.instructions;
+            if (!objUsedElsewhere) {
+              const filtered: Instruction[] = [];
+              for (const op of curBlk.instructions) {
+                if (
+                  op !== undefined &&
+                  !(op.kind === "load" && op.id === deadObjId)
+                )
+                  filtered.push(op);
+              }
+              nextOps = filtered;
+            }
+            blocks[origBid] = {
+              ...curBlk,
+              instructions: nextOps,
+              terminator: {
+                kind: "jump",
+                target: curTerm.consequent,
+                start: curTerm.start,
+                end: curTerm.end,
+                ...(curTerm.inline === undefined
+                  ? {}
+                  : { inline: curTerm.inline }),
+              },
+            };
+          }
+        }
+      };
+
+      // Pass 1: drop dead `(recB, fieldB)` reads (e.g. `constEpochRef.propertyEpochTick`).
+      dropDeadRecordTerm(group.recB, group.fieldB, objBKey);
+
+      // Pass 2: drop now-dead `record-read(objA, recA, refField)` + `store` pairs
+      // whose destination slot is no longer loaded anywhere.
+      const slotReadAfterB = collectSlotReads();
+      for (let origBid = 0; origBid < currentFn.blocks.length; origBid++) {
+        if (origBid === initBlock) continue;
+        if (!dominates(idom, currentFn.entry, initBlock, origBid)) continue;
+        const curBlk = blocks[origBid];
+        if (curBlk === undefined || curBlk.instructions.length === 0) continue;
+        const uses = new Map<number, number>();
+        const addUse = (id: number): void => {
+          uses.set(id, (uses.get(id) ?? 0) + 1);
+        };
+        for (const op of curBlk.instructions) {
+          if (op !== undefined) visitInstructionOperands(op, addUse);
+        }
+        visitTerminatorOperands(curBlk.terminator, addUse);
+        const dropIdx = new Set<number>();
+        const deadReadIds = new Set<number>();
+        for (let i = 0; i < curBlk.instructions.length; i++) {
+          const op = curBlk.instructions[i];
+          if (
+            op !== undefined &&
+            op.kind === "record-read" &&
+            op.record === group.recA &&
+            op.field === group.refField
+          ) {
+            deadReadIds.add(op.id);
+          }
+        }
+        if (deadReadIds.size === 0) continue;
+        const actuallyDead = new Set<number>();
+        for (let i = 0; i < curBlk.instructions.length; i++) {
+          const op = curBlk.instructions[i];
+          if (
+            op !== undefined &&
+            op.kind === "store" &&
+            slotReadAfterB[op.slot] !== 1 &&
+            deadReadIds.has(op.value) &&
+            uses.get(op.value) === 1
+          ) {
+            dropIdx.add(i);
+            actuallyDead.add(op.value);
+          }
+        }
+        for (const id of deadReadIds) {
+          if ((uses.get(id) ?? 0) === 0) actuallyDead.add(id);
+        }
+        if (actuallyDead.size === 0) continue;
+        const nextOps: Instruction[] = [];
+        for (let i = 0; i < curBlk.instructions.length; i++) {
+          if (dropIdx.has(i)) continue;
+          const op = curBlk.instructions[i];
+          if (op === undefined) continue;
+          if (op.kind === "record-read" && actuallyDead.has(op.id)) continue;
+          nextOps.push(op);
+        }
+        blocks[origBid] = { ...curBlk, instructions: nextOps };
+      }
+
+      // Pass 3: drop dead `(recA, fieldA)` reads (e.g. `$gce0.constEpoch`).
+      dropDeadRecordTerm(group.recA, group.fieldA, objAKey);
+    }
+
+    const compacted = compactReachableBlocks(
+      { ...currentFn, slots },
+      blocks,
+      Math.max(1, budget - visited),
+    );
+    if (compacted === undefined) {
+      budgetExhausted = true;
+      return undefined;
+    }
+    visited += compacted.visited;
+    let candidate: FunctionIR = compacted.fn;
+
+    // Lower newly emitted checked `record` reads in init/refresh chains whose
+    // receiver layouts are proven by `stable`, eliminating descriptor checks
+    // and trap blocks on `slotA`/`slotB` reads.
+    const proof = analyzeRecordAccesses(
+      candidate,
+      Math.max(1, budget - visited),
+      stable,
+      true,
+    );
+    if (proof !== undefined) {
+      visited += proof.work;
+      let loweredCount = 0;
+      const loweredBlocks: Block[] = [];
+      for (const blk of candidate.blocks) {
+        if (blk === undefined) throw "epoch check lowered block invariant";
+        const term = blk.terminator;
+        if (
+          term.kind === "record" &&
+          term.operation === "read" &&
+          proof.guards[blk.id] === 1
+        ) {
+          const altBlk = candidate.blocks[term.alternate];
+          const altIsTrap =
+            altBlk !== undefined &&
+            altBlk.instructions.length === 0 &&
+            altBlk.exception === undefined &&
+            altBlk.terminator.kind === "trap";
+          if (altIsTrap) {
+            const readId = allocValue();
+            const nextOps: Instruction[] = blk.instructions.slice();
+            nextOps.push(
+              {
+                kind: "record-read",
+                id: readId,
+                object: term.object,
+                record: term.record,
+                field: term.field,
+                start: term.start,
+                end: term.end,
+                ...(term.inline === undefined ? {} : { inline: term.inline }),
+              },
+              {
+                kind: "store",
+                slot: term.slot,
+                value: readId,
+                start: term.start,
+                end: term.end,
+                ...(term.inline === undefined ? {} : { inline: term.inline }),
+              },
+            );
+            loweredBlocks.push({
+              ...blk,
+              instructions: nextOps,
+              terminator: {
+                kind: "jump",
+                target: term.consequent,
+                start: term.start,
+                end: term.end,
+                ...(term.inline === undefined ? {} : { inline: term.inline }),
+              },
+            });
+            loweredCount++;
+            groupHasRecordRead = true;
+            continue;
+          }
+        }
+        loweredBlocks.push(blk);
+      }
+      if (loweredCount > 0) {
+        const recompacted = compactReachableBlocks(
+          candidate,
+          loweredBlocks,
+          Math.max(1, budget - visited),
+        );
+        if (recompacted === undefined) {
+          budgetExhausted = true;
+          return undefined;
+        }
+        visited += recompacted.visited;
+        candidate = recompacted.fn;
+      }
+    }
+
+    // Verify every surviving unchecked `record-read` retains its descriptor proof.
+    if (groupHasRecordRead) {
+      const proofs = provenRecordReads(
+        candidate,
+        verifierRecordBudget(candidate),
+        stable,
+      );
+      if (proofs === undefined) return undefined;
+      for (const b of candidate.blocks) {
+        if (b === undefined) continue;
+        for (const op of b.instructions) {
+          if (
+            op !== undefined &&
+            op.kind === "record-read" &&
+            proofs[op.id] !== 1
+          )
+            return undefined;
+        }
+      }
+    }
+
+    if (remarks !== undefined) {
+      remarks({
+        pass: "deduplicate-epoch-checks",
+        outcome: "applied",
+        function: fn.name,
+        start: group.uses[0]?.start ?? 0,
+        end: group.uses[0]?.end ?? 0,
+        message:
+          "hoisted and deduplicated " +
+          String(totalRewritten) +
+          " epoch check(s) at b" +
+          String(initBlock),
+      });
+    }
+
+    currentFn = candidate;
+    return { fn: currentFn, visited, rewritten: totalRewritten };
+  }
+
+  for (let i = 0; i < eligible.length; i++) {
+    const g = eligible[i];
+    if (g === undefined) continue;
+    const res = applyGroup(g);
+    if (budgetExhausted) return undefined;
+    if (res !== undefined && res.rewritten > 0) return res;
+  }
+  return { fn, visited, rewritten: 0 };
 }

@@ -78,7 +78,7 @@ export interface GlobalIdentifierCache<Key, Value> {
    * direct top-level global probes validate coldness, lexical shadowing, and
    * global-object structural changes with one 64-bit comparison. */
   readonly epochRef: PropertyEpoch;
-  /** `propertyEpoch.value` when `cell` was recorded for this cache's global
+  /** `propertyEpoch.propertyEpochTick` when `cell` was recorded for this cache's global
    * object, or `-1` when cold or invalidated. */
   epoch: number;
   cell: Descriptor<Value> | undefined;
@@ -115,7 +115,7 @@ function cachedGlobalCell<Key, Value>(
     const cell = cache.cell;
     // Re-sync the direct-mode epoch when an unrelated prototype mutation
     // bumped `propertyEpoch` while this global binding itself stayed valid.
-    if (cell !== undefined) cache.epoch = propertyEpoch.value;
+    if (cell !== undefined) cache.epoch = propertyEpoch.propertyEpochTick;
     return cell;
   }
   return undefined;
@@ -195,7 +195,7 @@ function recordGlobalCell<Key, Value>(
   cache.global = global;
   cache.lexicalEpoch = global.lexicalEpoch;
   cache.objectEpoch = object.internalPropertyEpoch;
-  cache.epoch = propertyEpoch.value;
+  cache.epoch = propertyEpoch.propertyEpochTick;
   cache.cell = descriptor;
 }
 export function createGlobalScope<Key, Value>(
@@ -306,7 +306,7 @@ export function putBindingReference<Key, Value>(
           (scope.global.object.internalFlags & objectFlagUsedAsPrototype) !==
           0
         )
-          propertyEpoch.value++;
+          propertyEpoch.propertyEpochTick++;
         return "none";
       }
     }
@@ -388,13 +388,15 @@ export function cachedGlobalIdentifierCell(
  * scope (no `with` or direct `eval`). Because `recordGlobalCell` marks the
  * global object with `objectFlagGlobalStructure`, any global lexical
  * declaration/deletion or global-object structural change (delete,
- * defineProperty, accessor conversion) increments `propertyEpoch.value`,
+ * defineProperty, accessor conversion) increments `propertyEpoch.propertyEpochTick`,
  * making a single epoch comparison sufficient. Native code binds this to
  * direct-mode IR `global-cell`. */
 export function cachedDirectGlobalIdentifierCell(
   cache: GlobalIdentifierCache<ScriptPropertyKey, unknown>,
 ): Descriptor<unknown> | undefined {
-  return cache.epoch === cache.epochRef.value ? cache.cell : undefined;
+  return cache.epoch === cache.epochRef.propertyEpochTick
+    ? cache.cell
+    : undefined;
 }
 
 /** Cold miss handler for a `GlobalChainCache`: evaluates `rootName.k0...kn`
@@ -447,18 +449,22 @@ export function resolveGlobalChain(
 }
 
 /** Verify and watch a top-level classic-script primitive global constant
- * (`var STATE_HELD = 4`). Sets `cell.watchState |= 1` and
- * `objectFlagGlobalStructure` so any future mutation, deletion,
- * `defineProperty`, or global lexical shadowing bumps
- * `globalConstantEpoch.value`. Arms `site.constEpoch = globalConstantEpoch.value`
- * once all `totalCount` watched constants in the script have been verified
- * cleanly. */
+ * (`var STATE_HELD = 4`) or watched namespace object primitive property
+ * (`var Direction = new Object(); Direction.FORWARD = 1`). Sets
+ * `cell.watchState |= 1` (and for namespace properties, puts the namespace
+ * object in dictionary mode and marks both the global root cell and the own
+ * property cell with `watchState |= 1`) plus `objectFlagGlobalStructure` so
+ * any future mutation, deletion, `defineProperty`, object reassignment, or
+ * global lexical shadowing bumps `globalConstantEpoch.propertyEpochTick`.
+ * Arms `site.constEpoch = globalConstantEpoch.propertyEpochTick` once all
+ * `totalCount` watched constants in the script have been verified cleanly. */
 export function watchGlobalConstant(
   global: GlobalEnvironment<ScriptPropertyKey, unknown>,
   name: string,
   expected: unknown,
   site: GlobalConstantEpoch,
   totalCount: number,
+  propertyName: string | undefined = undefined,
 ): void {
   if (site.constEpoch === -2) return;
   const globalObj = global.object;
@@ -476,11 +482,7 @@ export function watchGlobalConstant(
     globalObj,
     global.keyForName(name),
   );
-  if (
-    cell === undefined ||
-    cell.accessor ||
-    !global.hooks.sameValue(cell.value, expected)
-  ) {
+  if (cell === undefined || cell.accessor) {
     site.constEpoch = -2;
     return;
   }
@@ -489,10 +491,51 @@ export function watchGlobalConstant(
     site.constEpoch = -2;
     return;
   }
-  if ((globalObj.internalFlags & objectFlagGlobalStructure) === 0)
-    globalObj.internalFlags |= objectFlagGlobalStructure;
-  if ((watchState & 1) === 0) cell.watchState = watchState | 1;
-  const epoch = globalConstantEpoch.value;
+  if (propertyName === undefined) {
+    if (!global.hooks.sameValue(cell.value, expected)) {
+      site.constEpoch = -2;
+      return;
+    }
+    if ((globalObj.internalFlags & objectFlagGlobalStructure) === 0)
+      globalObj.internalFlags |= objectFlagGlobalStructure;
+    if ((watchState & 1) === 0) cell.watchState = watchState | 1;
+  } else {
+    const nsObj = viewObjectValue(cell.value);
+    if (
+      nsObj === undefined ||
+      nsObj.internalMethods !== undefined ||
+      nsObj.internalArrayElements !== undefined ||
+      nsObj.internalRareSlots?.internalDataAliases !== undefined ||
+      nsObj.internalRareSlots?.internalContractedElements !== undefined
+    ) {
+      site.constEpoch = -2;
+      return;
+    }
+    if ((nsObj.internalFlags & objectFlagDictionary) === 0)
+      useDictionaryProperties<ScriptPropertyKey, unknown>(nsObj);
+    const propCell = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
+      nsObj,
+      global.keyForName(propertyName),
+    );
+    if (
+      propCell === undefined ||
+      propCell.accessor ||
+      !global.hooks.sameValue(propCell.value, expected)
+    ) {
+      site.constEpoch = -2;
+      return;
+    }
+    const propWatch = propCell.watchState ?? 0;
+    if (propWatch >= 8) {
+      site.constEpoch = -2;
+      return;
+    }
+    if ((globalObj.internalFlags & objectFlagGlobalStructure) === 0)
+      globalObj.internalFlags |= objectFlagGlobalStructure;
+    if ((watchState & 1) === 0) cell.watchState = watchState | 1;
+    if ((propWatch & 1) === 0) propCell.watchState = propWatch | 1;
+  }
+  const epoch = globalConstantEpoch.propertyEpochTick;
   if (site.watchedCount === 0) site.watchEpoch = epoch;
   else if (site.watchEpoch !== epoch) {
     site.constEpoch = -2;
