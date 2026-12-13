@@ -290,12 +290,12 @@ test("prototypes get private shapes and their changes bump the epoch", () => {
   assert.notEqual(shape(prototype), shape(sibling));
   assert.equal(read(child, "m"), 0);
   // Key additions to a prototype invalidate cached transitions.
-  const epoch = propertyEpoch.value;
+  const epoch = propertyEpoch.propertyEpochTick;
   createDataProperty<ScriptPropertyKey, unknown>(prototype, "n", 1, hooks);
-  assert.ok(propertyEpoch.value > epoch);
+  assert.ok(propertyEpoch.propertyEpochTick > epoch);
   // Prototype value writes also bump the epoch so direct inherited value
   // caches invalidate.
-  const after = propertyEpoch.value;
+  const after = propertyEpoch.propertyEpochTick;
   assert.ok(
     setProperty<ScriptPropertyKey, unknown>(
       prototype,
@@ -305,7 +305,7 @@ test("prototypes get private shapes and their changes bump the epoch", () => {
       hooks,
     ),
   );
-  assert.ok(propertyEpoch.value > after);
+  assert.ok(propertyEpoch.propertyEpochTick > after);
   assert.equal(read(child, "m"), 2);
   // An empty prototype moved to another prototype stays private.
   const empty = object(undefined);
@@ -375,7 +375,7 @@ test("a site exposes its newest own and inherited entries inline", () => {
   assert.equal(cachedScriptPropertyValue(prototype, method), "m");
   assert.equal(method.inheritedShape, shape(target));
   assert.equal(method.inheritedValue, "m");
-  assert.equal(method.inheritedEpoch, propertyEpoch.value);
+  assert.equal(method.inheritedEpoch, propertyEpoch.propertyEpochTick);
   assert.equal(method.inheritedEpochs, propertyEpoch);
   assert.equal(method.inheritedSlot, 0);
   assert.equal(method.ownShape, unusedPropertyShape);
@@ -411,7 +411,7 @@ test("an inherited entry holds a deeper prototype until any prototype changes st
   assert.equal(site.inheritedValue, "m");
   assert.equal(site.inheritedSlot, 0);
   const found = site.inheritedEpoch;
-  assert.equal(found, propertyEpoch.value);
+  assert.equal(found, propertyEpoch.propertyEpochTick);
   // Overwriting a prototype's value advances the epoch too.
   assert.ok(
     setProperty<ScriptPropertyKey, unknown>(
@@ -422,7 +422,7 @@ test("an inherited entry holds a deeper prototype until any prototype changes st
       hooks,
     ),
   );
-  assert.notEqual(propertyEpoch.value, found);
+  assert.notEqual(propertyEpoch.propertyEpochTick, found);
   assert.equal(
     lookupCachedScriptProperty(target, "method", site, false, stubs, 10),
     base,
@@ -432,7 +432,7 @@ test("an inherited entry holds a deeper prototype until any prototype changes st
   // Shadowing the method on the intermediate prototype changes neither the
   // receiver's nor the holder's shape, but advances the epoch.
   createDataProperty<ScriptPropertyKey, unknown>(middle, "method", "n", hooks);
-  assert.notEqual(propertyEpoch.value, afterValue);
+  assert.notEqual(propertyEpoch.propertyEpochTick, afterValue);
   assert.equal(shape(target), site.inheritedShape);
   // The next lookup finds the shadowing property and refreshes the entry.
   assert.equal(
@@ -440,7 +440,7 @@ test("an inherited entry holds a deeper prototype until any prototype changes st
     middle,
   );
   assert.equal(site.inheritedValue, "n");
-  assert.equal(site.inheritedEpoch, propertyEpoch.value);
+  assert.equal(site.inheritedEpoch, propertyEpoch.propertyEpochTick);
 });
 
 test("a site keeps one inline entry per receiver shape until its entries are full", () => {
@@ -491,13 +491,13 @@ test("inherited entries share an epoch and clear when a newer one finds an entry
   lookupCachedScriptProperty(second, "m", site, false, stubs, 10);
   assert.equal(inlineEntryValue(site, 0), "base");
   assert.equal(inlineEntryValue(site, 1), "other");
-  assert.equal(site.inheritedEpoch, propertyEpoch.value);
+  assert.equal(site.inheritedEpoch, propertyEpoch.propertyEpochTick);
   // A prototype's structural change makes both entries stale; the next
   // entry found starts over under the new epoch.
   createDataProperty<ScriptPropertyKey, unknown>(other, "n", 1, hooks);
-  assert.notEqual(site.inheritedEpoch, propertyEpoch.value);
+  assert.notEqual(site.inheritedEpoch, propertyEpoch.propertyEpochTick);
   lookupCachedScriptProperty(first, "m", site, false, stubs, 10);
-  assert.equal(site.inheritedEpoch, propertyEpoch.value);
+  assert.equal(site.inheritedEpoch, propertyEpoch.propertyEpochTick);
   assert.equal(inlineEntryShape(site, true, 0), shape(first));
   assert.equal(inlineEntryValue(site, 0), "base");
   assert.equal(inlineEntryShape(site, true, 1), unusedPropertyShape);
@@ -532,7 +532,7 @@ test("a full inherited site keeps its entries until a newer epoch", () => {
   createDataProperty<ScriptPropertyKey, unknown>(prototype, "n", 1, hooks);
   const overflow = receivers[propertyInheritedCacheEntries]!;
   lookupCachedScriptProperty(overflow, "m", site, false, stubs, 10);
-  assert.equal(site.inheritedEpoch, propertyEpoch.value);
+  assert.equal(site.inheritedEpoch, propertyEpoch.propertyEpochTick);
   assert.equal(inlineEntryShape(site, true, 0), shape(overflow));
   assert.equal(inlineEntryValue(site, 0), "m");
   assert.equal(inlineEntryShape(site, true, 1), unusedPropertyShape);
@@ -637,7 +637,7 @@ test("a site caches stores to writable properties and the transitions that add t
   );
   assert.equal(site.storeTransition, first.internalShape);
   assert.equal(site.storeSlot, inlineSlotBits(10));
-  assert.equal(site.storeEpoch, propertyEpoch.value);
+  assert.equal(site.storeEpoch, propertyEpoch.propertyEpochTick);
   assert.equal(site.epoch, propertyEpoch);
   // An existing writable property is a store without a transition.
   const again = createScriptPropertyCache("x");

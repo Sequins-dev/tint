@@ -4588,7 +4588,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             });
           else if (bytes === 8 && home !== 0)
             emit({ op: "ldr-d", rt: home, rn: object, offset });
-          else if (bytes === 16) {
+          else if (bytes === 8 && field.type === "number") {
+            emit({ op: "ldr-d", rt: 0, rn: object, offset });
+            floatStore(0, op.id);
+          } else if (bytes === 16) {
             const directOffset = directGeneralTarget?.get(op.id);
             if (directOffset !== undefined)
               emittedDirectStore[valueIds.intern(op.id)] = 1;
@@ -6785,7 +6788,15 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                 });
               else if (byteLength === 8 && home !== 0)
                 emit({ op: "ldr-d", rt: home, rn: object, offset });
-              else {
+              else if (
+                byteLength === 8 &&
+                moved.type === "number" &&
+                integerSlots[t.slot] !== 1 &&
+                slotWord <= 32760
+              ) {
+                emit({ op: "ldr-d", rt: 0, rn: object, offset });
+                emit({ op: "str-d", rt: 0, rn: "sp", offset: slotWord });
+              } else {
                 emit({
                   op: "ldr",
                   width: 64,

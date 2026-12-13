@@ -199,3 +199,75 @@ test("instance-free source identity requires a concrete optional witness and exp
   ])
     assert.equal(lower(signature).ok, false, signature);
 });
+
+test("PropertyEpoch unique field propertyEpochTick lowers to a single direct read without structural descriptor switch", async () => {
+  const { parseModule } = await import("@tint/typescript/syntax");
+  const { createSourceTextView } = await import("@tint/source/text");
+  const { checkClosureModule } = await import("@tint/typescript/checker");
+  const { lowerModuleEntries } =
+    await import("../src/closure/lowering/index.ts");
+  const { verify } = await import("@tint/ir/scalar");
+  const source = [
+    "interface PropertyEpoch { propertyEpochTick: number; }",
+    "interface Other1 { value: number; }",
+    "interface Other2 { a: number; value: number; }",
+    "interface Other3 { a: number; b: number; value: number; }",
+    "interface Other4 { a: number; b: number; c: number; value: number; }",
+    "interface GlobalConstantEpoch { readonly constEpochRef: PropertyEpoch; constEpoch: number; }",
+    "function check(gce: GlobalConstantEpoch, o1: Other1, o2: Other2, o3: Other3, o4: Other4): boolean {",
+    "  const sum = o1.value + o2.value + o3.value + o4.value;",
+    "  return sum >= 0 && gce.constEpoch === gce.constEpochRef.propertyEpochTick;",
+    "}",
+  ].join("\n");
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const checked = checkClosureModule(parsed.value);
+  assert.ok(checked.ok, JSON.stringify(checked));
+  const lowered = lowerModuleEntries(
+    checked.value,
+    [0],
+    {
+      pointerSize: 8,
+      wordSize: 8,
+      allocationAlignment: 16,
+      frameAlignment: 16,
+      maxAlignment: 16,
+    },
+    4096,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  assert.deepEqual(verify(lowered.value.module), { ok: true });
+  const fn = lowered.value.module.functions[0]!;
+  // Identify the PropertyEpoch record (single mutable number field used by constEpochRef).
+  // There must be only ONE record read for PropertyEpoch (whose alternate is a trap),
+  // never a multi-way structural descriptor switch chaining to another record read.
+  const recordReadBlocks = fn.blocks.filter(
+    (b) => b.terminator.kind === "record" && b.terminator.operation === "read",
+  );
+  const gceRecord = recordReadBlocks.find(
+    (b) =>
+      b.terminator.kind === "record" &&
+      lowered.value.module.records?.[b.terminator.record]?.fields.length ===
+        2 &&
+      lowered.value.module.records?.[b.terminator.record]?.fields[0]?.type ===
+        "reference",
+  );
+  assert.ok(gceRecord !== undefined && gceRecord.terminator.kind === "record");
+  // Every record read on PropertyEpoch (field 0 of a 1-field number record whose
+  // alternate is NOT another record read) must branch straight to a trap block.
+  const epochReads = recordReadBlocks.filter((b) => {
+    if (b.terminator.kind !== "record") return false;
+    const rec = lowered.value.module.records?.[b.terminator.record];
+    return (
+      rec !== undefined &&
+      rec.fields.length === 1 &&
+      rec.fields[0]?.type === "number" &&
+      fn.blocks[b.terminator.alternate]?.terminator.kind === "trap"
+    );
+  });
+  assert.equal(
+    epochReads.length,
+    1,
+    "expected a single direct PropertyEpoch.propertyEpochTick read with trap alternate and zero descriptor switch",
+  );
+});

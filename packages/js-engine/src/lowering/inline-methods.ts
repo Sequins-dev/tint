@@ -4561,7 +4561,7 @@ export function emitInlineConstructCandidates(
   // Build an ultra-compact guard chain for direct and forwarding constructors:
   // each candidate gets its own ConstructSite whose hot check is just
   // `site.constructCtor !== undefined && target === site.constructCtor &&
-  //  site.constructEpoch === site.constructEpochRef.value`, falling back once
+  //  site.constructEpoch === site.constructEpochRef.propertyEpochTick`, falling back once
   // to `warmConstructSite(target, $fc[slot], isForwarding, $errors, site)`.
   const allCandidates: {
     readonly ctor: ConstructorCandidate;
@@ -4636,7 +4636,7 @@ export function emitInlineConstructCandidates(
           propAccess(siteExpr, "constructEpoch", span),
           propAccess(
             propAccess(siteExpr, "constructEpochRef", span),
-            "value",
+            "propertyEpochTick",
             span,
           ),
           span,
@@ -6130,7 +6130,7 @@ function emitSingleCandidate(
                   "===",
                   propAccess(
                     propAccess(cache, "inheritedEpochs", span),
-                    "value",
+                    "propertyEpochTick",
                     span,
                   ),
                   propAccess(cache, "inheritedEpoch", span),
@@ -6390,7 +6390,7 @@ function emitSingleCandidate(
                       propAccess(site, "constructEpoch", expr),
                       propAccess(
                         propAccess(site, "constructEpochRef", expr),
-                        "value",
+                        "propertyEpochTick",
                         expr,
                       ),
                       expr,
@@ -6424,6 +6424,18 @@ function emitSingleCandidate(
           return undefined;
         }
         if (!expr.optional && !expr.private) {
+          const lookupWatched = ctx.lookupWatchedConstant;
+          const watchedMember =
+            lookupWatched !== undefined ? lookupWatched(expr) : undefined;
+          if (
+            watchedMember !== undefined &&
+            !locals.has(watchedMember.rootName) &&
+            !committed &&
+            ctx.watchedConstInvalid !== undefined
+          ) {
+            emitWatchedGuard(out, expr);
+            return watchedMember.expr;
+          }
           const revProps: string[] = [expr.property];
           let baseExpr: Expression = expr.object;
           let chainOk = !writtenProps.has(expr.property);
@@ -6785,6 +6797,98 @@ function emitSingleCandidate(
             const t = emitIntoTemp(out, operand, rawL.operand);
             const match = typeofIs(t, rawR.value, expr);
             return expr.operator === "===" ? match : un("!", match, expr);
+          }
+          const lookupWatched = ctx.lookupWatchedConstant;
+          const checkWatched = ctx.watchedConstValid;
+          const watchedStrictR =
+            lookupWatched !== undefined ? lookupWatched(expr.right) : undefined;
+          if (
+            watchedStrictR !== undefined &&
+            watchedStrictR.isNumber &&
+            !locals.has(watchedStrictR.rootName)
+          ) {
+            const isNeq = expr.operator === "!==";
+            if (!committed && ctx.watchedConstInvalid !== undefined) {
+              const leftVal = emitExpr(out, expr.left);
+              if (leftVal === undefined) return undefined;
+              emitWatchedGuard(out, expr);
+              if (isKnownNumberExpr(expr.left)) {
+                return bin(
+                  isNeq ? "!==" : "===",
+                  leftVal,
+                  watchedStrictR.expr,
+                  expr,
+                );
+              }
+              const lt = emitIntoTemp(out, leftVal, expr.left);
+              return isNeq
+                ? bin(
+                    "||",
+                    un("!", typeofIs(lt, "number", expr), expr),
+                    bin("!==", asNumber(lt, expr), watchedStrictR.expr, expr),
+                    expr,
+                  )
+                : bin(
+                    "&&",
+                    typeofIs(lt, "number", expr),
+                    bin("===", asNumber(lt, expr), watchedStrictR.expr, expr),
+                    expr,
+                  );
+            }
+            if (committed && checkWatched !== undefined) {
+              const leftVal = emitExpr(out, expr.left);
+              if (leftVal === undefined) return undefined;
+              const lt = emitIntoTemp(out, leftVal, expr.left);
+              const eqName = ctx.freshName("$ise");
+              out.push(
+                letVar(
+                  eqName,
+                  bool(false, expr),
+                  expr,
+                  namedType("boolean", expr),
+                ),
+              );
+              const litR = watchedStrictR.expr;
+              const fastOut: Statement[] = [
+                ifStmt(
+                  typeofIs(lt, "number", expr),
+                  assignStmt(
+                    eqName,
+                    bin(isNeq ? "!==" : "===", lt, litR, expr),
+                    expr,
+                  ),
+                  assignStmt(eqName, bool(isNeq, expr), expr),
+                  expr,
+                ),
+              ];
+              const slowOut: Statement[] = [];
+              const rightVal = emitExpr(slowOut, expr.right);
+              if (rightVal === undefined) return undefined;
+              const rt = emitIntoTemp(slowOut, rightVal, expr.right);
+              const slowEq = emitStrictEqual(
+                lt,
+                rt,
+                expr.left,
+                expr.right,
+                expr,
+              );
+              slowOut.push(
+                assignStmt(
+                  eqName,
+                  isNeq ? un("!", slowEq, expr) : slowEq,
+                  expr,
+                ),
+              );
+              out.push(
+                ifStmt(
+                  checkWatched(expr),
+                  blockOf(fastOut, expr),
+                  blockOf(slowOut, expr),
+                  expr,
+                ),
+              );
+              return ident(eqName, expr);
+            }
           }
           const left = emitExpr(out, expr.left);
           const right = emitExpr(out, expr.right);
@@ -9569,7 +9673,7 @@ function emitSingleCandidate(
           propAccess(siteExpr, "constructEpoch", initExpr),
           propAccess(
             propAccess(siteExpr, "constructEpochRef", initExpr),
-            "value",
+            "propertyEpochTick",
             initExpr,
           ),
           initExpr,
@@ -9697,7 +9801,7 @@ function emitSingleCandidate(
               propAccess(siteExpr, "constructEpoch", initExpr),
               propAccess(
                 propAccess(siteExpr, "constructEpochRef", initExpr),
-                "value",
+                "propertyEpochTick",
                 initExpr,
               ),
               initExpr,
@@ -9757,7 +9861,7 @@ function emitSingleCandidate(
               propAccess(siteExpr, "constructEpoch", initExpr),
               propAccess(
                 propAccess(siteExpr, "constructEpochRef", initExpr),
-                "value",
+                "propertyEpochTick",
                 initExpr,
               ),
               initExpr,
@@ -10301,7 +10405,7 @@ function emitSingleCandidate(
                   "constructEpochRef",
                   callSpan,
                 ),
-                "value",
+                "propertyEpochTick",
                 callSpan,
               ),
               callSpan,

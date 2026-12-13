@@ -183,7 +183,7 @@ test("array list copies create fresh dense own elements from an argument suffix"
     objects.createObject<ScriptPropertyKey, unknown>(undefined),
     hooks,
   );
-  realm.cleanArrayPushEpoch = realm.propertyEpoch.value;
+  realm.cleanArrayPushEpoch = realm.propertyEpoch.propertyEpochTick;
   const values = [1, undefined, 42];
   const result = objects.createArrayFromList(
     values,
@@ -701,7 +701,7 @@ test("fixed-arity small array builders produce packed number and value arrays", 
     objects.createObject<ScriptPropertyKey, unknown>(undefined),
     hooks,
   );
-  realm.cleanArrayPushEpoch = realm.propertyEpoch.value;
+  realm.cleanArrayPushEpoch = realm.propertyEpoch.propertyEpochTick;
   const a0 = objects.createArray0(realm);
   assert.equal(length(a0), 0);
   assert.equal(a0.prototype, realm.arrayPrototype);
@@ -856,7 +856,7 @@ test("flat general arrays preserve all tag kinds, allocate numbers lazily, and c
     objects.createObject<ScriptPropertyKey, unknown>(undefined),
     hooks,
   );
-  realm.cleanArrayPushEpoch = realm.propertyEpoch.value;
+  realm.cleanArrayPushEpoch = realm.propertyEpoch.propertyEpochTick;
   const objA = objects.createObject<ScriptPropertyKey, unknown>(undefined);
   const objB = objects.createObject<ScriptPropertyKey, unknown>(undefined);
   const a = objects.createArray2(objA, "hello", realm);
