@@ -194,6 +194,24 @@ export function planLocalRealm(
         const value = node.expression;
         const result = functionNodes.get(returnOwners.get(node) ?? -1)?.result;
         if (result !== undefined) use(value, result);
+      } else if (node.kind === "for-of") {
+        const iterFlow = use(node.iterable);
+        const loopBinding = node.binding;
+        if (
+          loopBinding.kind !== "object-binding" &&
+          loopBinding.kind !== "array-binding" &&
+          node.mode !== "var"
+        ) {
+          const binding = declarations.get(loopBinding);
+          if (
+            binding !== undefined &&
+            binding.owner !== undefined &&
+            aggregatePayload(types, bindingTypes[binding.id] ?? -1, bytes)
+          ) {
+            initializers.add(binding.id);
+            connect(iterFlow, local(binding.id));
+          }
+        }
       }
     },
     expression: (node) => {
@@ -211,8 +229,12 @@ export function planLocalRealm(
       }
       switch (node.kind) {
         case "group":
-        case "satisfies":
           if (flow !== undefined) use(node.expression, flow);
+          break;
+        case "satisfies":
+          if (reads.has(node)) {
+            if (flow !== undefined) flow.demanded = true;
+          } else if (flow !== undefined) use(node.expression, flow);
           break;
         case "conditional":
           if (flow !== undefined) {
@@ -266,6 +288,10 @@ export function planLocalRealm(
           break;
         }
         case "call": {
+          if (reads.has(node)) {
+            if (flow !== undefined) flow.demanded = true;
+            break;
+          }
           let target = node.callee;
           while (target.kind === "group" || target.kind === "satisfies")
             target = target.expression;

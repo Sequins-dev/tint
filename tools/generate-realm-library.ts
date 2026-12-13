@@ -148,6 +148,23 @@ const records = Object.entries(groups)
           ? undefined
           : checker.getReturnTypeOfSignature(construct[0]);
       const instanceName = instance?.getSymbol()?.name ?? "";
+      const statics = value
+        .getProperties()
+        .filter((p) => !p.name.startsWith("__@") && p.name !== "prototype")
+        .map((member) => {
+          const type = checker.getTypeOfSymbolAtLocation(member, source);
+          const calls = type.getCallSignatures();
+          const propertyType = checker.typeToString(type);
+          const methods = calls.map(plainMethod);
+          return {
+            name: member.name,
+            type:
+              calls.length === 0 && scalars.has(propertyType)
+                ? propertyType
+                : "",
+            methods: methods.every((m) => m !== undefined) ? methods : [],
+          };
+        });
       const members =
         instance
           ?.getProperties()
@@ -185,6 +202,15 @@ const records = Object.entries(groups)
         prototype: prototype !== undefined,
         construct: construct.map(signatureText),
         call: call.map(signatureText),
+        statics: statics.map((member) =>
+          [
+            member.name,
+            member.type,
+            ...member.methods.map((method) =>
+              method!.parameters.concat(method!.result).join(","),
+            ),
+          ].join("|"),
+        ),
         members: members.map((member) =>
           [
             member.name,
@@ -212,6 +238,7 @@ export interface RealmLibraryConstructor {
   readonly prototype: boolean;
   readonly construct: readonly string[];
   readonly call: readonly string[];
+  readonly statics: readonly string[];
   readonly members: readonly string[];
 }
 export const realmLibrary: readonly RealmLibraryConstructor[] = ${JSON.stringify(records, null, 2)};

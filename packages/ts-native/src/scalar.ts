@@ -11495,6 +11495,16 @@ export function lowerFunction(
           node,
         );
       }
+      case "regexp": {
+        const helper = dynamicObjects?.regexpLiteral;
+        if (helper === undefined)
+          throw "RegExp literals require the program realm";
+        return dynamicResult(
+          helper,
+          [stringSlot(node.pattern, node), stringSlot(node.flags, node)],
+          node,
+        );
+      }
       case "number":
       case "boolean": {
         const id = nextValue++;
@@ -13705,6 +13715,128 @@ export function lowerFunction(
           const slot = dynamicResult(helper, [value(argument)], node);
           bigIntSlots[slot] = 1;
           return slot;
+        }
+        if (builtin === "date-now") {
+          const raw = nextValue++;
+          emit({
+            kind: "host-call",
+            operation: "wall-clock-time",
+            id: raw,
+            arguments: [],
+            start: node.start,
+            end: node.end,
+          });
+          const truncated = unarySlot(
+            "trunc",
+            save(raw, "number", node),
+            "number",
+            node,
+          );
+          return binarySlot("+", truncated, numberSlot(0, node), node);
+        }
+        if (builtin === "date-utc") {
+          const target = info(node).callee;
+          if (target === undefined) throw "Date.UTC helper invariant";
+          const argSlots: number[] = [];
+          for (let i = 0; i < 7; i++) {
+            const arg = node.arguments[i];
+            if (arg === undefined) {
+              argSlots.push(numberSlot(i === 2 ? 1 : 0, node));
+              continue;
+            }
+            const raw = value(arg);
+            let num: number;
+            if (info(arg).undefinedValue || undefinedSlots[raw] === 1) {
+              num = numberSlot(NaN, arg);
+            } else if (slots[raw] === "number") {
+              num = raw;
+            } else if (slots[raw] === "optional-number") {
+              const present = nextValue++;
+              emitPresence(present, load(raw, arg), false, node);
+              num = numberSlot(NaN, arg);
+              const yes = block(),
+                done = block();
+              choose(present, yes, done, node);
+              current = yes;
+              const unwrapped = nextValue++;
+              emitUnwrap(unwrapped, load(raw, arg), "number", node);
+              store(num, unwrapped, node);
+              jump(done.id, node);
+              current = done;
+            } else {
+              num = save(numericInput(raw, arg), "number", node);
+            }
+            argSlots.push(num);
+          }
+          const argValues = argSlots.map((slot) => load(slot, node));
+          const id = nextValue++;
+          emit({
+            kind: "call",
+            id,
+            target,
+            arguments: argValues,
+            start: node.start,
+            end: node.end,
+          });
+          return save(id, "number", node);
+        }
+        if (
+          builtin === "string-replace-regexp" ||
+          builtin === "string-replace-all-regexp" ||
+          builtin === "string-search-regexp" ||
+          builtin === "string-split-regexp"
+        ) {
+          const calleeTarget = ungroup(node.callee);
+          if (calleeTarget.kind !== "member")
+            throw "string regexp receiver invariant";
+          const receiver = value(calleeTarget.object);
+          const first = node.arguments[0];
+          if (first === undefined) throw "string regexp argument invariant";
+          const regexpArg = value(first);
+          if (builtin === "string-search-regexp") {
+            const helper = dynamicObjects?.stringSearchRegExp;
+            if (helper === undefined)
+              throw "string.search(RegExp) requires the program realm";
+            return dynamicResult(helper, [receiver, regexpArg], node);
+          }
+          if (builtin === "string-split-regexp") {
+            const helper = dynamicObjects?.stringSplitRegExp;
+            if (helper === undefined)
+              throw "string.split(RegExp) requires the program realm";
+            const limitArg = node.arguments[1];
+            let limitSlot: number;
+            if (limitArg === undefined) {
+              const none = nextValue++;
+              emit({
+                kind: "undefined",
+                id: none,
+                start: node.start,
+                end: node.end,
+              });
+              limitSlot = save(none, "optional-number", node);
+            } else {
+              limitSlot = value(limitArg);
+            }
+            return dynamicResult(
+              helper,
+              [receiver, regexpArg, limitSlot],
+              node,
+            );
+          }
+          const second = node.arguments[1];
+          if (second === undefined) throw "string replace argument invariant";
+          const replacementArg = value(second);
+          const helper =
+            builtin === "string-replace-regexp"
+              ? dynamicObjects?.stringReplaceRegExp
+              : dynamicObjects?.stringReplaceAllRegExp;
+          if (helper === undefined)
+            throw builtin + " requires the program realm";
+          return dynamicResult(
+            helper,
+            [receiver, regexpArg, replacementArg],
+            node,
+          );
         }
         if (builtin === "json-parse" || builtin === "json-stringify") {
           const helper =
@@ -18635,6 +18767,65 @@ export function lowerFunction(
           if (current !== undefined) jump(update.id, node);
           current = update;
           store(index, load(limit, node), node);
+          jump(head.id, node);
+          current = exit;
+          break;
+        }
+        const realmElementContract = info(
+          node.iterable,
+        ).realmArrayElementContract;
+        if (realmElementContract !== undefined) {
+          const runtime = dynamicObjects;
+          if (runtime === undefined)
+            throw "realm array iteration requires the program realm";
+          const array = value(node.iterable),
+            index = numberSlot(0, node);
+          const head = block(),
+            body = block(),
+            update = block(),
+            exit = block();
+          jump(head.id, node);
+          current = head;
+          const rawLength = dynamicResult(
+            runtime.read,
+            [array, stringSlot("length", node)],
+            node,
+          );
+          const checkedLength = dynamicResult(
+            runtime.project,
+            [rawLength, stringSlot("1:16:number", node)],
+            node,
+          );
+          const lengthSlot = save(load(checkedLength, node), "number", node);
+          choose(
+            load(binarySlot("<", index, lengthSlot, node), node),
+            body,
+            exit,
+            node,
+          );
+          current = body;
+          allocateCells(node);
+          const rawElement = dynamicResult(runtime.read, [array, index], node);
+          const checkedElement = dynamicResult(
+            runtime.project,
+            [rawElement, stringSlot(realmElementContract, node)],
+            node,
+          );
+          store(local.id, load(checkedElement, node), node);
+          cellAccess(
+            local.id,
+            node.mode === "var" ? "write" : "initialize",
+            binding,
+          );
+          if (pattern !== undefined) initializeBindingPlan(pattern, local.id);
+          statement(node.body, iterationTarget(update.id, exit.id, named));
+          if (current !== undefined) jump(update.id, node);
+          current = update;
+          store(
+            index,
+            load(binarySlot("+", index, numberSlot(1, node), node), node),
+            node,
+          );
           jump(head.id, node);
           current = exit;
           break;

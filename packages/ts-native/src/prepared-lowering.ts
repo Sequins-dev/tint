@@ -302,6 +302,13 @@ function allExpressionBuiltins(): readonly ExpressionBuiltin[] {
     "bigint-from-string",
     "json-parse",
     "json-stringify",
+    "date-now",
+    "date-utc",
+    "regexp-literal",
+    "string-replace-regexp",
+    "string-replace-all-regexp",
+    "string-search-regexp",
+    "string-split-regexp",
     "list-read",
     "list-write",
     "map-new",
@@ -1109,6 +1116,7 @@ function hasUnsupportedExpressionInfo(info: ExpressionInfo): boolean {
     info.dynamicObject !== undefined ||
     info.dynamicContract !== undefined ||
     info.dynamicEnrollment !== undefined ||
+    info.realmArrayElementContract !== undefined ||
     info.downcast !== undefined ||
     info.cView !== undefined ||
     info.typeofFunction === true ||

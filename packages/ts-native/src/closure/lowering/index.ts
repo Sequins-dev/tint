@@ -17,6 +17,7 @@ export type {
 export {
   insertDynamicObjectRuntime,
   usesDynamicObjectRuntime,
+  usesRealmGlobals,
   usesRealmInstanceof,
 } from "./dynamic-objects.ts";
 import {
@@ -2643,6 +2644,13 @@ function lowerEntries(
               bigIntFromString: dynamicAliases.get("bigIntFromStringOrThrow"),
               jsonParse: dynamicAliases.get("jsonParse"),
               jsonStringify: dynamicAliases.get("jsonStringify"),
+              regexpLiteral: dynamicAliases.get("regexpLiteral"),
+              stringReplaceRegExp: dynamicAliases.get("stringReplaceRegExp"),
+              stringReplaceAllRegExp: dynamicAliases.get(
+                "stringReplaceAllRegExp",
+              ),
+              stringSearchRegExp: dynamicAliases.get("stringSearchRegExp"),
+              stringSplitRegExp: dynamicAliases.get("stringSplitRegExp"),
             };
       const expressions = createKeyIndex<Expression, ExpressionInfo>(
         syntaxHash,
@@ -2932,6 +2940,11 @@ function lowerEntries(
                 fail("BigInt literals require managed module lowering");
               if (bigints === undefined)
                 fail("BigInt literals require the bigint runtime");
+              break;
+            case "regexp":
+              if (dynamicObjects?.regexpLiteral === undefined)
+                fail("RegExp literals require the program realm");
+              builtin = "regexp-literal";
               break;
             case "class-expression": {
               if (
@@ -3995,6 +4008,41 @@ function lowerEntries(
                 if (dynamicObjects?.jsonStringify === undefined)
                   fail("JSON.stringify requires the program realm");
                 builtin = "json-stringify";
+                exprArguments(node.arguments);
+                break;
+              }
+              if (intrinsic === "date-now") {
+                builtin = "date-now";
+                break;
+              }
+              if (intrinsic === "date-utc") {
+                builtin = "date-utc";
+                callee = builtinHelper("date-utc:dateUtc");
+                exprArguments(node.arguments);
+                break;
+              }
+              if (
+                intrinsic === "string-replace-regexp" ||
+                intrinsic === "string-replace-all-regexp" ||
+                intrinsic === "string-search-regexp" ||
+                intrinsic === "string-split-regexp"
+              ) {
+                const helper =
+                  intrinsic === "string-replace-regexp"
+                    ? dynamicObjects?.stringReplaceRegExp
+                    : intrinsic === "string-replace-all-regexp"
+                      ? dynamicObjects?.stringReplaceAllRegExp
+                      : intrinsic === "string-search-regexp"
+                        ? dynamicObjects?.stringSearchRegExp
+                        : dynamicObjects?.stringSplitRegExp;
+                if (helper === undefined)
+                  fail(intrinsic + " requires the program realm");
+                let target = node.callee;
+                while (target.kind === "group" || target.kind === "satisfies")
+                  target = target.expression;
+                if (target.kind !== "member") fail("invalid string receiver");
+                builtin = intrinsic;
+                expr(target.object);
                 exprArguments(node.arguments);
                 break;
               }
@@ -5252,6 +5300,22 @@ function lowerEntries(
                 ? checked.bindingTypes[bindingId(iterationBinding)]
                 : checked.expressions.get(pattern.root);
             if (
+              iteratedList?.kind === "array" &&
+              iteratedList.realmArray === true
+            ) {
+              if (dynamicObjects === undefined)
+                fail("realm array iteration requires the program realm");
+              const metadata = expressions.get(node.iterable);
+              if (metadata === undefined)
+                fail("realm array iterable expression invariant");
+              expressions.set(node.iterable, {
+                ...metadata,
+                realmArrayElementContract: encodeDynamicContract(
+                  checked,
+                  iteratedList.element,
+                ),
+              });
+            } else if (
               iteratedList?.kind === "array" &&
               elementType !== undefined &&
               !admitsUndefined(checked, elementType)

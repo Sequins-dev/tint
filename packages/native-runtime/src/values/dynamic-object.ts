@@ -31,6 +31,7 @@ import {
   finishObjectPropertyContract,
   installProgramObjectIntrinsics,
   installProgramConstructorGroup,
+  installProgramErrorIntrinsics,
   installProgramTypedArrayIntrinsics,
   instanceOfValue,
   intrinsicObjectMethodKind,
@@ -813,12 +814,19 @@ export function bigIntFromStringOrThrow(input: string): BigIntValue {
   const parsed = bigIntFromString(input);
   if (parsed === undefined) {
     const core = programRealmCore();
-    installProgramConstructorGroup(core, "installErrorIntrinsics");
+    installProgramErrorIntrinsics(core);
     throw createRuntimeError(core.realm, "syntax");
   }
   return parsed;
 }
 export { jsonParse, jsonStringify } from "./json.ts";
+export {
+  regexpLiteral,
+  stringReplaceRegExp,
+  stringReplaceAllRegExp,
+  stringSearchRegExp,
+  stringSplitRegExp,
+} from "./regexp.ts";
 export {
   projectUnaryNumber,
   projectNativeCallback,

@@ -60,6 +60,10 @@ export const optionalBuiltinRuntimes: readonly RuntimeSource[] = [
     module: "packages/foundation/src/unicode/normalization/index.ts",
     namespace: "unicode-normalization",
   },
+  {
+    module: "packages/foundation/src/chrono/gregorian-calendar/index.ts",
+    namespace: "date-utc",
+  },
 ];
 
 export function isOptionalBuiltinRuntimeModule(id: string): boolean {
@@ -72,6 +76,7 @@ export function isOptionalBuiltinRuntimeModule(id: string): boolean {
 export function dynamicObjectRuntimeSource(
   patterns: boolean = false,
   projections: readonly string[] = [],
+  realmGlobals: boolean = true,
 ): RuntimeSource {
   const retainedExports = [
     "create",
@@ -97,12 +102,14 @@ export function dynamicObjectRuntimeSource(
     "speculativeString",
     "speculativeUnary",
     "stringConstructor",
-    "realmGlobal",
     "realmInstanceOf",
     "invokeArrayMethod",
     "projectNativeTypedArray",
     "projectNativeSharedArrayBuffer",
   ];
+  if (realmGlobals) {
+    retainedExports.push("realmGlobal");
+  }
   if (patterns) {
     retainedExports.push(
       "bindingObject",

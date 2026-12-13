@@ -407,25 +407,26 @@ test("validated source can retry an explicitly classified capability", () => {
   assert.equal(requests[0]?.trigger?.capability, "generator-suspension");
 });
 
-test("RegExp binding identifies the function that needs realm literals", () => {
+test("Date.now and typed RegExp literals do not trigger link-stage fallbacks", () => {
   const { lowering, requests } = recordingLowering();
-  const text =
+  const dateCompiled = compileArm64Program({
+    ...generatorProgram({ ...lowering, validateSource: () => [] }),
+    modules: [
+      source("main", "export function run(): number { return Date.now(); }"),
+    ],
+  });
+  assert.equal(dateCompiled.ok, true);
+  assert.equal(requests.length, 0);
+
+  const regexpText =
     'export function run(): number { return /tint/.test("tint") ? 42 : 1; }';
   compileArm64Program({
     ...generatorProgram({ ...lowering, validateSource: () => [] }),
-    modules: [source("main", text)],
+    modules: [source("main", regexpText)],
   });
-  assert.deepEqual(requests[0]?.trigger, {
-    phase: "link",
-    code: "UNSUPPORTED",
-    capability: "regexp-literal",
-    location: {
-      module: "main",
-      start: text.indexOf("/tint/"),
-      end: text.indexOf("/tint/") + "/tint/".length,
-    },
-    owner: { kind: "function", module: "main", start: 0, end: text.length },
-  });
+  // Without dynamic-object runtime in this minimal synthetic harness, lowering
+  // requests the realm runtime rather than rejecting at binding/check time.
+  assert.equal(requests[0]?.trigger?.phase, "lower");
 });
 
 test("inferred generic calls report a specialization capability with a source owner", () => {

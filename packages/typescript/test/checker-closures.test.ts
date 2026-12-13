@@ -4456,3 +4456,75 @@ test("typed callbacks accept shorter arity, pad contextual literals, preserve le
   `);
   assert.equal(restMismatch.ok, false);
 });
+
+test("static realm-constructor members, Date.now/UTC/parse, typed RegExp literals, and JSON.parse checked projections", () => {
+  // Static realm-constructor methods and properties stay on the typed path.
+  for (const source of [
+    "function f(): number { return Date.now(); }",
+    "function f(): number { return Date.UTC(2025) + Date.UTC(2025, 0, 1, 12, 30, 45, 500); }",
+    "function f(m: number | undefined): number { return Date.UTC(2025, m); }",
+    'function f(): number { return Date.parse("2025-01-01T00:00:00.000Z"); }',
+    "function f(C: DateConstructor): number { return C.now() + C.parse('2025-01-01T00:00:00Z'); }",
+    "function f(): number { return Number.MAX_VALUE + Uint8Array.BYTES_PER_ELEMENT; }",
+    'function f(): string { return RegExp.escape("a+b"); }',
+    "function f(x: bigint): bigint { return BigInt.asIntN(8, x) + BigInt.asUintN(8, x); }",
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+  assert.equal(check("function f(): number { return Date.now(1); }").ok, false);
+  assert.equal(check("function f(): number { return Date.UTC(); }").ok, false);
+
+  // Typed RegExp literals, properties, writable lastIndex, and string methods.
+  for (const source of [
+    'function f(s: string): string { return s.replace(/plain/g, "PLAIN"); }',
+    'function f(s: string): string { return s.replaceAll(/a/g, "b"); }',
+    "function f(s: string): number { return s.search(/world/); }",
+    "function f(s: string): string[] { return s.split(/,\\s*/); }",
+    "function f(s: string): string[] { return s.split(/,\\s*/, 2); }",
+    "function f(s: string): boolean { const re = /foo/gi; re.lastIndex = 0; return re.global && re.ignoreCase && re.source.length > 0 && re.test(s); }",
+    'function f(re: RegExp = /abc/): boolean { return re.test("abc"); }',
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+
+  // Checked projection of JSON.parse into annotated array/record/union types and realmArray for-of.
+  for (const source of [
+    `type Rec = { id: number; name: string; tags: string[] };
+     function f(text: string): number {
+       const parsed: Rec[] = JSON.parse(text);
+       let total = parsed.length;
+       for (const r of parsed) {
+         total += r.id + r.name.length + r.tags.length;
+       }
+       return total;
+     }`,
+    `type Rec = { id: number; name: string };
+     function f(text: string): number {
+       let total = 0;
+       for (const r of JSON.parse(text) as Rec[]) total += r.id + r.name.length;
+       return total;
+     }`,
+    `type Rec = { id: number; name: string };
+     function f(text: string): number {
+       const parsed: Rec[] = JSON.parse(text) as Rec[];
+       let total = 0;
+       for (const r of parsed) total += r.id;
+       return total;
+     }`,
+    `type Rec = { id: number; name: string };
+     function f(text: string): number {
+       const rec: Rec = JSON.parse(text);
+       return rec.id + rec.name.length;
+     }`,
+    `type Rec = { id: number; name: string };
+     function f(text: string): number {
+       const maybe: Rec | null = JSON.parse(text);
+       return maybe === null ? 0 : maybe.id;
+     }`,
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+});
