@@ -81,6 +81,7 @@ describe("general-lowering binary RPC protocol", () => {
           },
         ],
         hasPrepareTypedWorkers: true,
+        hasPrepareTypedEventLoop: true,
       },
     };
     assert.deepEqual(
@@ -224,6 +225,31 @@ describe("general-lowering binary RPC protocol", () => {
       assert.equal(decodedRes.result.value.entry, "app.mjs");
       assert.equal(decodedRes.result.value.usesRealm, true);
       assert.deepEqual(decodedRes.result.value.workerModules, ["worker.mjs"]);
+    }
+
+    const eventLoopReq = {
+      kind: "prepare-typed-event-loop" as const,
+      targetOS: "darwin" as const,
+      targetArch: "aarch64" as const,
+      options: {
+        nodeEventLoop: true,
+      },
+      request: {
+        available: [mod],
+        modules: [],
+        entry: "app.mjs",
+        start: "run",
+        boundaries: [],
+      },
+    };
+    const decodedLoop = decodeGeneralRpcRequest(
+      encodeGeneralRpcRequest(eventLoopReq),
+    );
+    assert.equal(decodedLoop.kind, "prepare-typed-event-loop");
+    if (decodedLoop.kind === "prepare-typed-event-loop") {
+      assert.equal(decodedLoop.request.entry, "app.mjs");
+      assert.equal(decodedLoop.request.start, "run");
+      assert.equal(decodedLoop.request.modules.length, 0);
     }
   });
 });

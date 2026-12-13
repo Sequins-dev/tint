@@ -113,6 +113,8 @@ export type Type =
       /** A typed-array flow fact retains a general carrier. */
       readonly arrayFlow?: boolean;
       readonly realmByteView?: boolean;
+      /** For `dynamic-result`: true when modeling TypeScript's `object` (non-primitive). */
+      readonly nonPrimitive?: boolean;
     }
   | { readonly kind: "literal"; readonly value: string | number | boolean }
   | {
@@ -253,6 +255,23 @@ export const defaultLiteralUnionIndexBudget: {
   maxSlotBytes: 4 * 1024 * 1024,
 };
 /** Finite structural type graphs; references may point forward or recurse through objects/functions. */
+function isNonPrimitiveType(type: Type): boolean {
+  switch (type.kind) {
+    case "number":
+    case "string":
+    case "boolean":
+    case "bigint":
+    case "undefined":
+    case "null":
+    case "literal":
+    case "void":
+    case "void-value":
+    case "unknown":
+      return false;
+    default:
+      return true;
+  }
+}
 export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
   return createTypeSystemWithBudget(input);
 }
@@ -616,8 +635,17 @@ export function createTypeSystemWithBudget(
         return cacheRelation(cache, actual, expected, true);
       if (targetType.kind === "Error" && scalar.kind !== "never")
         return cacheRelation(cache, actual, expected, errorContract(scalar));
-      if (targetType.kind === "unknown" || targetType.kind === "dynamic-result")
+      if (targetType.kind === "unknown")
         return cacheRelation(cache, actual, expected, scalar.kind !== "void");
+      if (targetType.kind === "dynamic-result")
+        return cacheRelation(
+          cache,
+          actual,
+          expected,
+          targetType.nonPrimitive === true
+            ? isNonPrimitiveType(scalar)
+            : scalar.kind !== "void",
+        );
       if (targetType.kind === "union") {
         if (scalar.kind === "literal") {
           const spelling = scalar.value;
@@ -722,11 +750,11 @@ export function createTypeSystemWithBudget(
       return true;
     if (!exact && target.kind === "Error" && source.kind !== "union")
       return source.kind === "Error" || errorContract(source);
-    if (
-      !exact &&
-      (target.kind === "unknown" || target.kind === "dynamic-result")
-    )
-      return source.kind !== "void";
+    if (!exact && target.kind === "unknown") return source.kind !== "void";
+    if (!exact && target.kind === "dynamic-result")
+      return target.nonPrimitive === true
+        ? isNonPrimitiveType(source)
+        : source.kind !== "void";
     if (source.kind === "union") {
       if (exact) return undefined;
       let known = true;
@@ -984,11 +1012,17 @@ export function createTypeSystemWithBudget(
           (source.kind === "undefined" && target.kind === "void-value"))
       )
         continue;
-      else if (
-        !exact &&
-        (target.kind === "unknown" || target.kind === "dynamic-result")
-      )
+      else if (!exact && target.kind === "unknown")
         nodeValues[i] = source.kind !== "void" ? 1 : 0;
+      else if (!exact && target.kind === "dynamic-result")
+        nodeValues[i] =
+          target.nonPrimitive === true
+            ? isNonPrimitiveType(source)
+              ? 1
+              : 0
+            : source.kind !== "void"
+              ? 1
+              : 0;
       else if (!exact && source.kind === "union") {
         for (const member of source.members) {
           if (member === undefined) throw "union member invariant";
@@ -2114,6 +2148,7 @@ function copyType(
               kind: t.kind,
               ...(t.arrayFlow === true ? { arrayFlow: true } : {}),
               ...(t.realmByteView === true ? { realmByteView: true } : {}),
+              ...(t.nonPrimitive === true ? { nonPrimitive: true } : {}),
             }
           : { kind: t.kind, view };
       break;
@@ -2154,6 +2189,8 @@ export function unsupportedDynamicPayload(
     case "null":
     case "undefined":
     case "unknown":
+    case "dynamic-result":
+    case "realm-callable":
     case "never":
     case "literal":
       return undefined;

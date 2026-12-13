@@ -28,7 +28,6 @@ import {
   networkGlobals,
   performanceGlobals,
   streamGlobals,
-  usesPreludeGlobals,
   usesScopedGlobals,
 } from "./general-globals.ts";
 import {
@@ -73,6 +72,7 @@ export interface GeneralDescribeResponse {
   readonly syntheticModules: readonly string[];
   readonly globalPreludes: readonly GeneralPreludeEntry[];
   readonly hasPrepareTypedWorkers: boolean;
+  readonly hasPrepareTypedEventLoop: boolean;
 }
 
 export type GeneralRpcRequest =
@@ -96,6 +96,13 @@ export type GeneralRpcRequest =
       readonly options: CliGeneralOptions;
       readonly request: GeneralProgramRequest;
       readonly typedGuests: boolean;
+    }
+  | {
+      readonly kind: "prepare-typed-event-loop";
+      readonly targetOS: "darwin" | "linux";
+      readonly targetArch: "aarch64" | "x86_64";
+      readonly options: CliGeneralOptions;
+      readonly request: GeneralProgramRequest;
     };
 
 export type GeneralRpcResponse =
@@ -108,7 +115,7 @@ export function preludeNeededByKind(
   source: SourceModule,
 ): boolean {
   if (kind === "performance")
-    return usesPreludeGlobals(source, performanceGlobals);
+    return usesScopedGlobals(source, performanceGlobals);
   if (kind === "streams") return usesScopedGlobals(source, streamGlobals);
   if (kind === "console") return usesScopedGlobals(source, consoleGlobals);
   if (kind === "channels") return usesScopedGlobals(source, channelGlobals);
@@ -897,10 +904,13 @@ export function encodeGeneralRpcRequest(req: GeneralRpcRequest): Uint8Array {
   } else if (req.kind === "lower") {
     writeByte(w, 2);
     writeGeneralProgramRequest(w, req.request);
-  } else {
+  } else if (req.kind === "prepare-typed-workers") {
     writeByte(w, 3);
     writeGeneralProgramRequest(w, req.request);
     writeBool(w, req.typedGuests);
+  } else {
+    writeByte(w, 4);
+    writeGeneralProgramRequest(w, req.request);
   }
   return finishSyntaxWriter(w);
 }
@@ -936,6 +946,15 @@ export function decodeGeneralRpcRequest(bytes: Uint8Array): GeneralRpcRequest {
       typedGuests,
     };
   }
+  if (tag === 4) {
+    return {
+      kind: "prepare-typed-event-loop",
+      targetOS,
+      targetArch,
+      options,
+      request: readGeneralProgramRequest(r),
+    };
+  }
   throw "general protocol invalid request tag";
 }
 
@@ -969,6 +988,7 @@ export function encodeGeneralRpcResponse(res: GeneralRpcResponse): Uint8Array {
       writeStr(w, p.module);
     }
     writeBool(w, res.value.hasPrepareTypedWorkers);
+    writeBool(w, res.value.hasPrepareTypedEventLoop);
   } else {
     writeByte(w, 2);
     const prog = res.result;
@@ -1013,6 +1033,7 @@ export function decodeGeneralRpcResponse(
       globalPreludes.push({ kind, module });
     }
     const hasPrepareTypedWorkers = readBool(r);
+    const hasPrepareTypedEventLoop = readBool(r);
     return {
       kind: "describe",
       value: {
@@ -1022,6 +1043,7 @@ export function decodeGeneralRpcResponse(
         syntheticModules,
         globalPreludes,
         hasPrepareTypedWorkers,
+        hasPrepareTypedEventLoop,
       },
     };
   }

@@ -499,7 +499,8 @@ test("defaulted constraints and string index contracts coexist", () => {
 });
 
 test("unmodelled and generic library types report unmodelled-type fallback capabilities", () => {
-  for (const name of ["object", "symbol", "any", "PropertyKey"]) {
+  assert.equal(resolve("type T = object;").ok, true);
+  for (const name of ["symbol", "any", "PropertyKey"]) {
     const result = resolve(`type T = ${name};`);
     assert.equal(result.ok, false, name);
     assert.equal(result.error.code, "UNKNOWN_TYPE", name);

@@ -314,21 +314,22 @@ export function specializeModule(
       );
     const parameters: TypeParameters | undefined = template.typeParameters;
     if (parameters === undefined) throw "specialization parameter invariant";
-    for (const parameter of parameters) {
-      if (parameter === undefined) throw "missing type parameter";
-      if (
-        parameter.constraint !== undefined ||
-        parameter.defaultType !== undefined
-      )
-        return unsupported(
-          node,
-          "constrained or defaulted generic functions require checked specialization",
-          "generic-constraints",
-        );
-    }
-    if (args.length !== parameters.length)
+    if (args.length > parameters.length)
       return fail(node, "generic type argument count mismatch");
-    const identity = String(id) + ":" + args.map(key).join(";");
+    const effectiveArgs: TypeNode[] = [];
+    for (let i = 0; i < parameters.length; i++) {
+      const parameter = parameters[i];
+      if (parameter === undefined) throw "missing type parameter";
+      const explicit = args[i];
+      if (explicit !== undefined) {
+        effectiveArgs.push(explicit);
+      } else if (parameter.defaultType !== undefined) {
+        effectiveArgs.push(parameter.defaultType);
+      } else {
+        return fail(node, "generic type argument count mismatch");
+      }
+    }
+    const identity = String(id) + ":" + effectiveArgs.map(key).join(";");
     const existing = keys.get(identity);
     if (existing !== undefined) return existing;
     if (instances.length >= maxSpecializations)
@@ -344,8 +345,240 @@ export function specializeModule(
     while (names.has(name)) name += "_";
     names.set(name, 1);
     keys.set(identity, name);
-    instances.push({ source: template, arguments: args, name });
+    instances.push({ source: template, arguments: effectiveArgs, name });
     return name;
+  }
+  const annotatedBindings = new Map<number, TypeNode>();
+  const functionReturnTypes = new Map<number, TypeNode>();
+  const bindingByNode = createKeyIndex<Span, BoundBinding>(syntaxHash);
+  for (const b of bound.bindings) {
+    if (b !== undefined) bindingByNode.set(b.node, b);
+  }
+  visitModule(module, {
+    statement: (node) => {
+      if (node.kind === "function") {
+        const b = bindingByNode.get(node);
+        if (b !== undefined && node.returnType !== undefined)
+          functionReturnTypes.set(b.id, node.returnType);
+        for (const param of node.parameters) {
+          if (param === undefined || param.kind === "pattern-parameter")
+            continue;
+          const pb = bindingByNode.get(param);
+          if (pb !== undefined && param.type !== undefined)
+            annotatedBindings.set(pb.id, param.type);
+        }
+      } else if (node.kind === "variable") {
+        for (const decl of node.declarations) {
+          if (
+            decl === undefined ||
+            decl.kind === "object-binding" ||
+            decl.kind === "array-binding"
+          )
+            continue;
+          const vb = bindingByNode.get(decl);
+          if (vb !== undefined && decl.type !== undefined)
+            annotatedBindings.set(vb.id, decl.type);
+        }
+      }
+    },
+  });
+  function substituteTypeNode(
+    node: TypeNode,
+    substitutions: ReadonlyMap<string, TypeNode>,
+  ): TypeNode {
+    if (substitutions.size === 0) return node;
+    if (node.kind === "named") {
+      const replacement = substitutions.get(node.name);
+      if (replacement !== undefined)
+        return { ...replacement, start: node.start, end: node.end };
+      if (node.arguments !== undefined && node.arguments.length > 0)
+        return {
+          ...node,
+          arguments: node.arguments.map((arg) =>
+            substituteTypeNode(arg, substitutions),
+          ),
+        };
+      return node;
+    }
+    if (node.kind === "group")
+      return { ...node, type: substituteTypeNode(node.type, substitutions) };
+    if (node.kind === "array")
+      return {
+        ...node,
+        element: substituteTypeNode(node.element, substitutions),
+      };
+    if (node.kind === "union")
+      return {
+        ...node,
+        members: node.members.map((m) => substituteTypeNode(m, substitutions)),
+      };
+    if (node.kind === "intersection")
+      return {
+        ...node,
+        members: node.members.map((m) => substituteTypeNode(m, substitutions)),
+      };
+    return node;
+  }
+  function inferExpressionType(
+    originalArg: Expression,
+    constrained: boolean,
+    substitutions: ReadonlyMap<string, TypeNode>,
+  ): TypeNode | undefined {
+    let arg = originalArg;
+    while (arg.kind === "group") arg = arg.expression;
+    switch (arg.kind) {
+      case "string":
+        return constrained
+          ? {
+              kind: "literal",
+              value: arg.value,
+              start: arg.start,
+              end: arg.end,
+            }
+          : { kind: "named", name: "string", start: arg.start, end: arg.end };
+      case "number":
+        return constrained
+          ? {
+              kind: "literal",
+              value: arg.value,
+              start: arg.start,
+              end: arg.end,
+            }
+          : { kind: "named", name: "number", start: arg.start, end: arg.end };
+      case "boolean":
+        return constrained
+          ? {
+              kind: "literal",
+              value: arg.value,
+              start: arg.start,
+              end: arg.end,
+            }
+          : { kind: "named", name: "boolean", start: arg.start, end: arg.end };
+      case "null":
+        return { kind: "named", name: "null", start: arg.start, end: arg.end };
+      case "satisfies":
+        return substituteTypeNode(arg.type, substitutions);
+      case "new": {
+        let ctor = arg.callee;
+        while (ctor.kind === "group") ctor = ctor.expression;
+        if (ctor.kind === "identifier") {
+          const ref = refs.get(ctor);
+          if (ref?.binding === undefined)
+            return {
+              kind: "named",
+              name: ctor.name,
+              start: arg.start,
+              end: arg.end,
+            };
+        }
+        return undefined;
+      }
+      case "identifier": {
+        const ref = refs.get(arg);
+        if (ref !== undefined && ref.binding !== undefined) {
+          const declared = annotatedBindings.get(ref.binding);
+          if (declared !== undefined)
+            return substituteTypeNode(declared, substitutions);
+        }
+        return undefined;
+      }
+      case "call": {
+        let fn = arg.callee;
+        while (fn.kind === "group") fn = fn.expression;
+        if (fn.kind === "identifier") {
+          const ref = refs.get(fn);
+          if (ref !== undefined && ref.binding !== undefined) {
+            const ret = functionReturnTypes.get(ref.binding);
+            if (ret !== undefined)
+              return substituteTypeNode(ret, substitutions);
+          }
+        }
+        return undefined;
+      }
+      default:
+        return undefined;
+    }
+  }
+  function matchParameterType(
+    paramType: TypeNode,
+    argType: TypeNode,
+    paramNames: ReadonlySet<string>,
+    inferred: Map<string, TypeNode>,
+  ): void {
+    let pt = paramType;
+    while (pt.kind === "group") pt = pt.type;
+    let at = argType;
+    while (at.kind === "group") at = at.type;
+    if (pt.kind === "named" && paramNames.has(pt.name)) {
+      if (!inferred.has(pt.name)) inferred.set(pt.name, at);
+      return;
+    }
+    if (pt.kind === "named" && at.kind === "named" && pt.name === at.name) {
+      const ptArgs = pt.arguments,
+        atArgs = at.arguments;
+      if (
+        ptArgs !== undefined &&
+        atArgs !== undefined &&
+        ptArgs.length === atArgs.length
+      ) {
+        for (let i = 0; i < ptArgs.length; i++) {
+          const p = ptArgs[i],
+            a = atArgs[i];
+          if (p !== undefined && a !== undefined)
+            matchParameterType(p, a, paramNames, inferred);
+        }
+      }
+    } else if (pt.kind === "array" && at.kind === "array") {
+      matchParameterType(pt.element, at.element, paramNames, inferred);
+    }
+  }
+  function inferCallTypeArguments(
+    template: FunctionNode,
+    originalArgs: readonly Expression[],
+    substitutions: ReadonlyMap<string, TypeNode>,
+  ): readonly TypeNode[] | undefined {
+    const typeParams: TypeParameters | undefined = template.typeParameters;
+    if (typeParams === undefined) return undefined;
+    if (typeParams.length === 0) return undefined;
+    const paramNames = new Set<string>();
+    const constrainedNames = new Set<string>();
+    for (const tp of typeParams) {
+      if (tp === undefined) continue;
+      paramNames.add(tp.name);
+      if (tp.constraint !== undefined) constrainedNames.add(tp.name);
+    }
+    const inferred = new Map<string, TypeNode>();
+    for (let i = 0; i < template.parameters.length; i++) {
+      const param = template.parameters[i];
+      const arg = originalArgs[i];
+      if (
+        param === undefined ||
+        arg === undefined ||
+        param.kind === "pattern-parameter" ||
+        param.rest === true ||
+        arg.kind === "spread"
+      )
+        continue;
+      const paramType = param.type;
+      if (paramType === undefined) continue;
+      const isDirectConstrained =
+        paramType.kind === "named" && constrainedNames.has(paramType.name);
+      const argType = inferExpressionType(
+        arg,
+        isDirectConstrained,
+        substitutions,
+      );
+      if (argType !== undefined)
+        matchParameterType(paramType, argType, paramNames, inferred);
+    }
+    const result: TypeNode[] = [];
+    for (const tp of typeParams) {
+      if (tp === undefined) return undefined;
+      const found = inferred.get(tp.name) ?? tp.defaultType;
+      if (found === undefined) return undefined;
+      result.push(found);
+    }
+    return result;
   }
   function rewrite(
     statements: readonly Statement[],
@@ -448,13 +681,21 @@ export function specializeModule(
               );
             return mapped;
           }
-          const typeArguments = mapped.typeArguments;
-          if (typeArguments === undefined || typeArguments.length === 0)
-            unsupported(
-              original,
-              "generic calls require explicit type arguments",
-              "generic-inference",
+          let typeArguments = mapped.typeArguments;
+          if (typeArguments === undefined || typeArguments.length === 0) {
+            const inferred = inferCallTypeArguments(
+              template,
+              original.arguments,
+              substitutions,
             );
+            if (inferred === undefined)
+              unsupported(
+                original,
+                "generic calls require explicit type arguments",
+                "generic-inference",
+              );
+            typeArguments = inferred;
+          }
           if (binding === undefined)
             fail(original, "specialization binding invariant");
           const name = instantiate(binding, typeArguments, original);
@@ -589,8 +830,100 @@ export function specializeModule(
       )[0];
       if (rewritten?.kind !== "function")
         fail(instance.source, "specialization function invariant");
+      const constraintChecks: Statement[] = [];
+      for (let index = 0; index < parameters.length; index++) {
+        const parameter = parameters[index],
+          argument = instance.arguments[index];
+        if (
+          parameter === undefined ||
+          argument === undefined ||
+          parameter.constraint === undefined
+        )
+          continue;
+        const boundConstraint = substituteTypeNode(
+          parameter.constraint,
+          substitutions,
+        );
+        const s = instance.source.start,
+          e = instance.source.end;
+        const paramName = "__tint_c_" + String(index);
+        constraintChecks.push({
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              kind: "binding",
+              name: paramName,
+              type: {
+                kind: "function",
+                parameters: [
+                  {
+                    kind: "binding",
+                    name: "v",
+                    type: argument,
+                    optional: false,
+                    rest: false,
+                    start: s,
+                    end: e,
+                  },
+                ],
+                returnType: boundConstraint,
+                start: s,
+                end: e,
+              },
+              initializer: {
+                kind: "arrow",
+                async: false,
+                parameters: [
+                  {
+                    kind: "binding",
+                    name: "v",
+                    type: argument,
+                    optional: false,
+                    rest: false,
+                    start: s,
+                    end: e,
+                  },
+                ],
+                returnType: argument,
+                body: { kind: "identifier", name: "v", start: s, end: e },
+                start: s,
+                end: e,
+              },
+              start: s,
+              end: e,
+            },
+          ],
+          start: s,
+          end: e,
+        });
+      }
+      let concreteBody = rewritten.body;
+      if (constraintChecks.length > 0 && concreteBody.kind === "block") {
+        const s = instance.source.start,
+          e = instance.source.end;
+        const guard: Statement = {
+          kind: "if",
+          test: { kind: "boolean", value: false, start: s, end: e },
+          consequent: {
+            kind: "block",
+            statements: constraintChecks,
+            start: s,
+            end: e,
+          },
+          alternate: undefined,
+          start: s,
+          end: e,
+        };
+        const nextStatements: Statement[] = [guard];
+        for (const stmt of concreteBody.statements)
+          if (stmt !== undefined) nextStatements.push(stmt);
+        concreteBody = { ...concreteBody, statements: nextStatements };
+      }
       const concrete: FunctionNode = {
         ...rewritten,
+        body: concreteBody,
         name: instance.name,
         exported: false,
         typeParameters: [],

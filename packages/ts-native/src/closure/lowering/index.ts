@@ -99,6 +99,7 @@ import { incompatibleRepresentationView } from "./representation-views.ts";
 import {
   checkedPropertyName,
   numericConstant,
+  openRealmGlobal,
   realmLibraryConstructor,
 } from "@tint/typescript/checker";
 import { syntaxHash } from "@tint/typescript/syntax";
@@ -2844,6 +2845,13 @@ function lowerEntries(
               functionTarget = fnId === undefined ? undefined : targetIds[fnId];
               if (functionTarget === undefined || layout !== undefined)
                 fail("arrow requires an included managed function");
+              if (
+                node.kind === "function-expression" &&
+                node.name !== undefined
+              ) {
+                const selfLocal = localByNode.get(node);
+                if (selfLocal !== undefined) local = selfLocal.id;
+              }
               break;
             }
             case "array": {
@@ -2994,7 +3002,9 @@ function lowerEntries(
                 dynamicIntrinsic === "realm-global"
               ) {
                 realmGlobal = dynamicAliases.get("realmGlobal");
-                realmInstaller = realmLibraryConstructor(node.name)?.installer;
+                realmInstaller =
+                  realmLibraryConstructor(node.name)?.installer ??
+                  openRealmGlobal(node.name)?.installer;
                 if (realmInstaller === undefined)
                   fail("missing realm installer");
                 if (realmGlobal === undefined)
@@ -4217,7 +4227,8 @@ function lowerEntries(
                 intrinsic === "list-includes" ||
                 intrinsic === "list-join" ||
                 intrinsic === "list-splice" ||
-                intrinsic === "list-slice"
+                intrinsic === "list-slice" ||
+                intrinsic === "list-concat"
               ) {
                 builtin = intrinsic;
                 let target = node.callee;
@@ -4280,7 +4291,7 @@ function lowerEntries(
                   )
                     fail("indexOf requires a list presence helper");
                 }
-                if (intrinsic === "list-slice") {
+                if (intrinsic === "list-slice" || intrinsic === "list-concat") {
                   const element = representations.arrayElement(
                     receiverContract ??
                       checked.expressions.get(target.object) ??
@@ -4294,7 +4305,11 @@ function lowerEntries(
                     runtime.has === undefined ||
                     runtime.resize === undefined
                   )
-                    fail("slice requires list presence and resizing helpers");
+                    fail(
+                      intrinsic === "list-concat"
+                        ? "concat requires list presence and resizing helpers"
+                        : "slice requires list presence and resizing helpers",
+                    );
                 }
                 if (intrinsic === "list-pop") {
                   const element = representations.arrayElement(

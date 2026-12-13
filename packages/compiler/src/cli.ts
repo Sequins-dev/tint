@@ -372,6 +372,35 @@ function createSubprocessGeneralLoweringFactory(
         },
       };
     }
+    if (described.hasPrepareTypedEventLoop) {
+      lowering = {
+        ...lowering,
+        prepareTypedEventLoop: (
+          request: GeneralProgramRequest,
+        ): GeneralProgram => {
+          const res = invokeGeneralRpc(
+            lowererPath,
+            {
+              kind: "prepare-typed-event-loop",
+              targetOS,
+              targetArch,
+              options,
+              request,
+            },
+            host,
+            spillDir,
+          );
+          if (res.kind === "error") return { ok: false, error: res.message };
+          if (res.kind !== "program")
+            return {
+              ok: false,
+              error:
+                "tint-js-lower returned unexpected prepareTypedEventLoop response",
+            };
+          return reattachSourcePositions(request, res.result);
+        },
+      };
+    }
     return lowering;
   };
 }

@@ -11,13 +11,17 @@ import {
 } from "../src/native/index.ts";
 import { compilerBuildRequest } from "../src/project.ts";
 
-function source(id: string, text: string) {
+function source(
+  id: string,
+  text: string,
+  dependencies: readonly [string, string][] = [],
+) {
   const bytes = new TextEncoder().encode(text),
     decoded = createSourceText(bytes, bytes.length);
   assert.ok(decoded.ok);
   const parsed = parseModule(decoded.value);
   assert.ok(parsed.ok, JSON.stringify(parsed));
-  return { id, module: parsed.value, dependencies: new Map<string, string>() };
+  return { id, module: parsed.value, dependencies: new Map(dependencies) };
 }
 
 /** A lowering that records its requests and declines them. */
@@ -380,9 +384,8 @@ test("validated source refuses fallback when a typed rejection sets preventsFall
   assert.equal(result.error.preventsFallback, true);
 });
 
-test("validated source falls back with unmodelled-type for object, symbol, and library generic types", () => {
+test("validated source falls back with unmodelled-type for symbol and library generic types", () => {
   for (const text of [
-    "function keys(o: object): number { return 1; }\nexport function run(): number { return keys({}); }",
     "function tag(s: symbol): number { return 1; }\nexport function run(): number { return tag(Symbol('k')); }",
     "export function run(p: Promise<number>): number { return 1; }",
     "interface Box { a: number } export function run(b: Partial<Box>): number { return 1; }",
@@ -429,10 +432,10 @@ test("Date.now and typed RegExp literals do not trigger link-stage fallbacks", (
   assert.equal(requests[0]?.trigger?.phase, "lower");
 });
 
-test("inferred generic calls report a specialization capability with a source owner", () => {
+test("uninferable generic calls report a specialization capability with a source owner", () => {
   const { lowering, requests } = recordingLowering();
   const text =
-    "function same<T>(value: T): T { return value; }\nexport function run(): number { return same(42); }";
+    "function empty<T>(): T | undefined { return undefined; }\nexport function run(): number { return empty() === undefined ? 1 : 0; }";
   compileArm64Program({
     ...generatorProgram({ ...lowering, validateSource: () => [] }),
     modules: [source("main", text)],
@@ -443,8 +446,8 @@ test("inferred generic calls report a specialization capability with a source ow
     capability: "generic-inference",
     location: {
       module: "main",
-      start: text.indexOf("same(42)"),
-      end: text.indexOf("same(42)") + "same(42)".length,
+      start: text.indexOf("empty()"),
+      end: text.indexOf("empty()") + "empty()".length,
     },
     owner: {
       kind: "function",
@@ -685,5 +688,105 @@ test("qualified type names, typeof queries, import() types, and keyof trigger ex
     });
     assert.equal(compiled.ok, true, JSON.stringify(compiled));
     assert.equal(requests.length, 0);
+  }
+});
+
+test("typed named function expressions and typed export default compile without general fallback", () => {
+  const { lowering, requests } = recordingLowering();
+  const compiled = compileArm64Program({
+    ...generatorProgram(lowering),
+    modules: [
+      source(
+        "dep",
+        "export default function compute(n: number): number { const rec: (k: number) => number = function self(k: number): number { return k <= 1 ? 1 : k * self(k - 1); }; return rec(n); }",
+      ),
+      source(
+        "main",
+        'import compute from "dep"; export function run(): number { return compute(5); }',
+        [["dep", "dep"]],
+      ),
+    ],
+    requireTyped: true,
+  });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled));
+  assert.equal(requests.length, 0);
+});
+
+test("prepareTypedEventLoop wraps typed event-loop entries without pulling app modules or unused network preludes", () => {
+  const perfModule = "packages/native-runtime/src/node/perf-hooks.ts";
+  const netModule = "packages/native-runtime/src/node/web-network.ts";
+  const eventLoopCalls: {
+    readonly entry: string;
+    readonly modules: readonly string[];
+  }[] = [];
+  const base = recordingLowering().lowering;
+  const hostSource = (entry: string) =>
+    source(
+      "$general-host:" + entry,
+      "export function run(): number { return 42; }",
+    );
+  const eventLoopLowering: GeneralLowering = {
+    ...base,
+    globalPreludes: [
+      {
+        module: perfModule,
+        neededBy: (m) => m.id === "main-perf",
+      },
+      {
+        module: netModule,
+        neededBy: () => false,
+      },
+    ],
+    prepareTypedEventLoop: (request) => {
+      eventLoopCalls.push({
+        entry: request.entry,
+        modules: request.modules.map((m) => m.id),
+      });
+      const host = hostSource(request.entry);
+      return {
+        ok: true,
+        value: {
+          modules: [host],
+          entry: host.id,
+        },
+      };
+    },
+  };
+  // Pure typed code with no event-loop globals does not invoke prepareTypedEventLoop.
+  const pure = compileArm64Program({
+    ...generatorProgram(eventLoopLowering),
+    modules: [source("main", "export function run(): number { return 42; }")],
+    requireTyped: true,
+  });
+  assert.equal(pure.ok, true, JSON.stringify(pure));
+  assert.equal(eventLoopCalls.length, 0);
+
+  // Typed app using performance invokes prepareTypedEventLoop with ONLY perf-hooks.ts (not app, not web-network.ts).
+  const perf = compileArm64Program({
+    ...generatorProgram(eventLoopLowering),
+    entry: "main-perf",
+    modules: [
+      source(
+        "main-perf",
+        "export function run(): number { return typeof performance === 'object' ? 42 : 1; }",
+      ),
+      source(
+        perfModule,
+        "export const performance = { now(): number { return 0; } };",
+      ),
+      source(netModule, "export const fetch = 1;"),
+    ],
+    requireTyped: true,
+  });
+  assert.equal(perf.ok, true, JSON.stringify(perf));
+  assert.equal(eventLoopCalls.length, 1);
+  assert.deepEqual(eventLoopCalls[0], {
+    entry: "main-perf",
+    modules: [perfModule],
+  });
+  if (perf.ok) {
+    assert.deepEqual(perf.value.general?.modules, [perfModule]);
+    assert.ok(!perf.value.general?.modules.includes("main-perf"));
+    assert.ok(!perf.value.general?.modules.includes(netModule));
   }
 });

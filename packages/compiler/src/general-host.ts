@@ -100,11 +100,13 @@ export function runGeneralLowererCli(
           syntheticModules: lowering.syntheticModules ?? [],
           globalPreludes,
           hasPrepareTypedWorkers: lowering.prepareTypedWorkers !== undefined,
+          hasPrepareTypedEventLoop:
+            lowering.prepareTypedEventLoop !== undefined,
         },
       };
     } else if (rpc.kind === "lower") {
       response = { kind: "program", result: lowering.lower(rpc.request) };
-    } else {
+    } else if (rpc.kind === "prepare-typed-workers") {
       const prepare = lowering.prepareTypedWorkers;
       if (prepare === undefined) {
         response = {
@@ -115,6 +117,19 @@ export function runGeneralLowererCli(
         response = {
           kind: "program",
           result: prepare(rpc.request, rpc.typedGuests),
+        };
+      }
+    } else {
+      const prepare = lowering.prepareTypedEventLoop;
+      if (prepare === undefined) {
+        response = {
+          kind: "error",
+          message: "prepareTypedEventLoop is not configured",
+        };
+      } else {
+        response = {
+          kind: "program",
+          result: prepare(rpc.request),
         };
       }
     }

@@ -4179,6 +4179,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "typescript",
     },
     {
+      id: "packages/typescript/src/binding/open-realm-globals.ts",
+      packageId: "typescript",
+    },
+    {
       id: "packages/typescript/src/binding/realm-library.ts",
       packageId: "typescript",
     },

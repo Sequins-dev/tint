@@ -351,6 +351,7 @@ function allExpressionBuiltins(): readonly ExpressionBuiltin[] {
     "indexed-reduce-right",
     "list-splice",
     "list-slice",
+    "list-concat",
     "list-index-of",
     "list-includes",
     "list-pop",

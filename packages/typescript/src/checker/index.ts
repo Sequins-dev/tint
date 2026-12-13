@@ -52,6 +52,11 @@ export interface Local {
 export type DowncastTest =
   "undefined" | "number" | "boolean" | "string" | "null" | "Uint8Array";
 export { realmLibraryConstructor } from "../binding/realm-library.ts";
+export {
+  openRealmGlobals,
+  openRealmGlobal,
+  type OpenRealmGlobal,
+} from "../binding/open-realm-globals.ts";
 export { withRealmGlobals } from "./interfaces.ts";
 export type NativeTypedArray = NativeTypedArrayKind;
 export interface CheckedDowncast {
@@ -220,6 +225,7 @@ export interface ExpressionInfo {
     | "indexed-reduce-right"
     | "list-splice"
     | "list-slice"
+    | "list-concat"
     | "list-index-of"
     | "list-includes"
     | "list-pop"

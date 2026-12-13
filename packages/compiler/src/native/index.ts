@@ -1,5 +1,10 @@
 export { managedDirectCallDeclarations } from "./managed-closure-uses.ts";
 import { nativeTargetLayout } from "./target-layout.ts";
+import {
+  eventLoopGlobals,
+  eventLoopNodeBuiltinForDependency,
+  usesScopedGlobals,
+} from "../general-globals.ts";
 import type { NativeServiceBinding } from "./service-unit-link.ts";
 import {
   describeFunctionDebug,
@@ -506,6 +511,7 @@ interface CompilationError {
   readonly needsDynamicRealm?: boolean;
   readonly needsBindingRealm?: boolean;
   readonly needsRealmGlobals?: boolean;
+  readonly needsGeneralCalls?: boolean;
   readonly nativeProjections?: readonly string[];
   readonly needsBuiltins?: readonly string[] | undefined;
 }
@@ -1573,10 +1579,13 @@ function expandDynamicObjectRealm(
   | { readonly ok: false; readonly failure: CompilationFailure } {
   const projections = error.nativeProjections ?? [];
   const callableViews = projections.includes("projectUnaryNumber");
+  const generalCalls = error.needsGeneralCalls === true;
+  const needGeneralViews = callableViews || generalCalls;
   const realmGlobals = error.needsRealmGlobals === true;
   const runtime =
     error.needsBindingRealm === true ||
     projections.length !== 0 ||
+    realmGlobals ||
     explicit === undefined
       ? dynamicObjectRuntimeSource(
           error.needsBindingRealm,
@@ -1648,9 +1657,14 @@ function expandDynamicObjectRealm(
   const bindings = (request.recordBindings ?? []).slice();
   const retained = names.slice();
   let realmModules = realmTypeofModules;
-  if (callableViews && request.nodeFfiRealmModules === undefined) {
+  if (needGeneralViews && request.nodeFfiRealmModules === undefined) {
     names.push("viewTypeofObject");
-    retained.push("viewTypeofObject", "generalValueTypeof", "callGeneralValue");
+    retained.push(
+      "viewTypeofObject",
+      "generalValueTypeof",
+      "callGeneralValue",
+      "constructGeneralValue",
+    );
     if (realmModules === undefined) {
       const dependencies = new Map<string, ReadonlyMap<string, string>>();
       for (const source of expandedRequest.modules) {
@@ -1729,14 +1743,30 @@ function expandDynamicObjectRealm(
         weakBindings.push(operation);
     }
   }
-  if (!runtimes.some((source) => source?.module === objects))
+  const existingObjectsIndex = runtimes.findIndex(
+    (source) => source?.module === objects,
+  );
+  if (existingObjectsIndex < 0)
     runtimes.push({
       module: objects,
-      namespace: callableViews
+      namespace: needGeneralViews
         ? "general-object-views"
         : "dynamic-object-views",
       retainedExports: retained,
     });
+  else if (needGeneralViews) {
+    const existing = runtimes[existingObjectsIndex];
+    if (existing !== undefined) {
+      const merged = existing.retainedExports?.slice() ?? [];
+      for (const name of retained)
+        if (name !== undefined && !merged.includes(name)) merged.push(name);
+      runtimes[existingObjectsIndex] = {
+        module: objects,
+        namespace: "general-object-views",
+        retainedExports: merged,
+      };
+    }
+  }
   for (const name of names) {
     if (name === undefined) throw "dynamic realm binding invariant";
     if (
@@ -2196,11 +2226,18 @@ function compileWithTypedWorkerEntry<T>(
   const start = request.start;
   if (
     lowering === undefined ||
-    prepare === undefined ||
     guests === undefined ||
+    prepare === undefined ||
     start === undefined
-  )
+  ) {
+    if (guests === undefined)
+      return compileWithTypedEventLoopEntry<T>(
+        request,
+        compile,
+        onGuestFallback,
+      );
     return compile(request);
+  }
   const available = requestModules(request);
   const application = generalApplicationModules(request, available);
   if (!application.ok) return stageFailure("worker-entry", application.error);
@@ -2256,6 +2293,168 @@ function compileWithTypedWorkerEntry<T>(
   }
   return compile(request);
 }
+/** A typed program that references Node event-loop globals, event-loop Node
+ * built-ins, or Web-global preludes stays on the typed pipeline while a thin
+ * host wrapper initializes the reactor event loop, installs core timer globals
+ * and any needed lazy preludes, and drains the loop after `start` returns. */
+function compileWithTypedEventLoopEntry<T>(
+  request: CompileRequest,
+  compile: (
+    request: CompileRequest,
+  ) => { readonly ok: true; readonly value: T } | CompilationFailure,
+  onPreludeFallback?: (fallback: GeneralFallback) => void,
+): { readonly ok: true; readonly value: T } | CompilationFailure {
+  const lowering = request.generalLowering;
+  const prepare = lowering?.prepareTypedEventLoop;
+  const start = request.start;
+  if (lowering === undefined || prepare === undefined || start === undefined)
+    return compile(request);
+  const baseAvailable = requestModules(request);
+  const baseById = new Map<string, SourceModule>();
+  for (const module of baseAvailable)
+    if (module !== undefined) baseById.set(module.id, module);
+  const appIds = sourceDependencyClosure(
+    [request.entry],
+    (id: string): ReadonlyMap<string, string> | undefined =>
+      baseById.get(id)?.dependencies,
+  );
+  const appModules: SourceModule[] = [];
+  for (const id of appIds) {
+    const module = baseById.get(id);
+    if (module !== undefined) appModules.push(module);
+  }
+  let needsEventLoop = false;
+  for (const module of appModules) {
+    if (module === undefined) continue;
+    if (usesScopedGlobals(module, eventLoopGlobals)) {
+      needsEventLoop = true;
+      break;
+    }
+    for (const [specifier, dependency] of module.dependencies) {
+      if (
+        eventLoopNodeBuiltinForDependency(specifier, dependency) !== undefined
+      ) {
+        needsEventLoop = true;
+        break;
+      }
+    }
+    if (needsEventLoop) break;
+  }
+  if (!needsEventLoop) return compile(request);
+  const preludes = lowering.globalPreludes ?? [];
+  const neededPreludeRoots: string[] = [];
+  for (const prelude of preludes) {
+    if (
+      prelude !== undefined &&
+      appModules.some(
+        (module) => module !== undefined && prelude.neededBy(module),
+      )
+    )
+      neededPreludeRoots.push(prelude.module);
+  }
+  for (const root of neededPreludeRoots)
+    if (appModules.some((module) => module?.id === root))
+      return compile(request);
+  let targetRequest = request;
+  let available = baseAvailable;
+  let preludeModules: readonly SourceModule[] = [];
+  let preludeBoundaries: readonly TypedBoundaryModule[] = [];
+  let preludeRecords: readonly BoundaryRecord[] | undefined;
+  if (neededPreludeRoots.length > 0) {
+    const loader = request.moduleLoader;
+    const sourceDependencies = loader?.sourceDependencies;
+    const preloadRoots: string[] = [request.entry];
+    for (const root of neededPreludeRoots)
+      if (root !== undefined) preloadRoots.push(root);
+    for (const prelude of preludes) {
+      if (
+        prelude !== undefined &&
+        !preloadRoots.includes(prelude.module) &&
+        !prelude.module.includes("web-network")
+      )
+        preloadRoots.push(prelude.module);
+    }
+    const replayIds =
+      sourceDependencies === undefined
+        ? undefined
+        : sourceDependencyClosure(preloadRoots, sourceDependencies);
+    available = requestModules(request, replayIds);
+    const initialTarget = withForeignRuntimes(
+      request,
+      undefined,
+      neededPreludeRoots,
+    );
+    const preludeApp = generalApplicationModules(initialTarget, available);
+    if (!preludeApp.ok) return compile(request);
+    const activePreludeRoots: string[] = [];
+    for (const prelude of preludes)
+      if (
+        prelude !== undefined &&
+        preludeApp.value.some((module) => module?.id === prelude.module)
+      )
+        activePreludeRoots.push(prelude.module);
+    targetRequest = withForeignRuntimes(request, undefined, activePreludeRoots);
+    const byId = new Map<string, SourceModule>();
+    for (const module of available)
+      if (module !== undefined) byId.set(module.id, module);
+    const preludeReachable = new Set<string>();
+    for (const id of sourceDependencyClosure(
+      activePreludeRoots,
+      (id: string): ReadonlyMap<string, string> | undefined =>
+        byId.get(id)?.dependencies,
+    ))
+      if (id !== undefined) preludeReachable.add(id);
+    const preludeCandidates = preludeApp.value.filter(
+      (module) =>
+        module !== undefined &&
+        preludeReachable.has(module.id) &&
+        module.id !== request.entry,
+    );
+    const preludeSeed = new Set<string>();
+    for (const id of activePreludeRoots)
+      if (id !== undefined) preludeSeed.add(id);
+    const partition = closeGeneralPartition(
+      preludeCandidates,
+      preludeSeed,
+      preludeApp.trusted,
+      available,
+    );
+    if (partition.blocked !== undefined) return compile(request);
+    preludeModules = partition.general;
+    preludeBoundaries = partition.boundaries;
+    preludeRecords = partition.records;
+  }
+  const prepared = prepare({
+    available,
+    modules: preludeModules,
+    entry: request.entry,
+    start,
+    boundaries: preludeBoundaries,
+    ...(preludeRecords === undefined ? {} : { records: preludeRecords }),
+  });
+  const composed = composeTypedWorkers<T>(
+    targetRequest,
+    compile,
+    lowering,
+    prepared,
+    available,
+    undefined,
+  );
+  if (composed === undefined) return compile(request);
+  if (composed.ok) {
+    if (preludeModules.length > 0) {
+      const ids: string[] = [];
+      for (const module of preludeModules)
+        if (module !== undefined) ids.push(module.id);
+      onPreludeFallback?.({
+        modules: ids,
+        reason: "lazy Web global prelude",
+      });
+    }
+    return composed;
+  }
+  return composed;
+}
 /** Compiles one prepared typed-entry composition; undefined when preparation
  * itself declined. */
 function composeTypedWorkers<T>(
@@ -2266,7 +2465,7 @@ function composeTypedWorkers<T>(
   lowering: GeneralLowering,
   prepared: GeneralProgram,
   available: readonly SourceModule[],
-  guests: readonly string[],
+  guests: readonly string[] | undefined,
 ): { readonly ok: true; readonly value: T } | CompilationFailure | undefined {
   if (!prepared.ok) return undefined;
   const program = prepared.value;
@@ -2340,7 +2539,9 @@ function composeTypedWorkers<T>(
     modules,
     moduleLoader: undefined,
     entry: program.entry,
-    workerModules: program.workerModules ?? guests,
+    ...(program.workerModules !== undefined || guests !== undefined
+      ? { workerModules: program.workerModules ?? guests }
+      : {}),
     ...(program.moduleConstructors === undefined
       ? {}
       : { moduleConstructors: program.moduleConstructors }),
@@ -3500,9 +3701,7 @@ function checkApplication(
   );
   if (!specialized.ok) return { ok: false, error: specialized.error };
   const realmImports = new Map<string, "callable" | "value">();
-  for (const exported of request.nodeFfiRealmModules === undefined
-    ? []
-    : linkedProgram.exports) {
+  for (const exported of linkedProgram.exports) {
     if (exported === undefined || exported.namespace !== "value") continue;
     if (exported.module === foreignRuntimeModules.nodeFfi) {
       if (exported.name !== "suffix")
@@ -3533,7 +3732,9 @@ function checkApplication(
   }
   const checked = checkClosureModule(specialized.value, {
     realmImports:
-      request.nodeFfiRealmModules === undefined ? undefined : realmImports,
+      request.nodeFfiRealmModules === undefined && realmImports.size === 0
+        ? undefined
+        : realmImports,
     cViews: foreignViewRegistry(
       request.foreignLibraries ?? [],
       linkedProgram.exports,
@@ -3668,6 +3869,15 @@ function checkApplication(
     mixed || dynamic,
     canCaptureErrorRealm,
   );
+  let usesGeneralCalls = false;
+  checked.value.intrinsics.forEach((intrinsic, _expression) => {
+    if (intrinsic === "general-call" || intrinsic === "general-construct")
+      usesGeneralCalls = true;
+  });
+  const missingGeneralCalls =
+    usesGeneralCalls &&
+    (!helpers.has("general-object-views:callGeneralValue") ||
+      !helpers.has("general-object-views:constructGeneralValue"));
   const missingBuiltins = missingBuiltinRuntimes(checked.value, helpers);
   const missingProjection = nativeProjections.some(
     (name) => name !== undefined && !helpers.has("dynamic-object:" + name),
@@ -3676,8 +3886,12 @@ function checkApplication(
     realmGlobals && !helpers.has("dynamic-object:realmGlobal");
   const needsDynamic =
     (!hasDynamicRuntime &&
-      (dynamic || realmInstanceof || nativeProjections.length !== 0)) ||
-    (hasDynamicRuntime && (missingProjection || missingRealmGlobals));
+      (dynamic ||
+        realmInstanceof ||
+        usesGeneralCalls ||
+        nativeProjections.length !== 0)) ||
+    (hasDynamicRuntime &&
+      (missingProjection || missingRealmGlobals || missingGeneralCalls));
   if (needsDynamic || missingBuiltins.length !== 0)
     return {
       ok: false,
@@ -3690,6 +3904,9 @@ function checkApplication(
           : "UNSUPPORTED: typed builtins require optional runtime modules",
         ...(needsDynamic ? { needsDynamicRealm: true } : {}),
         ...(needsDynamic && realmGlobals ? { needsRealmGlobals: true } : {}),
+        ...(needsDynamic && usesGeneralCalls
+          ? { needsGeneralCalls: true }
+          : {}),
         ...(needsDynamic && nativeProjections.length > 0
           ? { nativeProjections }
           : {}),
@@ -3876,6 +4093,7 @@ function checkTypedProgram(
     if (
       (callsGeneral && callHelper !== undefined) ||
       retainClassifier ||
+      (classifierHelper !== undefined && retained.includes(classifierHelper)) ||
       fixedFfiHelpers.length !== 0
     ) {
       // Realm calls use specialized dependencies. Close the stateless
@@ -3908,7 +4126,10 @@ function checkTypedProgram(
       if (callsGeneral && callHelper !== undefined) pending.push(callHelper);
       if (callsGeneral && constructHelper !== undefined)
         pending.push(constructHelper);
-      if (retainClassifier && classifierHelper !== undefined)
+      if (
+        classifierHelper !== undefined &&
+        (retainClassifier || retained.includes(classifierHelper))
+      )
         pending.push(classifierHelper);
       const seen = new Set(pending);
       for (let index = 0; index < pending.length; index++) {

@@ -3128,13 +3128,9 @@ test("native Error constructors and guards expose TypeScript error members", () 
     assert.equal(check(source).ok, false, source);
 
   const cause = check(
-    'function f(): Error { return new Error("x", {cause: 42}); }',
+    'function f(): unknown { return new Error("x", {cause: 42}); }',
   );
-  assert.equal(cause.ok, false);
-  assert.match(
-    JSON.stringify(cause),
-    /Error options \(cause\) require the realm Error constructor/,
-  );
+  assert.equal(cause.ok, true, JSON.stringify(cause));
 });
 
 test("typed rest checks minimum arity, contextual elements and trailing spreads", () => {
@@ -4526,5 +4522,65 @@ test("static realm-constructor members, Date.now/UTC/parse, typed RegExp literal
   ]) {
     const result = check(source);
     assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+});
+
+test("typed named function expressions bind an immutable self name for recursion", () => {
+  const recursive = check(`
+    function run(): number {
+      const fact: (n: number) => number = function self(n: number): number {
+        return n <= 1 ? 1 : n * self(n - 1);
+      };
+      return fact(5);
+    }
+  `);
+  assert.ok(recursive.ok, JSON.stringify(recursive));
+  const mutated = check(`
+    function run(): number {
+      const fn = function self(n: number): number {
+        self = fn;
+        return n;
+      };
+      return fn(1);
+    }
+  `);
+  assert.equal(mutated.ok, false);
+  const leaked = check(`
+    function run(): number {
+      const fn = function self(n: number): number { return n; };
+      return self(1);
+    }
+  `);
+  assert.equal(leaked.ok, false);
+});
+
+test("open realm globals resolve on the typed path and object enforces non-primitive contracts", () => {
+  for (const source of [
+    `function f(): unknown { return globalThis.Reflect === Reflect; }`,
+    `function f(): unknown { const u = new URL("https://example.com"); return u.pathname; }`,
+    `function f(): unknown { const ac = new AbortController(); ac.abort(); return ac.signal.aborted; }`,
+    `function f(): unknown { return structuredClone({ a: 1 }); }`,
+    `function f(): unknown { return setTimeout(() => {}, 1); }`,
+    `function f(): unknown { return performance.now(); }`,
+    `function f(): unknown { return new Headers({ "x-a": "1" }).get("x-a"); }`,
+    `function f(x: unknown): number { return Array.isArray(x) ? x.length : 0; }`,
+    `function keys(o: object): unknown { return Reflect.ownKeys(o); }
+     function f(x: unknown): unknown {
+       if (x === null) return 0;
+       if (typeof x === "object") return keys(x);
+       return 0;
+     }`,
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+  for (const bad of [
+    `function keys(o: object): number { return 1; } function f(): number { return keys(42); }`,
+    `function keys(o: object): number { return 1; } function f(): number { return keys("x"); }`,
+    `function keys(o: object): number { return 1; } function f(): number { return keys(null); }`,
+    `function keys(o: object): number { return 1; } function f(x: unknown): number { return keys(x); }`,
+  ]) {
+    const result = check(bad);
+    assert.equal(result.ok, false, bad);
   }
 });

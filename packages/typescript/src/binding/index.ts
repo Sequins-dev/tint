@@ -463,18 +463,14 @@ function bindProgram(
             );
           }
         }
-      else if (
-        javascript &&
-        node.kind === "export-default" &&
-        node.declaration
-      ) {
+      else if (node.kind === "export-default" && node.declaration) {
         const value = node.value;
         if (value.kind === "function-expression" && value.name !== undefined)
           declare(s, value.name, "function", value);
         else if (value.kind === "class-expression") {
           const definition = value.definition;
           if (definition.name !== undefined)
-            declare(s, definition.name, "let", definition);
+            declare(s, definition.name, "let", javascript ? definition : node);
         }
       } else if (node.kind === "class") declare(s, node.name, "let", node);
       else if (node.kind === "function") {
@@ -1070,15 +1066,14 @@ function bindProgram(
           const selfName =
             node.kind === "function-expression" ? node.name : undefined;
           if (selfName !== undefined) {
-            if (!javascript)
-              unsupported(
-                node,
-                s,
-                "named-function-expression",
-                "typed named function expression lowering is not implemented",
-              );
             parent = scope(s, "block", node, s.owner);
-            declare(parent, selfName, "const", node);
+            declare(
+              parent,
+              selfName,
+              "const",
+              node,
+              javascript ? undefined : "reference",
+            );
           }
           fn(
             node,
@@ -1414,13 +1409,6 @@ function bindProgram(
           );
           break;
         case "export-default": {
-          if (!javascript)
-            unsupported(
-              node,
-              s,
-              "default-export",
-              "typed default export lowering is not implemented",
-            );
           const value = node.value;
           if (node.declaration && value.kind === "function-expression")
             fn(
@@ -1573,6 +1561,11 @@ function bindProgram(
     },
   };
 }
+export {
+  openRealmGlobals,
+  openRealmGlobal,
+  type OpenRealmGlobal,
+} from "./open-realm-globals.ts";
 export {
   statementFunctionDeclaration,
   collectStrictScriptDeclarations,
