@@ -66,10 +66,13 @@ import {
   createDirectEvaluator,
   createIndirectEvaluator,
   createPreparedScriptRunner,
+  createScriptDynamicFunctionCompiler,
   type PreparedScript,
   type ScriptEvaluationContext,
   type ScriptEvaluationHost,
 } from "./script-evaluation.ts";
+
+export type { ScriptEvaluationHost } from "./script-evaluation.ts";
 
 type VmObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 interface ActiveExecutionFrame {
@@ -360,6 +363,29 @@ function contextGlobal(
   );
 }
 
+/** Installs eval and dynamic-function compilers on a realm backed by the
+ * shared ScriptEvaluationHost, preserving any already-installed compilers
+ * and honoring `codeGenerationStrings === false`. */
+export function installRealmScriptCompilers(
+  context: ScriptEvaluationContext,
+  host: ScriptEvaluationHost,
+): void {
+  const inner = context.realm;
+  if (inner.evalFunction !== undefined && inner.evalCompiler === undefined) {
+    installEvalCompiler(inner, createIndirectEvaluator(context, host));
+    installDirectEvalCompiler(inner, createDirectEvaluator(context, host));
+  }
+  if (
+    inner.codeGenerationStrings &&
+    inner.dynamicFunctionCompiler === undefined
+  ) {
+    inner.dynamicFunctionCompiler = createScriptDynamicFunctionCompiler(
+      context,
+      host,
+    );
+  }
+}
+
 const vmByRealm = new Map<ErrorRealm, VmObject>();
 
 export function createNodeVm(
@@ -369,6 +395,7 @@ export function createNodeVm(
 ): VmObject {
   const existing = vmByRealm.get(current.realm);
   if (existing !== undefined) return existing;
+  installRealmScriptCompilers(current, host);
   const { realm, global } = current;
   const hooks = global.hooks;
   const contexts = new Map<VmObject, ScriptEvaluationContext>();
@@ -1002,23 +1029,8 @@ export function createNodeVm(
       global: createGlobal(object),
     };
     installEvalIntrinsic(backing, inner, core.hooks);
-    installEvalCompiler(inner, createIndirectEvaluator(child, host));
-    installDirectEvalCompiler(inner, createDirectEvaluator(child, host));
-    if (!codeGenerationStrings) {
-      inner.codeGenerationStrings = false;
-      inner.dynamicFunctionCompiler = (
-        _kind,
-        _parameters,
-        _body,
-        _newTarget,
-      ): VmObject => {
-        throw createRuntimeError(
-          inner,
-          "eval",
-          "Code generation from strings disallowed for this context",
-        );
-      };
-    }
+    if (!codeGenerationStrings) inner.codeGenerationStrings = false;
+    installRealmScriptCompilers(child, host);
     if (microtaskMode === "afterEvaluate") afterEvaluateContexts.add(child);
     inner.moduleLoader = (
       referrer: ModuleReferrer,

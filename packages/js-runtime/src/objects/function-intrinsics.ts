@@ -80,10 +80,11 @@ export function installFunctionIntrinsics(
     }
     const compile: DynamicFunctionCompiler | undefined =
       realm.dynamicFunctionCompiler;
-    if (compile === undefined)
-      return rejectUnsupportedExecution(
+    if (!realm.codeGenerationStrings || compile === undefined)
+      throw createRuntimeError(
         realm,
-        "dynamic code evaluation (Function)",
+        "eval",
+        "Code generation from strings disallowed for this context",
       );
     return compile(kind, parameters, body, target);
   }

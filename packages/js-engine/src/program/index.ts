@@ -1291,7 +1291,7 @@ function lowerGeneralProgram(
       vmIndex +
       ": return createSyntheticModule(realm," +
       quoteStringArray(vmExportNames) +
-      ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,createProgramScriptService()" +
+      ",(module:ModuleRecord):void=>{const vm=createNodeVm(program,programScriptService()" +
       (options.random === undefined ? "" : ",():number=>randomNumber()") +
       ");" +
       'setSyntheticModuleExport(module,"default",vm);' +
@@ -1404,8 +1404,9 @@ function lowerGeneralProgram(
         request.modules.length,
       )
     : undefined;
+  const useDynamicFunctionService = options.evalService !== undefined;
   const useEvalService =
-    options.evalService !== undefined &&
+    useDynamicFunctionService &&
     selectedInstallers.includes("installEvalIntrinsic");
   const usesCryptoStreams = request.modules.some(
     (source) =>
@@ -1483,6 +1484,7 @@ function lowerGeneralProgram(
     importMetaUrls,
     useRandom,
     useEvalService,
+    useDynamicFunctionService,
     blockingJobs,
     useIdleMemory,
   );
@@ -1534,7 +1536,7 @@ function lowerGeneralProgram(
     hostDependencies.set("script-service", optNodeVm.service);
   }
   const optEvalService = options.evalService;
-  if (useEvalService && optEvalService !== undefined) {
+  if (useDynamicFunctionService && optEvalService !== undefined) {
     hostDependencies.set("evaluator", optEvalService.evaluator);
     hostDependencies.set("script-service", optEvalService.service);
   }
@@ -1553,7 +1555,7 @@ function lowerGeneralProgram(
     hostDependencies.set("worker-shared", workers.shared);
   }
   const capabilityRuntimes: RuntimeSource[] = [];
-  if (useEvalService || optNodeVm !== undefined) {
+  if (useDynamicFunctionService || optNodeVm !== undefined) {
     capabilityRuntimes.push({
       module: runtime.globalEnvironment,
       namespace: "general-direct-eval-site",
@@ -2351,6 +2353,7 @@ function generalHostSource(
   importMetaUrls?: readonly string[],
   useRandom: boolean = false,
   useEvalService: boolean = false,
+  useDynamicFunctionService: boolean = false,
   blockingJobs?: {
     readonly jobs: string;
     readonly compression: boolean;
@@ -2867,18 +2870,35 @@ export function $tintCallUnit(${signature}):number {
       ? 'import {wallClockMilliseconds} from "date-clock";\nimport {createNativeFileHost} from "date-fs";\nimport {readFile} from "date-files";\nimport {createTzifZone} from "date-tzif";\n'
       : "") +
     (useRandom ? 'import {randomNumber} from "host-random";\n' : "");
-  const evalImports = useEvalService
-    ? 'import {createIndirectEvaluator,createDirectEvaluator} from "evaluator";\n'
+  const hasScriptService = vmIndex !== undefined || useDynamicFunctionService;
+  const evalImports = useDynamicFunctionService
+    ? useEvalService
+      ? 'import {createIndirectEvaluator,createDirectEvaluator,createScriptDynamicFunctionCompiler,type ScriptEvaluationHost} from "evaluator";\n'
+      : 'import {createScriptDynamicFunctionCompiler,type ScriptEvaluationHost} from "evaluator";\n'
     : "";
   const evalObjectImports = useEvalService
     ? ",installEvalCompiler,installDirectEvalCompiler"
     : "";
-  const evalSetup = useEvalService
-    ? " const evalService=createProgramScriptService();\n installEvalCompiler(realm,createIndirectEvaluator({realm,global},evalService));\n installDirectEvalCompiler(realm,createDirectEvaluator({realm,global},evalService));\n"
+  const nodeVmImport =
+    vmIndex === undefined
+      ? ""
+      : useDynamicFunctionService
+        ? 'import {createNodeVm} from "node-vm";'
+        : 'import {createNodeVm,installRealmScriptCompilers,type ScriptEvaluationHost} from "node-vm";';
+  const scriptServiceImport = hasScriptService
+    ? 'import {createProgramScriptService} from "script-service";'
     : "";
-  const scriptServiceImport =
-    vmIndex !== undefined || useEvalService
-      ? 'import {createProgramScriptService} from "script-service";'
+  const sharedScriptService = hasScriptService
+    ? "\nlet sharedScriptService:ScriptEvaluationHost|undefined=undefined;\nfunction programScriptService():ScriptEvaluationHost{if(sharedScriptService===undefined)sharedScriptService=createProgramScriptService();return sharedScriptService;}\n"
+    : "";
+  const evalSetup = useDynamicFunctionService
+    ? " const evalService=programScriptService();\n" +
+      (useEvalService
+        ? " installEvalCompiler(realm,createIndirectEvaluator({realm,global},evalService));\n installDirectEvalCompiler(realm,createDirectEvaluator({realm,global},evalService));\n"
+        : "") +
+      " realm.dynamicFunctionCompiler=createScriptDynamicFunctionCompiler({realm,global},evalService);\n"
+    : vmIndex !== undefined
+      ? " installRealmScriptCompilers({realm,global},programScriptService());\n"
       : "";
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
@@ -2888,9 +2908,9 @@ ${capabilityImports}${eventImports}
 ${moduleHooksImport}
 ${workerImports}
 ${nodeCryptoImport}
-${vmIndex === undefined ? "" : 'import {createNodeVm} from "node-vm";'}
+${nodeVmImport}
 ${scriptServiceImport}
-${evalImports}${write}
+${evalImports}${write}${sharedScriptService}
 function rejectArgument(realm:ErrorRealm):never{throw createRuntimeError(realm,"type");}
 function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{
  try{const converted=stringValue(value,hooks,realm);if(converted.error==="none")return converted.value;}catch(error){}

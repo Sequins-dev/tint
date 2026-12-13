@@ -9,7 +9,7 @@ test("unsupported execution bypasses try/catch while still running finally", () 
   const host = createLoweredRealm();
   const outcome = host.run(`
     try {
-      new Function("return 1");
+      unsupportedExecutionForTest();
       print("AFTER_UNSUPPORTED");
     } catch (e) {
       print("CAUGHT:" + typeof e);
@@ -27,7 +27,7 @@ test("unsupported execution inside async functions and Promise.try is uncatchabl
   const asyncOutcome = asyncHost.run(`
     async function f() {
       try {
-        new Function("return 1");
+        unsupportedExecutionForTest();
       } catch (e) {
         print("INNER_CAUGHT");
       }
@@ -39,7 +39,7 @@ test("unsupported execution inside async functions and Promise.try is uncatchabl
 
   const tryHost = createLoweredRealm();
   const tryOutcome = tryHost.run(`
-    Promise.try(() => new Function("return 1")).catch(() => print("TRY_CAUGHT"));
+    Promise.try(() => unsupportedExecutionForTest()).catch(() => print("TRY_CAUGHT"));
   `);
   assert.equal(tryOutcome, "unsupported");
   assert.deepEqual(tryHost.printed, []);
@@ -49,7 +49,7 @@ test("unsupported execution inside Promise.allSettled job marks realm unsupporte
   const host = createLoweredRealm();
   const setup = host.run(`
     Promise.allSettled([
-      Promise.resolve().then(() => new Function("return 1")),
+      Promise.resolve().then(() => unsupportedExecutionForTest()),
     ]).then(() => print("ALL_SETTLED_RAN"));
   `);
   assert.equal(setup, "none");
@@ -67,7 +67,7 @@ test("unsupported execution inside iterator.return() during abrupt completion es
           next() { return { value: 1, done: false }; },
           return() {
             print("RETURN_CALLED");
-            new Function("return 1");
+            unsupportedExecutionForTest();
             return { value: undefined, done: true };
           },
         };
@@ -83,4 +83,20 @@ test("unsupported execution inside iterator.return() during abrupt completion es
   `);
   assert.equal(outcome, "unsupported");
   assert.deepEqual(host.printed, ["RETURN_CALLED"]);
+});
+
+test("Function constructor without dynamic compilation throws catchable EvalError instead of aborting", () => {
+  const host = createLoweredRealm();
+  const outcome = host.run(`
+    try {
+      new Function("return 1");
+      print("NO_THROW");
+    } catch (e) {
+      print((e instanceof EvalError ? "EvalError:" : "Other:") + e.message);
+    }
+  `);
+  assert.equal(outcome, "none");
+  assert.deepEqual(host.printed, [
+    "EvalError:Code generation from strings disallowed for this context",
+  ]);
 });

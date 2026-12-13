@@ -1738,3 +1738,146 @@ test("node:vm validates options, handles timeout/SIGINT interrupts, and rejects 
     "ERR_METHOD_NOT_IMPLEMENTED",
   );
 });
+
+test("createScriptDynamicFunctionCompiler compiles lazily, validates eagerly, and handles all function kinds", () => {
+  const f = fixture();
+  const compiler = evaluation.createScriptDynamicFunctionCompiler(
+    { realm: f.realm, global: f.global },
+    f.host,
+  );
+  const fnTarget = runtime.getOwnProperty(f.object, "Function")!.value;
+  // Syntax and binding errors throw eagerly in the realm without compiling.
+  for (const [params, body] of [
+    [[], "return )"],
+    [["x", "x"], '"use strict"; return x'],
+  ] as const) {
+    const err = caught(() => compiler("normal", params, body, fnTarget));
+    assert.equal(
+      runtime.viewObjectValue(err, f.object)?.prototype,
+      f.realm.prototypes.get("syntax"),
+    );
+  }
+  assert.equal(f.modules.length, 0);
+  assert.equal(f.realm.unsupported, false);
+
+  // Lazy compilation: creating the function does not compile; calling compiles once.
+  const identity = { scriptId: "main" };
+  let carrierCalls = 0;
+  const normalCarrier = runtime.createCallableObject<
+    ScriptPropertyKey,
+    unknown
+  >(f.realm.functionPrototype, (_receiver, args) => {
+    carrierCalls++;
+    return Number(args[2]) + Number(args[3]);
+  });
+  f.state.result = { error: "none", value: normalCarrier };
+  const fn = runtime.runScriptContext(
+    f.realm.agent,
+    { realm: f.realm, scriptOrModule: identity },
+    () => compiler("normal", ["a", "b"], "return a + b", fnTarget),
+  );
+  assert.equal(f.modules.length, 0);
+  assert.equal(runtime.getOwnProperty(fn, "length")?.value, 2);
+  assert.equal(fn.internalRareSlots!.internalCall!(undefined, [2, 3]), 5);
+  assert.equal(fn.internalRareSlots!.internalCall!(undefined, [10, 20]), 30);
+  assert.equal(f.modules.length, 1);
+  assert.equal(carrierCalls, 2);
+  assert.equal(
+    (f.frames[0]?.$argument1 as { hostDefined: unknown } | undefined)
+      ?.hostDefined,
+    identity,
+  );
+
+  // Async, generator, and async-generator constructors set the right prototypes.
+  for (const [kind, expectedProto] of [
+    ["async", f.realm.asyncFunctionPrototype],
+    ["generator", f.realm.generatorFunctionPrototype],
+    ["async-generator", f.realm.asyncGeneratorFunctionPrototype],
+  ] as const) {
+    const ctor = runtime.getOwnProperty(expectedProto, "constructor")!.value;
+    const created = compiler(kind, ["x"], "return x", ctor);
+    assert.equal(created.prototype, expectedProto);
+  }
+  assert.equal(f.realm.unsupported, false);
+});
+
+test("createNodeVm installs dynamicFunctionCompiler on main realm and honors codeGeneration.strings", async () => {
+  const { createNodeVm } = await import("../src/node-vm.ts");
+  const f = fixture();
+  runtime.installEvalIntrinsic(f.object, f.realm, f.hooks);
+  assert.equal(f.realm.dynamicFunctionCompiler, undefined);
+
+  const vmObj = createNodeVm({ realm: f.realm, global: f.global }, f.host);
+  assert.equal(typeof f.realm.dynamicFunctionCompiler, "function");
+  assert.equal(typeof f.realm.evalCompiler, "function");
+  assert.equal(typeof f.realm.directEvalCompiler, "function");
+
+  const callVm = (name: string, args: unknown[]): unknown => {
+    const fn = runtime.getProperty(vmObj, name, vmObj, f.hooks);
+    const res = runtime.callObjectValue(fn, vmObj, args, f.object);
+    if (res.error !== "none") throw res.value;
+    return res.value;
+  };
+  const mkObj = (entries: Record<string, unknown>) => {
+    const obj = runtime.createObject<ScriptPropertyKey, unknown>(
+      f.realm.objectPrototype,
+    );
+    for (const [k, v] of Object.entries(entries))
+      runtime.createDataProperty(obj, k, v, f.hooks);
+    return obj;
+  };
+  const bare = runtime.getProperty(
+    runtime.viewObjectValue(
+      runtime.getProperty(vmObj, "constants", vmObj, f.hooks),
+      f.object,
+    )!,
+    "DONT_CONTEXTIFY",
+    f.object,
+    f.hooks,
+  );
+  // Context with codeGeneration.strings: false rejects all four Function constructors with context EvalError.
+  const disallowedGlobal = runtime.viewObjectValue(
+    callVm("createContext", [
+      bare,
+      mkObj({ codeGeneration: mkObj({ strings: false }) }),
+    ]),
+    f.object,
+  )!;
+  const ctxFunction = runtime.viewObjectValue(
+    runtime.getProperty(
+      disallowedGlobal,
+      "Function",
+      disallowedGlobal,
+      f.hooks,
+    ),
+    f.object,
+  )!;
+  const ctxEvalError = runtime.getProperty(
+    disallowedGlobal,
+    "EvalError",
+    disallowedGlobal,
+    f.hooks,
+  );
+  const ctxEvalErrorProto = runtime.getProperty(
+    runtime.viewObjectValue(ctxEvalError, f.object)!,
+    "prototype",
+    disallowedGlobal,
+    f.hooks,
+  );
+  const thrown = caught(() => {
+    const res = runtime.constructObjectValue(
+      ctxFunction,
+      ["return 1"],
+      ctxFunction,
+    );
+    if (res.error !== "none") throw res.value;
+  });
+  const thrownObj = runtime.viewObjectValue(thrown, f.object);
+  assert.ok(thrownObj !== undefined);
+  assert.equal(thrownObj.prototype, ctxEvalErrorProto);
+  assert.equal(
+    runtime.getProperty(thrownObj, "message", thrownObj, f.hooks),
+    "Code generation from strings disallowed for this context",
+  );
+  assert.equal(f.realm.unsupported, false);
+});
