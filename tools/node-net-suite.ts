@@ -49,7 +49,9 @@ function nodeBuiltinDeps(
                 ? "dns-promises"
                 : builtin === "stream/web"
                   ? "stream-web"
-                  : builtin) +
+                  : builtin === "perf_hooks"
+                    ? "perf-hooks"
+                    : builtin) +
       ".ts",
   ]);
 }
@@ -3506,11 +3508,13 @@ export {
 
 export const m4p4DiagnosticsChannelsSource = `
 import diagnostics from "node:diagnostics_channel";
+import dns from "node:dns";
 import http from "node:http";
 import http2 from "node:http2";
 import net from "node:net";
 import dgram from "node:dgram";
 import cp, { ChildProcess } from "node:child_process";
+import { PerformanceEntry, PerformanceObserver } from "node:perf_hooks";
 import proc from "node:process";
 
 function expect(actual: unknown, expected: unknown, label = ""): void {
@@ -3758,6 +3762,111 @@ export async function run(): Promise<number> {
   } finally {
     for (const [name, fn] of subs) diagnostics.unsubscribe(name, fn);
   }
+
+  // 8. perf_hooks Node entry types (http, net, dns)
+    const perfEntries: any[] = [];
+    const perfObs = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) perfEntries.push(entry);
+    });
+    perfObs.observe({ entryTypes: ["http", "net", "dns"] });
+    try {
+      const perfHttp = http.createServer((req, res) => {
+        res.setHeader("x-perf-res", "ok");
+        res.statusCode = 201;
+        res.statusMessage = "Created";
+        res.end("perf-ok");
+      });
+      await new Promise<void>((resolve) => perfHttp.listen(0, "127.0.0.1", resolve));
+      const perfPort = (perfHttp.address() as { port: number }).port;
+      await new Promise<void>((resolve, reject) => {
+        const req = http.get(
+          {
+            host: "127.0.0.1",
+            port: perfPort,
+            path: "/perf-check?q=1",
+            headers: { "x-perf-req": "yes" },
+          },
+          (res) => {
+            res.resume();
+            res.on("end", resolve);
+          },
+        );
+        req.on("error", reject);
+      });
+      await new Promise<void>((resolve) => perfHttp.close(() => resolve()));
+
+      const perfTcp = net.createServer((s) => s.end("hi"));
+      await new Promise<void>((resolve) => perfTcp.listen(0, "127.0.0.1", resolve));
+      const perfTcpPort = (perfTcp.address() as { port: number }).port;
+      await new Promise<void>((resolve, reject) => {
+        const s = net.connect(perfTcpPort, "127.0.0.1", () => {
+          s.on("end", resolve);
+          s.resume();
+        });
+        s.on("error", reject);
+      });
+      await new Promise<void>((resolve) => perfTcp.close(() => resolve()));
+
+      await new Promise<void>((resolve, reject) => {
+        dns.lookup("localhost", (err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        dns.lookupService("127.0.0.1", 80, (err) => (err ? reject(err) : resolve()));
+      });
+
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+    } finally {
+      perfObs.disconnect();
+    }
+    const httpClient = perfEntries.find(
+      (e) => e.entryType === "http" && e.name === "HttpClient",
+    );
+    const httpReq = perfEntries.find(
+      (e) => e.entryType === "http" && e.name === "HttpRequest",
+    );
+    const netConn = perfEntries.find(
+      (e) => e.entryType === "net" && e.name === "connect",
+    );
+    const dnsLookup = perfEntries.find(
+      (e) => e.entryType === "dns" && e.name === "lookup",
+    );
+    const dnsService = perfEntries.find(
+      (e) => e.entryType === "dns" && e.name === "lookupService",
+    );
+    expect(httpClient instanceof PerformanceEntry, true, "perf HttpClient");
+    expect(httpClient.detail.req.method, "GET", "perf HttpClient req.method");
+    expect(httpClient.detail.req.url.endsWith("/perf-check?q=1"), true, "perf HttpClient req.url");
+    expect(httpClient.detail.req.headers["x-perf-req"], "yes", "perf HttpClient req.headers");
+    expect(httpClient.detail.res.statusCode, 201, "perf HttpClient res.statusCode");
+    expect(httpClient.detail.res.statusMessage, "Created", "perf HttpClient res.statusMessage");
+    expect(httpClient.detail.res.headers["x-perf-res"], "ok", "perf HttpClient res.headers");
+    expect(httpClient.duration >= 0, true, "perf HttpClient duration");
+    expect(httpClient.toJSON().name, "HttpClient", "perf HttpClient toJSON");
+
+    expect(httpReq instanceof PerformanceEntry, true, "perf HttpRequest");
+    expect(httpReq.detail.req.method, "GET", "perf HttpRequest req.method");
+    expect(httpReq.detail.req.url, "/perf-check?q=1", "perf HttpRequest req.url");
+    expect(httpReq.detail.req.headers["x-perf-req"], "yes", "perf HttpRequest req.headers");
+    expect(httpReq.detail.res.statusCode, 201, "perf HttpRequest res.statusCode");
+    expect(httpReq.detail.res.statusMessage, "Created", "perf HttpRequest res.statusMessage");
+    expect(httpReq.detail.res.headers["x-perf-res"], "ok", "perf HttpRequest res.headers");
+
+    expect(netConn instanceof PerformanceEntry, true, "perf net connect");
+    expect(netConn.detail.host, "127.0.0.1", "perf net host");
+    expect(typeof netConn.detail.port === "number" && netConn.detail.port > 0, true, "perf net port");
+
+    expect(dnsLookup instanceof PerformanceEntry, true, "perf dns lookup");
+    expect(dnsLookup.detail.hostname, "localhost", "perf dns lookup hostname");
+    expect(typeof dnsLookup.detail.family, "number", "perf dns lookup family");
+    expect(typeof dnsLookup.detail.hints, "number", "perf dns lookup hints");
+    expect(typeof dnsLookup.detail.verbatim, "boolean", "perf dns lookup verbatim");
+    expect(Array.isArray(dnsLookup.detail.addresses) && dnsLookup.detail.addresses.length > 0, true, "perf dns lookup addresses");
+
+    expect(dnsService instanceof PerformanceEntry, true, "perf dns lookupService");
+    expect(dnsService.detail.host, "127.0.0.1", "perf dns lookupService host");
+    expect(dnsService.detail.port, 80, "perf dns lookupService port");
+    expect(typeof dnsService.detail.hostname === "string" && dnsService.detail.hostname.length > 0, true, "perf dns lookupService hostname");
+    expect(typeof dnsService.detail.service === "string" && dnsService.detail.service.length > 0, true, "perf dns lookupService service");
   return 42;
 }
 `;
@@ -3955,11 +4064,13 @@ const netCases: readonly {
       ["node:process", nodeProcessModule],
       ...nodeBuiltinDeps([
         "diagnostics_channel",
+        "dns",
         "http",
         "http2",
         "net",
         "dgram",
         "child_process",
+        "perf_hooks",
       ]),
     ],
   },

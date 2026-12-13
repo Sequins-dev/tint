@@ -62,6 +62,26 @@ export const nativeIdentityExhaustionReasonOffset = 80;
  * (bytes, u64) configured via `setManagedSoftLimit`, or 0 for none (default
  * `oldCapacity` ceiling). */
 export const nativeIdentitySoftOldLimitOffset = 88;
+/** Identity page word 12: non-zero while a perf_hooks GC observer is active
+ * in this isolate, so the generational collector records completed cycles into
+ * the fixed GC trace ring buffer on this identity page. Zero when inactive. */
+export const nativeIdentityGcObserverActiveOffset = 96;
+/** Identity page word 13: monotonically increasing sequence count of GC
+ * entries written into the identity page's GC trace ring buffer. */
+export const nativeIdentityGcWriteSeqOffset = 104;
+/** Identity page byte offset of the fixed GC trace ring buffer: 32 slots of
+ * 32 bytes each (1024 bytes, offsets 128..1151, well within a 4 KiB page).
+ * Each slot holds four 64-bit integer words:
+ *   +0: start timestamp in microseconds
+ *   +8: duration in microseconds
+ *  +16: Node GC kind (NODE_PERFORMANCE_GC_MINOR=1, NODE_PERFORMANCE_GC_MAJOR=4)
+ *  +24: Node GC flags (NO=0, FORCED=4, SCHEDULE_IDLE=64) */
+export const nativeIdentityGcRingOffset = 128;
+export const nativeIdentityGcRingSlots = 32;
+export const nativeIdentityGcRecordBytes = 32;
+export const nativeIdentityGcWindowBytes =
+  nativeIdentityGcRingOffset +
+  nativeIdentityGcRingSlots * nativeIdentityGcRecordBytes;
 export const nativeExhaustionHeapBytes = 1;
 export const nativeExhaustionAllocationCapacity = 2;
 /** Hosted context words holding the managed mapping's base and byte length. */

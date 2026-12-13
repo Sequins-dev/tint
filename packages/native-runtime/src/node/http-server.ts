@@ -18,6 +18,11 @@ import {
 } from "./http-message.ts";
 import type { Completion } from "./stream.ts";
 import { channel } from "./diagnostics-channel.ts";
+import {
+  emitPerfEntry,
+  hasPerfObserver,
+  perfNow,
+} from "./perf-hooks-bridge.ts";
 
 const onServerRequestStart = channel("http.server.request.start");
 const onServerResponseCreated = channel("http.server.response.created");
@@ -507,6 +512,7 @@ export class Server extends NetServer {
             message.headers = headers(message.rawHeaders, join);
           }
           const response = new Response(message);
+          const perfStart = hasPerfObserver("http") ? perfNow() : -1;
           connection.response = response;
           response._setSocket(socket, true);
           if (onServerResponseCreated.hasSubscribers)
@@ -523,6 +529,26 @@ export class Server extends NetServer {
             socket.destroy();
           });
           response.once("finish", () => {
+            if (perfStart >= 0 && hasPerfObserver("http")) {
+              emitPerfEntry(
+                "http",
+                "HttpRequest",
+                perfStart,
+                Math.max(0, perfNow() - perfStart),
+                {
+                  req: {
+                    method: message.method,
+                    url: message.url,
+                    headers: message.headers,
+                  },
+                  res: {
+                    statusCode: response.statusCode,
+                    statusMessage: response.statusMessage,
+                    headers: response.getHeaders(),
+                  },
+                },
+              );
+            }
             if (onServerResponseFinish.hasSubscribers)
               onServerResponseFinish.publish({
                 request: message,

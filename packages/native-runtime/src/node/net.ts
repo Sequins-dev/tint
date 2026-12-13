@@ -1,6 +1,11 @@
 import { Buffer } from "node:buffer";
 import { EventEmitter } from "./events.ts";
 import { channel, tracingChannel } from "./diagnostics-channel.ts";
+import {
+  emitPerfEntry,
+  hasPerfObserver,
+  perfNow,
+} from "./perf-hooks-bridge.ts";
 
 const onClientSocket = channel("net.client.socket");
 const onServerSocket = channel("net.server.socket");
@@ -327,6 +332,7 @@ function resolveEndpoint(
     0,
     getDefaultResultOrder(),
     done,
+    true,
   );
 }
 function addressOf(fd: number, peer: boolean): Address | undefined {
@@ -417,6 +423,7 @@ export class Socket extends Duplex {
   #timer: TintTimerHandle | undefined = undefined;
   #timerDeadline = 0;
   #lastActivity = 0;
+  #perfConnectStart = -1;
   timeout = 0;
   connecting = false;
   pending = true;
@@ -499,6 +506,8 @@ export class Socket extends Duplex {
           );
         if (this.destroyed) return;
         this.#port = config.port;
+        this.#perfConnectStart =
+          config.path === undefined && hasPerfObserver("net") ? perfNow() : -1;
         const useAutoSelect =
           needsLookup &&
           config.family === 0 &&
@@ -706,6 +715,22 @@ export class Socket extends Duplex {
     this.#touch();
     this.#interest();
     if (emit) {
+      if (this.#perfConnectStart >= 0) {
+        const started = this.#perfConnectStart;
+        this.#perfConnectStart = -1;
+        if (hasPerfObserver("net")) {
+          emitPerfEntry(
+            "net",
+            "connect",
+            started,
+            Math.max(0, perfNow() - started),
+            {
+              host: this.#destination?.address ?? "",
+              port: this.#port,
+            },
+          );
+        }
+      }
       this.emit("connect");
       if (!this.destroyed) this.emit("ready");
     }

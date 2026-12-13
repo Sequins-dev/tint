@@ -1,6 +1,11 @@
 import { Buffer } from "node:buffer";
 import { connect, type Socket } from "./net.ts";
 import { schedulingFunction } from "./scheduling.ts";
+import {
+  emitPerfEntry,
+  hasPerfObserver,
+  perfNow,
+} from "./perf-hooks-bridge.ts";
 import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
 import { addAbortListener } from "./events.ts";
 import type { Completion } from "./stream.ts";
@@ -380,6 +385,7 @@ export class ClientRequest extends OutgoingMessage {
   #handoff: "connect" | "upgrade" | undefined = undefined;
   #settled = false;
   #socketErrorEmitted = false;
+  #perfStart = -1;
   readonly #pool: Agent;
   readonly #options: RequestOptions;
   readonly #onError = (value: unknown): void => {
@@ -473,6 +479,8 @@ export class ClientRequest extends OutgoingMessage {
         });
       }
     }
+    if (config._diagnostics !== false && hasPerfObserver("http"))
+      this.#perfStart = perfNow();
     if (config._diagnostics !== false && onClientRequestCreated.hasSubscribers)
       onClientRequestCreated.publish({ request: this });
     queueMicrotask(() => {
@@ -653,6 +661,41 @@ export class ClientRequest extends OutgoingMessage {
     const socket = this.#owned;
     this.#settled = true;
     this.#cleanup();
+    if (
+      this.#perfStart >= 0 &&
+      response !== undefined &&
+      hasPerfObserver("http")
+    ) {
+      const started = this.#perfStart;
+      this.#perfStart = -1;
+      const hostHeader = this.getHeader("host");
+      const authority =
+        hostHeader !== undefined
+          ? String(hostHeader)
+          : this.host.includes(":")
+            ? "[" + this.host + "]"
+            : this.host;
+      emitPerfEntry(
+        "http",
+        "HttpClient",
+        started,
+        Math.max(0, perfNow() - started),
+        {
+          req: {
+            method: this.method,
+            url: this.protocol + "//" + authority + this.path,
+            headers: this.getHeaders(),
+          },
+          res: {
+            statusCode: response.statusCode,
+            statusMessage: response.statusMessage,
+            headers: response.headers,
+          },
+        },
+      );
+    } else {
+      this.#perfStart = -1;
+    }
     if (socket !== undefined)
       this.#pool._release(socket, reusable, this.#head?.headers["keep-alive"]);
     if (response !== undefined && !response.closed) {

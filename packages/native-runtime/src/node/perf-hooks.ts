@@ -5,6 +5,7 @@ import {
   outOfRange,
 } from "./coded-errors.ts";
 import { schedulingFunction } from "./scheduling.ts";
+import { setPerfHooksBridge } from "./perf-hooks-bridge.ts";
 
 interface MarkOptions {
   detail?: unknown;
@@ -112,12 +113,16 @@ function hasTimingMetrics(): boolean {
 
 const initialClock = readTime(clock);
 const start = readTimingMetric(0, initialClock);
-const origin = Date.now() - Math.max(0, initialClock - start);
+const hostOrigin = readTimingMetric(10, -1);
+const origin =
+  hostOrigin > 0 ? hostOrigin : Date.now() - Math.max(0, initialClock - start);
 const idleAtStart = readTime(idleClock);
 const internal = Symbol();
 const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
 const cloneHistogramSymbol = Symbol.for("tint.perf.cloneHistogram");
-const timeline: PerformanceEntry[] = [];
+const markEntries: PerformanceMark[] = [];
+const measureEntries: PerformanceMeasure[] = [];
+const resourceEntries: PerformanceResourceTiming[] = [];
 const markTimes = new Map<string, number>();
 const reserved = [
   "nodeStart",
@@ -155,7 +160,15 @@ function illegalConstructor() {
 }
 function missing(name: string) {
   return codedError(
-    new TypeError("The " + name + " argument is required"),
+    new TypeError('The "' + name + '" argument must be specified'),
+    "ERR_MISSING_ARGS",
+  );
+}
+function missingPair(first: string, second: string) {
+  return codedError(
+    new TypeError(
+      'The "' + first + '" and "' + second + '" arguments must be specified',
+    ),
     "ERR_MISSING_ARGS",
   );
 }
@@ -168,7 +181,7 @@ function markName(value: unknown): string {
   const name = toName(value);
   if (reserved.includes(name))
     throw codedError(
-      new TypeError("Invalid performance mark name: " + name),
+      new TypeError("The argument 'name' is invalid. Received '" + name + "'"),
       "ERR_INVALID_ARG_VALUE",
     );
   return name;
@@ -176,7 +189,7 @@ function markName(value: unknown): string {
 function timestamp(value: number): number {
   if (value < 0)
     throw codedError(
-      new TypeError("Invalid performance timestamp: " + String(value)),
+      new TypeError(String(value) + " is not a valid timestamp"),
       "ERR_PERFORMANCE_INVALID_TIMESTAMP",
     );
   return value;
@@ -219,13 +232,42 @@ function matching(
   name?: string,
   type?: string,
 ): PerformanceEntry[] {
-  return entries
-    .filter(
-      (entry) =>
-        (name === undefined || name === entry.name) &&
-        (type === undefined || type === entry.entryType),
+  const out: PerformanceEntry[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry === undefined) continue;
+    if (
+      (name === undefined || name === entry.name) &&
+      (type === undefined || type === entry.entryType)
     )
-    .sort((a, b) => a.startTime - b.startTime);
+      out.push(entry);
+  }
+  return out.sort((a, b) => a.startTime - b.startTime);
+}
+function timelineMatching(name?: string, type?: string): PerformanceEntry[] {
+  if (type !== undefined) {
+    if (type === "mark") return matching(markEntries, name);
+    if (type === "measure") return matching(measureEntries, name);
+    if (type === "resource") return matching(resourceEntries, name);
+    return [];
+  }
+  const out: PerformanceEntry[] = [];
+  for (let i = 0; i < markEntries.length; i++) {
+    const entry = markEntries[i];
+    if (entry !== undefined && (name === undefined || name === entry.name))
+      out.push(entry);
+  }
+  for (let i = 0; i < measureEntries.length; i++) {
+    const entry = measureEntries[i];
+    if (entry !== undefined && (name === undefined || name === entry.name))
+      out.push(entry);
+  }
+  for (let i = 0; i < resourceEntries.length; i++) {
+    const entry = resourceEntries[i];
+    if (entry !== undefined && (name === undefined || name === entry.name))
+      out.push(entry);
+  }
+  return out.sort((a, b) => a.startTime - b.startTime);
 }
 function validatePlainObject(value: unknown, name: string): void {
   if (typeof value !== "object" || value === null || Array.isArray(value))
@@ -721,6 +763,28 @@ class FunctionTiming extends PerformanceEntry {
   }
 }
 
+class PerformanceNodeEntry extends PerformanceEntry {
+  readonly #detail: unknown;
+  constructor(
+    key: symbol,
+    name: string,
+    type: string,
+    startTime: number,
+    duration: number,
+    detail?: unknown,
+  ) {
+    super(key, name, type, startTime, duration);
+    this.#detail = detail;
+  }
+  get detail(): unknown {
+    return this.#detail;
+  }
+  override toJSON() {
+    if (this.#detail === undefined) return super.toJSON();
+    return { ...super.toJSON(), detail: this.#detail };
+  }
+}
+
 export class PerformanceObserverEntryList {
   readonly #entries: readonly PerformanceEntry[];
   constructor(key: symbol, entries: PerformanceEntry[]) {
@@ -764,11 +828,116 @@ function queueDelivery(observer: PerformanceObserver): void {
 const deliver = Symbol();
 const addEntry = Symbol();
 const supportedTypes = Object.freeze([
+  "dns",
   "function",
+  "gc",
+  "http",
+  "http2",
   "mark",
   "measure",
+  "net",
+  "quic",
   "resource",
 ]);
+let obsCountDns = 0;
+let obsCountFunction = 0;
+let obsCountGc = 0;
+let obsCountHttp = 0;
+let obsCountHttp2 = 0;
+let obsCountMark = 0;
+let obsCountMeasure = 0;
+let obsCountNet = 0;
+let obsCountQuic = 0;
+let obsCountResource = 0;
+
+function hasObserver(type: string): boolean {
+  switch (type) {
+    case "dns":
+      return obsCountDns > 0;
+    case "function":
+      return obsCountFunction > 0;
+    case "gc":
+      return obsCountGc > 0;
+    case "http":
+      return obsCountHttp > 0;
+    case "http2":
+      return obsCountHttp2 > 0;
+    case "mark":
+      return obsCountMark > 0;
+    case "measure":
+      return obsCountMeasure > 0;
+    case "net":
+      return obsCountNet > 0;
+    case "quic":
+      return obsCountQuic > 0;
+    case "resource":
+      return obsCountResource > 0;
+  }
+  return false;
+}
+
+function onNativeGcEntry(
+  startMs: number,
+  durationMs: number,
+  kind: number,
+  flags: number,
+): void {
+  if (obsCountGc <= 0) return;
+  const relStart = Math.max(0, startMs - start);
+  emitNodeEntry("gc", "gc", relStart, durationMs, { kind, flags });
+}
+
+function syncNativeGcObserver(enabled: boolean): void {
+  const fn = schedulingFunction("setGcObserver");
+  if (typeof fn !== "function") return;
+  Reflect.apply(fn, undefined, enabled ? [true, onNativeGcEntry] : [false]);
+}
+
+function drainNativeGcEntries(): void {
+  if (obsCountGc <= 0) return;
+  const fn = schedulingFunction("drainGcEntries");
+  if (typeof fn === "function") Reflect.apply(fn, undefined, []);
+}
+
+function adjustObserverCount(type: string, delta: number): void {
+  switch (type) {
+    case "dns":
+      obsCountDns += delta;
+      break;
+    case "function":
+      obsCountFunction += delta;
+      break;
+    case "gc": {
+      const prev = obsCountGc;
+      obsCountGc += delta;
+      if (prev === 0 && obsCountGc > 0) syncNativeGcObserver(true);
+      else if (prev > 0 && obsCountGc === 0) syncNativeGcObserver(false);
+      break;
+    }
+    case "http":
+      obsCountHttp += delta;
+      break;
+    case "http2":
+      obsCountHttp2 += delta;
+      break;
+    case "mark":
+      obsCountMark += delta;
+      break;
+    case "measure":
+      obsCountMeasure += delta;
+      break;
+    case "net":
+      obsCountNet += delta;
+      break;
+    case "quic":
+      obsCountQuic += delta;
+      break;
+    case "resource":
+      obsCountResource += delta;
+      break;
+  }
+}
+
 export class PerformanceObserver {
   readonly #callback: ObserverCallback;
   readonly #types = new Set<string>();
@@ -796,44 +965,69 @@ export class PerformanceObserver {
       throw invalidArgument("options", "an object", options);
     const { entryTypes, type, buffered } = options;
     if (entryTypes === undefined && type === undefined)
-      throw missing("options.entryTypes or options.type");
+      throw missingPair("options.entryTypes", "options.type");
     if (entryTypes !== undefined && type !== undefined)
       throw codedError(
-        new TypeError("Specify entryTypes or type"),
+        new TypeError(
+          "The property 'options.entryTypes' options.entryTypes can not set with options.type together.",
+        ),
         "ERR_INVALID_ARG_VALUE",
       );
     const mode = type === undefined ? "multiple" : "single";
     if (this.#mode !== undefined && this.#mode !== mode)
       throw new DOMException(
-        "Cannot change observation mode",
+        mode === "multiple"
+          ? "PerformanceObserver can not change to multiple observations"
+          : "PerformanceObserver can not change to single observation",
         "InvalidModificationError",
       );
     this.#mode = mode;
+    const wasActive = observers.has(this);
     if (type === undefined) {
       if (!Array.isArray(entryTypes))
         throw invalidArgument("options.entryTypes", "an array", entryTypes);
+      if (wasActive) {
+        for (const existing of this.#types) adjustObserverCount(existing, -1);
+      }
       this.#types.clear();
       for (const entryType of entryTypes)
         if (supportedTypes.includes(entryType)) this.#types.add(entryType);
+      if (this.#types.size === 0) {
+        observers.delete(this);
+        this.disconnect();
+        return;
+      }
+      observers.add(this);
+      for (const activeType of this.#types) adjustObserverCount(activeType, 1);
     } else {
       if (!supportedTypes.includes(type)) return;
+      const added = !this.#types.has(type);
       this.#types.add(type);
+      if (!wasActive) {
+        observers.add(this);
+        for (const activeType of this.#types)
+          adjustObserverCount(activeType, 1);
+      } else if (added) {
+        adjustObserverCount(type, 1);
+      }
       if (buffered) {
-        this.#records.push(...matching(timeline, undefined, type));
+        this.#records.push(...timelineMatching(undefined, type));
         queueDelivery(this);
       }
     }
-    if (this.#types.size === 0) this.disconnect();
-    else observers.add(this);
   }
   disconnect(): void {
-    observers.delete(this);
+    if (observers.has(this)) {
+      for (const activeType of this.#types) adjustObserverCount(activeType, -1);
+      observers.delete(this);
+    }
     pending.delete(this);
     this.#types.clear();
     this.#mode = undefined;
     this.#records = [];
   }
   takeRecords(): PerformanceEntry[] {
+    if (this.#types.has("gc")) drainNativeGcEntries();
     const records = this.#records;
     this.#records = [];
     return records;
@@ -856,28 +1050,64 @@ function publish<Entry extends PerformanceEntry>(
   entry: Entry,
   retain: boolean,
 ): Entry {
-  if (retain) timeline.push(entry);
+  if (retain) {
+    if (entry instanceof PerformanceMark) markEntries.push(entry);
+    else if (entry instanceof PerformanceMeasure) measureEntries.push(entry);
+    else if (entry instanceof PerformanceResourceTiming)
+      resourceEntries.push(entry);
+  }
   for (const observer of observers) observer[addEntry](entry);
   return entry;
 }
-function clear(type: string, name?: string): void {
-  const count = timeline.length;
+
+function emitNodeEntry(
+  entryType: string,
+  name: string,
+  startTime: number,
+  duration: number,
+  detail: unknown,
+): void {
+  if (!hasObserver(entryType)) return;
+  publish(
+    new PerformanceNodeEntry(
+      internal,
+      name,
+      entryType,
+      startTime,
+      duration,
+      detail,
+    ),
+    false,
+  );
+}
+
+setPerfHooksBridge(hasObserver, emitNodeEntry, now);
+
+function clearBuffer(buffer: PerformanceEntry[], name?: string): void {
+  if (name === undefined) {
+    buffer.length = 0;
+    return;
+  }
+  const count = buffer.length;
   let write = 0;
   for (let index = 0; index < count; index++) {
-    const entry = timeline[index];
+    const entry = buffer[index];
     if (entry === undefined) continue;
-    if (entry.entryType === type && (name === undefined || entry.name === name))
-      continue;
-    if (write !== index) timeline[write] = entry;
+    if (entry.name === name) continue;
+    if (write !== index) buffer[write] = entry;
     write++;
   }
-  if (write < count) timeline.length = write;
-  if (type === "resource") {
-    let remaining = 0;
-    for (let i = 0; i < timeline.length; i++) {
-      if (timeline[i]?.entryType === "resource") remaining++;
-    }
-    resourceTimingBufferCurrentSize = remaining;
+  if (write < count) buffer.length = write;
+}
+
+function clear(type: string, name?: string): void {
+  if (type === "mark") {
+    clearBuffer(markEntries, name);
+  } else if (type === "measure") {
+    clearBuffer(measureEntries, name);
+  } else if (type === "resource") {
+    clearBuffer(resourceEntries, name);
+    resourceTimingBufferCurrentSize = resourceEntries.length;
   }
 }
 
@@ -892,7 +1122,7 @@ function flushSecondaryResourceBuffer(): void {
     ) {
       const next = secondaryResourceTimingBuffer.shift();
       if (next !== undefined) {
-        timeline.push(next);
+        resourceEntries.push(next);
         resourceTimingBufferCurrentSize++;
       }
     }
@@ -908,7 +1138,7 @@ function bufferResourceTiming(entry: PerformanceResourceTiming): void {
     resourceTimingBufferCurrentSize < resourceTimingBufferSizeLimit &&
     secondaryResourceTimingBuffer.length === 0
   ) {
-    timeline.push(entry);
+    resourceEntries.push(entry);
     resourceTimingBufferCurrentSize++;
     return;
   }
@@ -1850,13 +2080,16 @@ export class Performance extends EventTarget {
     const from = settings?.start;
     const to = settings?.end;
     const duration = settings?.duration;
-    if (
-      (from !== undefined || to !== undefined) &&
-      (endMark !== undefined ||
-        (from !== undefined && to !== undefined && duration !== undefined))
-    )
+    if ((from !== undefined || to !== undefined) && endMark !== undefined)
       throw codedError(
-        new TypeError("Invalid performance measure options"),
+        new TypeError("endMark must not be specified"),
+        "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS",
+      );
+    if (from !== undefined && to !== undefined && duration !== undefined)
+      throw codedError(
+        new TypeError(
+          "Must not have options.start, options.end, and options.duration specified",
+        ),
         "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS",
       );
     const end =
@@ -1935,19 +2168,18 @@ export class Performance extends EventTarget {
     clear("resource", name === undefined ? undefined : toName(name));
   }
   getEntries(): PerformanceEntry[] {
-    return matching(timeline);
+    return timelineMatching();
   }
   getEntriesByName(name: string, type?: string): PerformanceEntry[] {
     if (arguments.length === 0) throw missing("name");
-    return matching(
-      timeline,
+    return timelineMatching(
       toName(name),
       type === undefined ? undefined : toName(type),
     );
   }
   getEntriesByType(type: string): PerformanceEntry[] {
     if (arguments.length === 0) throw missing("type");
-    return matching(timeline, undefined, toName(type));
+    return timelineMatching(undefined, toName(type));
   }
   timerify = timerify;
   eventLoopUtilization = eventLoopUtilization;

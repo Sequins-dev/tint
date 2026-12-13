@@ -1449,6 +1449,7 @@ function lowerGeneralProgram(
       : undefined;
   const useIdleMemory =
     eventLoop !== undefined && eventLoop.memory !== undefined;
+  const useGcTrace = useIdleMemory && options.sharedMemory !== undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1487,6 +1488,7 @@ function lowerGeneralProgram(
     useDynamicFunctionService,
     blockingJobs,
     useIdleMemory,
+    useGcTrace,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1547,6 +1549,11 @@ function lowerGeneralProgram(
     hostDependencies.set("node-event-reactor", eventLoop.reactor);
     if (eventLoop.memory !== undefined)
       hostDependencies.set("node-event-memory", eventLoop.memory);
+    if (useGcTrace && options.sharedMemory !== undefined)
+      hostDependencies.set(
+        "node-event-atomics",
+        options.sharedMemory.sharedAtomics,
+      );
   }
   if (workers !== undefined) {
     hostDependencies.set("worker-host", workers.host);
@@ -1693,6 +1700,9 @@ function lowerGeneralProgram(
     eventLoop.memory !== undefined
   ) {
     const memoryModule = eventLoop.memory;
+    const neededExports = useGcTrace
+      ? ["idleCollectGarbage", "currentContextDomain", "readMemoryWord"]
+      : ["idleCollectGarbage"];
     const existing = capabilityRuntimes.findIndex(
       (entry) => entry !== undefined && entry.module === memoryModule,
     );
@@ -1701,16 +1711,15 @@ function lowerGeneralProgram(
       if (prior !== undefined) {
         const priorExports = prior.retainedExports;
         const exports: string[] = [];
-        let hasIdle = false;
         if (priorExports !== undefined) {
           for (let i = 0; i < priorExports.length; i++) {
             const name = priorExports[i];
-            if (name === undefined) continue;
-            exports.push(name);
-            if (name === "idleCollectGarbage") hasIdle = true;
+            if (name !== undefined) exports.push(name);
           }
         }
-        if (!hasIdle) exports.push("idleCollectGarbage");
+        for (const needed of neededExports) {
+          if (!exports.includes(needed)) exports.push(needed);
+        }
         capabilityRuntimes[existing] = {
           module: prior.module,
           namespace: prior.namespace,
@@ -1721,14 +1730,52 @@ function lowerGeneralProgram(
       capabilityRuntimes.push({
         module: memoryModule,
         namespace: "node-event-memory",
-        retainedExports: ["idleCollectGarbage"],
+        retainedExports: neededExports,
       });
     }
-    capabilityHostBindings.push({
-      module: memoryModule,
-      name: "idleCollectGarbage",
-      operation: "idle-collect",
-    });
+    const pushBinding = (
+      module: string,
+      name: string,
+      operation: NativeHostBinding["operation"],
+    ): void => {
+      if (
+        !capabilityHostBindings.some(
+          (binding) => binding.module === module && binding.name === name,
+        )
+      ) {
+        capabilityHostBindings.push({ module, name, operation });
+      }
+    };
+    pushBinding(memoryModule, "idleCollectGarbage", "idle-collect");
+    const sharedMemory = options.sharedMemory;
+    if (useGcTrace && sharedMemory !== undefined) {
+      pushBinding(memoryModule, "currentContextDomain", "context-domain");
+      pushBinding(memoryModule, "readMemoryWord", "memory-read-word");
+      const atomicsModule = sharedMemory.sharedAtomics;
+      const existingAtomics = capabilityRuntimes.findIndex(
+        (entry) => entry !== undefined && entry.module === atomicsModule,
+      );
+      if (existingAtomics >= 0) {
+        const prior = capabilityRuntimes[existingAtomics];
+        if (prior !== undefined) {
+          const exports = (prior.retainedExports ?? []).slice();
+          if (!exports.includes("writeSharedWord64"))
+            exports.push("writeSharedWord64");
+          capabilityRuntimes[existingAtomics] = {
+            module: prior.module,
+            namespace: prior.namespace,
+            retainedExports: exports,
+          };
+        }
+      } else {
+        capabilityRuntimes.push({
+          module: atomicsModule,
+          namespace: "node-event-atomics",
+          retainedExports: ["writeSharedWord64"],
+        });
+      }
+      pushBinding(atomicsModule, "writeSharedWord64", "shared-write-word64");
+    }
   }
   if (useRandom && options.random !== undefined) {
     const rand = options.random;
@@ -2363,6 +2410,7 @@ function generalHostSource(
     readonly digestCleanup: boolean;
   },
   useIdleMemory: boolean = false,
+  useGcTrace: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2454,9 +2502,9 @@ function generalHostSource(
     ? `function emit(fd:number,text:string):void{const bytes=new TextEncoder().encode(text);let offset=0;while(offset<bytes.length){const written=writeOutput(fd,bytes.subarray(offset));if(written===-4)continue;if(written<=0)return;offset+=written;}}`
     : `function emit(fd:number,text:string):void{}`;
   const eventImports = nodeEventLoop
-    ? `import {installNodeEventLoopGlobals} from "node-event-globals";
+    ? `import {installNodeEventLoopGlobals,drainPendingGcEntries} from "node-event-globals";
 import {createReactorEventLoop,type ReactorEventLoop} from "node-event-driver";
-import {monotonicMilliseconds} from "node-event-clock";${useIdleMemory ? '\nimport {idleCollectGarbage} from "node-event-memory";' : ""}
+import {monotonicMilliseconds} from "node-event-clock";${useIdleMemory ? (useGcTrace ? '\nimport {idleCollectGarbage,currentContextDomain,readMemoryWord} from "node-event-memory";\nimport {writeSharedWord64} from "node-event-atomics";' : '\nimport {idleCollectGarbage} from "node-event-memory";') : ""}
 import {createReactor${workers === undefined && blockingJobs === undefined ? "" : ",signalReactor"}} from "node-event-reactor";`
     : "";
   const hostedByNode = workers?.nodeHosted === true;
@@ -2510,7 +2558,8 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  const events:ReactorEventLoop=createReactorEventLoop({
   createReactor:()=>createReactor(),
   now:():number=>monotonicMilliseconds(),
-  drainMicrotasks:():void=>{${drainCheckpoint}},
+  startTime:processStartMonotonic,
+  drainMicrotasks:():void=>{${drainCheckpoint}drainPendingGcEntries();},
   processRejections:():boolean=>processRejections(),
   onWake:():void=>{${!hasJobs ? "" : "cryptoJobs?.receive();"}${workers === undefined ? "" : "events.loop.enqueueIO(noopWake);"}},${useIdleMemory ? "\n  onIdle:():void=>{idleCollectGarbage();}," : ""}${workers === undefined ? "" : "\n  stopRequested:():boolean=>control?.stopRequested()===true"}
  });
@@ -2526,7 +2575,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   }
  }
  try {
-  installNodeEventLoopGlobals(events.loop,object,realm,hooks,events);
+  installNodeEventLoopGlobals(events.loop,object,realm,hooks,events${useGcTrace ? ",{domain:():number=>currentContextDomain(),readWord:(a:number,b:number,c:number):number=>readMemoryWord(a,b,c),writeWord:(a:number,b:number,c:number,d:number):number=>writeSharedWord64(a,b,c,1,d,0)}" : ""});
   ${!hasJobs ? "" : "cryptoJobs=createCryptoJobHost(events);" + (blockingJobs?.dns === true ? "enableLookupJobs();" : "") + (blockingJobs?.fs === true ? "enableFsJobs();" : "")}
   ${workerRegistry}`
     : `function drainAll():boolean{
@@ -2935,7 +2984,7 @@ ${installs}${evalSetup} const console=createObject<ScriptPropertyKey,unknown>(re
  return created;
 }
 ${adapters}${mixedAdapter}${entryWrapper}
- const program=programRealm();
+ ${nodeEventLoop ? "const processStartMonotonic=monotonicMilliseconds();\n " : ""}const program=programRealm();
  const global=program.global,realm=program.realm,hooks=program.hooks,object=program.object;
  let failed=false;
  let fatalStatus=1;
