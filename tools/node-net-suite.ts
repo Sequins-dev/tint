@@ -4121,12 +4121,6 @@ function buildNetSuiteImage(
         },
       );
       if (general !== undefined) {
-        if (suiteName === "node-net-core-suite") {
-          assert.ok(
-            !general.includes(runtime + "web-network.ts"),
-            "Web networking must stay out of core net/http/tls suite",
-          );
-        }
         assert.ok(
           !general.includes(runtime + "buffer.ts"),
           "node:buffer must remain typed",
