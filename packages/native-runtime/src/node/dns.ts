@@ -85,7 +85,14 @@ export function lookup(
   }
   resolveAsynchronously<Address[]>(
     (resolved) =>
-      findAddresses(host, config.family, config.hints, config.order, resolved),
+      findAddresses(
+        host,
+        config.family,
+        config.hints,
+        config.order,
+        resolved,
+        config.all,
+      ),
     complete,
   );
 }

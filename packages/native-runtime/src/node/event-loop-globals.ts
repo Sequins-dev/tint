@@ -1,4 +1,12 @@
 import {
+  nativeIdentityGcObserverActiveOffset,
+  nativeIdentityGcRecordBytes,
+  nativeIdentityGcRingOffset,
+  nativeIdentityGcRingSlots,
+  nativeIdentityGcWindowBytes,
+  nativeIdentityGcWriteSeqOffset,
+} from "@tint/abi/host";
+import {
   bigIntToString,
   builtinFunction,
   builtinProperty,
@@ -122,6 +130,24 @@ function createSlabImmediate(): (EventLoopImmediateRecord | undefined)[] {
   return arr;
 }
 
+export interface NativeGcTraceHost {
+  domain(): number;
+  readWord(address: number, byteLength: number, offset: number): number;
+  writeWord(
+    address: number,
+    byteLength: number,
+    offset: number,
+    value: number,
+  ): number;
+}
+
+let activeGcDrain: (() => void) | undefined = undefined;
+
+export function drainPendingGcEntries(): void {
+  const fn = activeGcDrain;
+  if (fn !== undefined) fn();
+}
+
 /** Install the Node scheduling surface in the owning realm. Managed timer
  * wrappers never leave the isolate, even when the loop has an inbox. */
 export function installNodeEventLoopGlobals(
@@ -130,7 +156,9 @@ export function installNodeEventLoopGlobals(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
   reactor?: ReactorEventLoop,
+  gcTrace?: NativeGcTraceHost,
 ): void {
+  activeGcDrain = undefined;
   // Slot 0 is unused so active slots are always positive integers (> 0).
   // Closed or fired handles store -publicId in `internalTimerId` so `+handle`
   // remains stable without keeping a slot or map entry alive.
@@ -1902,6 +1930,16 @@ export function installNodeEventLoopGlobals(
       throw new TypeError("FATAL_ASYNC_HOOK_ERROR");
     }),
   });
+  let timeOriginWall = -1;
+  if (reactor !== undefined) {
+    const wallClock = realm.wallClockMilliseconds;
+    if (wallClock !== undefined) {
+      const nowMono = loop.monotonicTime();
+      const nowWall = wallClock();
+      const monoOrigin = reactor.timingMilestones().timeOriginMonotonic;
+      timeOriginWall = nowWall - Math.max(0, nowMono - monoOrigin);
+    }
+  }
   function reactorTimingMetric(activeReactor: ReactorEventLoop): ScriptObject {
     return callable((_receiver, args): unknown => {
       const rawId = args[0];
@@ -1926,6 +1964,7 @@ export function installNodeEventLoopGlobals(
         }
         return -1;
       }
+      if (id === 10) return timeOriginWall;
       const u = activeReactor.uvMetrics();
       switch (id) {
         case 7:
@@ -1936,6 +1975,114 @@ export function installNodeEventLoopGlobals(
           return u.eventsWaiting;
       }
       return 0;
+    });
+  }
+  let setGcObserverFn: ScriptObject | undefined = undefined;
+  let drainGcEntriesFn: ScriptObject | undefined = undefined;
+  if (gcTrace !== undefined) {
+    const trace = gcTrace;
+    let gcReadSeq = 0;
+    let gcOnEntry: ScriptObject | undefined = undefined;
+    let gcDraining = false;
+    const drainGc = (): void => {
+      const onEntry = gcOnEntry;
+      if (gcDraining || onEntry === undefined) return;
+      const domain = trace.domain();
+      if (domain <= 0) return;
+      const writeSeq = trace.readWord(
+        domain,
+        nativeIdentityGcWindowBytes,
+        nativeIdentityGcWriteSeqOffset,
+      );
+      if (writeSeq <= gcReadSeq) return;
+      gcDraining = true;
+      try {
+        const startSeq =
+          writeSeq - gcReadSeq > nativeIdentityGcRingSlots
+            ? writeSeq - nativeIdentityGcRingSlots
+            : gcReadSeq;
+        for (let seq = startSeq; seq < writeSeq; seq++) {
+          const slot =
+            nativeIdentityGcRingOffset +
+            (seq % nativeIdentityGcRingSlots) * nativeIdentityGcRecordBytes;
+          const startUs = trace.readWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            slot,
+          );
+          const durationUs = trace.readWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            slot + 8,
+          );
+          const kind = trace.readWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            slot + 16,
+          );
+          const flags = trace.readWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            slot + 24,
+          );
+          gcReadSeq = seq + 1;
+          if (
+            startUs >= 0 &&
+            durationUs >= 0 &&
+            kind >= 0 &&
+            flags >= 0 &&
+            isCallableObject<ScriptPropertyKey, unknown>(onEntry)
+          ) {
+            invoke(onEntry, undefined, [
+              startUs / 1000,
+              durationUs / 1000,
+              kind,
+              flags,
+            ]);
+          }
+        }
+        gcReadSeq = writeSeq;
+      } finally {
+        gcDraining = false;
+      }
+    };
+    setGcObserverFn = callable((_receiver, args): unknown => {
+      const active = args[0] === true;
+      const domain = trace.domain();
+      if (active) {
+        gcOnEntry = checkedCallback(args[1]);
+        if (domain > 0) {
+          const seq = trace.readWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            nativeIdentityGcWriteSeqOffset,
+          );
+          gcReadSeq = seq >= 0 ? seq : 0;
+          trace.writeWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            nativeIdentityGcObserverActiveOffset,
+            1,
+          );
+        }
+        activeGcDrain = drainGc;
+      } else {
+        if (domain > 0) {
+          trace.writeWord(
+            domain,
+            nativeIdentityGcWindowBytes,
+            nativeIdentityGcObserverActiveOffset,
+            0,
+          );
+        }
+        gcOnEntry = undefined;
+        activeGcDrain = undefined;
+      }
+      return undefined;
+    });
+    drainGcEntriesFn = callable((_receiver, _args): unknown => {
+      drainGc();
+      return undefined;
     });
   }
   installNodeTimingScheduling(
@@ -1952,6 +2099,8 @@ export function installNodeEventLoopGlobals(
         return undefined;
       });
     }),
+    setGcObserverFn,
+    drainGcEntriesFn,
   );
   if (reactor !== undefined) reactor.markBootstrapComplete();
 

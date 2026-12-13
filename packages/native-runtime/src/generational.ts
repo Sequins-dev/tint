@@ -13,6 +13,12 @@ import {
   nativeGenerationalYoungBaseOffset,
   nativeHeaderFlagUnit,
   nativeIdentityExhaustionReasonOffset,
+  nativeIdentityGcObserverActiveOffset,
+  nativeIdentityGcRecordBytes,
+  nativeIdentityGcRingOffset,
+  nativeIdentityGcRingSlots,
+  nativeIdentityGcWindowBytes,
+  nativeIdentityGcWriteSeqOffset,
   nativeIdentitySoftOldLimitOffset,
   nativeIdentityWorkerRecordOffset,
   nativeNumberStringCacheWord,
@@ -520,11 +526,66 @@ function createGenerationalRuntime(
     allocation[0] = 0;
     clearRemembered();
   }
-  function collect(forceMajor: boolean): boolean {
+  function isGcObserverActive(): boolean {
+    const domain = currentContextDomain();
+    if (domain <= 0) return false;
+    return (
+      loadAcquireMemoryWord(
+        domain,
+        nativeIdentityGcWindowBytes,
+        nativeIdentityGcObserverActiveOffset,
+      ) > 0
+    );
+  }
+  function recordGcCycle(
+    startMs: number,
+    endMs: number,
+    kind: number,
+    flags: number,
+  ): void {
+    const domain = currentContextDomain();
+    if (domain <= 0) return;
+    const seq = loadAcquireMemoryWord(
+      domain,
+      nativeIdentityGcWindowBytes,
+      nativeIdentityGcWriteSeqOffset,
+    );
+    if (seq < 0) return;
+    const slotOffset =
+      nativeIdentityGcRingOffset +
+      (seq % nativeIdentityGcRingSlots) * nativeIdentityGcRecordBytes;
+    const startUs = Math.max(0, Math.round(startMs * 1000));
+    const durationUs = Math.max(
+      0,
+      Math.round(Math.max(0, endMs - startMs) * 1000),
+    );
+    writeMemoryWord(domain, nativeIdentityGcWindowBytes, slotOffset, startUs);
+    writeMemoryWord(
+      domain,
+      nativeIdentityGcWindowBytes,
+      slotOffset + 8,
+      durationUs,
+    );
+    writeMemoryWord(domain, nativeIdentityGcWindowBytes, slotOffset + 16, kind);
+    writeMemoryWord(
+      domain,
+      nativeIdentityGcWindowBytes,
+      slotOffset + 24,
+      flags,
+    );
+    storeReleaseMemoryWord(
+      domain,
+      nativeIdentityGcWindowBytes,
+      nativeIdentityGcWriteSeqOffset,
+      seq + 1,
+    );
+  }
+  function collect(forceMajor: boolean, gcFlags: number = 0): boolean {
     if (exhausted) return false;
     applyWorkerYoungCap();
     syncSoftOldCeiling();
-    const startMs = fixedNursery ? 0 : monotonicTime();
+    const gcObserved = isGcObserverActive();
+    const startMs = !fixedNursery || gcObserved ? monotonicTime() : 0;
     // The number-string and string-split caches are never traced: drop them.
     writeState64(allocation, nativeNumberStringCacheWord, 0);
     writeState64(allocation, nativeStringSplitCacheWord, 0);
@@ -551,6 +612,7 @@ function createGenerationalRuntime(
           blockHolds.finish(true);
           externalArrays.finish(true);
           collecting = false;
+          if (gcObserved) recordGcCycle(startMs, monotonicTime(), 1, gcFlags);
           return true;
         }
       } else {
@@ -588,6 +650,7 @@ function createGenerationalRuntime(
           blockHolds.finish(true);
           externalArrays.finish(true);
           collecting = false;
+          if (gcObserved) recordGcCycle(startMs, minorEndMs, 1, gcFlags);
           return true;
         }
         // Apply any worker cap before the major computes its post-major floor.
@@ -675,6 +738,7 @@ function createGenerationalRuntime(
     externalArrays.finish(false);
     const totalLiveBytes = bytes + externalArrays.liveBytes();
     lastMajorSurvivors = totalLiveBytes;
+    let majorEndTime = 0;
     if (fixedNursery) {
       majorThreshold = computeFixedSoftOldLimit(
         totalLiveBytes,
@@ -683,6 +747,7 @@ function createGenerationalRuntime(
         initialMajorThreshold,
         softOldCeiling,
       );
+      if (gcObserved) majorEndTime = monotonicTime();
     } else {
       const majorEndMs = monotonicTime(),
         totalGcMs = gcTimeSinceMajorMs + Math.max(0, majorEndMs - startMs),
@@ -697,6 +762,7 @@ function createGenerationalRuntime(
           beforeMajorOldTop + young,
           bytes,
         );
+      majorEndTime = majorEndMs;
       lastMajorEndMs = majorEndMs;
       gcTimeSinceMajorMs = 0;
       effectiveMaxYoung = dynamicEffectiveMaxYoungCapacity(
@@ -728,6 +794,7 @@ function createGenerationalRuntime(
       : 0;
     clearRemembered();
     collecting = false;
+    if (gcObserved) recordGcCycle(startMs, majorEndTime, 4, gcFlags);
     return !exhausted;
   }
   function allocateLarge(size: number): number {
@@ -894,7 +961,7 @@ function createGenerationalRuntime(
         )
       )
         return 0;
-      if (!collect(true)) failExhausted();
+      if (!collect(true, 64)) failExhausted();
       if (exhaustionRecorded) {
         exhaustionRecorded = false;
         recordHeapExhaustion(0);
@@ -909,7 +976,7 @@ function createGenerationalRuntime(
       return 0;
     }
     if (bytes === 0 && !collecting) {
-      if (!collect(true)) failExhausted();
+      if (!collect(true, 4)) failExhausted();
       if (exhaustionRecorded) {
         exhaustionRecorded = false;
         recordHeapExhaustion(0);

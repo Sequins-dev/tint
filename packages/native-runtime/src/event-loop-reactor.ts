@@ -34,6 +34,8 @@ export interface ReactorEventLoopOptions {
   /** Advisory idle memory-reduction hook invoked right before blocking when
    * no ready work or shared-memory idle source woke the loop. */
   onIdle?(): void;
+  /** Optional process-start monotonic timestamp captured before realm init. */
+  startTime?: number;
 }
 
 /** Work that arrives through shared memory, such as a message queue, which
@@ -115,7 +117,7 @@ interface ReadWatch {
 export function createReactorEventLoop(
   options: ReactorEventLoopOptions,
 ): ReactorEventLoop {
-  const timeOriginMonotonic = options.now();
+  const timeOriginMonotonic = options.startTime ?? options.now();
   const nodeStartTime = timeOriginMonotonic;
   let reactor: NativeReactor | undefined;
   let closed = false;

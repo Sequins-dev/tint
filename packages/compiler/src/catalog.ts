@@ -3531,6 +3531,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/perf-hooks-bridge.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/perf-hooks.ts",
       packageId: "native-runtime",
     },

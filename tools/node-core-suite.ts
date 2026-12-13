@@ -2368,6 +2368,150 @@ export async function run(): Promise<number> {
   expect(clock.onresourcetimingbufferfull, null);
   clock.clearResourceTimings();
   clock.setResourceTimingBufferSize(250);
+
+  // --- supportedEntryTypes, tie order, exact error messages, timeOrigin, and gc observer ---
+  const expectedTypes = isNode26Plus
+    ? "dns,function,gc,http,http2,mark,measure,net,quic,resource"
+    : "dns,function,gc,http,http2,mark,measure,net,resource";
+  expect(PerformanceObserver.supportedEntryTypes.join(","), expectedTypes);
+
+  // getEntries() / getEntriesByName() tie order: marks before measures before resources
+  clock.clearMarks();
+  clock.clearMeasures();
+  clock.clearResourceTimings();
+  clock.markResourceTiming(
+    { startTime: 10, endTime: 15, encodedBodySize: 1, decodedBodySize: 1 },
+    "tie-same",
+    "fetch",
+    undefined,
+    "",
+    {},
+    200,
+  );
+  clock.measure("tie-same", { start: 10, duration: 5 });
+  clock.mark("tie-same", { startTime: 10 });
+  clock.measure("m-zero", { start: 5, duration: 1 });
+  clock.mark("k-zero", { startTime: 5 });
+  expect(
+    clock.getEntries().map((e) => e.entryType + ":" + e.name).join(","),
+    "mark:k-zero,measure:m-zero,mark:tie-same,measure:tie-same,resource:tie-same",
+  );
+  expect(
+    clock.getEntriesByName("tie-same").map((e) => e.entryType).join(","),
+    "mark,measure,resource",
+  );
+  clock.clearMarks();
+  clock.clearMeasures();
+  clock.clearResourceTimings();
+
+  // Exact Node 26.13.1 error codes and messages
+  const expectErr = (
+    fn: () => void,
+    expectedCodeOrName: string,
+    expectedMessage: string,
+  ): void => {
+    let caught: any = undefined;
+    try {
+      fn();
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught !== undefined, true);
+    expect(
+      typeof caught.code === "string" ? caught.code : caught.name,
+      expectedCodeOrName,
+    );
+    expect(caught.message, expectedMessage);
+  };
+  expectErr(
+    () => clock.mark("loopStart"),
+    "ERR_INVALID_ARG_VALUE",
+    "The argument 'name' is invalid. Received 'loopStart'",
+  );
+  expectErr(
+    () => clock.mark("neg", { startTime: -5 }),
+    "ERR_PERFORMANCE_INVALID_TIMESTAMP",
+    "-5 is not a valid timestamp",
+  );
+  expectErr(
+    () => clock.measure("m", { start: 0, end: 1, duration: 1 }),
+    "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS",
+    "Must not have options.start, options.end, and options.duration specified",
+  );
+  expectErr(
+    () => clock.measure("m", { start: 0 }, "x"),
+    "ERR_PERFORMANCE_MEASURE_INVALID_OPTIONS",
+    "endMark must not be specified",
+  );
+  expectErr(
+    () => (clock.measure as any)(),
+    "ERR_MISSING_ARGS",
+    'The "name" argument must be specified',
+  );
+  expectErr(
+    () => new PerformanceObserver(() => {}).observe({} as any),
+    "ERR_MISSING_ARGS",
+    'The "options.entryTypes" and "options.type" arguments must be specified',
+  );
+  expectErr(
+    () => {
+      const o = new PerformanceObserver(() => {});
+      o.observe({ type: "mark" });
+      o.observe({ entryTypes: ["mark"] });
+    },
+    "InvalidModificationError",
+    "PerformanceObserver can not change to multiple observations",
+  );
+  expectErr(
+    () => {
+      const o = new PerformanceObserver(() => {});
+      o.observe({ entryTypes: ["mark"] });
+      o.observe({ type: "mark" });
+    },
+    "InvalidModificationError",
+    "PerformanceObserver can not change to single observation",
+  );
+
+  // High-resolution process-start timeOrigin
+  expect(clock.timeOrigin > 0, true);
+  expect(Number.isInteger(clock.timeOrigin), false);
+  expect(Math.abs(Date.now() - (clock.timeOrigin + clock.now())) < 5000, true);
+  expect(clock.now() >= nt.bootstrapComplete, true);
+
+  // Observable http2 and quic entry types (without silently throwing)
+  const quietObs = new PerformanceObserver(() => {});
+  quietObs.observe({ entryTypes: isNode26Plus ? ["http2", "quic"] : ["http2"] });
+  quietObs.disconnect();
+
+  // GC observer receives entries after an allocation burst
+  const gcEntries: any[] = [];
+  const gcObs = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries()) gcEntries.push(entry);
+  });
+  gcObs.observe({ entryTypes: ["gc"] });
+  let burst: unknown[] | null = [];
+  for (let i = 0; i < 60000; i++) burst.push([i, i + 1, i + 2, i + 3, i + 4, i + 5, i + 6, i + 7]);
+  burst = null;
+  await delay(30);
+  gcObs.disconnect();
+  expect(gcEntries.length >= 1, true);
+  const gcFirst = gcEntries[0];
+  expect(gcFirst instanceof PerformanceEntry, true);
+  expect(gcFirst.entryType, "gc");
+  expect(gcFirst.name, "gc");
+  expect(typeof gcFirst.startTime === "number" && gcFirst.startTime >= 0, true);
+  expect(typeof gcFirst.duration === "number" && gcFirst.duration >= 0, true);
+  expect(typeof gcFirst.detail, "object");
+  const validKinds = [
+    perf.constants.NODE_PERFORMANCE_GC_MINOR,
+    perf.constants.NODE_PERFORMANCE_GC_MAJOR,
+    perf.constants.NODE_PERFORMANCE_GC_MINOR_MARK_SWEEP,
+    perf.constants.NODE_PERFORMANCE_GC_INCREMENTAL,
+    perf.constants.NODE_PERFORMANCE_GC_WEAKCB,
+  ];
+  expect(validKinds.includes(gcFirst.detail.kind), true);
+  expect(typeof gcFirst.detail.flags, "number");
+  expect(gcFirst.toJSON().detail.kind, gcFirst.detail.kind);
   return 42;
 }
 `;

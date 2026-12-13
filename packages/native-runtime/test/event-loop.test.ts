@@ -999,3 +999,118 @@ test("perf-hooks histograms, nodeTiming, resource timing, and timerify match Nod
   ph.performance.setResourceTimingBufferSize(250);
   ph.performance.clearMeasures();
 });
+
+test("installNodeEventLoopGlobals computes fractional timeOrigin and drains GC trace ring", async () => {
+  const abi = await import("@tint/abi/host");
+  const { createReactorEventLoop } =
+    await import("../src/event-loop-reactor.ts");
+  const { drainPendingGcEntries } =
+    await import("../src/node/event-loop-globals.ts");
+  const { schedulingFunction } = await import("../src/node/scheduling.ts");
+  const { programRealmCore } = await import("@tint/js-runtime/objects");
+
+  let nowMs = 500.25;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 0,
+      register() {},
+      unregister() {},
+      poll() {},
+      close() {},
+    }),
+    now: () => nowMs,
+    startTime: 485.125,
+    drainMicrotasks() {},
+    onWake() {},
+  });
+  const core = programRealmCore();
+  core.realm.wallClockMilliseconds = () => 1700000000123.75;
+
+  const page = new Map<number, number>();
+  const gcTrace = {
+    domain: () => 4096,
+    readWord: (_addr: number, _len: number, offset: number) =>
+      page.get(offset) ?? 0,
+    writeWord: (_addr: number, _len: number, offset: number, value: number) => {
+      page.set(offset, value);
+      return 0;
+    },
+  };
+
+  installNodeEventLoopGlobals(
+    runtime.loop,
+    core.object,
+    core.realm,
+    core.hooks,
+    runtime,
+    gcTrace,
+  );
+
+  // timingMetric(10) returns high-resolution fractional wall-clock timeOrigin
+  const { callObjectValue, createCallableObject } =
+    await import("@tint/js-runtime/objects");
+  const timingMetric = schedulingFunction("timingMetric");
+  const wallOriginRes = callObjectValue(
+    timingMetric,
+    undefined,
+    [10],
+    core.object,
+  );
+  assert.equal(wallOriginRes.error, "none");
+  const wallOrigin = wallOriginRes.value as number;
+  assert.equal(wallOrigin, 1700000000123.75 - (500.25 - 485.125));
+  assert.equal(Number.isInteger(wallOrigin), false);
+
+  // GC observer activation toggles identity page flag and drains ring buffer
+  const setGcObserver = schedulingFunction("setGcObserver");
+  const seen: Array<[number, number, number, number]> = [];
+  const onEntry = createCallableObject(
+    core.realm.functionPrototype,
+    (_recv, args) => {
+      seen.push([
+        Number(args[0]),
+        Number(args[1]),
+        Number(args[2]),
+        Number(args[3]),
+      ]);
+      return undefined;
+    },
+    core.realm.executionContext,
+  );
+  assert.equal(
+    callObjectValue(setGcObserver, undefined, [true, onEntry], core.object)
+      .error,
+    "none",
+  );
+  assert.equal(page.get(abi.nativeIdentityGcObserverActiveOffset), 1);
+
+  // Simulate two GC records written by the collector
+  const slot0 = abi.nativeIdentityGcRingOffset;
+  page.set(slot0, 505250);
+  page.set(slot0 + 8, 1250);
+  page.set(slot0 + 16, 1);
+  page.set(slot0 + 24, 0);
+  const slot1 = slot0 + abi.nativeIdentityGcRecordBytes;
+  page.set(slot1, 510500);
+  page.set(slot1 + 8, 3500);
+  page.set(slot1 + 16, 4);
+  page.set(slot1 + 24, 64);
+  page.set(abi.nativeIdentityGcWriteSeqOffset, 2);
+
+  drainPendingGcEntries();
+  assert.deepEqual(seen, [
+    [505.25, 1.25, 1, 0],
+    [510.5, 3.5, 4, 64],
+  ]);
+
+  // Second drain with no new GC records is a no-op
+  drainPendingGcEntries();
+  assert.equal(seen.length, 2);
+
+  assert.equal(
+    callObjectValue(setGcObserver, undefined, [false], core.object).error,
+    "none",
+  );
+  assert.equal(page.get(abi.nativeIdentityGcObserverActiveOffset), 0);
+  runtime.close();
+});

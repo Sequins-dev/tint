@@ -68,6 +68,7 @@ export function lookup(
           reject(error ?? lookupMissing(host));
         else resolve(config.all ? addresses : first);
       },
+      config.all,
     );
   });
 }

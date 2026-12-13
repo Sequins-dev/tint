@@ -1,6 +1,11 @@
 import { invalidArgument, codedError } from "./coded-errors.ts";
 import { schedulingFunction } from "./scheduling.ts";
 import {
+  emitPerfEntry,
+  hasPerfObserver,
+  perfNow,
+} from "./perf-hooks-bridge.ts";
+import {
   ipVersion,
   networkNumber,
   lookupAddresses,
@@ -173,6 +178,7 @@ export function findAddresses(
   hints: number,
   resultOrder: ResultOrder,
   done: LookupResult<Address[]>,
+  all: boolean = false,
 ): void {
   const numeric = ipVersion(host);
   if (numeric !== 0) {
@@ -183,6 +189,7 @@ export function findAddresses(
     done(lookupMissing(host), []);
     return;
   }
+  const perfStart = hasPerfObserver("dns") ? perfNow() : -1;
   lookupAddresses(host, family, hints, (status: string, raw: string) => {
     if (status !== "0") {
       done(resolverError(status, "getaddrinfo", host), []);
@@ -209,6 +216,27 @@ export function findAddresses(
         (a, b) =>
           Number(b.family === preferred) - Number(a.family === preferred),
       );
+    if (perfStart >= 0 && hasPerfObserver("dns")) {
+      emitPerfEntry(
+        "dns",
+        "lookup",
+        perfStart,
+        Math.max(0, perfNow() - perfStart),
+        {
+          hostname: host,
+          family,
+          hints,
+          verbatim: resultOrder === "verbatim",
+          order: resultOrder,
+          addresses: all
+            ? result.map((entry) => ({
+                address: entry.address,
+                family: entry.family,
+              }))
+            : result.map((entry) => entry.address),
+        },
+      );
+    }
     done(null, result);
   });
 }
@@ -261,6 +289,7 @@ export function findService(
   includeHostnameOnError: boolean,
   done: LookupResult<Service>,
 ): void {
+  const perfStart = hasPerfObserver("dns") ? perfNow() : -1;
   lookupAddressService(
     address,
     port,
@@ -275,7 +304,23 @@ export function findService(
               includeHostnameOnError ? address : "",
             );
       const [hostname, service] = raw.split("\n");
-      done(error, { hostname: hostname ?? "", service: service ?? "" });
+      const resolvedHostname = hostname ?? "";
+      const resolvedService = service ?? "";
+      if (error === null && perfStart >= 0 && hasPerfObserver("dns")) {
+        emitPerfEntry(
+          "dns",
+          "lookupService",
+          perfStart,
+          Math.max(0, perfNow() - perfStart),
+          {
+            host: address,
+            port,
+            hostname: resolvedHostname,
+            service: resolvedService,
+          },
+        );
+      }
+      done(error, { hostname: resolvedHostname, service: resolvedService });
     },
   );
 }
@@ -1360,31 +1405,65 @@ export class WireResolver {
     deliver: WireAddressCallback,
   ): void {
     const qtype = operation === "queryA" ? DNS_TYPE_A : DNS_TYPE_AAAA;
+    const perfStart = hasPerfObserver("dns") ? perfNow() : -1;
+    const perfName = operation === "queryAAAA" ? "queryAaaa" : "queryA";
     this.#query(operation, qtype, host, (error, answer) => {
       if (error !== null) {
         deliver(error);
         return;
       }
       const records = answer?.kind === "ok-address" ? answer.records : [];
-      deliver(null, ttl ? records : records.map((record) => record.address));
+      const output = ttl ? records : records.map((record) => record.address);
+      if (perfStart >= 0 && hasPerfObserver("dns")) {
+        emitPerfEntry(
+          "dns",
+          perfName,
+          perfStart,
+          Math.max(0, perfNow() - perfStart),
+          { host, ttl, result: output },
+        );
+      }
+      deliver(null, output);
     });
   }
   queryTxt(host: string, deliver: WireTxtCallback): void {
+    const perfStart = hasPerfObserver("dns") ? perfNow() : -1;
     this.#query("queryTxt", DNS_TYPE_TXT, host, (error, answer) => {
       if (error !== null) {
         deliver(error);
         return;
       }
-      deliver(null, answer?.kind === "ok-txt" ? answer.records : []);
+      const output = answer?.kind === "ok-txt" ? answer.records : [];
+      if (perfStart >= 0 && hasPerfObserver("dns")) {
+        emitPerfEntry(
+          "dns",
+          "queryTxt",
+          perfStart,
+          Math.max(0, perfNow() - perfStart),
+          { host, ttl: false, result: output },
+        );
+      }
+      deliver(null, output);
     });
   }
   queryMx(host: string, deliver: WireMxCallback): void {
+    const perfStart = hasPerfObserver("dns") ? perfNow() : -1;
     this.#query("queryMx", DNS_TYPE_MX, host, (error, answer) => {
       if (error !== null) {
         deliver(error);
         return;
       }
-      deliver(null, answer?.kind === "ok-mx" ? answer.records : []);
+      const output = answer?.kind === "ok-mx" ? answer.records : [];
+      if (perfStart >= 0 && hasPerfObserver("dns")) {
+        emitPerfEntry(
+          "dns",
+          "queryMx",
+          perfStart,
+          Math.max(0, perfNow() - perfStart),
+          { host, ttl: false, result: output },
+        );
+      }
+      deliver(null, output);
     });
   }
   queryAddressPromise(

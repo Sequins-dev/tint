@@ -23,6 +23,8 @@ let warningDispatch: unknown = undefined;
 let workerThreadsPublish: unknown = undefined;
 let timingMetricHost: unknown = undefined;
 let startUnrefIntervalHost: unknown = undefined;
+let setGcObserverHost: unknown = undefined;
+let drainGcEntriesHost: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
@@ -30,14 +32,20 @@ export function installNodeScheduling(functions: NodeScheduling): void {
   workerThreadsPublish = undefined;
   timingMetricHost = undefined;
   startUnrefIntervalHost = undefined;
+  setGcObserverHost = undefined;
+  drainGcEntriesHost = undefined;
 }
 
 export function installNodeTimingScheduling(
   timingMetric: unknown,
   startUnrefInterval: unknown,
+  setGcObserver?: unknown,
+  drainGcEntries?: unknown,
 ): void {
   timingMetricHost = timingMetric;
   startUnrefIntervalHost = startUnrefInterval;
+  setGcObserverHost = setGcObserver;
+  drainGcEntriesHost = drainGcEntries;
 }
 
 export function setWorkerThreadsChannelPublish(publish: unknown): void {
@@ -102,6 +110,10 @@ export function schedulingFunction(name: string): unknown {
       return timingMetricHost;
     case "startUnrefInterval":
       return startUnrefIntervalHost;
+    case "setGcObserver":
+      return setGcObserverHost;
+    case "drainGcEntries":
+      return drainGcEntriesHost;
   }
   return undefined;
 }
