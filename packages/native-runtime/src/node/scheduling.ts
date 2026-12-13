@@ -25,6 +25,15 @@ let timingMetricHost: unknown = undefined;
 let startUnrefIntervalHost: unknown = undefined;
 let setGcObserverHost: unknown = undefined;
 let drainGcEntriesHost: unknown = undefined;
+let workerArgvHost: unknown = undefined;
+let workerExecArgvHost: unknown = undefined;
+let workerEnvModeHost: string = "";
+let workerEnvObjectHost: unknown = undefined;
+let workerEnvSnapshotHost: unknown = undefined;
+let workerStdioOutHost: unknown = undefined;
+let workerStdioErrHost: unknown = undefined;
+let workerStdioInSubscribeHost: unknown = undefined;
+let workerStdioInStartHost: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
@@ -34,6 +43,73 @@ export function installNodeScheduling(functions: NodeScheduling): void {
   startUnrefIntervalHost = undefined;
   setGcObserverHost = undefined;
   drainGcEntriesHost = undefined;
+  workerArgvHost = undefined;
+  workerExecArgvHost = undefined;
+  workerEnvModeHost = "";
+  workerEnvObjectHost = undefined;
+  workerEnvSnapshotHost = undefined;
+  workerStdioOutHost = undefined;
+  workerStdioErrHost = undefined;
+  workerStdioInSubscribeHost = undefined;
+  workerStdioInStartHost = undefined;
+}
+
+export function installWorkerProcessState(
+  argv: unknown,
+  execArgv: unknown,
+  envMode: string,
+  envObject: unknown,
+  stdoutWrite: unknown,
+  stderrWrite: unknown,
+  stdinSubscribe: unknown,
+  stdinStart: unknown,
+): void {
+  workerArgvHost = argv;
+  workerExecArgvHost = execArgv;
+  workerEnvModeHost = envMode;
+  workerEnvObjectHost = envObject;
+  workerStdioOutHost = stdoutWrite;
+  workerStdioErrHost = stderrWrite;
+  workerStdioInSubscribeHost = stdinSubscribe;
+  workerStdioInStartHost = stdinStart;
+}
+
+export function workerProcessArgv(): unknown {
+  return workerArgvHost;
+}
+
+export function workerProcessExecArgv(): unknown {
+  return workerExecArgvHost;
+}
+
+export function workerProcessEnvMode(): string {
+  return workerEnvModeHost;
+}
+
+export function workerProcessEnvObject(): unknown {
+  return workerEnvObjectHost;
+}
+
+export function setWorkerEnvSnapshot(snapshot: unknown): void {
+  workerEnvSnapshotHost = snapshot;
+}
+
+export function workerEnvSnapshot(): unknown {
+  return workerEnvSnapshotHost;
+}
+
+export function workerStdioOutput(fd: number): unknown {
+  if (fd === 1) return workerStdioOutHost;
+  if (fd === 2) return workerStdioErrHost;
+  return undefined;
+}
+
+export function workerStdioInputSubscribe(): unknown {
+  return workerStdioInSubscribeHost;
+}
+
+export function workerStdioInputStart(): unknown {
+  return workerStdioInStartHost;
 }
 
 export function installNodeTimingScheduling(

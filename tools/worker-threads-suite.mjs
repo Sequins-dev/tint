@@ -1,17 +1,60 @@
 import {
   MessageChannel,
   MessagePort,
+  SHARE_ENV,
   Worker,
   isMainThread,
   parentPort,
   receiveMessageOnPort,
   resourceLimits,
   threadId,
+  threadName,
   workerData,
 } from "node:worker_threads";
 
 if (!isMainThread && workerData.mode === "noop") {
   parentPort.close();
+} else if (!isMainThread && workerData.mode === "inspect-options") {
+  import("node:process").then(({ default: proc }) => {
+    if (workerData.mutateEnvKey) {
+      proc.env[workerData.mutateEnvKey] = workerData.mutateEnvVal;
+    }
+    parentPort.postMessage({
+      threadName,
+      argvTail: proc.argv.slice(-(workerData.argvLen ?? 0)),
+      execArgv: proc.execArgv,
+      envVal: workerData.checkEnvKey
+        ? proc.env[workerData.checkEnvKey]
+        : undefined,
+      numEnvVal: workerData.checkNumEnvKey
+        ? proc.env[workerData.checkNumEnvKey]
+        : undefined,
+      limitsKeys: Object.keys(resourceLimits).sort(),
+      stackSizeMb: resourceLimits.stackSizeMb,
+    });
+    parentPort.close();
+  });
+} else if (!isMainThread && workerData.mode === "stdio-echo") {
+  import("node:process").then(({ default: proc }) => {
+    console.log("worker-stdout-line");
+    proc.stdout.write("worker-stdout-raw");
+    console.error("worker-stderr-line");
+    proc.stderr.write("worker-stderr-raw");
+    let received = "";
+    proc.stdin.setEncoding("utf8");
+    proc.stdin.on("data", (chunk) => {
+      received += chunk;
+    });
+    proc.stdin.on("end", () => {
+      parentPort.postMessage(received);
+      parentPort.close();
+    });
+  });
+} else if (!isMainThread && workerData.mode === "hold-until-msg") {
+  parentPort.postMessage("ready");
+  parentPort.once("message", () => {
+    parentPort.close();
+  });
 } else if (!isMainThread && workerData.mode === "drain-transferred") {
   parentPort.once("message", (port) => {
     port.on("message", (value) => {
@@ -1223,6 +1266,408 @@ async function verifyPreludeGlobals(filename) {
   }
 }
 
+async function verifyWorkerSurfaceAndOptions(filename) {
+  const {
+    EventEmitter,
+    errorMonitor,
+    once: eventsOnce,
+  } = await import("node:events");
+  const { default: proc } = await import("node:process");
+  const { Readable, Writable } = await import("node:stream");
+  const { fileURLToPath } = await import("node:url");
+
+  // 1. Module exports: SHARE_ENV, threadName, resourceLimits
+  if (SHARE_ENV !== Symbol.for("nodejs.worker_threads.SHARE_ENV")) return 120;
+  if (threadName !== "") return 121;
+  if (Object.keys(resourceLimits).length !== 0) return 122;
+
+  // 2. Worker inherits EventEmitter (prototype chain + instanceof + all methods)
+  if (
+    Object.getPrototypeOf(Worker.prototype) !== EventEmitter.prototype ||
+    Object.getPrototypeOf(Worker) !== EventEmitter ||
+    !(Worker.prototype instanceof EventEmitter)
+  )
+    return 123;
+
+  // 3. Constructor validation error codes
+  const badCases = [
+    [() => new Worker(123), TypeError, "ERR_INVALID_ARG_TYPE"],
+    [() => new Worker(""), TypeError, "ERR_WORKER_PATH"],
+    [
+      () => new Worker("nonexistent-bare-worker.mjs"),
+      TypeError,
+      "ERR_WORKER_PATH",
+    ],
+    [
+      () => new Worker(new URL("http://example.com/worker.mjs")),
+      TypeError,
+      "ERR_INVALID_URL_SCHEME",
+    ],
+    [
+      () => new Worker(filename, { name: 123 }),
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+    ],
+    [
+      () => new Worker(filename, { argv: "abc" }),
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+    ],
+    [
+      () => new Worker(filename, { execArgv: "abc" }),
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+    ],
+    [
+      () =>
+        new Worker(filename, { execArgv: ["--definitely-not-a-valid-flag"] }),
+      Error,
+      "ERR_WORKER_INVALID_EXEC_ARGV",
+    ],
+    [
+      () => new Worker(filename, { execArgv: ["--max-old-space-size=64"] }),
+      Error,
+      "ERR_WORKER_INVALID_EXEC_ARGV",
+    ],
+    [
+      () => new Worker(filename, { env: 123 }),
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+    ],
+    [
+      () => new Worker(filename, { env: Symbol("bad") }),
+      TypeError,
+      "ERR_INVALID_ARG_TYPE",
+    ],
+  ];
+  for (let i = 0; i < badCases.length; i++) {
+    const [fn, ctor, code] = badCases[i];
+    let caught = null;
+    try {
+      const w = fn();
+      await w.terminate();
+    } catch (e) {
+      caught = e;
+    }
+    if (caught === null || !(caught instanceof ctor) || caught.code !== code)
+      return 124 + i;
+  }
+
+  // 4. URL filename & fileURLToPath resolution
+  {
+    const wUrl = new Worker(new URL(import.meta.url), {
+      workerData: { mode: "noop" },
+      eval: false,
+      trackUnmanagedFds: true,
+    });
+    if ((await once(wUrl, "exit")) !== 0) return 136;
+
+    const wPath = new Worker(fileURLToPath(new URL(import.meta.url)), {
+      workerData: { mode: "noop" },
+      trackUnmanagedFds: false,
+    });
+    if ((await once(wPath, "exit")) !== 0) return 137;
+  }
+
+  // 5. EventEmitter methods, prependListener, errorMonitor, captureRejections,
+  //    events.once with AbortSignal, and [kOnExit] listener removal
+  {
+    const w = new Worker(filename, { workerData: { mode: "hold-until-msg" } });
+    const readyP = once(w, "message");
+    try {
+      if (!(w instanceof EventEmitter)) return 138;
+      const eeMethods = [
+        "on",
+        "addListener",
+        "once",
+        "prependListener",
+        "prependOnceListener",
+        "off",
+        "removeListener",
+        "removeAllListeners",
+        "emit",
+        "listeners",
+        "rawListeners",
+        "listenerCount",
+        "eventNames",
+        "setMaxListeners",
+        "getMaxListeners",
+        "getHeapStatistics",
+        "getHeapSnapshot",
+        "cpuUsage",
+      ];
+      for (const m of eeMethods) {
+        if (typeof w[m] !== "function") return 139;
+      }
+      if (typeof w[Symbol.asyncDispose] !== "function") return 140;
+      if (
+        typeof w.performance !== "object" ||
+        w.performance === null ||
+        typeof w.performance.eventLoopUtilization !== "function"
+      )
+        return 141;
+      if (
+        w.stdin !== null ||
+        typeof w.stdout !== "object" ||
+        w.stdout === null ||
+        typeof w.stderr !== "object" ||
+        w.stderr === null
+      )
+        return 142;
+
+      // Default threadName & 4-key resourceLimits
+      if (w.threadName !== "WorkerThread") return 143;
+      const keys = Object.keys(w.resourceLimits).sort().join(",");
+      if (
+        keys !==
+        "codeRangeSizeMb,maxOldGenerationSizeMb,maxYoungGenerationSizeMb,stackSizeMb"
+      )
+        return 144;
+
+      // prependListener order & EventEmitter.listenerCount
+      const customOrder = [];
+      w.on("custom-ev", () => customOrder.push("second"));
+      w.prependListener("custom-ev", () => customOrder.push("first"));
+      if (EventEmitter.listenerCount(w, "custom-ev") !== 2) return 145;
+      w.emit("custom-ev");
+      if (customOrder.join(",") !== "first,second") return 146;
+
+      // events.once with AbortSignal (aborted before exit)
+      const ac = new AbortController();
+      const abortedWait = eventsOnce(w, "exit", { signal: ac.signal });
+      ac.abort();
+      let abortedOk = false;
+      try {
+        await abortedWait;
+      } catch (e) {
+        abortedOk = e?.name === "AbortError" || e?.code === "ABORT_ERR";
+      }
+      if (!abortedOk) return 147;
+
+      // Wait until worker is online and ready
+      if ((await readyP) !== "ready") return 148;
+
+      // performance.eventLoopUtilization(), getHeapStatistics(), cpuUsage() while running
+      const elu1 = w.performance.eventLoopUtilization();
+      if (
+        typeof elu1.idle !== "number" ||
+        typeof elu1.active !== "number" ||
+        typeof elu1.utilization !== "number"
+      )
+        return 149;
+      const elu2 = w.performance.eventLoopUtilization(elu1);
+      if (typeof elu2.utilization !== "number") return 150;
+      const heap = await w.getHeapStatistics();
+      if (
+        typeof heap !== "object" ||
+        heap === null ||
+        typeof heap.total_heap_size !== "number" ||
+        typeof heap.used_heap_size !== "number" ||
+        typeof heap.heap_size_limit !== "number" ||
+        typeof heap.total_available_size !== "number"
+      )
+        return 151;
+      const cpu1 = await w.cpuUsage();
+      if (typeof cpu1.user !== "number" || typeof cpu1.system !== "number")
+        return 152;
+      const cpu2 = await w.cpuUsage(cpu1);
+      if (typeof cpu2.user !== "number" || typeof cpu2.system !== "number")
+        return 153;
+
+      // [kOnExit]: 'message' removed before 'exit', all listeners removed after 'exit'
+      w.on("message", () => {});
+      let msgCountDuringExit = -1;
+      w.on("exit", () => {
+        msgCountDuringExit = w.listenerCount("message");
+      });
+      const ac2 = new AbortController();
+      const exitWait = eventsOnce(w, "exit", { signal: ac2.signal });
+      w.postMessage("go");
+      const [exitCode] = await exitWait;
+      if (exitCode !== 0 || msgCountDuringExit !== 0) return 154;
+      if (w.eventNames().length !== 0) return 155;
+      if (
+        w.threadId !== -1 ||
+        w.threadName !== null ||
+        Object.keys(w.resourceLimits).length !== 0
+      )
+        return 156;
+      const eluAfter = w.performance.eventLoopUtilization();
+      if (
+        eluAfter.idle !== 0 ||
+        eluAfter.active !== 0 ||
+        eluAfter.utilization !== 0
+      )
+        return 157;
+
+      // After exit, getHeapStatistics / cpuUsage / getHeapSnapshot reject with ERR_WORKER_NOT_RUNNING
+      for (const call of [
+        () => w.getHeapStatistics(),
+        () => w.cpuUsage(),
+        () => w.getHeapSnapshot(),
+      ]) {
+        let errCode = "";
+        try {
+          await call();
+        } catch (e) {
+          errCode = e?.code ?? "";
+        }
+        if (errCode !== "ERR_WORKER_NOT_RUNNING") return 158;
+      }
+    } finally {
+      await w.terminate();
+    }
+  }
+
+  // 6. errorMonitor on Worker
+  {
+    const w = new Worker(filename, { workerData: { mode: "error" } });
+    const seen = [];
+    w.on(errorMonitor, (err) => seen.push("mon:" + err.message));
+    w.on("error", (err) => seen.push("err:" + err.message));
+    const code = await once(w, "exit");
+    if (code !== 1 || seen.join(",") !== "mon:worker failed,err:worker failed")
+      return 159;
+  }
+
+  // 7. captureRejections on Worker
+  {
+    const prevCapture = EventEmitter.captureRejections;
+    EventEmitter.captureRejections = true;
+    let w;
+    try {
+      w = new Worker(filename, { workerData: { mode: "hold-until-msg" } });
+    } finally {
+      EventEmitter.captureRejections = prevCapture;
+    }
+    try {
+      const captured = new Promise((resolve) => {
+        w.once("error", (err) => resolve(err.message));
+      });
+      w.once("message", async () => {
+        throw new Error("async-msg-boom");
+      });
+      if ((await captured) !== "async-msg-boom") return 160;
+      w.postMessage("go");
+      if ((await once(w, "exit")) !== 0) return 161;
+    } finally {
+      await w.terminate();
+    }
+  }
+
+  // 8. Options: name, argv, env (copy), execArgv, unknown resourceLimits key
+  {
+    const w = new Worker(filename, {
+      name: "alpha-worker",
+      argv: ["arg-one", 42],
+      execArgv: ["--no-warnings"],
+      env: { TINT_WORKER_ENV_KEY: "hello-env", TINT_WORKER_NUM: 7 },
+      resourceLimits: { stackSizeMb: 8, unknownLimitOption: 999 },
+      workerData: {
+        mode: "inspect-options",
+        argvLen: 2,
+        checkEnvKey: "TINT_WORKER_ENV_KEY",
+        checkNumEnvKey: "TINT_WORKER_NUM",
+        mutateEnvKey: "TINT_ISOLATED_MUTATION",
+        mutateEnvVal: "child-only",
+      },
+    });
+    if (w.threadName !== "alpha-worker") return 162;
+    const msgP = once(w, "message");
+    const exitP = once(w, "exit");
+    const info = await msgP;
+    if ((await exitP) !== 0) return 163;
+    if (
+      info.threadName !== "alpha-worker" ||
+      info.argvTail.join(",") !== "arg-one,42" ||
+      info.execArgv.join(",") !== "--no-warnings" ||
+      info.envVal !== "hello-env" ||
+      info.numEnvVal !== "7" ||
+      info.stackSizeMb !== 8 ||
+      info.limitsKeys.join(",") !==
+        "codeRangeSizeMb,maxOldGenerationSizeMb,maxYoungGenerationSizeMb,stackSizeMb" ||
+      proc.env.TINT_ISOLATED_MUTATION !== undefined
+    )
+      return 164;
+  }
+
+  // 9. env: SHARE_ENV shares mutations with parent process.env
+  {
+    delete proc.env.TINT_SHARE_ENV_TEST;
+    try {
+      const w = new Worker(filename, {
+        env: SHARE_ENV,
+        workerData: {
+          mode: "inspect-options",
+          argvLen: 0,
+          mutateEnvKey: "TINT_SHARE_ENV_TEST",
+          mutateEnvVal: "shared-ok",
+        },
+      });
+      await once(w, "exit");
+      if (proc.env.TINT_SHARE_ENV_TEST !== "shared-ok") return 165;
+    } finally {
+      delete proc.env.TINT_SHARE_ENV_TEST;
+    }
+  }
+
+  // 10. stdout / stderr / stdin: true streams
+  {
+    const w = new Worker(filename, {
+      stdout: true,
+      stderr: true,
+      stdin: true,
+      workerData: { mode: "stdio-echo" },
+    });
+    if (
+      !(w.stdout instanceof Readable) ||
+      !(w.stderr instanceof Readable) ||
+      !(w.stdin instanceof Writable)
+    )
+      return 166;
+    let outText = "";
+    let errText = "";
+    w.stdout.setEncoding("utf8");
+    w.stderr.setEncoding("utf8");
+    const outDone = (async () => {
+      for await (const chunk of w.stdout) outText += chunk;
+    })();
+    const errDone = (async () => {
+      for await (const chunk of w.stderr) errText += chunk;
+    })();
+    const msgP = once(w, "message");
+    const exitP = once(w, "exit");
+    w.stdin.write("ping-");
+    w.stdin.end("stdin");
+    const echoed = await msgP;
+    if ((await exitP) !== 0) return 167;
+    await Promise.all([outDone, errDone]);
+    if (
+      echoed !== "ping-stdin" ||
+      !outText.includes("worker-stdout-line") ||
+      !outText.includes("worker-stdout-raw") ||
+      !errText.includes("worker-stderr-line") ||
+      !errText.includes("worker-stderr-raw")
+    )
+      return 168;
+  }
+
+  // 11. await using (Symbol.asyncDispose)
+  {
+    let disposedRef = null;
+    {
+      await using w = new Worker(filename, {
+        workerData: { mode: "hold-until-msg" },
+      });
+      disposedRef = w;
+      if ((await once(w, "message")) !== "ready") return 169;
+    }
+    if (disposedRef === null || disposedRef.threadId !== -1) return 170;
+  }
+
+  return 42;
+}
+
 /** Hosts give Worker the module designation for this same source. */
 export async function run(filename) {
   if (
@@ -1240,6 +1685,8 @@ export async function run(filename) {
   if (large !== 42) return large;
   const worker = await verifyWorker(filename);
   if (worker !== 42) return worker;
+  const surfaceAndOptions = await verifyWorkerSurfaceAndOptions(filename);
+  if (surfaceAndOptions !== 42) return surfaceAndOptions;
   const lifecycle = await verifyLifecycle(filename);
   if (lifecycle !== 42) return lifecycle;
   const closed = await verifyClosedPosts(filename);

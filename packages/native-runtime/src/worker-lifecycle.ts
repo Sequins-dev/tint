@@ -83,6 +83,17 @@ export interface NativeWorkerThreadHost {
   detach(thread: number): number;
 }
 
+export interface NativeWorkerMetrics {
+  readonly online: boolean;
+  readonly loopStartUs: number;
+  readonly loopIdleUs: number;
+  readonly heapLimitBytes: number;
+  readonly heapTotalBytes: number;
+  readonly heapUsedBytes: number;
+  readonly cpuUserUs: number;
+  readonly cpuSystemUs: number;
+}
+
 export interface NativeWorkerLifecycle {
   readonly threadId: number;
   ref(): void;
@@ -90,6 +101,10 @@ export interface NativeWorkerLifecycle {
   hasRef(): boolean;
   /** Request a stop at a worker turn boundary. Completion is still onExit. */
   requestStop(): void;
+  /** True once the worker isolate has entered JS evaluation. */
+  isOnline?(): boolean;
+  /** Live worker metrics from the shared lifecycle page, or undefined after exit. */
+  metrics?(): NativeWorkerMetrics | undefined;
 }
 
 export interface NativeWorkerTurnControl {
@@ -113,6 +128,18 @@ export interface NativeWorkerTurnControl {
   reportSerializedError(bytes: Uint8Array): boolean;
   /** Record ERR_WORKER_UNSERIALIZABLE_ERROR in the lifecycle record. */
   reportUnserializableError(): void;
+  /** Publish that this worker isolate is online. */
+  markOnline?(): void;
+  /** Publish updated event-loop, heap, and CPU metrics to the shared page. */
+  publishMetrics?(
+    loopStartUs: number,
+    loopIdleUs: number,
+    heapLimitBytes: number,
+    heapTotalBytes: number,
+    heapUsedBytes: number,
+    cpuUserUs: number,
+    cpuSystemUs: number,
+  ): void;
 }
 export interface NativeWorkerEngineGrant {
   readonly sequence: number;
@@ -144,6 +171,12 @@ export interface NativeWorkerRequest {
   onExit(status: number): void;
 }
 
+function clampMetric(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const floored = Math.floor(value);
+  return floored > Number.MAX_SAFE_INTEGER ? Number.MAX_SAFE_INTEGER : floored;
+}
+
 const MAPPING_BYTES = 16384;
 const MAGIC = 0x54574b31;
 const MARKER = 24;
@@ -168,6 +201,14 @@ const FAILURE_CODE = nativeWorkerFailureCodeOffset;
 const ERROR_PAYLOAD_BASE = 208;
 const ERROR_PAYLOAD_CAPACITY = 216;
 const ERROR_PAYLOAD_BYTES = 224;
+const LOOP_START_US = 256;
+const LOOP_IDLE_US = 264;
+const HEAP_LIMIT_BYTES = 272;
+const HEAP_TOTAL_BYTES = 280;
+const HEAP_USED_BYTES = 288;
+const CPU_USER_US = 296;
+const CPU_SYSTEM_US = 304;
+const ONLINE_FLAG = 312;
 const MAX_ERROR_PAYLOAD_BYTES = 64 * 1024 * 1024;
 const FAILURE_OUT_OF_MEMORY = nativeWorkerFailureOutOfMemory;
 const FAILURE_UNCAUGHT = 2;
@@ -435,6 +476,21 @@ export function startNativeWorker(
       },
       hasRef: (): boolean => handle.hasRef(),
       requestStop,
+      isOnline: (): boolean =>
+        !released && readNumber(memory, record, ONLINE_FLAG, scratch) !== 0,
+      metrics: (): NativeWorkerMetrics | undefined => {
+        if (released) return undefined;
+        return {
+          online: readNumber(memory, record, ONLINE_FLAG, scratch) !== 0,
+          loopStartUs: readNumber(memory, record, LOOP_START_US, scratch),
+          loopIdleUs: readNumber(memory, record, LOOP_IDLE_US, scratch),
+          heapLimitBytes: readNumber(memory, record, HEAP_LIMIT_BYTES, scratch),
+          heapTotalBytes: readNumber(memory, record, HEAP_TOTAL_BYTES, scratch),
+          heapUsedBytes: readNumber(memory, record, HEAP_USED_BYTES, scratch),
+          cpuUserUs: readNumber(memory, record, CPU_USER_US, scratch),
+          cpuSystemUs: readNumber(memory, record, CPU_SYSTEM_US, scratch),
+        };
+      },
     };
   } catch (error) {
     // Once started, the child owns its pipe duplicates and the record until
@@ -617,6 +673,36 @@ export function runNativeWorker(
     reportUnserializableError: (): void => {
       if (readNumber(memory, record, FAILURE_CODE, scratch) !== 0) return;
       writeNumber(memory, record, FAILURE_CODE, FAILURE_UNSERIALIZABLE);
+    },
+    markOnline: (): void => {
+      writeNumber(memory, record, ONLINE_FLAG, 1);
+    },
+    publishMetrics: (
+      loopStartUs: number,
+      loopIdleUs: number,
+      heapLimitBytes: number,
+      heapTotalBytes: number,
+      heapUsedBytes: number,
+      cpuUserUs: number,
+      cpuSystemUs: number,
+    ): void => {
+      writeNumber(memory, record, LOOP_START_US, clampMetric(loopStartUs));
+      writeNumber(memory, record, LOOP_IDLE_US, clampMetric(loopIdleUs));
+      writeNumber(
+        memory,
+        record,
+        HEAP_LIMIT_BYTES,
+        clampMetric(heapLimitBytes),
+      );
+      writeNumber(
+        memory,
+        record,
+        HEAP_TOTAL_BYTES,
+        clampMetric(heapTotalBytes),
+      );
+      writeNumber(memory, record, HEAP_USED_BYTES, clampMetric(heapUsedBytes));
+      writeNumber(memory, record, CPU_USER_US, clampMetric(cpuUserUs));
+      writeNumber(memory, record, CPU_SYSTEM_US, clampMetric(cpuSystemUs));
     },
   };
   writeNumber(memory, record, ENTERED, 1);

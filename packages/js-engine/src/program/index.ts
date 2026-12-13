@@ -213,12 +213,14 @@ const workerExports: readonly string[] = [
   "Worker",
   "MessageChannel",
   "MessagePort",
+  "SHARE_ENV",
   "isMainThread",
   "isInternalThread",
   "receiveMessageOnPort",
   "parentPort",
   "workerData",
   "threadId",
+  "threadName",
   "resourceLimits",
 ];
 const vmExports: readonly string[] = [
@@ -1083,6 +1085,14 @@ function lowerGeneralProgram(
     for (const module of request.modules)
       if (module !== undefined) names.push(module.id);
   }
+  const eventsIndex = request.modules.findIndex(
+    (module) =>
+      module !== undefined && module.id === nodeBuiltins.events.source,
+  );
+  const streamIndex = request.modules.findIndex(
+    (module) =>
+      module !== undefined && module.id === nodeBuiltins.stream.source,
+  );
   const moduleCount = request.modules.length + request.boundaries.length;
   const vmIndex = moduleCount + (workers === undefined ? 0 : 1);
   if (workers !== undefined) {
@@ -1103,12 +1113,27 @@ function lowerGeneralProgram(
     const workerExportNames: string[] = ["default"];
     for (const name of workerExports)
       if (name !== undefined) workerExportNames.push(name);
+    const attachEvents =
+      eventsIndex < 0
+        ? ""
+        : "workers.attachEventEmitterProvider(attachWorkerEvents);if(records[" +
+          String(eventsIndex) +
+          "]!==undefined)attachWorkerEvents();";
+    const attachStream =
+      streamIndex < 0
+        ? ""
+        : "workers.attachStreamProvider(()=>{const stMod=evaluatePreludeModule(" +
+          String(streamIndex) +
+          ');const stNs=getModuleNamespace(stMod);const rObj=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(stNs,"Readable",stNs,hooks),object);const wObj=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(stNs,"Writable",stNs,hooks),object);return rObj!==undefined&&wObj!==undefined?{Readable:rObj,Writable:wObj}:undefined;});';
     creates +=
       "  case " +
       moduleCount +
       ": return createSyntheticModule(realm," +
       quoteStringArray(workerExportNames) +
-      ",(module:ModuleRecord):void=>{const defaultWorkers=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);" +
+      ",(module:ModuleRecord):void=>{" +
+      attachEvents +
+      attachStream +
+      "const defaultWorkers=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);" +
       exports +
       'setSyntheticModuleExport(module,"default",defaultWorkers);},undefined);\n';
   }
@@ -1375,6 +1400,8 @@ function lowerGeneralProgram(
     useGcTrace,
     closedWorldPlan,
     networkTargets,
+    eventsIndex,
+    streamIndex,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -2293,6 +2320,8 @@ function generalHostSource(
   useGcTrace: boolean = false,
   closedWorld?: ClosedWorldIntrinsicPlan,
   networkTargets?: NetworkPreludeTargets,
+  eventsIndex: number = -1,
+  streamIndex: number = -1,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2711,9 +2740,17 @@ function generalHostSource(
       quoteString(installer) +
       ");\n";
   }
+  const stdioDecl =
+    workers === undefined
+      ? ""
+      : "let activeWorkerStdio:((fd:number,text:string)=>boolean)|undefined=undefined;\n";
+  const stdioGuard =
+    workers === undefined
+      ? ""
+      : "if(activeWorkerStdio!==undefined&&activeWorkerStdio(fd,text))return;";
   const write = output
-    ? `function emit(fd:number,text:string):void{const bytes=new TextEncoder().encode(text);let offset=0;while(offset<bytes.length){const written=writeOutput(fd,bytes.subarray(offset));if(written===-4)continue;if(written<=0)return;offset+=written;}}`
-    : `function emit(fd:number,text:string):void{}`;
+    ? `${stdioDecl}function emit(fd:number,text:string):void{${stdioGuard}const bytes=new TextEncoder().encode(text);let offset=0;while(offset<bytes.length){const written=writeOutput(fd,bytes.subarray(offset));if(written===-4)continue;if(written<=0)return;offset+=written;}}`
+    : `${stdioDecl}function emit(fd:number,text:string):void{${stdioGuard}}`;
   const eventImports = nodeEventLoop
     ? `import {installNodeEventLoopGlobals,drainPendingGcEntries} from "node-event-globals";
 import {createReactorEventLoop,type ReactorEventLoop} from "node-event-driver";
@@ -2728,7 +2765,7 @@ import {createReactor${workers === undefined && blockingJobs === undefined ? "" 
     workers === undefined
       ? ""
       : `
-import {startNodeWorkerHost,reportWorkerError,type NodeWorkerSession} from "worker-host";
+import {startNodeWorkerHost,reportWorkerError,resolveWorkerModuleId,type NodeWorkerSession} from "worker-host";
 import {${threadHostFactory}} from "worker-platform";
 import {runNativeWorker,type NativeWorkerTurnControl} from "worker-lifecycle";
 import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHost,type NativeWaiterParkingHost} from "worker-shared";`;
@@ -2740,21 +2777,26 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  const session=startNodeWorkerHost({global:object,realm,reactor:events,
   memory,parking,threads:${threadHostFactory}(${hostedByNode ? "broker" : ""}),threadId,control,
   managedBytes:${workers.managedBytes},stackBytes:${workers.stackBytes},
+  hasEvalService:realm.evalCompiler!==undefined,
   now:():number=>monotonicMilliseconds(),
-  lookup:(filename:string):number|undefined=>{
-   const index=workerNames.indexOf(filename);
-   return index<0?undefined:index;
-  }
+  lookup:(filename:string):number|undefined=>resolveWorkerModuleId(filename,workerNames,readProcessCwd())
  });
  workerHost=session;
  const workers=session.exports;
+ activeWorkerStdio=(fd:number,text:string):boolean=>workers.writeStdio(fd,text);
  ${typedWorkerEntry ? 'initializeWorkerThreads(workers,realm);if(threadId===0){const status=typedStart();events.loop.run("callback");return failed?1:status;}' + typedGuestDispatch(typedGuests) : ""}`;
+  const workerEventsSync =
+    workers === undefined || eventsIndex < 0
+      ? ""
+      : "if(workerEventsSyncFn!==undefined&&records[" +
+        String(eventsIndex) +
+        ']?.status==="evaluated")workerEventsSyncFn();';
   const drainJobs =
     "drainScriptJobs(realm.agent,rethrowScriptJobError,undefined,true);";
   const drainCheckpoint =
     workers === undefined
       ? drainJobs
-      : `workerHost?.checkpointAtomicWaits();do{${drainJobs}}while((workerHost?.checkpointAtomicWaits()??0)>0);`;
+      : `${workerEventsSync}workerHost?.checkpointAtomicWaits();do{${workerEventsSync}${drainJobs}}while((workerHost?.checkpointAtomicWaits()??0)>0);`;
   const hasJobs = blockingJobs !== undefined;
   const helperCall =
     "runCryptoBlockingHelper(argument,signalReactor," +
@@ -2765,7 +2807,7 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
     (blockingJobs?.dns === true ? "performDnsJob" : "undefined") +
     (blockingJobs?.fs === true ? ",performFsJob)" : ")");
   const eventSetup = nodeEventLoop
-    ? `${workers === undefined ? "" : "let workerHost:NodeWorkerSession|undefined=undefined;const noopWake=():void=>{};"}
+    ? `${workers === undefined ? "" : "let workerHost:NodeWorkerSession|undefined=undefined;const noopWake=():void=>{};" + (eventsIndex < 0 ? "" : "let workerEventsSyncFn:(()=>void)|undefined=undefined;")}
  ${!hasJobs ? "" : "let cryptoJobs:CryptoJobs|undefined=undefined;"}
  const rethrowScriptJobError=(error:unknown):void=>{throw error;};
  const events:ReactorEventLoop=createReactorEventLoop({
@@ -2812,7 +2854,10 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
   }
  }
  try {`;
-  const closeWorkers = workers === undefined ? "" : "workerHost?.close();";
+  const closeWorkers =
+    workers === undefined
+      ? ""
+      : "activeWorkerStdio=undefined;workerHost?.close();";
   const closeEventsAndWorkers =
     workers === undefined
       ? "events.close();"
@@ -3011,7 +3056,8 @@ export function $tintCallUnit(${signature}):number {
  function emitProcess1(_event:string,_arg0:unknown):boolean{return false;}
  function emitProcess2(_event:string,_arg0:unknown,_arg1:unknown):boolean{return false;}
  function notifyExit(_code:number):void{}
- function readProcessExitCode():number{return 0;}`
+ function readProcessExitCode():number{return 0;}
+ function readProcessCwd():string|undefined{return undefined;}`
       : `function processObject():OrdinaryObject<ScriptPropertyKey,unknown>|undefined{
   const rec=records[${processIndex}];
   if(rec===undefined)return undefined;
@@ -3019,6 +3065,14 @@ export function $tintCallUnit(${signature}):number {
   const ns=getModuleNamespace(rec);
   const def=getProperty<ScriptPropertyKey,unknown>(ns,"default",ns,hooks);
   return viewObjectValue(def,object);
+ }
+ function readProcessCwd():string|undefined{
+  const proc=processObject();
+  if(proc===undefined)return undefined;
+  const fn=getProperty<ScriptPropertyKey,unknown>(proc,"cwd",proc,hooks);
+  const res=callObjectValue(fn,proc,[],object);
+  const val=res.value;
+  return res.error==="none"&&typeof val==="string"?val:undefined;
  }
  function processListenerCount(event:string):number{
   const proc=processObject();
@@ -3149,12 +3203,15 @@ export function $tintCallUnit(${signature}):number {
     perfIndex >= 0 ||
     streamsIndex >= 0 ||
     networkIndex >= 0;
+  const hasModuleEvaluator =
+    hasLazyPreludes ||
+    (workers !== undefined && (eventsIndex >= 0 || streamIndex >= 0));
   const hasNamedLazyPreludes =
     perfIndex >= 0 || streamsIndex >= 0 || networkIndex >= 0;
   const lazyPreludeImports =
     (hasLazyPreludes ? ",defineOwnProperty,getOwnProperty" : "") +
     (networkTargets !== undefined ? ",registeredSymbol" : "");
-  const lazyPreludeHelper = !hasLazyPreludes
+  const lazyPreludeHelper = !hasModuleEvaluator
     ? ""
     : `function evaluatePreludeModule(index:number):ModuleRecord{
   const prelude=record(index);
@@ -3418,7 +3475,11 @@ ${edges}
   if(target===undefined){finishLoadingImportedModule(referrer,request,payload,{ok:false,error:missingModuleError(request.specifier,from)});return;}
   finishLoadingImportedModule(referrer,request,payload,{ok:true,module:record(target)});
  };
- ${lazyPreludeHelper}
+ ${lazyPreludeHelper}${
+   workers === undefined || eventsIndex < 0
+     ? ""
+     : `\n function attachWorkerEvents():void{if(workerEventsSyncFn===undefined)return;workerEventsSyncFn=undefined;const evMod=evaluatePreludeModule(${eventsIndex});const evNs=getModuleNamespace(evMod);const eeCtor=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(evNs,"EventEmitter",evNs,hooks),object);if(eeCtor!==undefined){const eeProto=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(eeCtor,"prototype",eeCtor,hooks),object);if(eeProto!==undefined)workers.attachEventEmitter(eeCtor,eeProto);}}\n workerEventsSyncFn=attachWorkerEvents;`
+ }
  ${consoleIndex < 0 ? "" : `installLazyConsole(${consoleIndex});`}
  ${perfIndex < 0 ? "" : `${networkIndex >= 0 && networkTargets === undefined ? "const ensurePerfPrelude=" : ""}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
  ${lazyGlobalPreludeSource(streamsIndex, streamGlobals)}
@@ -3448,6 +3509,20 @@ ${edges}
        )
  }
  ${workers === undefined ? "" : "if(threadId!==0&&control?.stopRequested()!==true)workerHost?.notifyOnline();"}
+ ${
+   workers === undefined
+     ? ""
+     : `if(threadId!==0&&workers.isEvalMode()){
+  const compiler=realm.evalCompiler;
+  if(compiler===undefined){report(createRuntimeError(realm,"error","Worker eval service is unavailable"));notifyExit(1);return 1;}
+  try{compiler(workers.evalSource()??"");}catch(error){if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+  try{events.loop.checkpoint("microtask");}catch(error){if(failed){notifyExit(fatalStatus);return fatalStatus;}if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+  if(realm.unsupported)return reportUnsupported();
+  if(failed){notifyExit(fatalStatus);return fatalStatus;}
+  if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}
+  return failed?fatalStatus:0;
+ }`
+ }
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loadPromise=loadRequestedModules(root,hooks,undefined);
  ignorePromise(loadPromise);

@@ -13,6 +13,8 @@ import { codedError, invalidArgument, outOfRange } from "./coded-errors.ts";
 import {
   DescriptorReadable,
   DescriptorWritable,
+  WorkerStdioReadable,
+  WorkerStdioWritable,
 } from "./descriptor-streams.ts";
 import { uvErrno } from "./os.ts";
 import { invalidateCurrentDirectory } from "./path-cwd.ts";
@@ -42,7 +44,16 @@ import {
   userId,
   type ProcessResourceUsage,
 } from "./posix-process.ts";
-import { schedulingFunction, setProcessWarningEmitter } from "./scheduling.ts";
+import {
+  schedulingFunction,
+  setProcessWarningEmitter,
+  setWorkerEnvSnapshot,
+  workerProcessEnvMode,
+  workerProcessEnvObject,
+  workerStdioInputStart,
+  workerStdioInputSubscribe,
+  workerStdioOutput,
+} from "./scheduling.ts";
 import { isatty, ReadStream, WriteStream } from "./tty.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
 
@@ -166,17 +177,125 @@ function createProcessEnv(): Record<string, string | undefined> {
   });
 }
 
-export const env: Record<string, string | undefined> = createProcessEnv();
+function createIsolatedEnv(
+  initial: Map<string, string>,
+): Record<string, string | undefined> {
+  const target: Record<string, string | undefined> = {};
+  setWorkerEnvSnapshot((): Record<string, string> => {
+    const copy: Record<string, string> = {};
+    for (const [k, v] of initial) copy[k] = v;
+    return copy;
+  });
+  return new Proxy(target, {
+    get(obj, prop, receiver): unknown {
+      if (typeof prop === "symbol") return Reflect.get(obj, prop, receiver);
+      const value = initial.get(prop);
+      if (value !== undefined) return value;
+      return Reflect.get(obj, prop, receiver);
+    },
+    set(obj, prop, value, receiver): boolean {
+      if (typeof prop === "symbol")
+        return Reflect.set(obj, prop, value, receiver);
+      if (typeof value === "symbol")
+        throw new TypeError("Cannot convert a Symbol value to a string");
+      initial.set(prop, String(value));
+      return true;
+    },
+    deleteProperty(obj, prop): boolean {
+      if (typeof prop === "symbol") return Reflect.deleteProperty(obj, prop);
+      initial.delete(prop);
+      return true;
+    },
+    has(obj, prop): boolean {
+      if (typeof prop === "symbol") return Reflect.has(obj, prop);
+      return initial.has(prop) || Reflect.has(obj, prop);
+    },
+    ownKeys(): string[] {
+      const keys: string[] = [];
+      for (const key of initial.keys()) keys.push(key);
+      return keys;
+    },
+    getOwnPropertyDescriptor(_obj, prop): PropertyDescriptor | undefined {
+      if (typeof prop === "symbol") return undefined;
+      const value = initial.get(prop);
+      if (value === undefined) return undefined;
+      return {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+    defineProperty(obj, prop, descriptor): boolean {
+      if (typeof prop === "symbol")
+        return Reflect.defineProperty(obj, prop, descriptor);
+      if ("value" in descriptor) {
+        const value: unknown = descriptor.value;
+        if (typeof value === "symbol")
+          throw new TypeError("Cannot convert a Symbol value to a string");
+        initial.set(prop, String(value));
+      }
+      return true;
+    },
+  });
+}
 
-export const stdin: DescriptorReadable = isatty(0)
-  ? new ReadStream(0)
-  : new DescriptorReadable(0);
-export const stdout: DescriptorWritable = isatty(1)
-  ? new WriteStream(1, true)
-  : new DescriptorWritable(1, true);
-export const stderr: DescriptorWritable = isatty(2)
-  ? new WriteStream(2, true)
-  : new DescriptorWritable(2, true);
+function initProcessEnv(): Record<string, string | undefined> {
+  const mode = workerProcessEnvMode();
+  if (mode === "copy") {
+    const map = new Map<string, string>();
+    const raw = workerProcessEnvObject();
+    if (raw !== null && raw !== undefined && typeof raw === "object") {
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === undefined) continue;
+        map.set(key, String(Reflect.get(raw, key)));
+      }
+    }
+    return createIsolatedEnv(map);
+  }
+  if (mode === "inherit") {
+    const map = new Map<string, string>();
+    const raw = listEnvKeysText();
+    if (raw.length > 0) {
+      const keys = raw.split("\0");
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key === undefined || key.length === 0) continue;
+        const value = getEnvValue(key);
+        if (value !== undefined) map.set(key, value);
+      }
+    }
+    return createIsolatedEnv(map);
+  }
+  return createProcessEnv();
+}
+
+export const env: Record<string, string | undefined> = initProcessEnv();
+
+const workerStdinSubscribe = workerStdioInputSubscribe();
+const workerStdoutWrite = workerStdioOutput(1);
+const workerStderrWrite = workerStdioOutput(2);
+
+export const stdin: DescriptorReadable | WorkerStdioReadable =
+  typeof workerStdinSubscribe === "function"
+    ? new WorkerStdioReadable(workerStdinSubscribe, workerStdioInputStart())
+    : isatty(0)
+      ? new ReadStream(0)
+      : new DescriptorReadable(0);
+export const stdout: DescriptorWritable | WorkerStdioWritable =
+  typeof workerStdoutWrite === "function"
+    ? new WorkerStdioWritable(1, workerStdoutWrite)
+    : isatty(1)
+      ? new WriteStream(1, true)
+      : new DescriptorWritable(1, true);
+export const stderr: DescriptorWritable | WorkerStdioWritable =
+  typeof workerStderrWrite === "function"
+    ? new WorkerStdioWritable(2, workerStderrWrite)
+    : isatty(2)
+      ? new WriteStream(2, true)
+      : new DescriptorWritable(2, true);
 
 const SIGNAL_EVENT = 64;
 const activeSignalWatches = new Map<number, { close(): void }>();
