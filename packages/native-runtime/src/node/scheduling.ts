@@ -25,8 +25,8 @@ let timingMetricHost: unknown = undefined;
 let startUnrefIntervalHost: unknown = undefined;
 let setGcObserverHost: unknown = undefined;
 let drainGcEntriesHost: unknown = undefined;
-let workerArgvHost: unknown = undefined;
-let workerExecArgvHost: unknown = undefined;
+let workerArgvHost: readonly string[] | undefined = undefined;
+let workerExecArgvHost: readonly string[] | undefined = undefined;
 let workerEnvModeHost: string = "";
 let workerEnvObjectHost: unknown = undefined;
 let workerEnvSnapshotHost: unknown = undefined;
@@ -55,8 +55,8 @@ export function installNodeScheduling(functions: NodeScheduling): void {
 }
 
 export function installWorkerProcessState(
-  argv: unknown,
-  execArgv: unknown,
+  argv: readonly string[] | undefined,
+  execArgv: readonly string[] | undefined,
   envMode: string,
   envObject: unknown,
   stdoutWrite: unknown,
@@ -74,12 +74,22 @@ export function installWorkerProcessState(
   workerStdioInStartHost = stdinStart;
 }
 
-export function workerProcessArgv(): unknown {
-  return workerArgvHost;
+export function workerProcessArgvCount(): number {
+  return workerArgvHost === undefined ? -1 : workerArgvHost.length;
 }
 
-export function workerProcessExecArgv(): unknown {
-  return workerExecArgvHost;
+export function workerProcessArgvAt(index: number): string | undefined {
+  return workerArgvHost === undefined ? undefined : workerArgvHost[index];
+}
+
+export function workerProcessExecArgvCount(): number {
+  return workerExecArgvHost === undefined ? -1 : workerExecArgvHost.length;
+}
+
+export function workerProcessExecArgvAt(index: number): string | undefined {
+  return workerExecArgvHost === undefined
+    ? undefined
+    : workerExecArgvHost[index];
 }
 
 export function workerProcessEnvMode(): string {

@@ -3923,22 +3923,36 @@ export function createNodeWorkerThreads(
     const childEnvObject = read(envelope, "env");
     const rawChildArgv = read(envelope, "argv");
     const rawChildFilename = read(envelope, "filename");
-    const childArgvItems: unknown[] = [];
+    const childArgvItems: string[] = [];
     if (!childEvalMode && typeof rawChildFilename === "string")
       childArgvItems.push(rawChildFilename);
     const childArgvObj = isArrayObject(rawChildArgv);
     if (childArgvObj !== undefined) {
       const elems = arrayLikeValues(childArgvObj, realm, hooks);
-      for (let i = 0; i < elems.length; i++) childArgvItems.push(elems[i]);
+      for (let i = 0; i < elems.length; i++) {
+        const elem = elems[i];
+        childArgvItems.push(
+          typeof elem === "string"
+            ? elem
+            : stringValue(elem, hooks, realm).value,
+        );
+      }
     }
-    const childArgvArray = createArrayFromList(
-      childArgvItems,
-      0,
-      realm.arrayPrototype,
-      realm,
-      hooks,
-    );
-    const childExecArgv = read(envelope, "execArgv");
+    const rawChildExecArgv = read(envelope, "execArgv");
+    let childExecArgvItems: string[] | undefined = undefined;
+    const childExecArgvObj = isArrayObject(rawChildExecArgv);
+    if (childExecArgvObj !== undefined) {
+      childExecArgvItems = [];
+      const elems = arrayLikeValues(childExecArgvObj, realm, hooks);
+      for (let i = 0; i < elems.length; i++) {
+        const elem = elems[i];
+        childExecArgvItems.push(
+          typeof elem === "string"
+            ? elem
+            : stringValue(elem, hooks, realm).value,
+        );
+      }
+    }
     childCaptureStdout = read(envelope, "stdout") === true;
     childCaptureStderr = read(envelope, "stderr") === true;
     childCaptureStdin = read(envelope, "stdin") === true;
@@ -4062,8 +4076,8 @@ export function createNodeWorkerThreads(
         )
       : undefined;
     installWorkerProcessState(
-      childArgvArray,
-      childExecArgv,
+      childArgvItems,
+      childExecArgvItems,
       childEnvMode,
       childEnvObject,
       stdoutWriteFn,

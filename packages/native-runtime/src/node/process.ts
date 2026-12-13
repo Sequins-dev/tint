@@ -21,8 +21,10 @@ import { monotonicMilliseconds } from "../intrinsics/clock.ts";
 import {
   schedulingFunction,
   setProcessWarningDispatch,
-  workerProcessArgv,
-  workerProcessExecArgv,
+  workerProcessArgvAt,
+  workerProcessArgvCount,
+  workerProcessExecArgvAt,
+  workerProcessExecArgvCount,
 } from "./scheduling.ts";
 
 export interface CpuUsage {
@@ -389,20 +391,26 @@ function readProcessArgv(): string[] {
     const value = processArgumentAt(index);
     if (value !== undefined) values.push(value);
   }
-  const workerTail = workerProcessArgv();
-  if (Array.isArray(workerTail)) {
+  const workerCount = workerProcessArgvCount();
+  if (workerCount >= 0) {
     const out: string[] = [values[0] ?? ""];
-    for (let i = 0; i < workerTail.length; i++) out.push(String(workerTail[i]));
+    for (let i = 0; i < workerCount; i++) {
+      const entry = workerProcessArgvAt(i);
+      if (entry !== undefined) out.push(entry);
+    }
     return out;
   }
   return values;
 }
 
 function readProcessExecArgv(): string[] {
-  const workerExec = workerProcessExecArgv();
-  if (Array.isArray(workerExec)) {
+  const workerCount = workerProcessExecArgvCount();
+  if (workerCount >= 0) {
     const out: string[] = [];
-    for (let i = 0; i < workerExec.length; i++) out.push(String(workerExec[i]));
+    for (let i = 0; i < workerCount; i++) {
+      const entry = workerProcessExecArgvAt(i);
+      if (entry !== undefined) out.push(entry);
+    }
     return out;
   }
   return [];
