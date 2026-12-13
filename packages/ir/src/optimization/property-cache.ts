@@ -6127,7 +6127,9 @@ export function cacheLoopProperties(
       } else if (op.kind === "record-read") {
         const entry = bypassedGlobalReadOps.get(op);
         const cg =
-          entry !== undefined && !dirtyLoopSlots.has(entry.loop)
+          entry !== undefined &&
+          selectedGlobals.has(entry.loop) &&
+          !dirtyLoopSlots.has(entry.loop)
             ? entry.cg
             : undefined;
         const cgValSlot = cg !== undefined ? cg.valSlot : undefined;
@@ -6149,7 +6151,9 @@ export function cacheLoopProperties(
     }
     const bypassedEntry = bypassedGlobalReadTerms.get(block.id);
     const bypassedTerm =
-      bypassedEntry !== undefined && !dirtyLoopSlots.has(bypassedEntry.loop)
+      bypassedEntry !== undefined &&
+      selectedGlobals.has(bypassedEntry.loop) &&
+      !dirtyLoopSlots.has(bypassedEntry.loop)
         ? bypassedEntry.cg
         : undefined;
     const bypassedValSlot =
