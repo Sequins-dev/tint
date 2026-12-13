@@ -456,12 +456,14 @@ function isVoidStartFunction(source: SourceModule, name: string): boolean {
       statement.kind === "function" &&
       statement.exported &&
       statement.name === name
-    )
+    ) {
+      const returnType = statement.returnType;
       return (
-        statement.returnType !== undefined &&
-        statement.returnType.kind === "named" &&
-        statement.returnType.name === "void"
+        returnType !== undefined &&
+        returnType.kind === "named" &&
+        returnType.name === "void"
       );
+    }
   }
   return false;
 }
