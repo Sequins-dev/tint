@@ -29,7 +29,10 @@ export function prepareX64ManagedSurfaceEntry(
   for (const fn of ir.module.functions) {
     if (fn !== undefined && !fn.import) {
       interruptible.add(fn.name);
-      if (fn.name.endsWith("$direct")) interruptible.add(fn.name.slice(0, -7));
+      if (fn.name.endsWith("$direct$ref"))
+        interruptible.add(fn.name.slice(0, -11));
+      else if (fn.name.endsWith("$direct"))
+        interruptible.add(fn.name.slice(0, -7));
     }
   }
   const service = request.initialization === "factory";

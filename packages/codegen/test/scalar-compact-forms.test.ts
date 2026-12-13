@@ -398,6 +398,89 @@ test("far forward conditional branches go through a veneer island, not long form
   const imm = ((code[veneer]! << 6) >> 6) * 4;
   assert.ok(veneer * 4 + imm > (fn.byteLength * 3) / 4);
 });
+test("far forward tbz/tbnz branches never corrupt to unconditional b in a branch island", () => {
+  const body = oversized(90000);
+  const third = Math.floor(body.length / 6) * 2;
+  const chunks = [
+    body.slice(0, third),
+    body.slice(third, third * 2),
+    body.slice(third * 2),
+  ];
+  // Block 0 tests `(x & 128) !== 0` (emitted as `tbnz wN, #7`) and jumps past
+  // >1 MiB of straight-line code (>32 KiB TBZ/TBNZ range, >512 KiB island
+  // distance). The branch island must NOT rewrite `tbnz` into an unconditional
+  // `b`; out-of-range `tbnz` must escalate the function to long branches.
+  const blocks: Block[] = [
+    {
+      id: 0,
+      instructions: [
+        { kind: "load", id: 0, slot: 0, ...s },
+        { kind: "constant", id: 1, value: 128, ...s },
+        { kind: "binary", id: 2, operator: "&", left: 0, right: 1, ...s },
+        { kind: "constant", id: 3, value: 0, ...s },
+        { kind: "binary", id: 4, operator: "!==", left: 2, right: 3, ...s },
+      ],
+      terminator: {
+        kind: "branch",
+        condition: 4,
+        consequent: 4,
+        alternate: 1,
+        ...s,
+      },
+    },
+    ...chunks.map((chunk, index): Block => ({
+      id: index + 1,
+      instructions: chunk,
+      terminator: { kind: "jump", target: index + 2, ...s },
+    })),
+    {
+      id: 4,
+      instructions: [{ kind: "load", id: 5, slot: 1, ...s }],
+      terminator: { kind: "return", value: 5, ...s },
+    },
+  ];
+  const emitted = emitModule({
+    functions: [
+      {
+        id: 0,
+        name: "far_tbnz",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["number", "number"],
+        returnType: "number",
+        entry: 0,
+        blocks,
+      },
+    ],
+  });
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const fn = emitted.value.functions[0]!;
+  assert.ok(fn.byteLength > 1 << 20);
+  const code = words(emitted.value.code, fn.offset, fn.byteLength);
+  // Long-branch form: inverted `tbz wN, #7, +8` followed by unconditional `b`
+  // to block 4.
+  const tbzIndex = code.findIndex(
+    (word) =>
+      (word & 0x7f000000) >>> 0 === 0x36000000 &&
+      ((word >>> 19) & 0x1f) === 7 &&
+      (((word >>> 5) & 0x3fff) << 18) >> 18 === 2,
+  );
+  assert.ok(
+    tbzIndex >= 0,
+    "expected long-branch inverted `tbz wN, #7, +8` for out-of-range tbnz",
+  );
+  const nextWord = code[tbzIndex + 1]!;
+  assert.equal(
+    (nextWord & 0xfc000000) >>> 0,
+    0x14000000,
+    "expected unconditional `b` immediately after inverted `tbz +8`",
+  );
+  const imm = ((nextWord << 6) >> 6) * 4;
+  assert.ok(
+    (tbzIndex + 1) * 4 + imm > (fn.byteLength * 3) / 4,
+    "expected long-branch `b` to target block 4",
+  );
+});
 test("functions within conditional reach place no islands", () => {
   const guard = (id: number, slot: number): Block["instructions"] => [
     { kind: "load", id, slot, ...s },

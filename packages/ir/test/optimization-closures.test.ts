@@ -9,8 +9,11 @@ import {
 import {
   devirtualizeClosureCalls,
   optimizeModule,
+  pruneDeadRecordReads,
+  type OptimizationRemark,
 } from "@tint/ir/optimization";
 import { forwardClosureEnvironments } from "../src/optimization/closure-environments.ts";
+import { threadRecordGuardsInFunction } from "../src/optimization/unallocated-records.ts";
 
 const span = { start: 0, end: 0 };
 /** `run(n)` creates a closure over a one-field environment record holding
@@ -3448,4 +3451,1459 @@ test("devirtualizeClosureCalls devirtualizes and specializes known shorter-arity
     assert.equal(call.kind, "call");
     if (call.kind === "call") assert.equal(call.arguments.length, 1);
   }
+});
+
+test("devirtualizeClosureCalls uses $direct$ref for proven reference receivers and keeps $direct for foreign receivers", () => {
+  // Record 0: instance { value: number }.
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+  ];
+  // fn 0: method(k: number): number with receiverSlot=1:general and
+  // receiverReference unboxing diamond into slot 2:optional-reference.
+  const method: FunctionIR = {
+    id: 0,
+    name: "method",
+    exported: false,
+    parameters: [0],
+    receiverSlot: 1,
+    slots: ["number", "general", "optional-reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 1, ...span },
+          { kind: "general-is", id: 1, value: 0, type: "object", ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 2, slot: 1, ...span },
+          {
+            kind: "general-value",
+            id: 3,
+            value: 2,
+            type: "reference",
+            ...span,
+          },
+          { kind: "reference-wrap", id: 4, value: 3, ...span },
+          { kind: "store", slot: 2, value: 4, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "reference-none", id: 5, ...span },
+          { kind: "store", slot: 2, value: 5, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 6, slot: 2, ...span },
+          { kind: "reference-value", id: 7, value: 6, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 7,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 3,
+          consequent: 4,
+          alternate: 5,
+          ...span,
+        },
+      },
+      {
+        id: 4,
+        instructions: [
+          { kind: "load", id: 8, slot: 3, ...span },
+          { kind: "load", id: 9, slot: 0, ...span },
+          { kind: "binary", id: 10, operator: "*", left: 8, right: 9, ...span },
+        ],
+        terminator: { kind: "return", value: 10, ...span },
+      },
+      {
+        id: 5,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  // fn 1: calls method with general-wrap(ref) -> $direct$ref passing raw ref.
+  const callRef: FunctionIR = {
+    id: 1,
+    name: "callRef",
+    exported: true,
+    parameters: [0],
+    slots: ["reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "general-wrap", id: 2, value: 1, ...span },
+          { kind: "constant", id: 3, value: 2, ...span },
+          {
+            kind: "call-indirect",
+            id: 4,
+            target: 0,
+            callee: 0,
+            receiver: 2,
+            arguments: [3],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  // fn 2: calls method with a foreign general receiver -> $direct taking general.
+  const callForeign: FunctionIR = {
+    id: 2,
+    name: "callForeign",
+    exported: true,
+    parameters: [0],
+    slots: ["general"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "constant", id: 2, value: 2, ...span },
+          {
+            kind: "call-indirect",
+            id: 3,
+            target: 0,
+            callee: 0,
+            receiver: 1,
+            arguments: [2],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [method, callRef, callForeign] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const result = devirtualizeClosureCalls(mod, 100000, true);
+  assert.ok(result);
+  assert.ok(verify(result.module).ok, JSON.stringify(verify(result.module)));
+  const refTwin = result.module.functions.find(
+    (f) => f.name === "method$direct$ref",
+  );
+  const genTwin = result.module.functions.find(
+    (f) => f.name === "method$direct",
+  );
+  assert.ok(refTwin, "expected $direct$ref twin");
+  assert.ok(genTwin, "expected $direct general twin");
+  assert.equal(refTwin.slots[refTwin.parameters[1]!], "reference");
+  assert.equal(genTwin.slots[genTwin.parameters[1]!], "general");
+  // $direct$ref folded general-is, general-value, reference-wrap, reference-none,
+  // and reference-value completely.
+  for (const b of refTwin.blocks) {
+    for (const op of b.instructions) {
+      assert.notEqual(op.kind, "general-is");
+      assert.notEqual(op.kind, "general-value");
+      assert.notEqual(op.kind, "reference-wrap");
+      assert.notEqual(op.kind, "reference-none");
+      assert.notEqual(op.kind, "reference-value");
+    }
+  }
+  const refCall = result.module.functions[1]!.blocks[0]!.instructions.find(
+    (op) => op.kind === "call",
+  );
+  assert.ok(refCall?.kind === "call");
+  assert.equal(refCall.target, refTwin.id);
+  // Raw reference (id 1) passed directly instead of general-wrap (id 2).
+  assert.deepEqual(refCall.arguments, [3, 1]);
+  const foreignCall = result.module.functions[2]!.blocks[0]!.instructions.find(
+    (op) => op.kind === "call",
+  );
+  assert.ok(foreignCall?.kind === "call");
+  assert.equal(foreignCall.target, genTwin.id);
+  assert.deepEqual(foreignCall.arguments, [2, 1]);
+});
+
+test("devirtualizeClosureCalls tail-merges hierarchy arms resolving to the same direct twin", () => {
+  // Record 0: Base.prototype { scaled: reference }
+  // Record 1: SubA { proto: reference }
+  // Record 2: SubB { proto: reference }
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+  ];
+  const scaled: FunctionIR = {
+    id: 0,
+    name: "scaled",
+    exported: false,
+    parameters: [0],
+    receiverSlot: 1,
+    slots: ["number", "general"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+  const init: FunctionIR = {
+    id: 1,
+    name: "init",
+    exported: true,
+    parameters: [],
+    slots: [],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 1, arguments: [1], ...span },
+          { kind: "record-new", id: 3, record: 2, arguments: [1], ...span },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  // run(s): checks SubA -> proto -> scaled (b3), else SubB -> proto -> scaled (b6),
+  // both calling the same target with (2, general-wrap(s)) and jumping to b7.
+  const run: FunctionIR = {
+    id: 2,
+    name: "run",
+    exported: true,
+    parameters: [0],
+    slots: [
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "number",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 1, ...span }],
+        terminator: {
+          kind: "record",
+          object: 1,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 2,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "constant", id: 2, value: 2, ...span },
+          { kind: "load", id: 3, slot: 0, ...span },
+          { kind: "general-wrap", id: 4, value: 3, ...span },
+          { kind: "load", id: 5, slot: 2, ...span },
+          {
+            kind: "call-indirect",
+            id: 6,
+            target: 0,
+            callee: 5,
+            receiver: 4,
+            arguments: [2],
+            ...span,
+          },
+          { kind: "store", slot: 5, value: 6, ...span },
+        ],
+        terminator: { kind: "jump", target: 7, ...span },
+      },
+      {
+        id: 3,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 7, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 7,
+          record: 2,
+          field: 0,
+          operation: "read",
+          slot: 3,
+          consequent: 5,
+          alternate: 8,
+          ...span,
+        },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 8, slot: 3, ...span }],
+        terminator: {
+          kind: "record",
+          object: 8,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 4,
+          consequent: 6,
+          alternate: 8,
+          ...span,
+        },
+      },
+      {
+        id: 6,
+        instructions: [
+          { kind: "constant", id: 9, value: 2, ...span },
+          { kind: "load", id: 10, slot: 0, ...span },
+          { kind: "general-wrap", id: 11, value: 10, ...span },
+          { kind: "load", id: 12, slot: 4, ...span },
+          {
+            kind: "call-indirect",
+            id: 13,
+            target: 0,
+            callee: 12,
+            receiver: 11,
+            arguments: [9],
+            ...span,
+          },
+          { kind: "store", slot: 5, value: 13, ...span },
+        ],
+        terminator: { kind: "jump", target: 7, ...span },
+      },
+      {
+        id: 7,
+        instructions: [{ kind: "load", id: 14, slot: 5, ...span }],
+        terminator: { kind: "return", value: 14, ...span },
+      },
+      {
+        id: 8,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [scaled, init, run] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const result = devirtualizeClosureCalls(mod, 100000, true);
+  assert.ok(result);
+  assert.ok(verify(result.module).ok, JSON.stringify(verify(result.module)));
+  const refTwin = result.module.functions.find(
+    (f) => f.name === "scaled$direct$ref",
+  );
+  assert.ok(refTwin);
+  const runCalls = result.module.functions[2]!.blocks.flatMap((b) =>
+    b.instructions.filter((op) => op.kind === "call"),
+  );
+  // Both SubA and SubB arms tail-merged into a single call site.
+  assert.equal(runCalls.length, 1);
+  assert.equal(runCalls[0]?.kind === "call" && runCalls[0].target, refTwin.id);
+});
+
+test("pruneDeadRecordReads drops dead prototype-link and method-field reads while keeping instance guards and open records", () => {
+  // Record 0: Base.proto { method: reference }
+  // Record 1: Sub.proto { parent: reference }
+  // Record 2: Sub { proto: reference, value: number }
+  // Record 3: Other { proto: reference, value: number }
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: true }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "number", mutable: false },
+      ],
+    },
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "number", mutable: false },
+      ],
+    },
+  ];
+  const fn0: FunctionIR = {
+    id: 0,
+    name: "m",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "constant", id: 0, value: 1, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+  // Dead unreachable define helper taking an unknown param: must not poison
+  // closed-world field layouts for reachable allocations.
+  const deadDefine: FunctionIR = {
+    id: 1,
+    name: "deadDefine",
+    exported: false,
+    parameters: [0],
+    slots: ["reference"],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "record-new", id: 1, record: 1, arguments: [0], ...span },
+        ],
+        terminator: { kind: "return", value: 1, ...span },
+      },
+    ],
+  };
+  const init: FunctionIR = {
+    id: 2,
+    name: "init",
+    exported: true,
+    parameters: [],
+    slots: [],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 1, arguments: [1], ...span },
+          { kind: "constant", id: 3, value: 42, ...span },
+          { kind: "record-new", id: 4, record: 2, arguments: [2, 3], ...span },
+          { kind: "record-new", id: 5, record: 3, arguments: [2, 3], ...span },
+        ],
+        terminator: { kind: "return", value: 4, ...span },
+      },
+    ],
+  };
+  // dispatch(obj): checks obj is Sub (r2 -> proto slot 1), reads r1.f0 -> slot 2,
+  // reads r0.f0 -> slot 3 (dead!), returns 7; else checks Other (r3) -> returns 9.
+  const dispatch: FunctionIR = {
+    id: 3,
+    name: "dispatch",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "reference", "reference", "reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 2,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 1, ...span }],
+        terminator: {
+          kind: "record",
+          object: 1,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 2,
+          consequent: 2,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 2, slot: 2, ...span }],
+        terminator: {
+          kind: "record",
+          object: 2,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 3,
+          consequent: 3,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "constant", id: 3, value: 7, ...span }],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 4, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 4,
+          record: 3,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 5,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "constant", id: 5, value: 9, ...span }],
+        terminator: { kind: "return", value: 5, ...span },
+      },
+      {
+        id: 6,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = {
+    records,
+    functions: [fn0, deadDefine, init, dispatch],
+  };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+
+  const pruned = pruneDeadRecordReads(
+    mod,
+    100000,
+    undefined,
+    undefined,
+    [2, 3],
+  );
+  assert.ok(pruned);
+  assert.equal(pruned.rewritten, 2);
+  assert.ok(verify(pruned.module).ok, JSON.stringify(verify(pruned.module)));
+  const remainingRecordTerms = pruned.module.functions[3]!.blocks.map(
+    (b) => b.terminator,
+  ).filter((t) => t.kind === "record");
+  // Both prototype-link (r1) and method-field (r0) reads dropped; instance
+  // guards for polymorphic Sub (r2) and Other (r3) remain.
+  assert.deepEqual(
+    remainingRecordTerms.map((t) => t.record),
+    [2, 3],
+  );
+
+  // With record 1 open, neither r1 nor r0 (derived from r1.f0) may be dropped.
+  const openPruned = pruneDeadRecordReads(mod, 100000, undefined, new Set([1]));
+  assert.ok(openPruned);
+  assert.equal(openPruned.rewritten, 0);
+});
+
+test("post-prune dead-read removal and inline round inlines shrunken $direct$ref twin and threads duplicate guards", () => {
+  // Models a concrete-base class hierarchy where `scaled` starts with dead
+  // own-override `record-has` branches that keep it above the inline budget
+  // until `prune-unallocated-records` + `pruneDeadRecordReads` shrink it, then
+  // the post-prune inline round inlines `scaled$direct$ref` into `run` and
+  // threads the duplicate instance-descriptor checks.
+  const records: NonNullable<ModuleIR["records"]> = [
+    // r0: Base.proto { area, scaled }
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "reference", mutable: false },
+      ],
+    },
+    // r1: Sub.proto { area, parent }
+    {
+      byteLength: 24,
+      fields: [
+        { offset: 8, type: "reference", mutable: false },
+        { offset: 16, type: "reference", mutable: false },
+      ],
+    },
+    // r2: Base instance { ownShadow (optional), proto }
+    {
+      byteLength: 32,
+      fields: [
+        {
+          offset: 8,
+          type: "optional-reference",
+          mutable: true,
+          presenceOffset: 16,
+        },
+        { offset: 24, type: "reference", mutable: false },
+      ],
+    },
+    // r3: Sub instance { ownShadow (optional), proto, r: number }
+    {
+      byteLength: 40,
+      fields: [
+        {
+          offset: 8,
+          type: "optional-reference",
+          mutable: true,
+          presenceOffset: 16,
+        },
+        { offset: 24, type: "reference", mutable: false },
+        { offset: 32, type: "number", mutable: false },
+      ],
+    },
+  ];
+  // fn 0: Base.area() -> 0
+  const baseArea: FunctionIR = {
+    id: 0,
+    name: "baseArea",
+    exported: false,
+    parameters: [],
+    receiverSlot: 0,
+    slots: ["general"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "constant", id: 0, value: 0, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+  // fn 1: Sub.area() -> this.r
+  const subArea: FunctionIR = {
+    id: 1,
+    name: "subArea",
+    exported: false,
+    parameters: [],
+    receiverSlot: 0,
+    slots: ["general", "optional-reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "general-is", id: 1, value: 0, type: "object", ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 2, slot: 0, ...span },
+          {
+            kind: "general-value",
+            id: 3,
+            value: 2,
+            type: "reference",
+            ...span,
+          },
+          { kind: "reference-wrap", id: 4, value: 3, ...span },
+          { kind: "store", slot: 1, value: 4, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "reference-none", id: 5, ...span },
+          { kind: "store", slot: 1, value: 5, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 6, slot: 1, ...span },
+          { kind: "reference-value", id: 7, value: 6, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 7,
+          record: 3,
+          field: 2,
+          operation: "read",
+          slot: 2,
+          consequent: 4,
+          alternate: 5,
+          ...span,
+        },
+      },
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 8, slot: 2, ...span }],
+        terminator: { kind: "return", value: 8, ...span },
+      },
+      {
+        id: 5,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  // fn 2: Base.scaled(k) with receiverReference unboxing and Base/Sub dispatch.
+  const scaled: FunctionIR = {
+    id: 2,
+    name: "scaled",
+    exported: false,
+    parameters: [0],
+    receiverSlot: 1,
+    slots: [
+      "number",
+      "general",
+      "optional-reference",
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "number",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 1, ...span },
+          { kind: "general-is", id: 1, value: 0, type: "object", ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 2, slot: 1, ...span },
+          {
+            kind: "general-value",
+            id: 3,
+            value: 2,
+            type: "reference",
+            ...span,
+          },
+          { kind: "reference-wrap", id: 4, value: 3, ...span },
+          { kind: "store", slot: 2, value: 4, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "reference-none", id: 5, ...span },
+          { kind: "store", slot: 2, value: 5, ...span },
+        ],
+        terminator: { kind: "jump", target: 3, ...span },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 6, slot: 2, ...span },
+          { kind: "reference-value", id: 7, value: 6, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 7,
+          record: 2,
+          field: 1,
+          operation: "read",
+          slot: 3,
+          consequent: 4,
+          alternate: 6,
+          ...span,
+        },
+      },
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 8, slot: 3, ...span }],
+        terminator: {
+          kind: "record",
+          object: 8,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 4,
+          consequent: 5,
+          alternate: 10,
+          ...span,
+        },
+      },
+      {
+        id: 5,
+        instructions: [
+          { kind: "load", id: 9, slot: 2, ...span },
+          { kind: "reference-value", id: 10, value: 9, ...span },
+          { kind: "general-wrap", id: 11, value: 10, ...span },
+          { kind: "load", id: 12, slot: 4, ...span },
+          {
+            kind: "call-indirect",
+            id: 13,
+            target: 0,
+            callee: 12,
+            receiver: 11,
+            arguments: [],
+            ...span,
+          },
+          { kind: "store", slot: 7, value: 13, ...span },
+        ],
+        terminator: { kind: "jump", target: 9, ...span },
+      },
+      {
+        id: 6,
+        instructions: [
+          { kind: "load", id: 14, slot: 2, ...span },
+          { kind: "reference-value", id: 15, value: 14, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 15,
+          record: 3,
+          field: 1,
+          operation: "read",
+          slot: 5,
+          consequent: 7,
+          alternate: 10,
+          ...span,
+        },
+      },
+      {
+        id: 7,
+        instructions: [{ kind: "load", id: 16, slot: 5, ...span }],
+        terminator: {
+          kind: "record",
+          object: 16,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 6,
+          consequent: 8,
+          alternate: 10,
+          ...span,
+        },
+      },
+      {
+        id: 8,
+        instructions: [
+          { kind: "load", id: 17, slot: 2, ...span },
+          { kind: "reference-value", id: 18, value: 17, ...span },
+          { kind: "general-wrap", id: 19, value: 18, ...span },
+          { kind: "load", id: 20, slot: 6, ...span },
+          {
+            kind: "call-indirect",
+            id: 21,
+            target: 0,
+            callee: 20,
+            receiver: 19,
+            arguments: [],
+            ...span,
+          },
+          { kind: "store", slot: 7, value: 21, ...span },
+        ],
+        terminator: { kind: "jump", target: 9, ...span },
+      },
+      {
+        id: 9,
+        instructions: [
+          { kind: "load", id: 22, slot: 7, ...span },
+          { kind: "load", id: 23, slot: 0, ...span },
+          {
+            kind: "binary",
+            id: 24,
+            operator: "*",
+            left: 22,
+            right: 23,
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 24, ...span },
+      },
+      {
+        id: 10,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  // fn 3: init() allocates Base.proto, Sub.proto, Base, Sub.
+  const init: FunctionIR = {
+    id: 3,
+    name: "init",
+    exported: true,
+    parameters: [],
+    slots: [],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "function-new", id: 1, target: 1, ...span },
+          { kind: "function-new", id: 2, target: 2, ...span },
+          { kind: "record-new", id: 3, record: 0, arguments: [0, 2], ...span },
+          { kind: "record-new", id: 4, record: 1, arguments: [1, 3], ...span },
+          {
+            kind: "record-new",
+            id: 5,
+            record: 2,
+            arguments: [undefined, 3],
+            ...span,
+          },
+          { kind: "constant", id: 6, value: 5, ...span },
+          {
+            kind: "record-new",
+            id: 7,
+            record: 3,
+            arguments: [undefined, 4, 6],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 7, ...span },
+      },
+    ],
+  };
+  // fn 4: run(s) dispatches s.scaled(2) across Base (r2) and Sub (r3) with
+  // never-written ownShadow `record-has` checks.
+  const run: FunctionIR = {
+    id: 4,
+    name: "run",
+    exported: true,
+    parameters: [0],
+    slots: [
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "reference",
+      "optional-reference",
+      "number",
+    ],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 2,
+          field: 1,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 5,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          {
+            kind: "record-has",
+            id: 2,
+            object: 1,
+            record: 2,
+            field: 0,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 2,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 3, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 3,
+          record: 2,
+          field: 0,
+          operation: "read",
+          slot: 6,
+          consequent: 11,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 4, slot: 1, ...span }],
+        terminator: {
+          kind: "record",
+          object: 4,
+          record: 0,
+          field: 1,
+          operation: "read",
+          slot: 2,
+          consequent: 4,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 4,
+        instructions: [
+          { kind: "constant", id: 5, value: 2, ...span },
+          { kind: "load", id: 6, slot: 0, ...span },
+          { kind: "general-wrap", id: 7, value: 6, ...span },
+          { kind: "load", id: 8, slot: 2, ...span },
+          {
+            kind: "call-indirect",
+            id: 9,
+            target: 2,
+            callee: 8,
+            receiver: 7,
+            arguments: [5],
+            ...span,
+          },
+          { kind: "store", slot: 7, value: 9, ...span },
+        ],
+        terminator: { kind: "jump", target: 12, ...span },
+      },
+      {
+        id: 5,
+        instructions: [{ kind: "load", id: 10, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 10,
+          record: 3,
+          field: 1,
+          operation: "read",
+          slot: 3,
+          consequent: 6,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 6,
+        instructions: [
+          { kind: "load", id: 11, slot: 0, ...span },
+          {
+            kind: "record-has",
+            id: 12,
+            object: 11,
+            record: 3,
+            field: 0,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 12,
+          consequent: 7,
+          alternate: 8,
+          ...span,
+        },
+      },
+      {
+        id: 7,
+        instructions: [{ kind: "load", id: 13, slot: 0, ...span }],
+        terminator: {
+          kind: "record",
+          object: 13,
+          record: 3,
+          field: 0,
+          operation: "read",
+          slot: 6,
+          consequent: 11,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 8,
+        instructions: [{ kind: "load", id: 14, slot: 3, ...span }],
+        terminator: {
+          kind: "record",
+          object: 14,
+          record: 1,
+          field: 1,
+          operation: "read",
+          slot: 4,
+          consequent: 9,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 9,
+        instructions: [{ kind: "load", id: 15, slot: 4, ...span }],
+        terminator: {
+          kind: "record",
+          object: 15,
+          record: 0,
+          field: 1,
+          operation: "read",
+          slot: 5,
+          consequent: 10,
+          alternate: 13,
+          ...span,
+        },
+      },
+      {
+        id: 10,
+        instructions: [
+          { kind: "constant", id: 16, value: 2, ...span },
+          { kind: "load", id: 17, slot: 0, ...span },
+          { kind: "general-wrap", id: 18, value: 17, ...span },
+          { kind: "load", id: 19, slot: 5, ...span },
+          {
+            kind: "call-indirect",
+            id: 20,
+            target: 2,
+            callee: 19,
+            receiver: 18,
+            arguments: [16],
+            ...span,
+          },
+          { kind: "store", slot: 7, value: 20, ...span },
+        ],
+        terminator: { kind: "jump", target: 12, ...span },
+      },
+      {
+        id: 11,
+        instructions: [
+          { kind: "constant", id: 21, value: 2, ...span },
+          { kind: "load", id: 22, slot: 0, ...span },
+          { kind: "general-wrap", id: 23, value: 22, ...span },
+          { kind: "load", id: 24, slot: 6, ...span },
+          { kind: "reference-value", id: 25, value: 24, ...span },
+          {
+            kind: "call-indirect",
+            id: 26,
+            target: 2,
+            callee: 25,
+            receiver: 23,
+            arguments: [21],
+            ...span,
+          },
+          { kind: "store", slot: 7, value: 26, ...span },
+        ],
+        terminator: { kind: "jump", target: 12, ...span },
+      },
+      {
+        id: 12,
+        instructions: [{ kind: "load", id: 27, slot: 7, ...span }],
+        terminator: { kind: "return", value: 27, ...span },
+      },
+      {
+        id: 13,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = {
+    records,
+    functions: [baseArea, subArea, scaled, init, run],
+  };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const remarks: OptimizationRemark[] = [];
+  const optimized = optimizeModule(mod, 20000000, {
+    devirtualizeClosures: true,
+    closedRecords: true,
+    observer: { remark: (r) => remarks.push(r) },
+  });
+  assert.ok(
+    verify(optimized.module).ok,
+    JSON.stringify(verify(optimized.module)),
+  );
+  const optRun = optimized.module.functions[4]!;
+  // Zero calls, zero call-indirect, zero general-wrap, zero prototype reads
+  // (r0, r1) remain in `run`.
+  for (const b of optRun.blocks) {
+    for (const op of b.instructions) {
+      assert.notEqual(op.kind, "call");
+      assert.notEqual(op.kind, "call-indirect");
+      assert.notEqual(op.kind, "general-wrap");
+    }
+    if (b.terminator.kind === "record") {
+      assert.ok(
+        b.terminator.record === 2 || b.terminator.record === 3,
+        "only instance-descriptor guards should remain, saw r" +
+          String(b.terminator.record),
+      );
+    }
+  }
+  // Inline remark confirms `scaled$direct$ref` was inlined into `run`.
+  assert.ok(
+    remarks.some(
+      (r) =>
+        r.pass === "inline-small-functions" &&
+        r.outcome === "applied" &&
+        r.function === "run" &&
+        r.message.includes("scaled$direct$ref"),
+    ),
+    "expected inline remark for scaled$direct$ref into run",
+  );
+  // Instance guards threaded past the duplicate inner dispatch (only 2 record
+  // terminators left: one for Base r2, one for Sub r3).
+  const recordGuards = optRun.blocks.filter(
+    (b) => b.terminator.kind === "record",
+  );
+  assert.equal(recordGuards.length, 2);
+});
+
+test("threadRecordGuardsInFunction does not thread when record read overwrites its own object slot", () => {
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+  ];
+  const fn: FunctionIR = {
+    id: 0,
+    name: "walk",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        // Overwrites slot 0 with r0.f0 (a different record, r1!) on consequent.
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 0,
+          consequent: 1,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 1, slot: 0, ...span }],
+        // Tests the newly loaded child in slot 0 against r1: must NOT be skipped.
+        terminator: {
+          kind: "record",
+          object: 1,
+          record: 1,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "load", id: 2, slot: 1, ...span }],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "constant", id: 3, value: -1, ...span }],
+        terminator: { kind: "return", value: 3, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [fn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const threaded = threadRecordGuardsInFunction(fn, records, 10000);
+  assert.ok(threaded !== undefined);
+  assert.equal(threaded.rewritten, 0);
+  const b0 = threaded.fn.blocks[0]!;
+  assert.equal(b0.terminator.kind, "record");
+  assert.equal(b0.terminator.consequent, 1);
+});
+
+test("pruneDeadRecordReads scans non-exported worker functions so polymorphic writes stay unknown", () => {
+  const records: NonNullable<ModuleIR["records"]> = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "number", mutable: false }],
+    },
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "reference", mutable: false }],
+    },
+  ];
+  // Main exported function only constructs r2 with r0 in f0.
+  const mainFn: FunctionIR = {
+    id: 0,
+    name: "main",
+    exported: true,
+    parameters: [0],
+    slots: ["reference", "reference", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 1, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 2, arguments: [1], ...span },
+          { kind: "load", id: 3, slot: 0, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          object: 3,
+          record: 2,
+          field: 0,
+          operation: "read",
+          slot: 1,
+          consequent: 1,
+          alternate: 2,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 4, slot: 1, ...span }],
+        // If r2.f0 were wrongly proven to be r0, this dead read of r0 would be dropped.
+        terminator: {
+          kind: "record",
+          object: 4,
+          record: 0,
+          field: 0,
+          operation: "read",
+          slot: 2,
+          consequent: 2,
+          alternate: 3,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [{ kind: "constant", id: 5, value: 0, ...span }],
+        terminator: { kind: "return", value: 5, ...span },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "constant", id: 6, value: 1, ...span }],
+        terminator: { kind: "return", value: 6, ...span },
+      },
+    ],
+  };
+  // Non-exported worker entrypoint constructs r2 with r1 in f0.
+  const workerFn: FunctionIR = {
+    id: 1,
+    name: "workerEntry",
+    exported: false,
+    parameters: [],
+    slots: ["reference"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 2, ...span },
+          { kind: "record-new", id: 1, record: 1, arguments: [0], ...span },
+          { kind: "record-new", id: 2, record: 2, arguments: [1], ...span },
+          { kind: "store", slot: 0, value: 2, ...span },
+        ],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [mainFn, workerFn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const pruned = pruneDeadRecordReads(mod, 100000);
+  assert.ok(pruned !== undefined);
+  assert.equal(pruned.rewritten, 0);
+  assert.equal(
+    pruned.module.functions[0]!.blocks[1]!.terminator.kind,
+    "record",
+  );
 });

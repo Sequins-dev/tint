@@ -5637,6 +5637,13 @@ function emitModuleForms(
           rt: branch.rt,
           displacement: 8,
         });
+      else if (branch.op === "tbz" || branch.op === "tbnz")
+        emit({
+          op: branch.op === "tbz" ? "tbnz" : "tbz",
+          rt: branch.rt,
+          bit: branch.bit,
+          displacement: 8,
+        });
       else throw "trap branch invariant";
       emit({ op: "brk", immediate: 3 });
       return;
@@ -5656,6 +5663,13 @@ function emitModuleForms(
         op: branch.op,
         width: branch.width,
         rt: branch.rt,
+        displacement: 0,
+      });
+    else if (branch.op === "tbz" || branch.op === "tbnz")
+      emit({
+        op: branch.op,
+        rt: branch.rt,
+        bit: branch.bit,
         displacement: 0,
       });
     else throw "trap branch invariant";
@@ -5734,7 +5748,16 @@ function emitModuleForms(
                 rt: branch.rt,
                 displacement,
               }
-            : { op: "b", displacement };
+            : branch.op === "tbz" || branch.op === "tbnz"
+              ? {
+                  op: branch.op,
+                  rt: branch.rt,
+                  bit: branch.bit,
+                  displacement,
+                }
+              : branch.op === "b"
+                ? { op: "b", displacement }
+                : fail("ENCODING", "unexpected branch island op");
       const encoded = encode(patched);
       // Out of reach even of the island: keep the fixup; the end-of-module
       // patch then moves the function to long branches as before.
@@ -5782,7 +5805,16 @@ function emitModuleForms(
                 rt: branch.rt,
                 displacement,
               }
-            : { op: "b", displacement };
+            : branch.op === "tbz" || branch.op === "tbnz"
+              ? {
+                  op: branch.op,
+                  rt: branch.rt,
+                  bit: branch.bit,
+                  displacement,
+                }
+              : branch.op === "b"
+                ? { op: "b", displacement }
+                : fail("ENCODING", "unexpected trap branch op");
       const encoded = encode(patched);
       if (!encoded.ok) {
         if (encoded.error !== "OUT_OF_RANGE" || owner === undefined)
@@ -9846,7 +9878,11 @@ function emitModuleForms(
         let tailExitBlock = -1;
         const interruptible =
           options.workerFunctions?.has(
-            fn.name.endsWith("$direct") ? fn.name.slice(0, -7) : fn.name,
+            fn.name.endsWith("$direct$ref")
+              ? fn.name.slice(0, -11)
+              : fn.name.endsWith("$direct")
+                ? fn.name.slice(0, -7)
+                : fn.name,
           ) === true;
         // Worker functions poll for stop requests at loop headers and, when
         // they call, on entry: unbounded execution passes one of them (a
