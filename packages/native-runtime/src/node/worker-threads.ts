@@ -8,18 +8,21 @@ import {
   builtinProperty,
   callObjectValue,
   closeScriptIterator,
+  constructObject,
   createArrayFromList,
   createCallableObject,
   createConstructorObject,
   createDataProperty,
   createObject,
   createRuntimeError,
+  createSymbolValue,
   createWebCustomEvent,
   createWebMessageEvent,
   deserializeWorkerError,
   ensureExoticSlots,
   exoticSlots,
   finishWebEventDispatch,
+  getOwnProperty,
   getProperty,
   getScriptIterator,
   getWebEventTargetState,
@@ -29,16 +32,21 @@ import {
   isCallableObject,
   newPromiseCapability,
   ownKeys,
+  registeredSymbol,
   removeWebEventTargetListener,
   scriptPropertyKeyOrder,
+  setPrototype,
   stepScriptIterator,
+  stringValue,
   viewObjectValue,
+  viewSymbolValue,
   wellKnownSymbol,
   type ErrorRealm,
   type ObjectCall,
   type OrdinaryObject,
   type ScriptPromiseCapability,
   type ScriptPropertyKey,
+  type SymbolValue,
   type WebEventListenerEntry,
   type WebEventTargetState,
   objectFlagArrayData,
@@ -58,11 +66,17 @@ import {
 import {
   workerUnserializableErrorCode,
   workerUnserializableErrorMessage,
+  type NativeAgentPacketEntry,
   type NativeWorkerLifecycle,
+  type NativeWorkerMetrics,
   type NativeWorkerThreadHost,
   type NativeWorkerTurnControl,
 } from "../worker-lifecycle.ts";
-import { workerThreadsChannelPublish } from "./scheduling.ts";
+import {
+  installWorkerProcessState,
+  workerEnvSnapshot,
+  workerThreadsChannelPublish,
+} from "./scheduling.ts";
 import type { NativeSharedMemoryHost } from "../shared-memory-host.ts";
 import type { NativeWaiterParkingHost } from "../shared-waiters.ts";
 import type { NativePacketMemory } from "../packet-memory.ts";
@@ -95,6 +109,10 @@ export interface NodeWorkerWeakSlots {
   create(key: unknown): unknown;
   key(cell: unknown): unknown;
 }
+export interface NodeWorkerStreamConstructors {
+  readonly Readable: ScriptObject;
+  readonly Writable: ScriptObject;
+}
 export interface NodeWorkerThreadsOptions {
   readonly threadId: number;
   readonly control: NativeWorkerTurnControl | undefined;
@@ -112,22 +130,48 @@ export interface NodeWorkerThreadsOptions {
   /** Weak-slot capability for reclaiming abandoned MessagePorts and pruning
    * collected closed-port / exited-worker receiver entries. */
   readonly weak?: NodeWorkerWeakSlots;
+  /** Monotonic clock in milliseconds for worker performance/ELU calculations. */
+  readonly now?: () => number;
+  /** True when the image carries a runtime script evaluation service for eval: true. */
+  readonly hasEvalService?: boolean;
   prepare(
     filename: string,
     resourceLimits: WorkerResourceLimits,
-  ): NodeWorkerPlan;
+    evalMode?: boolean,
+  ): NodeWorkerPlan | undefined;
 }
 export interface NodeWorkerThreads {
   readonly Worker: ScriptObject;
   readonly MessageChannel: ScriptObject;
   readonly MessagePort: ScriptObject;
+  readonly SHARE_ENV: SymbolValue;
   readonly threadId: number;
+  readonly threadName: string;
   readonly isMainThread: boolean;
   readonly isInternalThread: boolean;
   readonly receiveMessageOnPort: ScriptObject;
   readonly parentPort: ScriptObject | null;
   readonly workerData: unknown;
   readonly resourceLimits: ScriptObject;
+  /** Attach the realm's `node:events` EventEmitter constructor & prototype so
+   * `Worker.prototype` inherits from `EventEmitter.prototype`. */
+  attachEventEmitter(ctor: ScriptObject, prototype: ScriptObject): void;
+  /** Register a lazy provider that attaches `node:events` when `new Worker()`
+   * runs, avoiding eager module evaluation in child workers that never spawn
+   * workers or import `node:events`. */
+  attachEventEmitterProvider(provider: () => void): void;
+  /** Register a lazy provider for `node:stream` `Readable` and `Writable`
+   * constructors so parent-side worker stdio streams are real Node streams. */
+  attachStreamProvider(
+    provider: () => NodeWorkerStreamConstructors | undefined,
+  ): void;
+  /** True when this worker isolate was started with `{ eval: true }`. */
+  isEvalMode(): boolean;
+  /** Source text for `{ eval: true }` workers, or undefined. */
+  evalSource(): string | undefined;
+  /** Redirects bootstrap `console.log`/`console.error` output to the parent
+   * stdio port when the worker was spawned with `stdout: true` / `stderr: true`. */
+  writeStdio(fd: number, text: string): boolean;
   /** Posts as `object.postMessage(value, transfer)` does when `method`, the
    * object's postMessage, is still the intrinsic one, without a realm call
    * (the typed facade's fast path). False, having done nothing, otherwise. */
@@ -208,23 +252,284 @@ interface Endpoint {
   referenced: boolean;
   onlineEmitted: boolean;
 }
+interface FallbackListenerEntry {
+  readonly fn: ScriptObject;
+  readonly original: ScriptObject;
+  readonly once: boolean;
+}
+interface FallbackEmitterState {
+  readonly listeners: Map<ScriptPropertyKey, FallbackListenerEntry[]>;
+  maxListeners: number | undefined;
+}
+interface WorkerStdioReadable {
+  readonly stream: ScriptObject;
+  push(chunk: unknown): void;
+  end(): void;
+}
 interface WorkerState {
   readonly id: number;
   workerSlot: WorkerSlot | undefined;
-  readonly endpoint: Endpoint;
+  endpoint: Endpoint;
   child: NodeWorkerChild | undefined;
   readonly terminations: ScriptPromiseCapability[];
   exited: boolean;
+  threadName: string;
+  readonly captureStdout: boolean;
+  readonly captureStderr: boolean;
+  readonly captureStdin: boolean;
+  stdoutStream: WorkerStdioReadable | undefined;
+  stderrStream: WorkerStdioReadable | undefined;
+  stdinStream: ScriptObject | null;
+  stdioPort: NativeMessagePort | undefined;
+  stdioWatch: EventLoopHandle | undefined;
 }
 
-const resourceNames: readonly string[] = [
-  "maxYoungGenerationSizeMb",
-  "maxOldGenerationSizeMb",
-  "codeRangeSizeMb",
-  "stackSizeMb",
-];
 const emptyTransfer: readonly unknown[] = [];
 const emptyArgs: readonly unknown[] = [];
+
+const allowedExecArgvFlags: ReadonlySet<string> = new Set<string>([
+  "-C",
+  "-c",
+  "-e",
+  "-p",
+  "-r",
+  "--abort-on-uncaught-exception",
+  "--allow-addons",
+  "--allow-child-process",
+  "--allow-fs-read",
+  "--allow-fs-write",
+  "--allow-wasi",
+  "--allow-worker",
+  "--check",
+  "--conditions",
+  "--cpu-prof",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--disable-proto",
+  "--disable-warning",
+  "--disallow-code-generation-from-strings",
+  "--dns-result-order",
+  "--enable-fips",
+  "--enable-source-maps",
+  "--env-file",
+  "--env-file-if-exists",
+  "--es-module-specifier-resolution",
+  "--eval",
+  "--experimental-addon-modules",
+  "--experimental-async-context-frame",
+  "--experimental-default-type",
+  "--experimental-detect-module",
+  "--experimental-eventsource",
+  "--experimental-import-meta-resolve",
+  "--experimental-loader",
+  "--experimental-network-imports",
+  "--experimental-permission",
+  "--experimental-print-required-tla",
+  "--experimental-quic",
+  "--experimental-require-module",
+  "--experimental-sea-config",
+  "--experimental-shadow-realm",
+  "--experimental-specifier-resolution",
+  "--experimental-sqlite",
+  "--experimental-strip-types",
+  "--experimental-test-coverage",
+  "--experimental-test-module-mocks",
+  "--experimental-test-snapshots",
+  "--experimental-transform-types",
+  "--experimental-vm-modules",
+  "--experimental-wasm-modules",
+  "--experimental-webstorage",
+  "--experimental-worker-inspection",
+  "--expose-internals",
+  "--force-context-aware",
+  "--force-fips",
+  "--frozen-intrinsics",
+  "--heap-prof",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--heapsnapshot-near-heap-limit",
+  "--import",
+  "--input-type",
+  "--insecure-http-parser",
+  "--inspect",
+  "--inspect-brk",
+  "--inspect-wait",
+  "--loader",
+  "--localstorage-file",
+  "--max-http-header-size",
+  "--network-family-autoselection",
+  "--network-family-autoselection-attempt-timeout",
+  "--no-addons",
+  "--no-deprecation",
+  "--no-experimental-async-context-frame",
+  "--no-experimental-detect-module",
+  "--no-experimental-fetch",
+  "--no-experimental-require-module",
+  "--no-experimental-sqlite",
+  "--no-experimental-strip-types",
+  "--no-experimental-websocket",
+  "--no-experimental-webstorage",
+  "--no-extra-info-on-fatal-exception",
+  "--no-force-async-hooks-checks",
+  "--no-global-search-paths",
+  "--no-network-family-autoselection",
+  "--no-warnings",
+  "--node-memory-debug",
+  "--pending-deprecation",
+  "--permission",
+  "--preserve-symlinks",
+  "--preserve-symlinks-main",
+  "--print",
+  "--prof",
+  "--prof-process",
+  "--require",
+  "--secure-heap",
+  "--secure-heap-min",
+  "--stack-trace-limit",
+  "--test",
+  "--test-concurrency",
+  "--test-name-pattern",
+  "--test-only",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-shard",
+  "--test-timeout",
+  "--throw-deprecation",
+  "--tls-cipher-list",
+  "--tls-max-v1.2",
+  "--tls-max-v1.3",
+  "--tls-min-v1.0",
+  "--tls-min-v1.1",
+  "--tls-min-v1.2",
+  "--tls-min-v1.3",
+  "--trace-atomics-wait",
+  "--trace-deprecation",
+  "--trace-event-categories",
+  "--trace-event-file-pattern",
+  "--trace-exit",
+  "--trace-sigint",
+  "--trace-sync-io",
+  "--trace-tls",
+  "--trace-uncaught",
+  "--trace-warnings",
+  "--unhandled-rejections",
+  "--use-bundled-ca",
+  "--use-openssl-ca",
+  "--use-system-ca",
+  "--warning-file",
+  "--warnings",
+  "--watch",
+  "--zero-fill-buffers",
+]);
+
+const execArgvFlagsWithValue: ReadonlySet<string> = new Set<string>([
+  "-C",
+  "-e",
+  "-p",
+  "-r",
+  "--conditions",
+  "--cpu-prof-dir",
+  "--cpu-prof-interval",
+  "--cpu-prof-name",
+  "--disable-proto",
+  "--disable-warning",
+  "--dns-result-order",
+  "--env-file",
+  "--env-file-if-exists",
+  "--es-module-specifier-resolution",
+  "--eval",
+  "--experimental-default-type",
+  "--experimental-loader",
+  "--experimental-specifier-resolution",
+  "--heap-prof-dir",
+  "--heap-prof-interval",
+  "--heap-prof-name",
+  "--heapsnapshot-near-heap-limit",
+  "--import",
+  "--input-type",
+  "--loader",
+  "--localstorage-file",
+  "--max-http-header-size",
+  "--network-family-autoselection-attempt-timeout",
+  "--print",
+  "--require",
+  "--secure-heap",
+  "--secure-heap-min",
+  "--stack-trace-limit",
+  "--test-concurrency",
+  "--test-name-pattern",
+  "--test-reporter",
+  "--test-reporter-destination",
+  "--test-shard",
+  "--test-timeout",
+  "--tls-cipher-list",
+  "--trace-event-categories",
+  "--trace-event-file-pattern",
+  "--unhandled-rejections",
+  "--warning-file",
+]);
+
+function hexDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function decodeFileUrlPathname(pathname: string): string | undefined {
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  let runStart = 0;
+  for (let i = 0; i < pathname.length; i++) {
+    if (pathname.charCodeAt(i) === 37 && i + 2 < pathname.length) {
+      const h1 = hexDigit(pathname.charCodeAt(i + 1));
+      const h2 = hexDigit(pathname.charCodeAt(i + 2));
+      if (h1 >= 0 && h2 >= 0) {
+        const value = (h1 << 4) | h2;
+        if (value === 47) return undefined;
+        if (i > runStart) {
+          const encoded = encoder.encode(pathname.slice(runStart, i));
+          for (let j = 0; j < encoded.length; j++) bytes.push(encoded[j] ?? 0);
+        }
+        bytes.push(value);
+        i += 2;
+        runStart = i + 1;
+      }
+    }
+  }
+  if (runStart < pathname.length) {
+    const encoded = encoder.encode(pathname.slice(runStart));
+    for (let j = 0; j < encoded.length; j++) bytes.push(encoded[j] ?? 0);
+  }
+  return new TextDecoder().decode(new Uint8Array(bytes));
+}
+
+function isValidWorkerPathString(value: string): boolean {
+  if (value.length === 0) return false;
+  return (
+    value.startsWith("/") || value.startsWith("./") || value.startsWith("../")
+  );
+}
+
+function findInvalidExecArgvFlags(flags: readonly string[]): string[] {
+  const invalid: string[] = [];
+  for (let i = 0; i < flags.length; i++) {
+    const raw = flags[i];
+    if (raw === undefined || raw.length === 0) continue;
+    if (raw === "--") break;
+    if (!raw.startsWith("-")) continue;
+    const eq = raw.indexOf("=");
+    const name = eq >= 0 ? raw.slice(0, eq) : raw;
+    if (!allowedExecArgvFlags.has(name)) {
+      invalid.push(raw);
+    } else if (eq < 0 && execArgvFlagsWithValue.has(name)) {
+      i++;
+    }
+  }
+  return invalid;
+}
 
 /** Create the public module in a fresh realm. A host selects image-local
  * worker entry modules and owns their per-isolate startup configuration. */
@@ -255,6 +560,23 @@ export function createNodeWorkerThreads(
   const channelPrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
+  const shareEnvSymbol = registeredSymbol(
+    realm.symbolRegistry,
+    "nodejs.worker_threads.SHARE_ENV",
+  );
+  const nowOption = options.now;
+  const nowMs = (): number => (nowOption !== undefined ? nowOption() : 0);
+  let streamProvider:
+    (() => NodeWorkerStreamConstructors | undefined) | undefined = undefined;
+  let cachedStreamConstructors: NodeWorkerStreamConstructors | undefined =
+    undefined;
+  function resolveStreamConstructors():
+    NodeWorkerStreamConstructors | undefined {
+    if (cachedStreamConstructors !== undefined) return cachedStreamConstructors;
+    if (streamProvider === undefined) return undefined;
+    cachedStreamConstructors = streamProvider();
+    return cachedStreamConstructors;
+  }
   const agentWeak = realm.agent.weakStorage;
   const weak: NodeWorkerWeakSlots | undefined =
     options.weak !== undefined
@@ -312,6 +634,15 @@ export function createNodeWorkerThreads(
     child: undefined,
     terminations: [],
     exited: true,
+    threadName: "",
+    captureStdout: false,
+    captureStderr: false,
+    captureStdin: false,
+    stdoutStream: undefined,
+    stderrStream: undefined,
+    stdinStream: null,
+    stdioPort: undefined,
+    stdioWatch: undefined,
   };
   const portObjects = new Map<number, Endpoint>();
   const workerObjects = new Map<number, WorkerState>();
@@ -323,6 +654,17 @@ export function createNodeWorkerThreads(
   let workerSlotsPurgeAt = 64;
   const liveEndpoints: Endpoint[] = [];
   const liveWorkers = new Map<number, WorkerState>();
+  const activeStdioWorkers: WorkerState[] = [];
+  function removeStdioWorker(worker: WorkerState): void {
+    for (let i = activeStdioWorkers.length - 1; i >= 0; i--) {
+      if (activeStdioWorkers[i] === worker) {
+        const last = activeStdioWorkers.pop();
+        if (last !== undefined && i < activeStdioWorkers.length)
+          activeStdioWorkers[i] = last;
+        return;
+      }
+    }
+  }
   function addLiveEndpoint(endpoint: Endpoint): void {
     if (endpoint.liveIndex >= 0) return;
     endpoint.liveIndex = liveEndpoints.length;
@@ -364,17 +706,49 @@ export function createNodeWorkerThreads(
     builtinProperty(error, "message", message, true, true, hooks);
     throw error;
   }
-  function invalidArgType(message: string): never {
+  function typeErrorCoded(code: string, message: string): never {
     const error = createRuntimeError(realm, "type");
     builtinProperty(error, "message", message, true, true, hooks);
-    builtinProperty(error, "code", "ERR_INVALID_ARG_TYPE", true, true, hooks);
+    builtinProperty(error, "code", code, true, true, hooks);
     throw error;
+  }
+  function errorCoded(code: string, message: string): never {
+    const error = createRuntimeError(realm, "error", message);
+    builtinProperty(error, "code", code, true, true, hooks);
+    throw error;
+  }
+  function makeCodedError(
+    kind: "error" | "type" | "range",
+    code: string,
+    message: string,
+  ): ScriptObject {
+    const error = createRuntimeError(realm, kind, message);
+    builtinProperty(error, "code", code, true, true, hooks);
+    return error;
+  }
+  function invalidArgType(message: string): never {
+    return typeErrorCoded("ERR_INVALID_ARG_TYPE", message);
   }
   function rangeError(code: string, message: string): never {
     const error = createRuntimeError(realm, "range");
     builtinProperty(error, "message", message, true, true, hooks);
     builtinProperty(error, "code", code, true, true, hooks);
     throw error;
+  }
+  function toScriptString(value: unknown): string {
+    if (typeof value === "string") return value;
+    const converted = stringValue(value, hooks, realm);
+    if (converted.error !== "none") throw converted.value;
+    return converted.value;
+  }
+  function isArrayObject(value: unknown): ScriptObject | undefined {
+    const object = viewObjectValue(value, realm.objectPrototype);
+    if (
+      object === undefined ||
+      (object.internalFlags & objectFlagArrayData) === 0
+    )
+      return undefined;
+    return object;
   }
   function method(
     object: ScriptObject,
@@ -520,15 +894,28 @@ export function createNodeWorkerThreads(
   }
   function markWorkerExitedInMap(worker: WorkerState): void {
     liveWorkers.delete(worker.id);
+    worker.endpoint = closedEndpoint;
+    worker.child = undefined;
+    worker.stdioWatch = undefined;
+    worker.stdioPort = undefined;
     if (weak === undefined) {
-      if (workerObjects.has(worker.id))
-        workerObjects.set(worker.id, exitedWorkerState);
+      if (workerObjects.has(worker.id)) {
+        const keepStreams =
+          worker.stdoutStream !== undefined ||
+          worker.stderrStream !== undefined ||
+          worker.stdinStream !== null;
+        if (!keepStreams) workerObjects.set(worker.id, exitedWorkerState);
+      }
       return;
     }
     const slot = worker.workerSlot;
     if (slot !== undefined) {
       worker.workerSlot = undefined;
-      slot.worker = exitedWorkerState;
+      const keepStreams =
+        worker.stdoutStream !== undefined ||
+        worker.stderrStream !== undefined ||
+        worker.stdinStream !== null;
+      if (!keepStreams) slot.worker = exitedWorkerState;
       if (weak.key(slot.weakObject) === undefined)
         workerSlots.delete(worker.id);
     }
@@ -888,7 +1275,500 @@ export function createNodeWorkerThreads(
       if (cachedSingleArg === undefined) cachedSingleArg = args;
     }
   }
-  function emitZero(endpoint: Endpoint, event: string): void {
+  const fallbackEmitters = new Map<number, FallbackEmitterState>();
+  const fallbackErrorMonitor = createSymbolValue("events.errorMonitor");
+  let fallbackDefaultMaxListeners = 10;
+  function fallbackKey(value: unknown): ScriptPropertyKey {
+    const sym = viewSymbolValue(value);
+    if (sym !== undefined) return sym;
+    return toScriptString(value);
+  }
+  function fallbackState(
+    receiver: unknown,
+    createIfMissing: boolean,
+  ): {
+    readonly target: ScriptObject;
+    readonly state: FallbackEmitterState | undefined;
+  } {
+    const target = ensureObject(receiver);
+    let id = exoticSlots(target).internalIdentity;
+    if (id === 0) {
+      if (!createIfMissing) return { target, state: undefined };
+      id = realm.agent.nextObjectIdentity++;
+      ensureExoticSlots(target).internalIdentity = id;
+    }
+    let state = fallbackEmitters.get(id);
+    if (state === undefined && createIfMissing) {
+      state = {
+        listeners: new Map<ScriptPropertyKey, FallbackListenerEntry[]>(),
+        maxListeners: undefined,
+      };
+      fallbackEmitters.set(id, state);
+    }
+    return { target, state };
+  }
+  const fallbackEmitterPrototype = createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  function fallbackEmit(
+    target: ScriptObject,
+    state: FallbackEmitterState | undefined,
+    key: ScriptPropertyKey,
+    args: readonly unknown[],
+  ): boolean {
+    if (
+      key === "error" &&
+      state !== undefined &&
+      state.listeners.has(fallbackErrorMonitor)
+    ) {
+      fallbackEmit(target, state, fallbackErrorMonitor, args);
+    }
+    const list = state?.listeners.get(key);
+    if (list === undefined || list.length === 0) {
+      if (key === "error") {
+        const reason = args[0];
+        if (reason !== undefined) throw reason;
+        return errorCoded(
+          "ERR_UNHANDLED_ERROR",
+          "Unhandled error. (undefined)",
+        );
+      }
+      return false;
+    }
+    const snapshot = list.slice();
+    for (let i = 0; i < snapshot.length; i++) {
+      const entry = snapshot[i];
+      if (entry === undefined) continue;
+      if (entry.once) {
+        const current = state?.listeners.get(key);
+        if (current !== undefined) {
+          const idx = current.indexOf(entry);
+          if (idx >= 0) {
+            current.splice(idx, 1);
+            if (current.length === 0) state?.listeners.delete(key);
+          }
+        }
+      }
+      const called = callObjectValue(
+        entry.fn,
+        target,
+        args,
+        realm.objectPrototype,
+      );
+      if (called.error !== "none") throw called.value;
+    }
+    return true;
+  }
+  function fallbackAddListener(
+    receiver: unknown,
+    args: readonly unknown[],
+    once: boolean,
+    prepend: boolean,
+  ): ScriptObject {
+    const { target, state } = fallbackState(receiver, true);
+    if (state === undefined) return target;
+    const key = fallbackKey(args[0]);
+    const fn = viewObjectValue(args[1], realm.objectPrototype);
+    if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
+      return invalidArgType('The "listener" argument must be of type function');
+    if (state.listeners.has("newListener")) {
+      const nlArgs: unknown[] = [key, fn];
+      fallbackEmit(target, state, "newListener", nlArgs);
+    }
+    let registered = fn;
+    if (once) {
+      let fired = false;
+      const wrapper = createCallableObject<ScriptPropertyKey, unknown>(
+        realm.functionPrototype,
+        (thisArg, callArgs): unknown => {
+          if (fired) return undefined;
+          fired = true;
+          const called = callObjectValue(
+            fn,
+            thisArg,
+            callArgs,
+            realm.objectPrototype,
+          );
+          if (called.error !== "none") throw called.value;
+          return called.value;
+        },
+        realm.executionContext,
+      );
+      builtinProperty(wrapper, "listener", fn, true, true, hooks);
+      registered = wrapper;
+    }
+    const entry: FallbackListenerEntry = { fn: registered, original: fn, once };
+    let list = state.listeners.get(key);
+    if (list === undefined) {
+      list = [entry];
+      state.listeners.set(key, list);
+    } else if (prepend) {
+      list.unshift(entry);
+    } else {
+      list.push(entry);
+    }
+    return target;
+  }
+  const fallbackOnFn = method(
+    fallbackEmitterPrototype,
+    "on",
+    2,
+    (receiver, args): unknown =>
+      fallbackAddListener(receiver, args, false, false),
+  );
+  builtinProperty(
+    fallbackEmitterPrototype,
+    "addListener",
+    fallbackOnFn,
+    true,
+    true,
+    hooks,
+  );
+  const fallbackOnceFn = method(
+    fallbackEmitterPrototype,
+    "once",
+    2,
+    (receiver, args): unknown =>
+      fallbackAddListener(receiver, args, true, false),
+  );
+  method(
+    fallbackEmitterPrototype,
+    "prependListener",
+    2,
+    (receiver, args): unknown =>
+      fallbackAddListener(receiver, args, false, true),
+  );
+  method(
+    fallbackEmitterPrototype,
+    "prependOnceListener",
+    2,
+    (receiver, args): unknown =>
+      fallbackAddListener(receiver, args, true, true),
+  );
+  const fallbackRemoveFn = method(
+    fallbackEmitterPrototype,
+    "removeListener",
+    2,
+    (receiver, args): unknown => {
+      const { target, state } = fallbackState(receiver, false);
+      const fn = viewObjectValue(args[1], realm.objectPrototype);
+      if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
+        return invalidArgType(
+          'The "listener" argument must be of type function',
+        );
+      if (state === undefined) return target;
+      const key = fallbackKey(args[0]);
+      const list = state.listeners.get(key);
+      if (list === undefined) return target;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const entry = list[i];
+        if (entry !== undefined && (entry.fn === fn || entry.original === fn)) {
+          list.splice(i, 1);
+          if (list.length === 0) state.listeners.delete(key);
+          if (state.listeners.has("removeListener")) {
+            const rlArgs: unknown[] = [key, entry.original];
+            fallbackEmit(target, state, "removeListener", rlArgs);
+          }
+          break;
+        }
+      }
+      return target;
+    },
+  );
+  builtinProperty(
+    fallbackEmitterPrototype,
+    "off",
+    fallbackRemoveFn,
+    true,
+    true,
+    hooks,
+  );
+  method(
+    fallbackEmitterPrototype,
+    "removeAllListeners",
+    0,
+    (receiver, args): unknown => {
+      const { target, state } = fallbackState(receiver, false);
+      if (state === undefined) return target;
+      if (args.length === 0) {
+        const hasRemove = state.listeners.has("removeListener");
+        if (!hasRemove) {
+          state.listeners.clear();
+          return target;
+        }
+        const keys: ScriptPropertyKey[] = [];
+        for (const [k] of state.listeners) {
+          if (k !== "removeListener") keys.push(k);
+        }
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (k === undefined) continue;
+          const entries = state.listeners.get(k)?.slice();
+          state.listeners.delete(k);
+          if (entries !== undefined) {
+            for (let j = entries.length - 1; j >= 0; j--) {
+              const entry = entries[j];
+              if (entry !== undefined) {
+                const rlArgs: unknown[] = [k, entry.original];
+                fallbackEmit(target, state, "removeListener", rlArgs);
+              }
+            }
+          }
+        }
+        state.listeners.delete("removeListener");
+        return target;
+      }
+      const key = fallbackKey(args[0]);
+      const entries = state.listeners.get(key)?.slice();
+      state.listeners.delete(key);
+      if (entries !== undefined && state.listeners.has("removeListener")) {
+        for (let j = entries.length - 1; j >= 0; j--) {
+          const entry = entries[j];
+          if (entry !== undefined) {
+            const rlArgs: unknown[] = [key, entry.original];
+            fallbackEmit(target, state, "removeListener", rlArgs);
+          }
+        }
+      }
+      return target;
+    },
+  );
+  const fallbackEmitFn = method(
+    fallbackEmitterPrototype,
+    "emit",
+    1,
+    (receiver, args): unknown => {
+      const { target, state } = fallbackState(receiver, false);
+      const key = fallbackKey(args[0]);
+      const rest: unknown[] = [];
+      for (let i = 1; i < args.length; i++) rest.push(args[i]);
+      return fallbackEmit(target, state, key, rest);
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "listeners",
+    1,
+    (receiver, args): unknown => {
+      const { state } = fallbackState(receiver, false);
+      const list = state?.listeners.get(fallbackKey(args[0]));
+      const out: unknown[] = [];
+      if (list !== undefined) {
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i];
+          if (entry !== undefined) out.push(entry.original);
+        }
+      }
+      return createArrayFromList(out, 0, realm.arrayPrototype, realm, hooks);
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "rawListeners",
+    1,
+    (receiver, args): unknown => {
+      const { state } = fallbackState(receiver, false);
+      const list = state?.listeners.get(fallbackKey(args[0]));
+      const out: unknown[] = [];
+      if (list !== undefined) {
+        for (let i = 0; i < list.length; i++) {
+          const entry = list[i];
+          if (entry !== undefined) out.push(entry.fn);
+        }
+      }
+      return createArrayFromList(out, 0, realm.arrayPrototype, realm, hooks);
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "listenerCount",
+    1,
+    (receiver, args): unknown => {
+      const { state } = fallbackState(receiver, false);
+      const list = state?.listeners.get(fallbackKey(args[0]));
+      if (list === undefined) return 0;
+      const filter = args[1];
+      if (filter === undefined) return list.length;
+      let count = 0;
+      for (let i = 0; i < list.length; i++) {
+        const entry = list[i];
+        if (
+          entry !== undefined &&
+          (entry.fn === filter || entry.original === filter)
+        )
+          count++;
+      }
+      return count;
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "eventNames",
+    0,
+    (receiver, _args): unknown => {
+      const { state } = fallbackState(receiver, false);
+      const names: unknown[] = [];
+      if (state !== undefined) {
+        for (const [k, list] of state.listeners) {
+          if (list.length > 0) names.push(k);
+        }
+      }
+      return createArrayFromList(names, 0, realm.arrayPrototype, realm, hooks);
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "setMaxListeners",
+    1,
+    (receiver, args): unknown => {
+      const { target, state } = fallbackState(receiver, true);
+      const limit = args[0];
+      if (typeof limit !== "number")
+        return invalidArgType('The "n" argument must be of type number.');
+      if (Number.isNaN(limit) || limit < 0)
+        return rangeError(
+          "ERR_OUT_OF_RANGE",
+          'The value of "setMaxListeners" is out of range. It must be >= 0. Received ' +
+            String(limit),
+        );
+      if (state !== undefined) state.maxListeners = limit;
+      return target;
+    },
+  );
+  method(
+    fallbackEmitterPrototype,
+    "getMaxListeners",
+    0,
+    (receiver, _args): unknown => {
+      const { state } = fallbackState(receiver, false);
+      return state?.maxListeners ?? fallbackDefaultMaxListeners;
+    },
+  );
+  const FallbackEventEmitter = createConstructorObject<
+    ScriptPropertyKey,
+    unknown
+  >(
+    realm.functionPrototype,
+    (receiver, _args): unknown => {
+      if (viewObjectValue(receiver, realm.objectPrototype) !== undefined)
+        fallbackState(receiver, true);
+      return undefined;
+    },
+    (_args, target): unknown => {
+      const parent =
+        viewObjectValue(
+          read(ensureObject(target), "prototype"),
+          realm.objectPrototype,
+        ) ?? fallbackEmitterPrototype;
+      const obj = createObject<ScriptPropertyKey, unknown>(parent);
+      fallbackState(obj, true);
+      return obj;
+    },
+  );
+  header(FallbackEventEmitter, fallbackEmitterPrototype, "EventEmitter", 0);
+  builtinProperty(
+    FallbackEventEmitter,
+    "errorMonitor",
+    fallbackErrorMonitor,
+    false,
+    true,
+    hooks,
+  );
+  let activeEventEmitter: ScriptObject = FallbackEventEmitter;
+  let activeEmitterProto: ScriptObject = fallbackEmitterPrototype;
+  let activeEeOn: unknown = fallbackOnFn;
+  let activeEeAddListener: unknown = fallbackOnFn;
+  let activeEeOnce: unknown = fallbackOnceFn;
+  let activeEeEmit: unknown = fallbackEmitFn;
+  let hasExternalEventEmitter = false;
+  let eventEmitterProvider: (() => void) | undefined = undefined;
+  function ensureEventEmitter(): void {
+    if (hasExternalEventEmitter) return;
+    const provider = eventEmitterProvider;
+    if (provider === undefined) return;
+    eventEmitterProvider = undefined;
+    provider();
+  }
+
+  function workerHasJsListener(target: ScriptObject, event: string): boolean {
+    if (!hasExternalEventEmitter) {
+      const id = exoticSlots(target).internalIdentity;
+      const state = id === 0 ? undefined : fallbackEmitters.get(id);
+      if (state === undefined) return false;
+      const list = state.listeners.get(event);
+      if (list !== undefined && list.length > 0) return true;
+      if (event === "error") {
+        const mon = state.listeners.get(fallbackErrorMonitor);
+        return mon !== undefined && mon.length > 0;
+      }
+      return false;
+    }
+    const lcFn = read(target, "listenerCount");
+    const lcObj = viewObjectValue(lcFn, realm.objectPrototype);
+    if (
+      lcObj !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(lcObj)
+    ) {
+      const lcArgs: unknown[] = [event];
+      const res = callObjectValue(lcObj, target, lcArgs, realm.objectPrototype);
+      const count = res.value;
+      if (res.error === "none" && typeof count === "number" && count > 0)
+        return true;
+    }
+    if (event === "error") {
+      const monSym = read(activeEventEmitter, "errorMonitor");
+      if (
+        monSym !== undefined &&
+        lcObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(lcObj)
+      ) {
+        const monArgs: unknown[] = [monSym];
+        const res = callObjectValue(
+          lcObj,
+          target,
+          monArgs,
+          realm.objectPrototype,
+        );
+        const count = res.value;
+        if (res.error === "none" && typeof count === "number" && count > 0)
+          return true;
+      }
+    }
+    return false;
+  }
+  function workerCanSkipJsEmit(target: ScriptObject): boolean {
+    if (!hasExternalEventEmitter) {
+      const id = exoticSlots(target).internalIdentity;
+      const state = id === 0 ? undefined : fallbackEmitters.get(id);
+      if (state !== undefined && state.listeners.size > 0) return false;
+      return read(target, "emit") === activeEeEmit;
+    }
+    const tintEvents = viewObjectValue(
+      read(target, "_tintEvents"),
+      realm.objectPrototype,
+    );
+    if (tintEvents !== undefined) {
+      const listenersObj = viewObjectValue(
+        read(tintEvents, "listeners"),
+        realm.objectPrototype,
+      );
+      if (
+        listenersObj !== undefined &&
+        ownKeys<ScriptPropertyKey, unknown>(
+          listenersObj,
+          scriptPropertyKeyOrder,
+        ).length > 0
+      )
+        return false;
+    }
+    return read(target, "emit") === activeEeEmit;
+  }
+  function invokeTypedListeners(
+    endpoint: Endpoint,
+    event: string,
+    hasArg: boolean,
+    arg: unknown,
+  ): boolean {
     const all = endpoint.listeners;
     let first: Listener | undefined;
     let snapshot: Listener[] | undefined;
@@ -902,41 +1782,102 @@ export function createNodeWorkerThreads(
         snapshot.push(entry);
       }
     }
-    if (first === undefined) return;
+    if (first === undefined) return false;
     if (snapshot === undefined) {
-      invokeListener(endpoint, first, emptyArgs);
-      return;
+      if (hasArg) invokeListenerOne(endpoint, first, arg);
+      else invokeListener(endpoint, first, emptyArgs);
+      return true;
     }
     for (let index = 0; index < snapshot.length; index++) {
       const listener = snapshot[index];
-      if (listener !== undefined) invokeListener(endpoint, listener, emptyArgs);
+      if (listener !== undefined) {
+        if (hasArg) invokeListenerOne(endpoint, listener, arg);
+        else invokeListener(endpoint, listener, emptyArgs);
+      }
     }
+    return true;
+  }
+  function emitZero(endpoint: Endpoint, event: string): void {
+    const hadTyped = invokeTypedListeners(endpoint, event, false, undefined);
+    const target = endpointObject(endpoint);
+    if (target === undefined) return;
+    if (hadTyped && workerCanSkipJsEmit(target)) return;
+    const emitFn = read(target, "emit");
+    const emitObj = viewObjectValue(emitFn, realm.objectPrototype);
+    if (
+      emitObj === undefined ||
+      !isCallableObject<ScriptPropertyKey, unknown>(emitObj)
+    )
+      return;
+    const emitArgs: unknown[] = [event];
+    const called = callObjectValue(
+      emitObj,
+      target,
+      emitArgs,
+      realm.objectPrototype,
+    );
+    if (called.error !== "none") throw called.value;
   }
   function emitOne(endpoint: Endpoint, event: string, arg: unknown): void {
-    const all = endpoint.listeners;
-    let first: Listener | undefined;
-    let snapshot: Listener[] | undefined;
-    for (let index = 0; index < all.length; index++) {
-      const entry = all[index];
-      if (entry === undefined || !entry.active || entry.event !== event)
-        continue;
-      if (first === undefined) first = entry;
-      else {
-        if (snapshot === undefined) snapshot = [first];
-        snapshot.push(entry);
+    const hadTyped = invokeTypedListeners(endpoint, event, true, arg);
+    const target = endpointObject(endpoint);
+    if (target === undefined) {
+      if (!hadTyped && event === "error") throw arg;
+      return;
+    }
+    if (hadTyped) {
+      if (event === "error") {
+        if (!workerHasJsListener(target, "error")) return;
+      } else if (workerCanSkipJsEmit(target)) {
+        return;
       }
     }
-    if (first === undefined) {
-      if (event === "error") throw arg;
+    const emitFn = read(target, "emit");
+    const emitObj = viewObjectValue(emitFn, realm.objectPrototype);
+    if (
+      emitObj === undefined ||
+      !isCallableObject<ScriptPropertyKey, unknown>(emitObj)
+    ) {
+      if (!hadTyped && event === "error") throw arg;
       return;
     }
-    if (snapshot === undefined) {
-      invokeListenerOne(endpoint, first, arg);
-      return;
+    const emitArgs: unknown[] = [event, arg];
+    const called = callObjectValue(
+      emitObj,
+      target,
+      emitArgs,
+      realm.objectPrototype,
+    );
+    if (called.error !== "none") throw called.value;
+  }
+  function removeWorkerListeners(
+    endpoint: Endpoint,
+    target: ScriptObject | undefined,
+    event?: string,
+  ): void {
+    if (event === undefined) {
+      endpoint.listeners.length = 0;
+    } else {
+      for (let i = endpoint.listeners.length - 1; i >= 0; i--) {
+        const entry = endpoint.listeners[i];
+        if (entry !== undefined && entry.event === event)
+          endpoint.listeners.splice(i, 1);
+      }
     }
-    for (let index = 0; index < snapshot.length; index++) {
-      const listener = snapshot[index];
-      if (listener !== undefined) invokeListenerOne(endpoint, listener, arg);
+    if (target === undefined) return;
+    const removeAllFn = read(target, "removeAllListeners");
+    const removeAllObj = viewObjectValue(removeAllFn, realm.objectPrototype);
+    if (
+      removeAllObj !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(removeAllObj)
+    ) {
+      const removeArgs: readonly unknown[] =
+        event === undefined ? emptyArgs : [event];
+      callObjectValue(removeAllObj, target, removeArgs, realm.objectPrototype);
+    }
+    if (event === undefined && !hasExternalEventEmitter) {
+      const id = exoticSlots(target).internalIdentity;
+      if (id !== 0) fallbackEmitters.delete(id);
     }
   }
   const neverExited = (_receiver: unknown): boolean => false;
@@ -948,91 +1889,6 @@ export function createNodeWorkerThreads(
       if (endpoint !== undefined && !endpoint.closed && !endpoint.port.isOpen())
         closePort(endpoint, false);
     }
-  }
-  function eventMethods(
-    prototype: ScriptObject,
-    state: (receiver: unknown) => Endpoint,
-    exited: (receiver: unknown) => boolean,
-  ): void {
-    function add(
-      receiver: unknown,
-      args: readonly unknown[],
-      once: boolean,
-    ): unknown {
-      const endpoint = state(receiver);
-      const name = args[0];
-      if (typeof name !== "string")
-        return invalidArgType('The "type" argument must be of type string');
-      const fn = viewObjectValue(args[1], realm.objectPrototype);
-      if (fn === undefined || !isCallableObject<ScriptPropertyKey, unknown>(fn))
-        return invalidArgType(
-          'The "listener" argument must be of type function',
-        );
-      if (endpoint.closed && (!endpoint.isWorker || exited(receiver)))
-        return receiver;
-      endpoint.listeners.push({ event: name, fn, once, active: true });
-      syncPortWatch(endpoint);
-      return receiver;
-    }
-    const on: ObjectCall<unknown> = (receiver, args): unknown =>
-      add(receiver, args, false);
-    const onFn = method(prototype, "on", 2, on);
-    const onId = realm.agent.nextObjectIdentity++;
-    ensureExoticSlots(onFn).internalIdentity = onId;
-    listenMethods.push({ identity: onId, once: false, state });
-    const addListenerFn = method(prototype, "addListener", 2, on);
-    const addListenerId = realm.agent.nextObjectIdentity++;
-    ensureExoticSlots(addListenerFn).internalIdentity = addListenerId;
-    listenMethods.push({
-      identity: addListenerId,
-      once: false,
-      state,
-    });
-    const onceFn = method(prototype, "once", 2, (receiver, args): unknown =>
-      add(receiver, args, true),
-    );
-    const onceId = realm.agent.nextObjectIdentity++;
-    ensureExoticSlots(onceFn).internalIdentity = onceId;
-    listenMethods.push({
-      identity: onceId,
-      once: true,
-      state,
-    });
-    const remove: ObjectCall<unknown> = (receiver, args): unknown => {
-      const endpoint = state(receiver);
-      for (let index = endpoint.listeners.length - 1; index >= 0; index--) {
-        const listener = endpoint.listeners[index];
-        if (
-          listener !== undefined &&
-          listener.active &&
-          listener.event === args[0] &&
-          listener.fn === args[1]
-        ) {
-          endpoint.listeners.splice(index, 1);
-          syncPortWatch(endpoint);
-          break;
-        }
-      }
-      return receiver;
-    };
-    method(prototype, "removeListener", 2, remove);
-    method(prototype, "off", 2, remove);
-    const post = method(
-      prototype,
-      "postMessage",
-      2,
-      (receiver, args): unknown => {
-        const endpoint = state(receiver);
-        if (exited(receiver)) return undefined;
-        const list = transferList(args[1], true);
-        messages.send(endpoint.port, args[0], list);
-        if (list.length !== 0) pruneTransferred(list);
-        return undefined;
-      },
-    );
-    const postId = realm.agent.nextObjectIdentity++;
-    ensureExoticSlots(post).internalIdentity = postId;
-    postMethods.push({ identity: postId, state, exited });
   }
   function syncPortWatch(endpoint: Endpoint): void {
     if (endpoint.isWorker || endpoint.closed || !endpoint.port.isOpen()) return;
@@ -1645,24 +2501,29 @@ export function createNodeWorkerThreads(
   );
   header(MessageChannel, channelPrototype, "MessageChannel", 0);
 
+  function toBool(value: unknown): boolean {
+    if (
+      value === undefined ||
+      value === null ||
+      value === false ||
+      value === 0 ||
+      value === ""
+    )
+      return false;
+    if (typeof value === "number" && Number.isNaN(value)) return false;
+    return true;
+  }
   function limits(value: unknown): WorkerResourceLimits {
-    const object = value === undefined ? undefined : ensureObject(value);
-    const names =
-      object === undefined
-        ? []
-        : ownKeys<ScriptPropertyKey, unknown>(object, scriptPropertyKeyOrder);
-    for (const name of names)
-      if (typeof name !== "string" || !resourceNames.includes(name))
-        return typeError("Unsupported Worker resource limit");
+    const object = viewObjectValue(value, realm.objectPrototype);
     function amount(name: string): number | undefined {
-      const setting = object === undefined ? undefined : read(object, name);
-      if (setting === undefined) return undefined;
+      if (object === undefined) return undefined;
+      const setting = read(object, name);
       if (
         typeof setting !== "number" ||
         !Number.isFinite(setting) ||
         setting <= 0
       )
-        return typeError("Invalid Worker resource limit " + name);
+        return undefined;
       return setting;
     }
     return {
@@ -1679,67 +2540,728 @@ export function createNodeWorkerThreads(
       realm.objectPrototype,
     );
     if (limits !== undefined) {
-      if (limits.maxYoungGenerationSizeMb !== undefined)
-        property(
-          object,
-          "maxYoungGenerationSizeMb",
-          limits.maxYoungGenerationSizeMb,
-        );
-      if (limits.maxOldGenerationSizeMb !== undefined)
-        property(
-          object,
-          "maxOldGenerationSizeMb",
-          limits.maxOldGenerationSizeMb,
-        );
-      if (limits.codeRangeSizeMb !== undefined)
-        property(object, "codeRangeSizeMb", limits.codeRangeSizeMb);
-      if (limits.stackSizeMb !== undefined)
-        property(object, "stackSizeMb", limits.stackSizeMb);
+      property(
+        object,
+        "maxYoungGenerationSizeMb",
+        limits.maxYoungGenerationSizeMb ?? 0,
+      );
+      property(
+        object,
+        "maxOldGenerationSizeMb",
+        limits.maxOldGenerationSizeMb ?? 0,
+      );
+      property(object, "codeRangeSizeMb", limits.codeRangeSizeMb ?? 0);
+      property(object, "stackSizeMb", limits.stackSizeMb ?? 0);
     }
     return object;
+  }
+  function createFallbackReadable(initialEnded: boolean): WorkerStdioReadable {
+    const stream = createObject<ScriptPropertyKey, unknown>(activeEmitterProto);
+    const id = realm.agent.nextObjectIdentity++;
+    ensureExoticSlots(stream).internalIdentity = id;
+    if (hasExternalEventEmitter) {
+      callObjectValue(
+        activeEventEmitter,
+        stream,
+        emptyArgs,
+        realm.objectPrototype,
+      );
+    }
+    const queue: unknown[] = [];
+    let encoding: string | undefined = undefined;
+    let ended = initialEnded;
+    let endEmitted = false;
+    let flowing = false;
+    const waiters: ScriptPromiseCapability[] = [];
+    function formatChunk(chunk: unknown): unknown {
+      if (encoding === undefined) return chunk;
+      if (typeof chunk === "string") return chunk;
+      const obj = viewObjectValue(chunk, realm.objectPrototype);
+      if (obj !== undefined) {
+        const buf = exoticSlots(obj).internalTypedArrayData;
+        if (buf !== undefined) {
+          const abData = exoticSlots(buf.buffer).internalArrayBufferData?.data;
+          if (abData !== undefined) {
+            const len =
+              buf.length !== undefined
+                ? buf.length
+                : Math.max(0, abData.length - buf.byteOffset);
+            const slice = abData.subarray(
+              buf.byteOffset,
+              Math.min(abData.length, buf.byteOffset + len),
+            );
+            return new TextDecoder().decode(slice);
+          }
+        }
+      }
+      return toScriptString(chunk);
+    }
+    function emitStream(event: string, arg?: unknown): void {
+      const emitFn = read(stream, "emit");
+      const emitObj = viewObjectValue(emitFn, realm.objectPrototype);
+      if (
+        emitObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(emitObj)
+      ) {
+        const emitArgs: unknown[] = arg === undefined ? [event] : [event, arg];
+        callObjectValue(emitObj, stream, emitArgs, realm.objectPrototype);
+      }
+    }
+    function makeIterResult(value: unknown, done: boolean): ScriptObject {
+      const r = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+      property(r, "value", value);
+      property(r, "done", done);
+      return r;
+    }
+    function flush(): void {
+      while (waiters.length > 0 && queue.length > 0) {
+        const waiter = waiters.shift();
+        const item = queue.shift();
+        if (waiter !== undefined)
+          waiter.resolve(makeIterResult(formatChunk(item), false));
+      }
+      if (flowing) {
+        while (queue.length > 0) {
+          const item = queue.shift();
+          emitStream("data", formatChunk(item));
+        }
+      }
+      if (ended && queue.length === 0) {
+        while (waiters.length > 0) {
+          const waiter = waiters.shift();
+          if (waiter !== undefined)
+            waiter.resolve(makeIterResult(undefined, true));
+        }
+        if (flowing && !endEmitted) {
+          endEmitted = true;
+          emitStream("end");
+          emitStream("close");
+        }
+      }
+    }
+    property(stream, "readable", true);
+    method(stream, "setEncoding", 1, (_r, args): unknown => {
+      encoding = args[0] === undefined ? undefined : toScriptString(args[0]);
+      return stream;
+    });
+    method(stream, "read", 0, (_r, _args): unknown => {
+      if (queue.length === 0) return null;
+      return formatChunk(queue.shift());
+    });
+    method(stream, "resume", 0, (_r, _args): unknown => {
+      flowing = true;
+      flush();
+      return stream;
+    });
+    method(stream, "pause", 0, (_r, _args): unknown => {
+      flowing = false;
+      return stream;
+    });
+    method(stream, "destroy", 0, (_r, _args): unknown => {
+      ended = true;
+      queue.length = 0;
+      flush();
+      return stream;
+    });
+    const baseOn = read(stream, "on");
+    const baseOnObj = viewObjectValue(baseOn, realm.objectPrototype);
+    const wrapOn: ObjectCall<unknown> = (receiver, args): unknown => {
+      if (
+        baseOnObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(baseOnObj)
+      ) {
+        const res = callObjectValue(
+          baseOnObj,
+          receiver,
+          args,
+          realm.objectPrototype,
+        );
+        if (res.error !== "none") throw res.value;
+      }
+      if (args[0] === "data") {
+        flowing = true;
+        reactor.loop.enqueuePending(flush);
+      }
+      return receiver;
+    };
+    method(stream, "on", 2, wrapOn);
+    method(stream, "addListener", 2, wrapOn);
+    const asyncIterSym = wellKnownSymbol(realm.symbolRegistry, "asyncIterator");
+    const asyncIterFn = builtinFunction(
+      realm.functionPrototype,
+      "[Symbol.asyncIterator]",
+      0,
+      (_r, _args): unknown => {
+        const iterator = createObject<ScriptPropertyKey, unknown>(
+          realm.objectPrototype,
+        );
+        method(iterator, "next", 0, (_ir, _ia): unknown => {
+          const ctor = realm.promiseConstructor;
+          if (ctor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+          const cap = newPromiseCapability(ctor, realm, hooks);
+          if (queue.length > 0) {
+            cap.resolve(makeIterResult(formatChunk(queue.shift()), false));
+          } else if (ended) {
+            cap.resolve(makeIterResult(undefined, true));
+          } else {
+            waiters.push(cap);
+          }
+          return cap.promise;
+        });
+        method(iterator, "return", 0, (_ir, _ia): unknown => {
+          const ctor = realm.promiseConstructor;
+          if (ctor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+          const cap = newPromiseCapability(ctor, realm, hooks);
+          cap.resolve(makeIterResult(undefined, true));
+          return cap.promise;
+        });
+        builtinProperty(
+          iterator,
+          asyncIterSym,
+          builtinFunction(
+            realm.functionPrototype,
+            "[Symbol.asyncIterator]",
+            0,
+            (_ir, _ia): unknown => iterator,
+            hooks,
+          ),
+          true,
+          true,
+          hooks,
+        );
+        return iterator;
+      },
+      hooks,
+    );
+    builtinProperty(stream, asyncIterSym, asyncIterFn, true, true, hooks);
+    return {
+      stream,
+      push(chunk: unknown): void {
+        if (ended) return;
+        queue.push(chunk);
+        flush();
+      },
+      end(): void {
+        if (ended) return;
+        ended = true;
+        flush();
+      },
+    };
+  }
+  function createParentReadable(initialEnded: boolean): WorkerStdioReadable {
+    const ctors = resolveStreamConstructors();
+    if (ctors !== undefined) {
+      const opts = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      method(opts, "read", 0, (_r, _a): unknown => undefined);
+      const ctorArgs: unknown[] = [opts];
+      const built = constructObject<ScriptPropertyKey, unknown>(
+        ctors.Readable,
+        ctorArgs,
+        { object: ctors.Readable, value: ctors.Readable },
+        undefined,
+      );
+      if (built.error === "none") {
+        const stream = viewObjectValue(built.value, realm.objectPrototype);
+        if (stream !== undefined) {
+          let ended = false;
+          const pushMethod = read(stream, "push");
+          const pushObj = viewObjectValue(pushMethod, realm.objectPrototype);
+          const wrapper: WorkerStdioReadable = {
+            stream,
+            push(chunk: unknown): void {
+              if (ended || pushObj === undefined) return;
+              const pushArgs: unknown[] = [chunk];
+              callObjectValue(pushObj, stream, pushArgs, realm.objectPrototype);
+            },
+            end(): void {
+              if (ended || pushObj === undefined) return;
+              ended = true;
+              const endArgs: unknown[] = [null];
+              callObjectValue(pushObj, stream, endArgs, realm.objectPrototype);
+            },
+          };
+          if (initialEnded) wrapper.end();
+          return wrapper;
+        }
+      }
+    }
+    return createFallbackReadable(initialEnded);
+  }
+  function createParentWritable(
+    onWrite: (chunk: unknown) => void,
+    onEnd: () => void,
+  ): ScriptObject {
+    const ctors = resolveStreamConstructors();
+    if (ctors !== undefined) {
+      const opts = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      method(opts, "write", 3, (_r, args): unknown => {
+        onWrite(args[0]);
+        const cb = viewObjectValue(args[2], realm.objectPrototype);
+        if (
+          cb !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(cb)
+        )
+          callObjectValue(cb, undefined, emptyArgs, realm.objectPrototype);
+        return undefined;
+      });
+      method(opts, "final", 1, (_r, args): unknown => {
+        onEnd();
+        const cb = viewObjectValue(args[0], realm.objectPrototype);
+        if (
+          cb !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(cb)
+        )
+          callObjectValue(cb, undefined, emptyArgs, realm.objectPrototype);
+        return undefined;
+      });
+      const ctorArgs: unknown[] = [opts];
+      const built = constructObject<ScriptPropertyKey, unknown>(
+        ctors.Writable,
+        ctorArgs,
+        { object: ctors.Writable, value: ctors.Writable },
+        undefined,
+      );
+      if (built.error === "none") {
+        const stream = viewObjectValue(built.value, realm.objectPrototype);
+        if (stream !== undefined) return stream;
+      }
+    }
+    const stream = createObject<ScriptPropertyKey, unknown>(activeEmitterProto);
+    const id = realm.agent.nextObjectIdentity++;
+    ensureExoticSlots(stream).internalIdentity = id;
+    if (hasExternalEventEmitter) {
+      callObjectValue(
+        activeEventEmitter,
+        stream,
+        emptyArgs,
+        realm.objectPrototype,
+      );
+    }
+    property(stream, "writable", true);
+    method(stream, "write", 1, (_r, args): unknown => {
+      onWrite(args[0]);
+      const maybeCb =
+        typeof args[1] === "function" ||
+        viewObjectValue(args[1], realm.objectPrototype) !== undefined
+          ? args[1]
+          : args[2];
+      const cb = viewObjectValue(maybeCb, realm.objectPrototype);
+      if (cb !== undefined && isCallableObject<ScriptPropertyKey, unknown>(cb))
+        callObjectValue(cb, undefined, emptyArgs, realm.objectPrototype);
+      return true;
+    });
+    method(stream, "end", 0, (_r, args): unknown => {
+      if (args.length > 0 && args[0] !== undefined) {
+        const firstObj = viewObjectValue(args[0], realm.objectPrototype);
+        if (
+          firstObj !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(firstObj)
+        ) {
+          onEnd();
+          callObjectValue(
+            firstObj,
+            undefined,
+            emptyArgs,
+            realm.objectPrototype,
+          );
+          return stream;
+        }
+        onWrite(args[0]);
+      }
+      onEnd();
+      const cb = viewObjectValue(args[args.length - 1], realm.objectPrototype);
+      if (cb !== undefined && isCallableObject<ScriptPropertyKey, unknown>(cb))
+        callObjectValue(cb, undefined, emptyArgs, realm.objectPrototype);
+      return stream;
+    });
+    method(stream, "destroy", 0, (_r, _args): unknown => {
+      onEnd();
+      return stream;
+    });
+    return stream;
+  }
+  function parseWorkerFilename(
+    input: unknown,
+    evalMode: boolean,
+  ): {
+    readonly raw: string;
+    readonly path: string;
+    readonly isUrl: boolean;
+  } {
+    if (typeof input === "string") {
+      return { raw: input, path: input, isUrl: false };
+    }
+    if (evalMode) {
+      return invalidArgType('The "filename" argument must be of type string.');
+    }
+    const obj = viewObjectValue(input, realm.objectPrototype);
+    if (obj !== undefined) {
+      const isUrlSlot = exoticSlots(obj).internalURL !== undefined;
+      const href = read(obj, "href");
+      const protocol = read(obj, "protocol");
+      const origin = read(obj, "origin");
+      if (
+        isUrlSlot ||
+        (typeof href === "string" &&
+          typeof protocol === "string" &&
+          typeof origin === "string")
+      ) {
+        if (protocol !== "file:")
+          return typeErrorCoded(
+            "ERR_INVALID_URL_SCHEME",
+            "The URL must be of scheme file",
+          );
+        const hostname = read(obj, "hostname");
+        if (
+          typeof hostname === "string" &&
+          hostname !== "" &&
+          hostname !== "localhost"
+        )
+          return typeErrorCoded(
+            "ERR_INVALID_FILE_URL_HOST",
+            'File URL host must be "localhost" or empty',
+          );
+        const pathname = read(obj, "pathname");
+        if (typeof pathname !== "string")
+          return typeErrorCoded(
+            "ERR_INVALID_FILE_URL_PATH",
+            "File URL path must be a string",
+          );
+        const decoded = decodeFileUrlPathname(pathname);
+        if (decoded === undefined)
+          return typeErrorCoded(
+            "ERR_INVALID_FILE_URL_PATH",
+            "File URL path must not include encoded / characters",
+          );
+        return {
+          raw: typeof href === "string" ? href : decoded,
+          path: decoded,
+          isUrl: true,
+        };
+      }
+    }
+    return invalidArgType(
+      'The "filename" argument must be of type string or an instance of URL.',
+    );
+  }
+  function createWorkerPerformance(state: WorkerState): ScriptObject {
+    const perf = createObject<ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    method(perf, "eventLoopUtilization", 0, (_r, args): unknown => {
+      const util1 = args[0];
+      const util2 = args[1];
+      function readUtil(
+        val: unknown,
+        label: string,
+      ): { readonly idle: number; readonly active: number } | undefined {
+        if (val === undefined) return undefined;
+        const obj = viewObjectValue(val, realm.objectPrototype);
+        if (obj === undefined)
+          return invalidArgType(
+            'The "' + label + '" argument must be of type object.',
+          );
+        const idleVal = read(obj, "idle");
+        const activeVal = read(obj, "active");
+        if (typeof idleVal !== "number")
+          return invalidArgType(
+            'The "' + label + '.idle" property must be of type number.',
+          );
+        if (typeof activeVal !== "number")
+          return invalidArgType(
+            'The "' + label + '.active" property must be of type number.',
+          );
+        return { idle: idleVal, active: activeVal };
+      }
+      const first = readUtil(util1, "utilization1");
+      const second = readUtil(util2, "utilization2");
+      let idle = 0;
+      let active = 0;
+      const metricsFn = state.exited
+        ? undefined
+        : state.child?.lifecycle.metrics;
+      const metrics: NativeWorkerMetrics | undefined =
+        metricsFn !== undefined ? metricsFn() : undefined;
+      if (metrics !== undefined && metrics.loopStartUs > 0) {
+        idle = metrics.loopIdleUs / 1000;
+        const elapsedMs = Math.max(idle, nowMs() - metrics.loopStartUs / 1000);
+        active = Math.max(0, elapsedMs - idle);
+      }
+      const recentIdle = second === undefined ? idle : (first?.idle ?? idle);
+      const recentActive =
+        second === undefined ? active : (first?.active ?? active);
+      const prior = second ?? first;
+      const deltaIdle = recentIdle - (prior?.idle ?? 0);
+      const deltaActive = recentActive - (prior?.active ?? 0);
+      const total = deltaIdle + deltaActive;
+      const out = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      property(out, "idle", deltaIdle);
+      property(out, "active", deltaActive);
+      property(out, "utilization", total === 0 ? 0 : deltaActive / total);
+      return out;
+    });
+    return perf;
   }
   function createWorker(
     filename: unknown,
     settings: unknown,
     prototype: ScriptObject,
   ): ScriptObject {
-    if (typeof filename !== "string" || filename.length === 0)
-      return typeError("Worker requires an image-local module filename");
-    const config = settings === undefined ? undefined : ensureObject(settings);
+    ensureEventEmitter();
+    const config =
+      settings === undefined || settings === null
+        ? undefined
+        : viewObjectValue(settings, realm.objectPrototype);
+    const evalMode =
+      config === undefined ? false : toBool(read(config, "eval"));
+    const parsedFile = parseWorkerFilename(filename, evalMode);
+    // Validate name
+    let workerThreadName = "WorkerThread";
     if (config !== undefined) {
-      const keys = ownKeys<ScriptPropertyKey, unknown>(
-        config,
-        scriptPropertyKeyOrder,
-      );
-      for (const key of keys)
-        if (
-          key !== "workerData" &&
-          key !== "transferList" &&
-          key !== "resourceLimits"
-        )
-          return typeError(
-            "Unsupported Worker option " +
-              (typeof key === "string" ? key : "symbol"),
+      const rawName = read(config, "name");
+      if (rawName !== undefined) {
+        if (typeof rawName !== "string")
+          return invalidArgType(
+            'The "options.name" property must be of type string.',
           );
+        if (rawName.length > 0) workerThreadName = rawName;
+      }
     }
+    // Validate argv
+    let workerArgv: string[] | undefined = undefined;
+    if (config !== undefined) {
+      const rawArgv = read(config, "argv");
+      if (rawArgv !== undefined) {
+        const argvObj = isArrayObject(rawArgv);
+        if (argvObj === undefined)
+          return invalidArgType(
+            'The "options.argv" property must be an instance of Array.',
+          );
+        const elems = arrayLikeValues(argvObj, realm, hooks);
+        workerArgv = [];
+        for (let i = 0; i < elems.length; i++)
+          workerArgv.push(toScriptString(elems[i]));
+      }
+    }
+    // Validate execArgv
+    let workerExecArgv: string[] | undefined = undefined;
+    if (config !== undefined) {
+      const rawExecArgv = read(config, "execArgv");
+      if (rawExecArgv !== undefined) {
+        const execObj = isArrayObject(rawExecArgv);
+        if (execObj === undefined)
+          return invalidArgType(
+            'The "options.execArgv" property must be an instance of Array.',
+          );
+        const elems = arrayLikeValues(execObj, realm, hooks);
+        workerExecArgv = [];
+        for (let i = 0; i < elems.length; i++) {
+          const item = elems[i];
+          if (typeof item !== "string")
+            return invalidArgType(
+              'The "options.execArgv[' +
+                String(i) +
+                ']" property must be of type string.',
+            );
+          workerExecArgv.push(item);
+        }
+        const invalidFlags = findInvalidExecArgvFlags(workerExecArgv);
+        if (invalidFlags.length > 0)
+          return errorCoded(
+            "ERR_WORKER_INVALID_EXEC_ARGV",
+            "Initiated Worker with invalid execArgv flags: " +
+              invalidFlags.join(", "),
+          );
+      }
+    }
+    // Validate env
+    let envMode = "inherit";
+    let envCopyObject: ScriptObject | undefined = undefined;
+    if (config !== undefined) {
+      const rawEnv = read(config, "env");
+      if (rawEnv === undefined || rawEnv === null) {
+        const snapFn = workerEnvSnapshot();
+        const snapObj = viewObjectValue(snapFn, realm.objectPrototype);
+        if (
+          snapObj !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(snapObj)
+        ) {
+          const snapped = callObjectValue(
+            snapObj,
+            undefined,
+            emptyArgs,
+            realm.objectPrototype,
+          );
+          if (snapped.error === "none") {
+            const snappedObj = viewObjectValue(
+              snapped.value,
+              realm.objectPrototype,
+            );
+            if (snappedObj !== undefined) {
+              envMode = "copy";
+              envCopyObject = snappedObj;
+            }
+          }
+        }
+      } else if (rawEnv === shareEnvSymbol) {
+        envMode = "share";
+      } else {
+        const envObj = viewObjectValue(rawEnv, realm.objectPrototype);
+        if (envObj === undefined)
+          return invalidArgType(
+            'The "options.env" property must be of type object or one of undefined, null, or worker_threads.SHARE_ENV.',
+          );
+        envMode = "copy";
+        envCopyObject = createObject<ScriptPropertyKey, unknown>(
+          realm.objectPrototype,
+        );
+        const envKeys = ownKeys<ScriptPropertyKey, unknown>(
+          envObj,
+          scriptPropertyKeyOrder,
+        );
+        for (let i = 0; i < envKeys.length; i++) {
+          const key = envKeys[i];
+          if (typeof key !== "string") continue;
+          const desc = getOwnProperty<ScriptPropertyKey, unknown>(envObj, key);
+          if (desc === undefined || !desc.enumerable) continue;
+          const val = read(envObj, key);
+          if (viewSymbolValue(val) !== undefined)
+            return typeError("Cannot convert a Symbol value to a string");
+          property(envCopyObject, key, toScriptString(val));
+        }
+      }
+    } else {
+      const snapFn = workerEnvSnapshot();
+      const snapObj = viewObjectValue(snapFn, realm.objectPrototype);
+      if (
+        snapObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(snapObj)
+      ) {
+        const snapped = callObjectValue(
+          snapObj,
+          undefined,
+          emptyArgs,
+          realm.objectPrototype,
+        );
+        if (snapped.error === "none") {
+          const snappedObj = viewObjectValue(
+            snapped.value,
+            realm.objectPrototype,
+          );
+          if (snappedObj !== undefined) {
+            envMode = "copy";
+            envCopyObject = snappedObj;
+          }
+        }
+      }
+    }
+    const captureStdout =
+      config === undefined ? false : toBool(read(config, "stdout"));
+    const captureStderr =
+      config === undefined ? false : toBool(read(config, "stderr"));
+    const captureStdin =
+      config === undefined ? false : toBool(read(config, "stdin"));
+    // Accept trackUnmanagedFds (boolean coerced, no-op in managed runtime).
+    if (config !== undefined) read(config, "trackUnmanagedFds");
+
     const selected = limits(
       config === undefined ? undefined : read(config, "resourceLimits"),
     );
     const data = config === undefined ? undefined : read(config, "workerData");
-    const transfer = transferList(
+    const userTransfer = transferList(
       config === undefined ? undefined : read(config, "transferList"),
       false,
     );
-    const plan = options.prepare(filename, selected);
+    if (evalMode && options.hasEvalService !== true)
+      return errorCoded(
+        "ERR_WORKER_EVAL_UNSUPPORTED",
+        "Worker option eval: true requires a script-service-enabled image",
+      );
+    const plan = options.prepare(parsedFile.path, selected, evalMode);
+    if (plan === undefined) {
+      if (
+        !evalMode &&
+        !parsedFile.isUrl &&
+        !isValidWorkerPathString(parsedFile.raw)
+      )
+        return typeErrorCoded(
+          "ERR_WORKER_PATH",
+          "The worker script or module filename must be an absolute path or a relative path starting with './' or '../'. Received \"" +
+            parsedFile.raw +
+            '"',
+        );
+      return errorCoded(
+        "ERR_MODULE_NOT_FOUND",
+        "Cannot find worker module '" + parsedFile.raw + "' in the image",
+      );
+    }
+
+    const needStdioPort = captureStdout || captureStderr || captureStdin;
+    const stdioPair = needStdioPort ? ports.create() : undefined;
+    let stdioChildPortObject: ScriptObject | undefined = undefined;
     const boot = createObject<ScriptPropertyKey, unknown>(
       realm.objectPrototype,
     );
     property(boot, "data", data);
     property(boot, "limits", limitsObject(plan.resourceLimits));
+    property(boot, "name", workerThreadName);
+    property(boot, "filename", parsedFile.path);
+    property(boot, "eval", evalMode);
+    if (evalMode) property(boot, "evalSource", parsedFile.path);
+    if (workerArgv !== undefined) {
+      const argvValues: unknown[] = [];
+      for (let i = 0; i < workerArgv.length; i++)
+        argvValues.push(workerArgv[i]);
+      property(
+        boot,
+        "argv",
+        createArrayFromList(argvValues, 0, realm.arrayPrototype, realm, hooks),
+      );
+    }
+    if (workerExecArgv !== undefined) {
+      const execValues: unknown[] = [];
+      for (let i = 0; i < workerExecArgv.length; i++)
+        execValues.push(workerExecArgv[i]);
+      property(
+        boot,
+        "execArgv",
+        createArrayFromList(execValues, 0, realm.arrayPrototype, realm, hooks),
+      );
+    }
+    property(boot, "envMode", envMode);
+    if (envCopyObject !== undefined) property(boot, "env", envCopyObject);
+    property(boot, "stdout", captureStdout);
+    property(boot, "stderr", captureStderr);
+    property(boot, "stdin", captureStdin);
+    let bootTransfer: readonly unknown[] = userTransfer;
+    if (stdioPair !== undefined) {
+      stdioChildPortObject = makePort(stdioPair.second);
+      property(boot, "stdio", stdioChildPortObject);
+      const merged: unknown[] = [];
+      for (let i = 0; i < userTransfer.length; i++)
+        merged.push(userTransfer[i]);
+      merged.push(stdioChildPortObject);
+      bootTransfer = merged;
+    }
+
     const pair = ports.create();
     const object = createObject<ScriptPropertyKey, unknown>(prototype);
     const id = realm.agent.nextObjectIdentity++;
     ensureExoticSlots(object).internalIdentity = id;
+    if (hasExternalEventEmitter) {
+      callObjectValue(
+        activeEventEmitter,
+        object,
+        emptyArgs,
+        realm.objectPrototype,
+      );
+    }
     const weakObject = weak === undefined ? object : weak.create(object);
     const endpoint: Endpoint = {
       id,
@@ -1766,11 +3288,52 @@ export function createNodeWorkerThreads(
     let serializedFailure: Uint8Array | undefined;
     let failure: string | undefined;
     let failureCode: string | undefined;
+    function deliverParentStdio(
+      worker: WorkerState,
+      parentStdio: NativeMessagePort,
+      entry: NativeAgentPacketEntry,
+    ): void {
+      let payload: unknown;
+      try {
+        payload = messages.receive(parentStdio, entry);
+      } catch {
+        return;
+      }
+      const msgObj = viewObjectValue(payload, realm.objectPrototype);
+      if (msgObj === undefined) return;
+      const ch = read(msgObj, "c");
+      const chunk = read(msgObj, "d");
+      if (ch === 1) worker.stdoutStream?.push(chunk);
+      else if (ch === 2) worker.stderrStream?.push(chunk);
+    }
+    function finishStdio(worker: WorkerState): void {
+      const watchHandle = worker.stdioWatch;
+      if (watchHandle !== undefined) {
+        watchHandle.close();
+        worker.stdioWatch = undefined;
+      }
+      const stdioPort = worker.stdioPort;
+      if (stdioPort !== undefined) {
+        if (worker.captureStdout || worker.captureStderr) {
+          while (stdioPort.isOpen()) {
+            const pkt = stdioPort.take();
+            if (pkt === undefined) break;
+            deliverParentStdio(worker, stdioPort, pkt);
+          }
+        }
+        stdioPort.close();
+        worker.stdioPort = undefined;
+      }
+      worker.stdoutStream?.end();
+      worker.stderrStream?.end();
+      removeStdioWorker(worker);
+    }
     function complete(): void {
       if (!eof || status === undefined) return;
       const worker = liveWorkers.get(id);
       if (worker === undefined || worker.exited) return;
       worker.exited = true;
+      const target = endpointObject(endpoint);
       try {
         if (serializedFailure !== undefined) {
           let errorValue: unknown = undefined;
@@ -1816,13 +3379,15 @@ export function createNodeWorkerThreads(
         for (const termination of worker.terminations)
           termination.resolve(status);
         worker.terminations.length = 0;
+        removeWorkerListeners(endpoint, target, "message");
+        removeWorkerListeners(endpoint, target, "messageerror");
         try {
           emitOne(endpoint, "exit", status);
         } finally {
-          endpoint.listeners.length = 0;
+          removeWorkerListeners(endpoint, target);
+          finishStdio(worker);
           endpoint.pinnedObject = undefined;
           endpoint.weakObject = undefined;
-          worker.child = undefined;
           markWorkerExitedInMap(worker);
         }
       }
@@ -1833,8 +3398,8 @@ export function createNodeWorkerThreads(
       // Workers always cross threads; materialize the shared pair before
       // encoding the boot message so the isolate-local packet pool is untouched.
       pair.second.inspect();
-      messages.send(pair.first, boot, transfer);
-      if (transfer.length !== 0) pruneTransferred(transfer);
+      messages.send(pair.first, boot, bootTransfer);
+      if (bootTransfer.length !== 0) pruneTransferred(bootTransfer);
       grant = pair.second.transfer();
       const lifecycle = plan.launch({
         parentPort: grant,
@@ -1856,6 +3421,14 @@ export function createNodeWorkerThreads(
       pair.first.close();
       if (grant === undefined) pair.second.close();
       else ports.discard(grant);
+      if (stdioPair !== undefined) {
+        stdioPair.first.close();
+        if (stdioChildPortObject !== undefined) {
+          const childEp = lookupPortObject(stdioChildPortObject);
+          if (childEp !== undefined && !childEp.closed)
+            closePort(childEp, false);
+        }
+      }
       throw error;
     }
     const state: WorkerState = {
@@ -1865,7 +3438,59 @@ export function createNodeWorkerThreads(
       child,
       terminations: [],
       exited: false,
+      threadName: workerThreadName,
+      captureStdout,
+      captureStderr,
+      captureStdin,
+      stdoutStream: captureStdout ? createParentReadable(false) : undefined,
+      stderrStream: captureStderr ? createParentReadable(false) : undefined,
+      stdinStream: null,
+      stdioPort: stdioPair?.first,
+      stdioWatch: undefined,
     };
+    if (captureStdin && stdioPair !== undefined) {
+      const parentStdio = stdioPair.first;
+      state.stdinStream = createParentWritable(
+        (chunk): void => {
+          if (state.exited || !parentStdio.isOpen()) return;
+          const msg = createObject<ScriptPropertyKey, unknown>(
+            realm.objectPrototype,
+          );
+          property(msg, "c", 0);
+          property(msg, "d", chunk);
+          messages.send(parentStdio, msg, emptyTransfer);
+        },
+        (): void => {
+          if (state.exited || !parentStdio.isOpen()) return;
+          const msg = createObject<ScriptPropertyKey, unknown>(
+            realm.objectPrototype,
+          );
+          property(msg, "c", 0);
+          property(msg, "e", true);
+          messages.send(parentStdio, msg, emptyTransfer);
+        },
+      );
+    }
+    if ((captureStdout || captureStderr) && stdioPair !== undefined) {
+      const parentStdio = stdioPair.first;
+      const stdioHandle = parentStdio.watch(
+        (entry): void => {
+          deliverParentStdio(state, parentStdio, entry);
+        },
+        (): void => {
+          state.stdioWatch = undefined;
+          state.stdoutStream?.end();
+          state.stderrStream?.end();
+          if (state.stdioPort === parentStdio) {
+            state.stdioPort = undefined;
+            parentStdio.close();
+          }
+        },
+      );
+      stdioHandle.unref();
+      state.stdioWatch = stdioHandle;
+    }
+    property(object, "performance", createWorkerPerformance(state));
     if (weak === undefined) workerObjects.set(id, state);
     else {
       const slot: WorkerSlot = { weakObject, worker: state };
@@ -1875,6 +3500,7 @@ export function createNodeWorkerThreads(
       if (workerSlotIds.length >= workerSlotsPurgeAt) purgeWorkerSlots();
     }
     liveWorkers.set(id, state);
+    if (stdioPair !== undefined) activeStdioWorkers.push(state);
     addLiveEndpoint(endpoint);
     watch(endpoint, (): void => {
       eof = true;
@@ -1892,7 +3518,7 @@ export function createNodeWorkerThreads(
     return object;
   }
   const Worker = createConstructorObject<ScriptPropertyKey, unknown>(
-    realm.functionPrototype,
+    FallbackEventEmitter,
     (_receiver, _args): unknown =>
       typeError("Worker must be constructed with new"),
     (args, target): unknown =>
@@ -1905,16 +3531,63 @@ export function createNodeWorkerThreads(
         ) ?? workerPrototype,
       ),
   );
-  header(Worker, workerPrototype, "Worker", 1);
-  eventMethods(
+  setPrototype<ScriptPropertyKey, unknown>(
     workerPrototype,
-    (receiver): Endpoint => ensureWorker(receiver).endpoint,
-    (receiver): boolean => ensureWorker(receiver).exited,
+    fallbackEmitterPrototype,
   );
+  header(Worker, workerPrototype, "Worker", 1);
+  const workerPost = method(
+    workerPrototype,
+    "postMessage",
+    2,
+    (receiver, args): unknown => {
+      const worker = ensureWorker(receiver);
+      if (worker.exited) return undefined;
+      const list = transferList(args[1], true);
+      messages.send(worker.endpoint.port, args[0], list);
+      if (list.length !== 0) pruneTransferred(list);
+      return undefined;
+    },
+  );
+  const workerPostId = realm.agent.nextObjectIdentity++;
+  ensureExoticSlots(workerPost).internalIdentity = workerPostId;
+  postMethods.push({
+    identity: workerPostId,
+    state: (receiver): Endpoint => ensureWorker(receiver).endpoint,
+    exited: (receiver): boolean => ensureWorker(receiver).exited,
+  });
   getter(workerPrototype, "threadId", (receiver, _args): unknown => {
     const worker = ensureWorker(receiver);
     const child = worker.child;
     return worker.exited || child === undefined ? -1 : child.lifecycle.threadId;
+  });
+  getter(workerPrototype, "threadName", (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    return worker.exited || worker.child === undefined
+      ? null
+      : worker.threadName;
+  });
+  getter(workerPrototype, "stdin", (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    return worker.stdinStream;
+  });
+  getter(workerPrototype, "stdout", (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    let out = worker.stdoutStream;
+    if (out === undefined) {
+      out = createParentReadable(worker.exited);
+      worker.stdoutStream = out;
+    }
+    return out.stream;
+  });
+  getter(workerPrototype, "stderr", (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    let err = worker.stderrStream;
+    if (err === undefined) {
+      err = createParentReadable(worker.exited);
+      worker.stderrStream = err;
+    }
+    return err.stream;
   });
   getter(workerPrototype, "resourceLimits", (receiver, _args): unknown => {
     const worker = ensureWorker(receiver);
@@ -1939,9 +3612,8 @@ export function createNodeWorkerThreads(
     if (!worker.endpoint.closed) worker.endpoint.watch?.unref();
     return receiver;
   });
-  method(workerPrototype, "terminate", 0, (receiver, _args): unknown => {
-    const worker = ensureWorker(receiver),
-      constructor = realm.promiseConstructor;
+  function terminateWorker(worker: WorkerState): ScriptPromiseCapability {
+    const constructor = realm.promiseConstructor;
     if (constructor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
     const result = newPromiseCapability(constructor, realm, hooks);
     const child = worker.child;
@@ -1952,8 +3624,257 @@ export function createNodeWorkerThreads(
       worker.endpoint.watch?.ref();
       child.lifecycle.requestStop();
     }
-    return result.promise;
+    return result;
+  }
+  method(workerPrototype, "terminate", 0, (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    return terminateWorker(worker).promise;
   });
+  function isWorkerRunning(worker: WorkerState): boolean {
+    const child = worker.child;
+    if (worker.exited || child === undefined) return false;
+    if (worker.endpoint.onlineEmitted) return true;
+    const checkOnline = child.lifecycle.isOnline;
+    return checkOnline !== undefined && checkOnline();
+  }
+  function readWorkerMetrics(
+    worker: WorkerState,
+  ): NativeWorkerMetrics | undefined {
+    const child = worker.child;
+    if (worker.exited || child === undefined) return undefined;
+    const readMetrics = child.lifecycle.metrics;
+    return readMetrics !== undefined ? readMetrics() : undefined;
+  }
+  function notRunningError(): ScriptObject {
+    return makeCodedError(
+      "error",
+      "ERR_WORKER_NOT_RUNNING",
+      "Worker instance not running",
+    );
+  }
+  method(
+    workerPrototype,
+    "getHeapStatistics",
+    0,
+    (receiver, _args): unknown => {
+      const worker = ensureWorker(receiver);
+      const constructor = realm.promiseConstructor;
+      if (constructor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+      const cap = newPromiseCapability(constructor, realm, hooks);
+      if (!isWorkerRunning(worker)) {
+        cap.reject(notRunningError());
+        return cap.promise;
+      }
+      const child = worker.child;
+      const metrics = readWorkerMetrics(worker);
+      const fallbackLimit =
+        ((child?.resourceLimits.maxOldGenerationSizeMb ?? 0) +
+          (child?.resourceLimits.maxYoungGenerationSizeMb ?? 0)) *
+        1048576;
+      const limit =
+        metrics !== undefined && metrics.heapLimitBytes > 0
+          ? metrics.heapLimitBytes
+          : fallbackLimit;
+      const total =
+        metrics !== undefined && metrics.heapTotalBytes > 0
+          ? metrics.heapTotalBytes
+          : limit;
+      const used =
+        metrics !== undefined && metrics.heapUsedBytes > 0
+          ? metrics.heapUsedBytes
+          : 0;
+      const available = Math.max(0, limit - used);
+      const stats = createObject<ScriptPropertyKey, unknown>(undefined);
+      property(stats, "total_heap_size", total);
+      property(stats, "total_heap_size_executable", 0);
+      property(stats, "total_physical_size", total);
+      property(stats, "total_available_size", available);
+      property(stats, "used_heap_size", used);
+      property(stats, "heap_size_limit", limit);
+      property(stats, "malloced_memory", 0);
+      property(stats, "peak_malloced_memory", 0);
+      property(stats, "does_zap_garbage", false);
+      property(stats, "number_of_native_contexts", 1);
+      property(stats, "number_of_detached_contexts", 0);
+      property(stats, "total_global_handles_size", 0);
+      property(stats, "used_global_handles_size", 0);
+      property(stats, "external_memory", 0);
+      cap.resolve(stats);
+      return cap.promise;
+    },
+  );
+  method(workerPrototype, "cpuUsage", 0, (receiver, args): unknown => {
+    const worker = ensureWorker(receiver);
+    const constructor = realm.promiseConstructor;
+    if (constructor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+    const cap = newPromiseCapability(constructor, realm, hooks);
+    const prev = args[0];
+    let prevUser = 0;
+    let prevSystem = 0;
+    if (prev !== undefined) {
+      const prevObj = viewObjectValue(prev, realm.objectPrototype);
+      if (prevObj === undefined) {
+        cap.reject(
+          makeCodedError(
+            "type",
+            "ERR_INVALID_ARG_TYPE",
+            'The "prevValue" argument must be of type object.',
+          ),
+        );
+        return cap.promise;
+      }
+      const pu = read(prevObj, "user");
+      const ps = read(prevObj, "system");
+      if (typeof pu !== "number") {
+        cap.reject(
+          makeCodedError(
+            "type",
+            "ERR_INVALID_ARG_TYPE",
+            'The "prevValue.user" property must be of type number.',
+          ),
+        );
+        return cap.promise;
+      }
+      if (!Number.isFinite(pu) || pu < 0) {
+        cap.reject(
+          makeCodedError(
+            "range",
+            "ERR_OUT_OF_RANGE",
+            'The value of "prevValue.user" is out of range. It must be >= 0.',
+          ),
+        );
+        return cap.promise;
+      }
+      if (typeof ps !== "number") {
+        cap.reject(
+          makeCodedError(
+            "type",
+            "ERR_INVALID_ARG_TYPE",
+            'The "prevValue.system" property must be of type number.',
+          ),
+        );
+        return cap.promise;
+      }
+      if (!Number.isFinite(ps) || ps < 0) {
+        cap.reject(
+          makeCodedError(
+            "range",
+            "ERR_OUT_OF_RANGE",
+            'The value of "prevValue.system" is out of range. It must be >= 0.',
+          ),
+        );
+        return cap.promise;
+      }
+      prevUser = pu;
+      prevSystem = ps;
+    }
+    if (!isWorkerRunning(worker)) {
+      cap.reject(notRunningError());
+      return cap.promise;
+    }
+    const metrics = readWorkerMetrics(worker);
+    let userUs = 0;
+    let systemUs = 0;
+    if (metrics !== undefined) {
+      if (metrics.cpuUserUs > 0) {
+        userUs = metrics.cpuUserUs;
+        systemUs = metrics.cpuSystemUs;
+      } else if (metrics.loopStartUs > 0) {
+        const elapsedUs = Math.max(
+          0,
+          Math.round(nowMs() * 1000) - metrics.loopStartUs,
+        );
+        userUs = Math.max(0, elapsedUs - metrics.loopIdleUs);
+      }
+    }
+    const result = createObject<ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    property(result, "user", userUs - prevUser);
+    property(result, "system", systemUs - prevSystem);
+    cap.resolve(result);
+    return cap.promise;
+  });
+  method(workerPrototype, "getHeapSnapshot", 0, (receiver, _args): unknown => {
+    const worker = ensureWorker(receiver);
+    const constructor = realm.promiseConstructor;
+    if (constructor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+    const cap = newPromiseCapability(constructor, realm, hooks);
+    if (!isWorkerRunning(worker)) {
+      cap.reject(notRunningError());
+      return cap.promise;
+    }
+    cap.reject(
+      makeCodedError(
+        "error",
+        "ERR_NOT_IMPLEMENTED",
+        "Worker.prototype.getHeapSnapshot() is not implemented",
+      ),
+    );
+    return cap.promise;
+  });
+  const asyncDisposeSym = wellKnownSymbol(realm.symbolRegistry, "asyncDispose");
+  const asyncDisposeFn = builtinFunction(
+    realm.functionPrototype,
+    "[Symbol.asyncDispose]",
+    0,
+    (receiver, _args): unknown => {
+      const worker = ensureWorker(receiver);
+      const constructor = realm.promiseConstructor;
+      if (constructor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+      const termCap = terminateWorker(worker);
+      const doneCap = newPromiseCapability(constructor, realm, hooks);
+      const termPromise = viewObjectValue(
+        termCap.promise,
+        realm.objectPrototype,
+      );
+      const thenFn =
+        termPromise === undefined ? undefined : read(termPromise, "then");
+      const thenObj = viewObjectValue(thenFn, realm.objectPrototype);
+      if (
+        termPromise !== undefined &&
+        thenObj !== undefined &&
+        isCallableObject<ScriptPropertyKey, unknown>(thenObj)
+      ) {
+        const onSettled = createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, _a): unknown => {
+            doneCap.resolve(undefined);
+            return undefined;
+          },
+          realm.executionContext,
+        );
+        const onRejected = createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, errArgs): unknown => {
+            doneCap.reject(errArgs[0]);
+            return undefined;
+          },
+          realm.executionContext,
+        );
+        const thenArgs: unknown[] = [onSettled, onRejected];
+        callObjectValue(
+          thenObj,
+          termCap.promise,
+          thenArgs,
+          realm.objectPrototype,
+        );
+      } else {
+        doneCap.resolve(undefined);
+      }
+      return doneCap.promise;
+    },
+    hooks,
+  );
+  builtinProperty(
+    workerPrototype,
+    asyncDisposeSym,
+    asyncDisposeFn,
+    true,
+    true,
+    hooks,
+  );
+
   const parent = options.control?.claimParentPort(ports);
   const receiveMessageOnPort = builtinFunction(
     realm.functionPrototype,
@@ -1974,30 +3895,262 @@ export function createNodeWorkerThreads(
   );
   let data: unknown = null;
   let resources = limitsObject(undefined);
+  let currentThreadName = "";
+  let childEvalMode = false;
+  let childEvalSource: string | undefined = undefined;
+  let childStdioPort: NativeMessagePort | undefined = undefined;
+  let childStdioWatch: EventLoopHandle | undefined = undefined;
+  let childCaptureStdout = false;
+  let childCaptureStderr = false;
+  let childCaptureStdin = false;
   if (parent !== undefined) {
     const entry = parent.take();
     if (entry === undefined) throw "NODE_WORKER_DATA_PACKET";
     const envelope = ensureObject(messages.receive(parent, entry));
     data = read(envelope, "data");
     resources = ensureObject(read(envelope, "limits"));
+    const nameVal = read(envelope, "name");
+    currentThreadName =
+      typeof nameVal === "string" && nameVal.length > 0
+        ? nameVal
+        : "WorkerThread";
+    childEvalMode = read(envelope, "eval") === true;
+    const evalSrc = read(envelope, "evalSource");
+    if (typeof evalSrc === "string") childEvalSource = evalSrc;
+    const envModeVal = read(envelope, "envMode");
+    const childEnvMode =
+      typeof envModeVal === "string" ? envModeVal : "inherit";
+    const childEnvObject = read(envelope, "env");
+    const rawChildArgv = read(envelope, "argv");
+    const rawChildFilename = read(envelope, "filename");
+    const childArgvItems: string[] = [];
+    if (!childEvalMode && typeof rawChildFilename === "string")
+      childArgvItems.push(rawChildFilename);
+    const childArgvObj = isArrayObject(rawChildArgv);
+    if (childArgvObj !== undefined) {
+      const elems = arrayLikeValues(childArgvObj, realm, hooks);
+      for (let i = 0; i < elems.length; i++) {
+        const elem = elems[i];
+        childArgvItems.push(
+          typeof elem === "string"
+            ? elem
+            : stringValue(elem, hooks, realm).value,
+        );
+      }
+    }
+    const rawChildExecArgv = read(envelope, "execArgv");
+    let childExecArgvItems: string[] | undefined = undefined;
+    const childExecArgvObj = isArrayObject(rawChildExecArgv);
+    if (childExecArgvObj !== undefined) {
+      childExecArgvItems = [];
+      const elems = arrayLikeValues(childExecArgvObj, realm, hooks);
+      for (let i = 0; i < elems.length; i++) {
+        const elem = elems[i];
+        childExecArgvItems.push(
+          typeof elem === "string"
+            ? elem
+            : stringValue(elem, hooks, realm).value,
+        );
+      }
+    }
+    childCaptureStdout = read(envelope, "stdout") === true;
+    childCaptureStderr = read(envelope, "stderr") === true;
+    childCaptureStdin = read(envelope, "stdin") === true;
+    const rawStdio = read(envelope, "stdio");
+    const stdioObj = viewObjectValue(rawStdio, realm.objectPrototype);
+    if (stdioObj !== undefined) {
+      const stdioEp = lookupPortObject(stdioObj);
+      if (stdioEp !== undefined) {
+        // Take direct ownership of the internal stdio port and detach its JS
+        // MessagePort shell so user code and GC port reaping never see it.
+        childStdioPort = stdioEp.port;
+        stdioEp.closed = true;
+        removeLiveEndpoint(stdioEp);
+        markPortClosedInMap(stdioEp);
+      }
+    }
+    const sendStdioChunk = (channel: number, chunk: unknown): void => {
+      const port = childStdioPort;
+      if (port === undefined || !port.isOpen()) return;
+      const msg = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      property(msg, "c", channel);
+      property(msg, "d", chunk);
+      messages.send(port, msg, emptyTransfer);
+    };
+    const stdoutWriteFn = childCaptureStdout
+      ? createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, args): unknown => {
+            sendStdioChunk(1, args[0]);
+            return undefined;
+          },
+          realm.executionContext,
+        )
+      : undefined;
+    const stderrWriteFn = childCaptureStderr
+      ? createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, args): unknown => {
+            sendStdioChunk(2, args[0]);
+            return undefined;
+          },
+          realm.executionContext,
+        )
+      : undefined;
+    let stdinOnData: ScriptObject | undefined = undefined;
+    let stdinOnEnd: ScriptObject | undefined = undefined;
+    let stdinEnded = false;
+    const stdinBuffer: unknown[] = [];
+    function flushChildStdin(): void {
+      const dataFn = stdinOnData;
+      if (dataFn !== undefined) {
+        while (stdinBuffer.length > 0) {
+          const item = stdinBuffer.shift();
+          const dataArgs: unknown[] = [item];
+          callObjectValue(dataFn, undefined, dataArgs, realm.objectPrototype);
+        }
+      }
+      const endFn = stdinOnEnd;
+      if (stdinEnded && stdinBuffer.length === 0 && endFn !== undefined) {
+        stdinOnEnd = undefined;
+        callObjectValue(endFn, undefined, emptyArgs, realm.objectPrototype);
+      }
+    }
+    function startChildStdinWatch(): void {
+      const port = childStdioPort;
+      if (childStdioWatch !== undefined || port === undefined || !port.isOpen())
+        return;
+      childStdioWatch = port.watch(
+        (pkt): void => {
+          let payload: unknown;
+          try {
+            payload = messages.receive(port, pkt);
+          } catch {
+            return;
+          }
+          const msgObj = viewObjectValue(payload, realm.objectPrototype);
+          if (msgObj === undefined) return;
+          if (read(msgObj, "c") !== 0) return;
+          if (read(msgObj, "e") === true) {
+            stdinEnded = true;
+            const watchHandle = childStdioWatch;
+            if (watchHandle !== undefined) {
+              watchHandle.close();
+              childStdioWatch = undefined;
+            }
+            flushChildStdin();
+            return;
+          }
+          stdinBuffer.push(read(msgObj, "d"));
+          flushChildStdin();
+        },
+        (): void => {
+          childStdioWatch = undefined;
+          stdinEnded = true;
+          flushChildStdin();
+        },
+      );
+    }
+    const stdinSubscribeFn = childCaptureStdin
+      ? createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, args): unknown => {
+            stdinOnData = viewObjectValue(args[0], realm.objectPrototype);
+            stdinOnEnd = viewObjectValue(args[1], realm.objectPrototype);
+            flushChildStdin();
+            return undefined;
+          },
+          realm.executionContext,
+        )
+      : undefined;
+    const stdinStartFn = childCaptureStdin
+      ? createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_r, _args): unknown => {
+            startChildStdinWatch();
+            return undefined;
+          },
+          realm.executionContext,
+        )
+      : undefined;
+    installWorkerProcessState(
+      childArgvItems,
+      childExecArgvItems,
+      childEnvMode,
+      childEnvObject,
+      stdoutWriteFn,
+      stderrWriteFn,
+      stdinSubscribeFn,
+      stdinStartFn,
+    );
   }
   let onlineSent = false;
   function notifyOnline(): void {
     if (onlineSent || parent === undefined || !parent.isOpen()) return;
     onlineSent = true;
+    const mark = options.control?.markOnline;
+    if (mark !== undefined) mark();
     messages.sendOnline(parent);
+  }
+  function attachEventEmitter(
+    ctor: ScriptObject,
+    prototype: ScriptObject,
+  ): void {
+    eventEmitterProvider = undefined;
+    activeEventEmitter = ctor;
+    activeEmitterProto = prototype;
+    hasExternalEventEmitter = true;
+    setPrototype<ScriptPropertyKey, unknown>(Worker, ctor);
+    setPrototype<ScriptPropertyKey, unknown>(workerPrototype, prototype);
+    activeEeOn = read(prototype, "on");
+    activeEeAddListener = read(prototype, "addListener");
+    activeEeOnce = read(prototype, "once");
+    activeEeEmit = read(prototype, "emit");
+  }
+  function attachEventEmitterProvider(provider: () => void): void {
+    if (!hasExternalEventEmitter) eventEmitterProvider = provider;
+  }
+  function attachStreamProvider(
+    provider: () => NodeWorkerStreamConstructors | undefined,
+  ): void {
+    streamProvider = provider;
+    cachedStreamConstructors = undefined;
+  }
+  function writeStdio(fd: number, text: string): boolean {
+    const port = childStdioPort;
+    if (port === undefined || !port.isOpen()) return false;
+    if ((fd === 1 && childCaptureStdout) || (fd === 2 && childCaptureStderr)) {
+      const msg = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      property(msg, "c", fd);
+      property(msg, "d", text);
+      messages.send(port, msg, emptyTransfer);
+      return true;
+    }
+    return false;
   }
   return {
     Worker,
     MessagePort,
     MessageChannel,
+    SHARE_ENV: shareEnvSymbol,
     threadId: options.threadId,
+    threadName: currentThreadName,
     isMainThread: options.threadId === 0,
     isInternalThread: false,
     receiveMessageOnPort,
     parentPort: parent === undefined ? null : makePort(parent),
     workerData: data,
     resourceLimits: resources,
+    attachEventEmitter,
+    attachEventEmitterProvider,
+    attachStreamProvider,
+    isEvalMode: (): boolean => childEvalMode,
+    evalSource: (): string | undefined => childEvalSource,
+    writeStdio,
     notifyOnline,
     post: (object, method, value, transfer): boolean => {
       const fn = viewObjectValue(method, realm.objectPrototype);
@@ -2017,6 +4170,30 @@ export function createNodeWorkerThreads(
     listen: (object, method, name, listener, once): boolean => {
       const fn = viewObjectValue(method, realm.objectPrototype);
       if (fn === undefined) return false;
+      const worker = lookupWorkerObject(object);
+      if (worker !== undefined) {
+        const matchesWorkerMethod = once
+          ? fn === activeEeOnce
+          : fn === activeEeOn || fn === activeEeAddListener;
+        if (!matchesWorkerMethod) return false;
+        if (worker.exited) return true;
+        const callback = createCallableObject<ScriptPropertyKey, unknown>(
+          realm.functionPrototype,
+          (_receiver, args): unknown => {
+            listener(args[0]);
+            return undefined;
+          },
+          realm.executionContext,
+        );
+        worker.endpoint.listeners.push({
+          event: name,
+          fn: callback,
+          typed: listener,
+          once,
+          active: true,
+        });
+        return true;
+      }
       const identity = exoticSlots(fn).internalIdentity;
       for (const entry of listenMethods)
         if (entry.identity === identity && entry.once === once) {
@@ -2076,6 +4253,16 @@ export function createNodeWorkerThreads(
     },
     close: (): void => {
       try {
+        const watchHandle = childStdioWatch;
+        if (watchHandle !== undefined) {
+          watchHandle.close();
+          childStdioWatch = undefined;
+        }
+        const stdioPort = childStdioPort;
+        if (stdioPort !== undefined) {
+          stdioPort.close();
+          childStdioPort = undefined;
+        }
         pendingPeerCloses.length = 0;
         while (liveEndpoints.length > 0) {
           const endpoint = liveEndpoints[liveEndpoints.length - 1];
@@ -2088,7 +4275,22 @@ export function createNodeWorkerThreads(
           endpoint.pinnedObject = undefined;
           if (endpoint.liveIndex >= 0) removeLiveEndpoint(endpoint);
         }
+        while (activeStdioWorkers.length > 0) {
+          const worker = activeStdioWorkers.pop();
+          if (worker === undefined) continue;
+          const stdioWatch = worker.stdioWatch;
+          if (stdioWatch !== undefined) {
+            stdioWatch.close();
+            worker.stdioWatch = undefined;
+          }
+          const workerStdioPort = worker.stdioPort;
+          if (workerStdioPort !== undefined) {
+            workerStdioPort.close();
+            worker.stdioPort = undefined;
+          }
+        }
         liveWorkers.clear();
+        fallbackEmitters.clear();
       } finally {
         try {
           ports.close();

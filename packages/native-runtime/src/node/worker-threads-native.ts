@@ -8,6 +8,7 @@ import {
   type ErrorRealm,
   type OrdinaryObject,
   type ScriptPropertyKey,
+  type SymbolValue,
 } from "@tint/js-runtime/objects";
 import type { NodeWorkerThreads } from "./worker-threads.ts";
 
@@ -21,7 +22,16 @@ export interface ResourceLimits {
 }
 export interface WorkerOptions {
   readonly [key: string]: unknown;
+  readonly argv?: readonly unknown[];
+  readonly env?: { readonly [key: string]: unknown } | SymbolValue | null;
+  readonly eval?: boolean;
+  readonly execArgv?: readonly string[];
+  readonly name?: string;
   readonly resourceLimits?: ResourceLimits;
+  readonly stderr?: boolean;
+  readonly stdin?: boolean;
+  readonly stdout?: boolean;
+  readonly trackUnmanagedFds?: boolean;
   readonly transferList?: readonly unknown[];
   readonly workerData?: unknown;
 }
@@ -30,7 +40,9 @@ interface TypedWorkerHost {
   readonly realm: ErrorRealm;
 }
 let current: TypedWorkerHost | undefined = undefined;
+export let SHARE_ENV: SymbolValue | undefined = undefined;
 export let threadId: number = 0;
+export let threadName: string = "";
 export let isMainThread: boolean = true;
 export let parentPort: MessagePort | null = null;
 export let workerData: unknown = null;
@@ -43,7 +55,9 @@ export function initializeWorkerThreads(
   realm: ErrorRealm,
 ): void {
   current = { bindings, realm };
+  SHARE_ENV = bindings.SHARE_ENV;
   threadId = bindings.threadId;
+  threadName = bindings.threadName;
   isMainThread = bindings.isMainThread;
   workerData = bindings.workerData;
   const parent = bindings.parentPort;
@@ -209,6 +223,7 @@ function wrapPort(object: ScriptObject): MessagePort {
 export interface Worker {
   readonly object: ScriptObject;
   threadId: number;
+  threadName: string | null;
   resourceLimits: ResourceLimits;
   postMessage(value: unknown, list?: readonly unknown[]): void;
   on(name: string, listener: WorkerListener): Worker;
@@ -233,9 +248,11 @@ export function constructWorker(
   const object = make(bindings.Worker, args, realm);
   const identity = read(object, "threadId", realm);
   if (typeof identity !== "number") throw "WORKER_THREADS_NATIVE_IDENTITY";
+  const initialName = read(object, "threadName", realm);
   const worker: Worker = {
     object,
     threadId: identity,
+    threadName: typeof initialName === "string" ? initialName : null,
     resourceLimits: readLimits(
       requireObject(read(object, "resourceLimits", realm), realm),
       realm,
@@ -268,6 +285,7 @@ export function constructWorker(
     "exit",
     (_status: unknown): void => {
       worker.threadId = -1;
+      worker.threadName = null;
       worker.resourceLimits = {};
     },
     true,

@@ -29,7 +29,13 @@ export function run():unknown { return suite("${moduleId}"); }
     {
       id: moduleId,
       module: parsed.value,
-      dependencies: new Map([["node:worker_threads", "node:worker_threads"]]),
+      dependencies: new Map([
+        ["node:worker_threads", "node:worker_threads"],
+        ["node:events", "packages/native-runtime/src/node/events.ts"],
+        ["node:process", "packages/native-runtime/src/node/process-stdio.ts"],
+        ["node:url", "packages/native-runtime/src/node/url.ts"],
+        ["node:stream", "packages/native-runtime/src/node/stream.ts"],
+      ]),
     },
   ],
   [],

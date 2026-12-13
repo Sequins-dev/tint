@@ -18,7 +18,14 @@ import {
 } from "./process-host.ts";
 import { currentDirectory } from "./path-cwd.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
-import { schedulingFunction, setProcessWarningDispatch } from "./scheduling.ts";
+import {
+  schedulingFunction,
+  setProcessWarningDispatch,
+  workerProcessArgvAt,
+  workerProcessArgvCount,
+  workerProcessExecArgvAt,
+  workerProcessExecArgvCount,
+} from "./scheduling.ts";
 
 export interface CpuUsage {
   user: number;
@@ -384,13 +391,35 @@ function readProcessArgv(): string[] {
     const value = processArgumentAt(index);
     if (value !== undefined) values.push(value);
   }
+  const workerCount = workerProcessArgvCount();
+  if (workerCount >= 0) {
+    const out: string[] = [values[0] ?? ""];
+    for (let i = 0; i < workerCount; i++) {
+      const entry = workerProcessArgvAt(i);
+      if (entry !== undefined) out.push(entry);
+    }
+    return out;
+  }
   return values;
+}
+
+function readProcessExecArgv(): string[] {
+  const workerCount = workerProcessExecArgvCount();
+  if (workerCount >= 0) {
+    const out: string[] = [];
+    for (let i = 0; i < workerCount; i++) {
+      const entry = workerProcessExecArgvAt(i);
+      if (entry !== undefined) out.push(entry);
+    }
+    return out;
+  }
+  return [];
 }
 
 export const argv: string[] = readProcessArgv();
 export const argv0: string = argv[0] ?? "";
 export const execPath: string = argv0;
-export const execArgv: string[] = [];
+export const execArgv: string[] = readProcessExecArgv();
 export const arch: string = processArchitecture();
 export const platform: string = processPlatform();
 export const pid: number = processId();

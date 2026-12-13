@@ -27,6 +27,7 @@ const { createNativeWorkerMessages } =
   await import("../src/worker-messages.ts");
 const { createNodeWorkerThreads } =
   await import("../src/node/worker-threads.ts");
+const { resolveWorkerModuleId } = await import("../src/node/worker-host.ts");
 type ObjectValue = objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>;
 
 function createFakeHost() {
@@ -1389,6 +1390,390 @@ test("Worker emits online once before message, skips online on init failure, and
     ]);
   } finally {
     parentModule.close();
+  }
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});
+
+test("resolveWorkerModuleId matches exact, normalized, leading-slash, relative, and cwd paths", () => {
+  const names = [
+    "worker-threads-suite.mjs",
+    "tools/demo/peer.ts",
+    "/abs/project/worker.mjs",
+  ];
+  assert.equal(resolveWorkerModuleId("worker-threads-suite.mjs", names), 0);
+  assert.equal(resolveWorkerModuleId("./worker-threads-suite.mjs", names), 0);
+  assert.equal(resolveWorkerModuleId("/worker-threads-suite.mjs", names), 0);
+  assert.equal(
+    resolveWorkerModuleId("./sub/../worker-threads-suite.mjs", names),
+    0,
+  );
+  assert.equal(resolveWorkerModuleId("/tools/demo/peer.ts", names), 1);
+  assert.equal(resolveWorkerModuleId("./tools/demo/peer.ts", names), 1);
+  assert.equal(
+    resolveWorkerModuleId("/repo/tools/demo/peer.ts", names, "/repo"),
+    1,
+  );
+  assert.equal(resolveWorkerModuleId("./worker.mjs", names, "/abs/project"), 2);
+  assert.equal(
+    resolveWorkerModuleId("/abs/project/sub/../worker.mjs", names),
+    2,
+  );
+  assert.equal(resolveWorkerModuleId("missing.mjs", names), undefined);
+  assert.equal(resolveWorkerModuleId("./missing.mjs", names), undefined);
+  assert.equal(
+    resolveWorkerModuleId("/abs/project/missing.mjs", names),
+    undefined,
+  );
+});
+
+test("Worker constructor options, URL resolution, fallback EventEmitter surface, metrics, and disposal", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  const global = o.createObject<objects.ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  o.installPromiseIntrinsics(global, realm, hooks, () => {});
+  o.installURLIntrinsics(global, realm, hooks);
+  let nowValue = 1000;
+  let workerOnline = false;
+  let lastLaunch:
+    import("../src/node/worker-threads.ts").NodeWorkerLaunch | undefined;
+  let stopRequested = false;
+
+  const module = createNodeWorkerThreads({
+    realm,
+    control: undefined,
+    shared: undefined,
+    reactor: host.reactor,
+    memory: host.memory,
+    parking: host.parking,
+    threads: host.threads,
+    packets: host.packets,
+    threadId: 0,
+    now: () => nowValue,
+    hasEvalService: false,
+    prepare(filename, limits) {
+      if (filename !== "worker.mjs" && filename !== "/worker.mjs")
+        return undefined;
+      return {
+        resourceLimits: {
+          maxYoungGenerationSizeMb: limits.maxYoungGenerationSizeMb ?? 16,
+          maxOldGenerationSizeMb: limits.maxOldGenerationSizeMb ?? 128,
+          codeRangeSizeMb: limits.codeRangeSizeMb ?? 0,
+          stackSizeMb: limits.stackSizeMb ?? 4,
+        },
+        launch(request) {
+          lastLaunch = request;
+          stopRequested = false;
+          return {
+            threadId: 11,
+            ref() {},
+            unref() {},
+            hasRef: () => true,
+            requestStop() {
+              stopRequested = true;
+              request.onExit(1);
+            },
+            isOnline: () => workerOnline,
+            metrics: () => ({
+              online: workerOnline,
+              loopStartUs: 500_000,
+              loopIdleUs: 200_000,
+              heapLimitBytes: 128 * 1048576,
+              heapTotalBytes: 64 * 1048576,
+              heapUsedBytes: 12 * 1048576,
+              cpuUserUs: 300_000,
+              cpuSystemUs: 5_000,
+            }),
+          };
+        },
+      };
+    },
+  });
+
+  function constructWorkerRaw(args: readonly unknown[]) {
+    return o.constructObject(
+      module.Worker,
+      args,
+      { value: module.Worker, object: module.Worker },
+      undefined,
+    );
+  }
+  function expectErrorCode(
+    args: readonly unknown[],
+    expectedCode: string,
+  ): void {
+    let caught: unknown = undefined;
+    try {
+      const res = constructWorkerRaw(args);
+      assert.equal(res.error, "throw");
+      caught = res.value;
+    } catch (error) {
+      caught = error;
+    }
+    const errObj = caught as ObjectValue;
+    assert.equal(o.getProperty(errObj, "code", errObj, hooks), expectedCode);
+  }
+  function callMethod(
+    receiver: ObjectValue,
+    name: objects.ScriptPropertyKey,
+    args: readonly unknown[] = [],
+  ): unknown {
+    const fn = o.getProperty(receiver, name, receiver, hooks) as ObjectValue;
+    const res = o.callObjectValue(fn, receiver, args, realm.objectPrototype);
+    assert.equal(res.error, "none", `unexpected throw in ${String(name)}`);
+    return res.value;
+  }
+  function makeOptions(entries: Record<string, unknown>): ObjectValue {
+    const obj = o.createObject<objects.ScriptPropertyKey, unknown>(
+      realm.objectPrototype,
+    );
+    for (const [k, v] of Object.entries(entries))
+      o.createDataProperty(obj, k, v, hooks);
+    return obj;
+  }
+
+  try {
+    // Module exports
+    assert.equal(module.threadName, "");
+    assert.equal(
+      module.SHARE_ENV,
+      o.registeredSymbol(
+        realm.symbolRegistry,
+        "nodejs.worker_threads.SHARE_ENV",
+      ),
+    );
+
+    // Coded validation errors
+    expectErrorCode([123], "ERR_INVALID_ARG_TYPE");
+    expectErrorCode([""], "ERR_WORKER_PATH");
+    expectErrorCode(["bare-missing.mjs"], "ERR_WORKER_PATH");
+    expectErrorCode(["./missing.mjs"], "ERR_MODULE_NOT_FOUND");
+    expectErrorCode(["/missing.mjs"], "ERR_MODULE_NOT_FOUND");
+    expectErrorCode(
+      ["1 + 1", makeOptions({ eval: true })],
+      "ERR_WORKER_EVAL_UNSUPPORTED",
+    );
+    expectErrorCode([123, makeOptions({ eval: true })], "ERR_INVALID_ARG_TYPE");
+    expectErrorCode(
+      [
+        "worker.mjs",
+        makeOptions({
+          execArgv: o.createArrayFromList(
+            [123],
+            0,
+            realm.arrayPrototype,
+            realm,
+            hooks,
+          ),
+        }),
+      ],
+      "ERR_INVALID_ARG_TYPE",
+    );
+    expectErrorCode(
+      [
+        "worker.mjs",
+        makeOptions({
+          execArgv: o.createArrayFromList(
+            ["--bogus-flag"],
+            0,
+            realm.arrayPrototype,
+            realm,
+            hooks,
+          ),
+        }),
+      ],
+      "ERR_WORKER_INVALID_EXEC_ARGV",
+    );
+
+    // Construct with options (name, unknown resourceLimits key, eval: false, trackUnmanagedFds)
+    const built = constructWorkerRaw([
+      "/worker.mjs",
+      makeOptions({
+        name: "unit-worker",
+        eval: false,
+        trackUnmanagedFds: true,
+        resourceLimits: makeOptions({ stackSizeMb: 6, unknownKey: 99 }),
+      }),
+    ]);
+    assert.equal(built.error, "none");
+    const worker = built.value as ObjectValue;
+    assert.equal(
+      o.getProperty(worker, "threadName", worker, hooks),
+      "unit-worker",
+    );
+
+    // 4-key resourceLimits
+    const limits = o.getProperty(
+      worker,
+      "resourceLimits",
+      worker,
+      hooks,
+    ) as ObjectValue;
+    assert.deepEqual(o.ownKeys(limits, o.scriptPropertyKeyOrder).sort(), [
+      "codeRangeSizeMb",
+      "maxOldGenerationSizeMb",
+      "maxYoungGenerationSizeMb",
+      "stackSizeMb",
+    ]);
+    assert.equal(o.getProperty(limits, "stackSizeMb", limits, hooks), 6);
+
+    // Fallback EventEmitter prototype & methods
+    const workerProto = o.getPrototype(worker);
+    const eeProto = workerProto ? o.getPrototype(workerProto) : undefined;
+    assert.ok(eeProto !== undefined);
+    const eeCtor = o.getProperty(
+      eeProto,
+      "constructor",
+      eeProto,
+      hooks,
+    ) as ObjectValue;
+    assert.equal(o.getProperty(eeCtor, "name", eeCtor, hooks), "EventEmitter");
+    const order: string[] = [];
+    const fn1 = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => {
+        order.push("first");
+        return undefined;
+      },
+      realm.executionContext,
+    );
+    const fn2 = o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      () => {
+        order.push("second");
+        return undefined;
+      },
+      realm.executionContext,
+    );
+    callMethod(worker, "on", ["ev", fn2]);
+    callMethod(worker, "prependListener", ["ev", fn1]);
+    assert.equal(callMethod(worker, "listenerCount", ["ev"]), 2);
+    callMethod(worker, "emit", ["ev"]);
+    assert.deepEqual(order, ["first", "second"]);
+
+    // Typed listen() fast path works on Worker
+    const typedSeen: unknown[] = [];
+    const onFn = o.getProperty(worker, "on", worker, hooks);
+    assert.equal(
+      module.listen(
+        worker,
+        onFn,
+        "exit",
+        (code) => typedSeen.push(code),
+        false,
+      ),
+      true,
+    );
+
+    // Before online: getHeapStatistics / cpuUsage / getHeapSnapshot reject with ERR_WORKER_NOT_RUNNING
+    for (const methodName of [
+      "getHeapStatistics",
+      "cpuUsage",
+      "getHeapSnapshot",
+    ]) {
+      const p = callMethod(worker, methodName) as ObjectValue;
+      const pd = o.exoticSlots(p).internalPromiseData;
+      assert.equal(pd?.state, "rejected");
+      const errObj = pd?.result as ObjectValue;
+      assert.equal(
+        o.getProperty(errObj, "code", errObj, hooks),
+        "ERR_WORKER_NOT_RUNNING",
+      );
+    }
+
+    // Once online: metrics, getHeapStatistics, cpuUsage succeed; getHeapSnapshot rejects ERR_NOT_IMPLEMENTED
+    workerOnline = true;
+    const perf = o.getProperty(
+      worker,
+      "performance",
+      worker,
+      hooks,
+    ) as ObjectValue;
+    const elu = callMethod(perf, "eventLoopUtilization") as ObjectValue;
+    assert.equal(o.getProperty(elu, "idle", elu, hooks), 200);
+    assert.equal(o.getProperty(elu, "active", elu, hooks), 300);
+    assert.equal(o.getProperty(elu, "utilization", elu, hooks), 0.6);
+
+    const heapPromise = callMethod(worker, "getHeapStatistics") as ObjectValue;
+    const heapData = o.exoticSlots(heapPromise).internalPromiseData;
+    assert.equal(heapData?.state, "fulfilled");
+    const heapStats = heapData?.result as ObjectValue;
+    assert.equal(
+      o.getProperty(heapStats, "used_heap_size", heapStats, hooks),
+      12 * 1048576,
+    );
+    assert.equal(
+      o.getProperty(heapStats, "heap_size_limit", heapStats, hooks),
+      128 * 1048576,
+    );
+
+    const cpuPromise = callMethod(worker, "cpuUsage") as ObjectValue;
+    const cpuData = o.exoticSlots(cpuPromise).internalPromiseData;
+    assert.equal(cpuData?.state, "fulfilled");
+    const cpuVal = cpuData?.result as ObjectValue;
+    assert.equal(o.getProperty(cpuVal, "user", cpuVal, hooks), 300_000);
+    assert.equal(o.getProperty(cpuVal, "system", cpuVal, hooks), 5_000);
+
+    const snapPromise = callMethod(worker, "getHeapSnapshot") as ObjectValue;
+    const snapData = o.exoticSlots(snapPromise).internalPromiseData;
+    assert.equal(snapData?.state, "rejected");
+    const snapErr = snapData?.result as ObjectValue;
+    assert.equal(
+      o.getProperty(snapErr, "code", snapErr, hooks),
+      "ERR_NOT_IMPLEMENTED",
+    );
+
+    // [kOnExit]: message & messageerror removed before 'exit', all listeners removed after 'exit'
+    let countsDuringExit: { msg: unknown; msgErr: unknown } | undefined;
+    callMethod(worker, "on", ["message", fn1]);
+    callMethod(worker, "on", ["messageerror", fn1]);
+    callMethod(worker, "on", [
+      "exit",
+      o.createCallableObject<objects.ScriptPropertyKey, unknown>(
+        realm.functionPrototype,
+        () => {
+          countsDuringExit = {
+            msg: callMethod(worker, "listenerCount", ["message"]),
+            msgErr: callMethod(worker, "listenerCount", ["messageerror"]),
+          };
+          return undefined;
+        },
+        realm.executionContext,
+      ),
+    ]);
+
+    // [Symbol.asyncDispose] calls terminate() and resolves to undefined
+    assert.ok(lastLaunch !== undefined);
+    const adoptedChildPort = createNativeMessagePorts(
+      host.memory,
+      host.parking,
+      host.threads,
+      host.reactor,
+      () => {},
+    );
+    const childSide = adoptedChildPort.adopt(lastLaunch.parentPort);
+    const disposeSym = o.wellKnownSymbol(realm.symbolRegistry, "asyncDispose");
+    const disposePromise = callMethod(worker, disposeSym) as ObjectValue;
+    assert.equal(stopRequested, true);
+    childSide.close();
+    adoptedChildPort.close();
+    host.drainTasks();
+    o.drainScriptJobs(realm.agent, (e) => {
+      throw e;
+    });
+    assert.deepEqual(countsDuringExit, { msg: 0, msgErr: 0 });
+    assert.deepEqual(typedSeen, [1]);
+    const namesAfter = callMethod(worker, "eventNames") as ObjectValue;
+    assert.equal(o.getProperty(namesAfter, "length", namesAfter, hooks), 0);
+    assert.equal(o.getProperty(worker, "threadId", worker, hooks), -1);
+    assert.equal(o.getProperty(worker, "threadName", worker, hooks), null);
+    const disposeData = o.exoticSlots(disposePromise).internalPromiseData;
+    assert.equal(disposeData?.state, "fulfilled");
+    assert.equal(disposeData?.result, undefined);
+  } finally {
+    module.close();
   }
   assert.equal(host.regions.size, 0);
   assert.equal(host.openFds.size, 0);

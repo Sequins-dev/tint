@@ -60,6 +60,7 @@ interface NodeWorkerHost {
   readonly control: NativeWorkerTurnControl | undefined;
   readonly managedBytes: number;
   readonly stackBytes: number;
+  readonly hasEvalService?: boolean;
   now(): number;
   lookup(filename: string): number | undefined;
 }
@@ -68,6 +69,73 @@ export interface NodeWorkerSession {
   notifyOnline(): void;
   checkpointAtomicWaits(): number;
   close(): void;
+}
+
+function normalizePosixPath(input: string): string {
+  const absolute = input.startsWith("/");
+  const parts = input.split("/");
+  const stack: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part === undefined || part.length === 0 || part === ".") continue;
+    if (part === "..") {
+      if (stack.length > 0 && stack[stack.length - 1] !== "..") stack.pop();
+      else if (!absolute) stack.push("..");
+      continue;
+    }
+    stack.push(part);
+  }
+  const joined = stack.join("/");
+  return absolute ? "/" + joined : joined;
+}
+
+function stripLeadingSlash(path: string): string {
+  return path.startsWith("/") ? path.slice(1) : path;
+}
+
+/** Resolve a Worker filename (exact image module id, canonical POSIX path,
+ * relative `./`/`../` path, or decoded `file:` URL pathname) against the
+ * image's module list. */
+export function resolveWorkerModuleId(
+  filename: string,
+  workerNames: readonly string[],
+  cwd?: string,
+): number | undefined {
+  const direct = workerNames.indexOf(filename);
+  if (direct >= 0) return direct;
+  const norm = normalizePosixPath(filename);
+  const stripped = stripLeadingSlash(norm);
+  const normFromCwd =
+    cwd !== undefined && !filename.startsWith("/")
+      ? normalizePosixPath(cwd + "/" + filename)
+      : undefined;
+  for (let i = 0; i < workerNames.length; i++) {
+    const candidate = workerNames[i];
+    if (candidate === undefined) continue;
+    const candNorm = normalizePosixPath(candidate);
+    if (candNorm === norm) return i;
+    if (normFromCwd !== undefined && candNorm === normFromCwd) return i;
+    const candStripped = stripLeadingSlash(candNorm);
+    if (candStripped === stripped) return i;
+    if (cwd !== undefined && !candidate.startsWith("/")) {
+      const candFromCwd = normalizePosixPath(cwd + "/" + candidate);
+      if (candFromCwd === norm) return i;
+    }
+  }
+  if (norm.startsWith("/")) {
+    let suffixMatch = -1;
+    for (let i = 0; i < workerNames.length; i++) {
+      const candidate = workerNames[i];
+      if (candidate === undefined || candidate.startsWith("/")) continue;
+      const candStripped = stripLeadingSlash(normalizePosixPath(candidate));
+      if (candStripped.length > 0 && norm.endsWith("/" + candStripped)) {
+        if (suffixMatch >= 0) return undefined;
+        suffixMatch = i;
+      }
+    }
+    if (suffixMatch >= 0) return suffixMatch;
+  }
+  return undefined;
 }
 
 /** Serialize an uncaught worker exception or rejection into the lifecycle
@@ -228,6 +296,28 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       );
     return result;
   }
+  const workerLoopStartUs = Math.round(host.now() * 1000);
+  const workerHeapLimitBytes =
+    control !== undefined && control.heapBytes > 0
+      ? Math.floor(control.heapBytes / 2)
+      : Math.floor(host.managedBytes / 2);
+  function publishChildMetrics(): void {
+    const publish = control?.publishMetrics;
+    if (publish === undefined) return;
+    const idleUs = Math.round(reactor.loop.idleTime() * 1000);
+    const nowUs = Math.round(host.now() * 1000);
+    const activeUs = Math.max(0, nowUs - workerLoopStartUs - idleUs);
+    publish(
+      workerLoopStartUs,
+      idleUs,
+      workerHeapLimitBytes,
+      workerHeapLimitBytes,
+      0,
+      activeUs,
+      0,
+    );
+  }
+  publishChildMetrics();
   const threads = createNodeWorkerThreads({
     realm,
     control,
@@ -244,12 +334,11 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       key: (cell: unknown): unknown => weakSlotKey(cell),
     },
     threadId: host.threadId,
-    prepare: (filename, requested): NodeWorkerPlan => {
-      const moduleId = host.lookup(filename);
-      if (moduleId === undefined)
-        throw new Error("Worker module is absent from the image: " + filename);
-      if (requested.codeRangeSizeMb !== undefined)
-        throw new Error("Code range limits require a JIT-enabled worker image");
+    now: (): number => host.now(),
+    hasEvalService: host.hasEvalService === true,
+    prepare: (filename, requested, evalMode): NodeWorkerPlan | undefined => {
+      const moduleId = evalMode === true ? 0 : host.lookup(filename);
+      if (moduleId === undefined) return undefined;
       const old = requested.maxOldGenerationSizeMb,
         young = requested.maxYoungGenerationSizeMb;
       const combined = old === undefined ? undefined : old + (young ?? 0);
@@ -264,11 +353,14 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       const youngBytes =
         young === undefined ? 0 : size(young, host.managedBytes, page * 4);
       const stackBytes = size(requested.stackSizeMb, host.stackBytes, page * 8);
+      const totalActiveMb = heapBytes / (2 * MiB);
+      const effectiveYoungMb =
+        young ?? Math.min(16, Math.max(1, Math.floor(totalActiveMb / 8)));
+      const effectiveOldMb = old ?? Math.max(1, totalActiveMb - (young ?? 0));
       const resourceLimits: WorkerResourceLimits = {
-        maxYoungGenerationSizeMb: young,
-        maxOldGenerationSizeMb:
-          old ?? (young === undefined ? heapBytes / (2 * MiB) : undefined),
-        codeRangeSizeMb: undefined,
+        maxYoungGenerationSizeMb: effectiveYoungMb,
+        maxOldGenerationSizeMb: effectiveOldMb,
+        codeRangeSizeMb: requested.codeRangeSizeMb ?? 0,
         stackSizeMb: stackBytes / MiB,
       };
       return {
@@ -306,6 +398,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
   let deadline: number = Infinity;
   function checkpointAtomicWaits(): number {
     threads.checkpoint();
+    publishChildMetrics();
     // The common checkpoint: no wait pending and nothing to tear down.
     if (
       realm.agent.pendingAtomicWaits.length === 0 &&
@@ -344,7 +437,10 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
   }
   return {
     exports: threads,
-    notifyOnline: (): void => threads.notifyOnline(),
+    notifyOnline: (): void => {
+      publishChildMetrics();
+      threads.notifyOnline();
+    },
     checkpointAtomicWaits,
     close: (): void => {
       try {

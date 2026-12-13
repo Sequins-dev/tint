@@ -186,3 +186,62 @@ export class DescriptorWritable extends Writable {
     done();
   }
 }
+
+export class WorkerStdioReadable extends Readable<Buffer> {
+  readonly fd = 0;
+  readonly isTTY: true | undefined = undefined;
+  readonly #startFn: Function | undefined;
+  #started = false;
+  constructor(subscribeFn: Function, startFn: unknown) {
+    super();
+    this.#startFn = typeof startFn === "function" ? startFn : undefined;
+    Reflect.apply(subscribeFn, undefined, [
+      (chunk: unknown): void => {
+        if (!this.destroyed) {
+          if (typeof chunk === "string") this.push(Buffer.from(chunk, "utf8"));
+          else if (chunk instanceof Uint8Array)
+            this.push(
+              Buffer.isBuffer(chunk)
+                ? chunk
+                : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+            );
+          else this.push(Buffer.from(String(chunk), "utf8"));
+        }
+      },
+      (): void => {
+        if (!this.destroyed) this.push(null);
+      },
+    ]);
+  }
+  override _read(_size: number): void {
+    if (!this.#started && this.#startFn !== undefined) {
+      this.#started = true;
+      Reflect.apply(this.#startFn, undefined, []);
+    }
+  }
+}
+
+export class WorkerStdioWritable extends Writable {
+  readonly fd: number;
+  readonly isTTY: true | undefined = undefined;
+  readonly #writeFn: Function;
+  constructor(fdNum: number, writeFn: Function) {
+    super({ autoDestroy: false });
+    this.fd = fdNum;
+    this.endOnPipe = false;
+    this.#writeFn = writeFn;
+  }
+  override _write(
+    chunk: unknown,
+    _encoding: string | undefined,
+    done: Completion,
+  ): void {
+    try {
+      Reflect.apply(this.#writeFn, undefined, [chunk]);
+    } catch (error) {
+      done(failure(error));
+      return;
+    }
+    done();
+  }
+}
