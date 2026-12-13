@@ -3730,11 +3730,22 @@ function checkApplication(
       );
     }
   }
+  let realmBufferSpans:
+    { readonly start: number; readonly end: number }[] | undefined;
+  const ffiModules = request.nodeFfiRealmModules;
+  if (ffiModules !== undefined) {
+    realmBufferSpans = [];
+    for (const range of linkedProgram.ranges) {
+      if (range !== undefined && ffiModules.has(range.module))
+        realmBufferSpans.push({ start: range.start, end: range.end });
+    }
+  }
   const checked = checkClosureModule(specialized.value, {
     realmImports:
       request.nodeFfiRealmModules === undefined && realmImports.size === 0
         ? undefined
         : realmImports,
+    ...(realmBufferSpans === undefined ? {} : { realmBufferSpans }),
     cViews: foreignViewRegistry(
       request.foreignLibraries ?? [],
       linkedProgram.exports,

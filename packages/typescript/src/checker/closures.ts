@@ -565,6 +565,9 @@ export interface ClosureCheckOptions {
   /** C binding records usable as views (c-views.ts). */
   readonly cViews?: CViewRegistry | undefined;
   readonly realmImports?: ReadonlyMap<string, "callable" | "value"> | undefined;
+  /** Source spans (e.g. `nodeFfiRealmModules` ranges) where `new ArrayBuffer(...)`
+   * constructs a realm ArrayBuffer instead of a native ArrayBuffer. */
+  readonly realmBufferSpans?: readonly Span[] | undefined;
 }
 export function checkClosureModule(
   module: Module,
@@ -6183,6 +6186,19 @@ function checkClosureModuleLayout(
     invalidateCalls();
     return generalFact("dynamic-result", node);
   }
+  function inRealmBufferSpan(node: Span): boolean {
+    const spans = options.realmBufferSpans;
+    if (spans === undefined) return false;
+    for (const range of spans) {
+      if (
+        range !== undefined &&
+        node.start >= range.start &&
+        node.end <= range.end
+      )
+        return true;
+    }
+    return false;
+  }
   function realmConstruction(
     node: Expression & { readonly kind: "new" },
     target: Expression & { readonly kind: "identifier" },
@@ -8265,9 +8281,21 @@ function checkClosureModuleLayout(
             target.kind === "identifier" &&
             !references.has(target)
           ) {
-            if (target.name === "ArrayBuffer" || target.name === "DataView") {
+            if (target.name === "ArrayBuffer" && inRealmBufferSpan(node)) {
               result = realmConstruction(node, target, owner);
               break;
+            }
+            if (target.name === "DataView") {
+              const first = node.arguments[0];
+              const realmOwner =
+                first !== undefined &&
+                first.kind !== "spread" &&
+                ungroup(first).kind !== "array" &&
+                types[expression(first, owner)]?.kind === "dynamic-result";
+              if (realmOwner) {
+                result = realmConstruction(node, target, owner);
+                break;
+              }
             }
             const typed = contracts.names.get(target.name);
             if (typed !== undefined && nativeByteView(types[typed])) {

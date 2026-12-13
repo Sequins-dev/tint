@@ -4584,3 +4584,60 @@ test("open realm globals resolve on the typed path and object enforces non-primi
     assert.equal(result.ok, false, bad);
   }
 });
+
+test("realmImports preserves native ArrayBuffer and DataView outside realmBufferSpans", () => {
+  const nativeSource = `
+    const Buffer: unknown = undefined;
+    function f(): ArrayBuffer {
+      const u = new Uint8Array(4);
+      const dv = new DataView(u.buffer);
+      dv.setUint32(0, 42, true);
+      const ab = new ArrayBuffer(8);
+      const dv2 = new DataView(ab);
+      dv2.setUint32(0, dv.getUint32(0, true), true);
+      const b = Buffer.from([1, 2, 3, 4]);
+      const dv3 = new DataView(b.buffer);
+      void dv3;
+      return ab;
+    }
+  `;
+  const bytes = new TextEncoder().encode(nativeSource);
+  const src = createSourceText(bytes, bytes.length);
+  assert.ok(src.ok);
+  const parsed = parseModule(src.value);
+  assert.ok(parsed.ok);
+  const realmImports = new Map<string, "callable" | "value">([
+    ["Buffer", "callable"],
+  ]);
+  const nativeResult = checkClosureModule(parsed.value, { realmImports });
+  assert.ok(nativeResult.ok, JSON.stringify(nativeResult));
+  const intrinsics = indexValues(nativeResult.value.intrinsics);
+  assert.ok(intrinsics.includes("array-buffer-new"));
+  assert.ok(intrinsics.includes("data-view-new"));
+  assert.ok(intrinsics.includes("general-construct"));
+
+  const ffiSource = `
+    const getRawPointer: unknown = undefined;
+    function f(): unknown {
+      const owner = new ArrayBuffer(3);
+      const data = new DataView(owner, 1, 1);
+      return getRawPointer(data);
+    }
+  `;
+  const ffiBytes = new TextEncoder().encode(ffiSource);
+  const ffiSrc = createSourceText(ffiBytes, ffiBytes.length);
+  assert.ok(ffiSrc.ok);
+  const ffiParsed = parseModule(ffiSrc.value);
+  assert.ok(ffiParsed.ok);
+  const ffiResult = checkClosureModule(ffiParsed.value, {
+    realmImports: new Map<string, "callable" | "value">([
+      ["getRawPointer", "callable"],
+    ]),
+    realmBufferSpans: [{ start: 0, end: ffiBytes.length }],
+  });
+  assert.ok(ffiResult.ok, JSON.stringify(ffiResult));
+  const ffiIntrinsics = indexValues(ffiResult.value.intrinsics);
+  assert.equal(ffiIntrinsics.includes("array-buffer-new"), false);
+  assert.equal(ffiIntrinsics.includes("data-view-new"), false);
+  assert.ok(ffiIntrinsics.includes("general-construct"));
+});
