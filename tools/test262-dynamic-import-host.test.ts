@@ -685,6 +685,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "markForwardingConstructor",
     "createConstructSite",
     "warmConstructSite",
+    "createConstructedObject0",
     "createConstructedObject1",
     "createConstructedObject2",
     "createConstructedObject3",
@@ -769,7 +770,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // Atomics inline fast paths add scriptAtomicsAddFast, scriptAtomicsLoadFast,
   // scriptAtomicsStoreFast and scriptAtomicsInt32View; M2 adds
   // markForwardingConstructor, createConstructSite, warmConstructSite,
-  // createConstructedObject1..8, warmOrdinaryDataProperty and numberPower;
+  // createConstructedObject0..8, warmOrdinaryDataProperty and numberPower;
   // M3 adds packedGeneralElement and storePackedGeneralElement;
   // global-chain caches add createGlobalChainCache, cachedGlobalChain,
   // absentGlobalChainValue and resolveGlobalChain; direct global-cell
@@ -782,7 +783,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // createCallDispatchSite, probeCallDispatch, warmCallDispatch,
   // readCallCallee and readCallEntry; watched global constant folding adds
   // createGlobalConstantEpoch and watchGlobalConstant.
-  assert.equal(current.values.length, 233);
+  assert.equal(current.values.length, 234);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(
