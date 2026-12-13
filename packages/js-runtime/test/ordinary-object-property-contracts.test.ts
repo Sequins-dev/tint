@@ -46,6 +46,11 @@ const {
 } = await import("../src/objects/classes.ts");
 const { createPrivateName, getPrivateElement, setPrivateElement } =
   await import("../src/objects/private-elements.ts");
+const {
+  getPrivateObjectValueOrThrow,
+  setPrivateObjectValueOrThrow,
+  hasPrivateObjectValueOrThrow,
+} = await import("../src/objects/private-values.ts");
 
 const hooks: ObjectHooks<unknown> = {
   undefinedValue: undefined,
@@ -1477,6 +1482,129 @@ test("ContractView union narrowing allows narrowed member admission while reject
   );
   assert.throws(
     () => projectPropertyContract(unionFieldView, pointSchema, realm, false),
+    isRealmTypeError,
+  );
+});
+
+test("cached class-field contract bundles share transitions across instances and enforce beforeSetValue", () => {
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const isRealmTypeError = (error: unknown) =>
+    typeof error === "object" &&
+    error !== null &&
+    "prototype" in error &&
+    error.prototype === realm.prototypes.get("type");
+
+  const numBit = primitiveContractBit("number");
+  const strBit = primitiveContractBit("string");
+  const nullableStringSchema: ObjectShapeContract = {
+    root: 2,
+    types: [
+      { kind: "string" },
+      { kind: "null" },
+      { kind: "union", members: [0, 1] },
+    ],
+  };
+  const fields: readonly ClassField[] = [
+    { name: "status", initialize: () => 200, contract: numBit },
+    {
+      name: "method",
+      initialize: () => undefined,
+      contract: strBit,
+      optional: true,
+    },
+    { name: "tag", initialize: () => null, schema: nullableStringSchema },
+    { name: "id", initialize: () => "req-1", contract: strBit, readonly: true },
+  ];
+
+  const a = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  const b = operations.createObject<ScriptPropertyKey, unknown>(prototype);
+  initializeClassFields(a, fields, realm, hooks);
+  freezeReadonlyClassFields(a, fields, realm);
+  initializeClassFields(b, fields, realm, hooks);
+  freezeReadonlyClassFields(b, fields, realm);
+
+  // Transition cache shares the exact same bundled PropertyWriteContract across instances.
+  const contractA = a.internalRareSlots?.internalPropertyContract;
+  const contractB = b.internalRareSlots?.internalPropertyContract;
+  assert.ok(contractA !== undefined);
+  assert.equal(contractA, contractB);
+  assert.equal(typeof contractA.beforeSetValue, "function");
+
+  // Valid writes succeed via beforeSetValue fast path, including uncontracted properties.
+  assert.equal(
+    operations.setProperty(b, "status", 204, { value: b, object: b }, hooks),
+    true,
+  );
+  assert.equal(
+    operations.setProperty(b, "method", "GET", { value: b, object: b }, hooks),
+    true,
+  );
+  assert.equal(
+    operations.setProperty(b, "tag", "ok", { value: b, object: b }, hooks),
+    true,
+  );
+  assert.equal(
+    operations.setProperty(b, "tag", null, { value: b, object: b }, hooks),
+    true,
+  );
+  assert.equal(
+    operations.setProperty(b, "extra", 123, { value: b, object: b }, hooks),
+    true,
+  );
+
+  // Invalid primitive, union, readonly, and delete operations throw TypeError.
+  assert.throws(
+    () =>
+      operations.setProperty(
+        b,
+        "status",
+        "200",
+        { value: b, object: b },
+        hooks,
+      ),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () => operations.setProperty(b, "tag", 42, { value: b, object: b }, hooks),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () =>
+      operations.setProperty(b, "id", "req-2", { value: b, object: b }, hooks),
+    isRealmTypeError,
+  );
+  assert.equal(operations.deleteProperty(b, "status"), false);
+  assert.equal(operations.deleteProperty(b, "id"), false);
+  assert.equal(operations.deleteProperty(b, "method"), true);
+  assert.equal(operations.deleteProperty(b, "extra"), true);
+
+  // Fused OrThrow private-value helpers enforce presence, value contracts, and receiver type.
+  const priv = createPrivateName("#count");
+  const missing = createPrivateName("#missing");
+  initializeClassFields(
+    b,
+    [{ name: "", privateName: priv, initialize: () => 5, contract: numBit }],
+    realm,
+    hooks,
+  );
+  assert.equal(hasPrivateObjectValueOrThrow(b, priv, realm), true);
+  assert.equal(hasPrivateObjectValueOrThrow(b, missing, realm), false);
+  assert.equal(getPrivateObjectValueOrThrow(b, priv, hooks, realm), 5);
+  setPrivateObjectValueOrThrow(b, priv, 12, hooks, realm);
+  assert.equal(getPrivateObjectValueOrThrow(b, priv, hooks, realm), 12);
+  assert.throws(
+    () => setPrivateObjectValueOrThrow(b, priv, "bad", hooks, realm),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () => getPrivateObjectValueOrThrow(b, missing, hooks, realm),
+    isRealmTypeError,
+  );
+  assert.throws(
+    () => hasPrivateObjectValueOrThrow(42, priv, realm),
     isRealmTypeError,
   );
 });

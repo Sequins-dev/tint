@@ -187,13 +187,20 @@ export class Agent {
     socket._asyncReset();
   }
   _enqueue(request: ClientRequest, endpoint: Endpoint): void {
-    const name = this.getName({
-      ...endpoint.request,
-      host: endpoint.host,
-      port: endpoint.port,
-      family: endpoint.family,
-      ...(endpoint.path === undefined ? {} : { socketPath: endpoint.path }),
-    });
+    const name =
+      this.getName === Agent.prototype.getName
+        ? endpoint.path !== undefined
+          ? "unix:" + endpoint.path
+          : endpoint.host + ":" + endpoint.port + ":" + (endpoint.family || "")
+        : this.getName({
+            ...endpoint.request,
+            host: endpoint.host,
+            port: endpoint.port,
+            family: endpoint.family,
+            ...(endpoint.path === undefined
+              ? {}
+              : { socketPath: endpoint.path }),
+          });
     this.#waiting.push({
       request,
       endpoint,
@@ -203,6 +210,7 @@ export class Agent {
     this.#pump();
   }
   _remove(request: ClientRequest): void {
+    if (this.#waiting.length === 0) return;
     const index = this.#waiting.findIndex(
       (ticket) => ticket.request === request,
     );
@@ -237,7 +245,6 @@ export class Agent {
           this.#waiting.splice(i, 1);
           runInAsyncContext(ticket.context, () => {
             this.reuseSocket(entry.socket, request);
-            entry.socket._asyncReset();
             request._attach(entry.socket);
           });
           continue;
@@ -307,7 +314,9 @@ export class Agent {
         else timeout = timeout === 0 ? budget : Math.min(timeout, budget);
       }
     }
-    const waiting = this.#waiting.some((ticket) => ticket.name === key);
+    const waiting =
+      this.#waiting.length !== 0 &&
+      this.#waiting.some((ticket) => ticket.name === key);
     const idle = this.#idle.get(key) ?? [];
     if (
       socket.destroyed ||
@@ -326,8 +335,17 @@ export class Agent {
       socket.destroy();
     };
     const retire = (): void => {
-      const index = idle.findIndex((entry) => entry.socket === socket);
-      if (index >= 0) idle.splice(index, 1);
+      const last = idle.length - 1;
+      if (last >= 0 && idle[last]?.socket === socket) {
+        idle.pop();
+      } else {
+        for (let idx = 0; idx < idle.length; idx++) {
+          if (idle[idx]?.socket === socket) {
+            idle.splice(idx, 1);
+            break;
+          }
+        }
+      }
       if (idle.length === 0) this.#idle.delete(key);
       socket.off("data", expire);
       socket.off("end", expire);
@@ -358,7 +376,7 @@ export const globalAgent = new Agent({
 
 function optionsFor(
   input: RequestOptions | URL | string | undefined,
-  options: RequestOptions,
+  options: RequestOptions | undefined,
 ): RequestOptions {
   if (typeof input === "string" || input instanceof URL) {
     const url = typeof input === "string" ? new URL(input) : input;
@@ -378,6 +396,7 @@ function optionsFor(
       ...options,
     };
   }
+  if (options === undefined) return input === undefined ? {} : { ...input };
   return { ...input, ...options };
 }
 function reset(message: string): Error {
@@ -421,7 +440,7 @@ export class ClientRequest extends OutgoingMessage {
     super();
     const config = optionsFor(
       input,
-      typeof options === "function" ? {} : (options ?? {}),
+      typeof options === "function" ? undefined : options,
     );
     this.#options = config;
     const defaultAgent = config._defaultAgent ?? globalAgent;

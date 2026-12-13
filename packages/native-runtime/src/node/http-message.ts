@@ -73,6 +73,10 @@ function values(name: string, value: unknown): string[] {
   validateHeaderValue(name, value);
   return [typeof value === "string" ? value : String(value)];
 }
+function isHeaderArray(input: HeaderInput): input is readonly string[] {
+  return Array.isArray(input);
+}
+
 function fromPairs(
   input: readonly string[],
   visit: (name: string, value: string) => void,
@@ -146,7 +150,7 @@ export class IncomingMessage extends Readable<Buffer> {
   _complete(raw: string[]): void {
     this.complete = true;
     this.rawTrailers = raw;
-    this.trailers = raw.length === 0 ? {} : headers(raw, this.#join);
+    if (raw.length !== 0) this.trailers = headers(raw, this.#join);
     this.push(null);
   }
   override _read(): void {
@@ -293,13 +297,16 @@ export class OutgoingMessage extends Writable {
     return this;
   }
   _applyHeaders(input: HeaderInput): void {
-    if (Array.isArray(input))
+    if (isHeaderArray(input))
       fromPairs(input, (name, value) => {
         this.appendHeader(name, value);
       });
     else {
-      for (const [name, value] of Object.entries(input))
-        this.setHeader(name, value);
+      const keys = Object.keys(input);
+      for (let i = 0; i < keys.length; i++) {
+        const name = keys[i];
+        if (name !== undefined) this.setHeader(name, input[name]);
+      }
     }
   }
   getHeader(name: string): HeaderValue | undefined {
@@ -449,20 +456,20 @@ export class OutgoingMessage extends Writable {
     this.headersSent = true;
   }
   _send(bytes: string | Uint8Array, done?: Completion): void {
-    const send = (): void => {
-      const socket = this.socket;
-      if (socket === null || socket.destroyed)
-        done?.(
-          codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"),
-        );
-      else if (typeof socket._writeParts === "function") {
-        const buf =
-          typeof bytes === "string" ? Buffer.from(bytes, "latin1") : bytes;
-        socket._writeParts(buf, undefined, undefined, done);
-      } else socket.write(bytes, "latin1", done);
-    };
-    if (this.socket === null) this.once("socket", send);
-    else send();
+    const socket = this.socket;
+    if (socket === null) {
+      this.once("socket", () => {
+        this._send(bytes, done);
+      });
+      return;
+    }
+    if (socket.destroyed)
+      done?.(codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"));
+    else if (typeof socket._writeParts === "function") {
+      const buf =
+        typeof bytes === "string" ? Buffer.from(bytes, "latin1") : bytes;
+      socket._writeParts(buf, undefined, undefined, done);
+    } else socket.write(bytes, "latin1", done);
   }
   #sendBatch(
     first: string | Uint8Array,
@@ -470,35 +477,35 @@ export class OutgoingMessage extends Writable {
     third?: Uint8Array,
     done?: Completion,
   ): void {
-    const send = (): void => {
-      const socket = this.socket;
-      if (socket === null || socket.destroyed) {
-        done?.(
-          codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"),
-        );
-        return;
+    const socket = this.socket;
+    if (socket === null) {
+      this.once("socket", () => {
+        this.#sendBatch(first, second, third, done);
+      });
+      return;
+    }
+    if (socket.destroyed) {
+      done?.(codedError(new Error("Socket is closed"), "ERR_STREAM_DESTROYED"));
+      return;
+    }
+    if (typeof socket._writeParts === "function") {
+      const head =
+        typeof first === "string" ? Buffer.from(first, "latin1") : first;
+      socket._writeParts(head, second, third, done);
+      return;
+    }
+    socket.cork();
+    try {
+      socket.write(first, "latin1");
+      if (third === undefined) {
+        socket.write(second, done);
+      } else {
+        socket.write(second);
+        socket.write(third, done);
       }
-      if (typeof socket._writeParts === "function") {
-        const head =
-          typeof first === "string" ? Buffer.from(first, "latin1") : first;
-        socket._writeParts(head, second, third, done);
-        return;
-      }
-      socket.cork();
-      try {
-        socket.write(first, "latin1");
-        if (third === undefined) {
-          socket.write(second, done);
-        } else {
-          socket.write(second);
-          socket.write(third, done);
-        }
-      } finally {
-        socket.uncork();
-      }
-    };
-    if (this.socket === null) this.once("socket", send);
-    else send();
+    } finally {
+      socket.uncork();
+    }
   }
   flushHeaders(): void {
     if (!this.#flushed) {

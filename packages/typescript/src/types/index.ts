@@ -115,6 +115,8 @@ export type Type =
       readonly realmByteView?: boolean;
       /** For `dynamic-result`: true when modeling TypeScript's `object` (non-primitive). */
       readonly nonPrimitive?: boolean;
+      /** For `dynamic-result`: true when modeling TypeScript's `symbol` primitive. */
+      readonly symbolPrimitive?: boolean;
     }
   | { readonly kind: "literal"; readonly value: string | number | boolean }
   | {
@@ -268,9 +270,25 @@ function isNonPrimitiveType(type: Type): boolean {
     case "void-value":
     case "unknown":
       return false;
+    case "dynamic-result":
+      return type.symbolPrimitive !== true;
     default:
       return true;
   }
+}
+function isSymbolCompatibleType(type: Type): boolean {
+  if (type.kind === "never") return true;
+  if (type.kind === "dynamic-result") return type.nonPrimitive !== true;
+  return false;
+}
+function matchesDynamicTarget(
+  source: Type,
+  nonPrimitive: boolean,
+  symbolPrimitive: boolean,
+): boolean {
+  if (symbolPrimitive) return isSymbolCompatibleType(source);
+  if (nonPrimitive) return isNonPrimitiveType(source);
+  return source.kind !== "void";
 }
 export function createTypeSystem(input: readonly Type[]): Result<TypeSystem> {
   return createTypeSystemWithBudget(input);
@@ -642,9 +660,11 @@ export function createTypeSystemWithBudget(
           cache,
           actual,
           expected,
-          targetType.nonPrimitive === true
-            ? isNonPrimitiveType(scalar)
-            : scalar.kind !== "void",
+          matchesDynamicTarget(
+            scalar,
+            targetType.nonPrimitive === true,
+            targetType.symbolPrimitive === true,
+          ),
         );
       if (targetType.kind === "union") {
         if (scalar.kind === "literal") {
@@ -751,10 +771,12 @@ export function createTypeSystemWithBudget(
     if (!exact && target.kind === "Error" && source.kind !== "union")
       return source.kind === "Error" || errorContract(source);
     if (!exact && target.kind === "unknown") return source.kind !== "void";
-    if (!exact && target.kind === "dynamic-result")
-      return target.nonPrimitive === true
-        ? isNonPrimitiveType(source)
-        : source.kind !== "void";
+    if (!exact && target.kind === "dynamic-result" && source.kind !== "union")
+      return matchesDynamicTarget(
+        source,
+        target.nonPrimitive === true,
+        target.symbolPrimitive === true,
+      );
     if (source.kind === "union") {
       if (exact) return undefined;
       let known = true;
@@ -1014,15 +1036,18 @@ export function createTypeSystemWithBudget(
         continue;
       else if (!exact && target.kind === "unknown")
         nodeValues[i] = source.kind !== "void" ? 1 : 0;
-      else if (!exact && target.kind === "dynamic-result")
-        nodeValues[i] =
-          target.nonPrimitive === true
-            ? isNonPrimitiveType(source)
-              ? 1
-              : 0
-            : source.kind !== "void"
-              ? 1
-              : 0;
+      else if (
+        !exact &&
+        target.kind === "dynamic-result" &&
+        source.kind !== "union"
+      )
+        nodeValues[i] = matchesDynamicTarget(
+          source,
+          target.nonPrimitive === true,
+          target.symbolPrimitive === true,
+        )
+          ? 1
+          : 0;
       else if (!exact && source.kind === "union") {
         for (const member of source.members) {
           if (member === undefined) throw "union member invariant";
@@ -2149,6 +2174,7 @@ function copyType(
               ...(t.arrayFlow === true ? { arrayFlow: true } : {}),
               ...(t.realmByteView === true ? { realmByteView: true } : {}),
               ...(t.nonPrimitive === true ? { nonPrimitive: true } : {}),
+              ...(t.symbolPrimitive === true ? { symbolPrimitive: true } : {}),
             }
           : { kind: t.kind, view };
       break;

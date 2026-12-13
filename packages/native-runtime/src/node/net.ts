@@ -26,7 +26,6 @@ import {
   type Watch,
 } from "./net-readiness.ts";
 import { codedError, invalidArgument } from "./coded-errors.ts";
-import { unlinkSync } from "./fs-sync.ts";
 import {
   netTurn,
   findAddresses,
@@ -50,7 +49,9 @@ import {
   socketOption,
   socketLingerZero,
   socketError,
+  socketUnlinkPath,
 } from "./net-host.ts";
+import { schedulingFunction } from "./scheduling.ts";
 
 type Listener = (...parameters: unknown[]) => unknown;
 type Address = { address: string; family: string; port: number };
@@ -411,8 +412,12 @@ export class Socket extends Duplex {
   #local: Address | undefined = undefined;
   #remote: Address | undefined = undefined;
   #noDelay: boolean;
+  #appliedNoDelay: boolean | undefined = undefined;
   #keepAlive: boolean;
   #keepAliveDelay: number;
+  #appliedKeepAlive: boolean | undefined = undefined;
+  #appliedKeepAliveDelay = -1;
+  #timerAsyncContext: unknown = undefined;
   #autoSelectFamily: boolean | undefined;
   #autoSelectFamilyAttemptTimeout: number | undefined;
   #attempts: ConnectAttempt[] = [];
@@ -803,6 +808,29 @@ export class Socket extends Duplex {
     }
     this.#interest();
   }
+  #writePartsFallback(
+    first: Uint8Array,
+    second: Uint8Array | undefined,
+    third: Uint8Array | undefined,
+    done?: Completion,
+  ): void {
+    if (second === undefined && third === undefined) {
+      this.write(first, done);
+      return;
+    }
+    this.cork();
+    try {
+      this.write(first);
+      if (third === undefined) {
+        if (second !== undefined) this.write(second, done);
+      } else {
+        if (second !== undefined) this.write(second);
+        this.write(third, done);
+      }
+    } finally {
+      this.uncork();
+    }
+  }
   /** Fast synchronous write path for internal HTTP/1 and HTTP/2 callers when
    * the socket is idle and ready; falls back to cork/write/uncork on
    * backpressure, partial writes, or large batches so Writable ordering and
@@ -813,24 +841,6 @@ export class Socket extends Duplex {
     third: Uint8Array | undefined,
     done?: Completion,
   ): void {
-    const fallback = (): void => {
-      if (second === undefined && third === undefined) {
-        this.write(first, done);
-        return;
-      }
-      this.cork();
-      try {
-        this.write(first);
-        if (third === undefined) {
-          if (second !== undefined) this.write(second, done);
-        } else {
-          if (second !== undefined) this.write(second);
-          this.write(third, done);
-        }
-      } finally {
-        this.uncork();
-      }
-    };
     if (
       !this.#ready ||
       this.destroyed ||
@@ -839,7 +849,7 @@ export class Socket extends Duplex {
       this.writableCorked !== 0 ||
       this.#write !== undefined
     ) {
-      fallback();
+      this.#writePartsFallback(first, second, third, done);
       return;
     }
     const len1 = first.length;
@@ -874,7 +884,7 @@ export class Socket extends Duplex {
       return;
     }
     if (total > writeCoalesceLimit) {
-      fallback();
+      this.#writePartsFallback(first, second, third, done);
       return;
     }
     let scratch = writeCoalesceScratch;
@@ -906,7 +916,7 @@ export class Socket extends Duplex {
       return;
     }
     if (result === again || result === 0) {
-      fallback();
+      this.#writePartsFallback(first, second, third, done);
       return;
     }
     if (result < 0) {
@@ -1169,6 +1179,9 @@ export class Socket extends Duplex {
     const target = Date.now() + delay;
     if (this.#timer !== undefined) clearTimeout(this.#timer);
     this.#timerDeadline = target;
+    const readContext = schedulingFunction("getAsyncContext");
+    this.#timerAsyncContext =
+      typeof readContext === "function" ? readContext() : undefined;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       this.#timerDeadline = 0;
@@ -1213,41 +1226,56 @@ export class Socket extends Duplex {
   }
   setNoDelay(enable: boolean = true): Socket {
     this.#noDelay = enable;
-    if (this.#fd >= 0 && this.#local !== undefined)
+    if (this.#fd >= 0 && this.#local !== undefined) {
+      if (this.#appliedNoDelay === enable) return this;
       requireStatus(socketOption(this.#fd, 1, enable ? 1 : 0), "setsockopt");
+      this.#appliedNoDelay = enable;
+    }
     return this;
   }
   setKeepAlive(enable: boolean = false, delay: number = 0): Socket {
     this.#keepAlive = enable;
     this.#keepAliveDelay = delay;
     if (this.#fd >= 0 && this.#local !== undefined) {
+      const delaySec = enable && delay >= 1000 ? Math.floor(delay / 1000) : 0;
+      if (
+        this.#appliedKeepAlive === enable &&
+        (!enable || this.#appliedKeepAliveDelay === delaySec)
+      )
+        return this;
       requireStatus(socketOption(this.#fd, 2, enable ? 1 : 0), "setsockopt");
       if (enable && delay >= 1000)
-        requireStatus(
-          socketOption(this.#fd, 3, Math.floor(delay / 1000)),
-          "setsockopt",
-        );
+        requireStatus(socketOption(this.#fd, 3, delaySec), "setsockopt");
+      this.#appliedKeepAlive = enable;
+      this.#appliedKeepAliveDelay = delaySec;
     }
     return this;
   }
   ref(): Socket {
     this.#reference = true;
     this.#watch?.ref();
-    for (const attempt of this.#attempts) attempt.watch?.ref();
+    if (this.#attempts.length !== 0)
+      for (const attempt of this.#attempts) attempt.watch?.ref();
     this.#attemptTimer?.ref();
     return this;
   }
   unref(): Socket {
     this.#reference = false;
     this.#watch?.unref();
-    for (const attempt of this.#attempts) attempt.watch?.unref();
+    if (this.#attempts.length !== 0)
+      for (const attempt of this.#attempts) attempt.watch?.unref();
     this.#attemptTimer?.unref();
     return this;
   }
   _asyncReset(): void {
     this.#watch?.rebind();
-    for (const attempt of this.#attempts) attempt.watch?.rebind();
+    if (this.#attempts.length !== 0)
+      for (const attempt of this.#attempts) attempt.watch?.rebind();
     if (this.#timer !== undefined) {
+      const readContext = schedulingFunction("getAsyncContext");
+      const currentContext: unknown =
+        typeof readContext === "function" ? readContext() : undefined;
+      if (Object.is(currentContext, this.#timerAsyncContext)) return;
       clearTimeout(this.#timer);
       this.#timer = undefined;
       this.#timerDeadline = 0;
@@ -1495,7 +1523,7 @@ export class Server extends EventEmitter {
 function removeSocketPath(path: string | undefined): void {
   if (path === undefined) return;
   try {
-    unlinkSync(path);
+    socketUnlinkPath(path);
   } catch {
     /* It may already have been unlinked. */
   }

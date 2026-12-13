@@ -25,6 +25,8 @@ const groups: Record<string, string[]> = {
   installMapIntrinsics: ["Map"],
   installSetIntrinsics: ["Set"],
   installWeakCollectionIntrinsics: ["WeakMap", "WeakSet"],
+  installWeakRefIntrinsics: ["WeakRef"],
+  installFinalizationRegistryIntrinsics: ["FinalizationRegistry"],
   installRegExpIntrinsics: ["RegExp"],
   installProxyIntrinsics: ["Proxy"],
   installPromiseIntrinsics: ["Promise"],

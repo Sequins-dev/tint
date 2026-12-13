@@ -6801,10 +6801,18 @@ function lowerScriptEntry(
     const superReceiver = target.superReceiver;
     const privateKey = target.privateName;
     if (privateKey !== undefined)
-      return checkedOperatorValue(
-        "getPrivateObjectValue",
-        [target.base, privateKey],
-        target,
+      return temporary(
+        runtimeCall(
+          "getPrivateObjectValueOrThrow",
+          [
+            target.base,
+            privateKey,
+            member(id("$global"), "hooks", target),
+            id("$errors"),
+          ],
+          target,
+        ),
+        true,
       );
     if (property === undefined) return read(target.base, target);
     const sgRef = target.shapeGroup;
@@ -7141,21 +7149,18 @@ function lowerScriptEntry(
     const superReceiver = target.superReceiver;
     const privateKey = target.privateName;
     if (privateKey !== undefined) {
-      check(
-        temporary(
-          runtimeCall(
-            "setPrivateObjectValue",
-            [
-              target.base,
-              privateKey,
-              assigned,
-              member(id("$global"), "hooks", target),
-              member(id("$global"), "object", target),
-            ],
-            target,
-          ),
+      expression(
+        runtimeCall(
+          "setPrivateObjectValueOrThrow",
+          [
+            target.base,
+            privateKey,
+            assigned,
+            member(id("$global"), "hooks", target),
+            id("$errors"),
+          ],
+          target,
         ),
-        target,
       );
       return;
     }
@@ -11425,11 +11430,7 @@ function lowerScriptEntry(
   ): Expression {
     const arguments_ = args.slice();
     arguments_.push(member(id("$global"), "hooks", span));
-    arguments_.push(
-      name === "getPrivateObjectValue" || name === "hasPrivateObjectValue"
-        ? member(id("$global"), "object", span)
-        : id("$errors"),
-    );
+    arguments_.push(id("$errors"));
     return checkedRuntimeValue(name, arguments_, span);
   }
   function arithmeticOperator(operator: string): boolean {
@@ -16462,26 +16463,23 @@ function lowerScriptEntry(
           ),
         );
       } else {
-        const initializer: Expression =
-          element.initializer === undefined
-            ? {
-                ...at(element),
-                kind: "unary",
-                operator: "void",
-                operand: { ...at(element), kind: "number", value: 0, raw: "0" },
-              }
-            : element.initializer;
-        const implementation = callable([], initializer, false, element, {
-          method: true,
-          raw: true,
-          inferredName: key,
-          codeStrict: true,
-          homeObject: element.static ? result : prototype,
-          classFieldInitializer: true,
-        });
+        const implementation = callable(
+          [],
+          element.initializer ?? id("undefined"),
+          false,
+          element,
+          {
+            method: true,
+            raw: true,
+            inferredName: key,
+            codeStrict: true,
+            homeObject: element.static ? result : prototype,
+            classFieldInitializer: true,
+          },
+        );
         let accessorGet: Expression = id("undefined"),
           accessorSet: Expression = id("undefined");
-        const fieldNames = ["name", "initialize"];
+        const fieldNames: string[] = ["name", "initialize"];
         const fieldValues: Expression[] = [key, implementation];
         const fieldContract = contract(element.type);
         const fieldSchema =
@@ -16775,10 +16773,17 @@ function lowerScriptEntry(
       case "null":
         return node;
       case "private-in":
-        return checkedOperatorValue(
-          "hasPrivateObjectValue",
-          [temporary(value(node.object), true), privateName(node.name, node)],
-          node,
+        return temporary(
+          runtimeCall(
+            "hasPrivateObjectValueOrThrow",
+            [
+              temporary(value(node.object), true),
+              privateName(node.name, node),
+              id("$errors"),
+            ],
+            node,
+          ),
+          true,
         );
       case "new-target":
         return newTarget;

@@ -846,6 +846,17 @@ export function linkModules(
           !(
             options?.evaluation === "instance" &&
             (statement.kind === "expression" ||
+              statement.kind === "if" ||
+              statement.kind === "for" ||
+              statement.kind === "for-of" ||
+              statement.kind === "for-in" ||
+              statement.kind === "while" ||
+              statement.kind === "do-while" ||
+              statement.kind === "switch" ||
+              statement.kind === "try" ||
+              statement.kind === "block" ||
+              statement.kind === "throw" ||
+              statement.kind === "label" ||
               options.deferred?.includes(source.id) === true)
           ) &&
           statement.kind !== "interface" &&

@@ -446,6 +446,21 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
+    name: "FinalizationRegistry",
+    installer: "installFinalizationRegistryIntrinsics",
+    constructorType: "FinalizationRegistryConstructor",
+    instanceName: "FinalizationRegistry",
+    instanceType: "FinalizationRegistry<any>",
+    bases: [],
+    prototype: true,
+    construct: [
+      "<T>(cleanupCallback: (heldValue: T) => void): FinalizationRegistry<T>",
+    ],
+    call: [],
+    statics: [],
+    members: ["register|", "unregister|"],
+  },
+  {
     name: "Float16Array",
     installer: "installTypedArrayIntrinsics",
     constructorType: "Float16ArrayConstructor",
@@ -1614,6 +1629,19 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     ],
   },
   {
+    name: "WeakRef",
+    installer: "installWeakRefIntrinsics",
+    constructorType: "WeakRefConstructor",
+    instanceName: "WeakRef",
+    instanceType: "WeakRef<any>",
+    bases: [],
+    prototype: true,
+    construct: ["<T extends WeakKey>(target: T): WeakRef<T>"],
+    call: [],
+    statics: [],
+    members: ["deref|"],
+  },
+  {
     name: "WeakSet",
     installer: "installWeakCollectionIntrinsics",
     constructorType: "WeakSetConstructor",
@@ -1649,12 +1677,10 @@ export const installedNonConstructorGlobals: readonly string[] = [
 ];
 export const otherLibraryGlobals: readonly string[] = [
   "Atomics",
-  "FinalizationRegistry",
   "Infinity",
   "Intl",
   "NaN",
   "Temporal",
-  "WeakRef",
   "undefined",
 ];
 export function realmLibraryConstructor(

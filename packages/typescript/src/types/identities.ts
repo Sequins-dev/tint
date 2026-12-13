@@ -89,7 +89,11 @@ function fingerprint(type: Type): number {
       return view === undefined ? hash : mix(hash, hashString(view));
     }
     case "dynamic-result":
-      return type.nonPrimitive === true ? mix(hash, 1) : hash;
+      return type.symbolPrimitive === true
+        ? mix(hash, 2)
+        : type.nonPrimitive === true
+          ? mix(hash, 1)
+          : hash;
     default:
       return hash;
   }
@@ -183,7 +187,8 @@ function same(left: Type, right: Type): boolean {
     case "dynamic-result":
       return (
         right.kind === "dynamic-result" &&
-        (left.nonPrimitive === true) === (right.nonPrimitive === true)
+        (left.nonPrimitive === true) === (right.nonPrimitive === true) &&
+        (left.symbolPrimitive === true) === (right.symbolPrimitive === true)
       );
     default:
       return true;
