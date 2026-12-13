@@ -518,6 +518,9 @@ export type Instruction = Span &
         /** A void call may consume just completion status from a matching
          * parameter ABI, even when the callee physically returns a value. */
         readonly discardResult?: boolean;
+        /** Indirect call may reach callees whose physical parameter list is a
+         * prefix of the witness's parameters (matching positional ABI prefix). */
+        readonly prefixArity?: boolean;
         readonly receiver?: number;
         readonly id: number | undefined;
         readonly target: number;
@@ -1356,6 +1359,9 @@ export interface FunctionIR {
   readonly name: string;
   readonly exported: boolean;
   readonly parameters: readonly number[];
+  /** Observable JavaScript `Function.prototype.length` when it differs from
+   * `parameters.length` (e.g. contextually padded, defaulted, or rest params). */
+  readonly declaredLength?: number;
   readonly slots: readonly ScalarType[];
   /** Optimization facts: number slots (ascending) whose every write stores
    * a 32-bit integer (signed or unsigned), so they may be held as integers.
@@ -1473,6 +1479,8 @@ export function functionHeader(fn: FunctionIR): FunctionIR {
     header = { ...header, scriptEntry: fn.scriptEntry };
   if (fn.noLegacyArguments !== undefined)
     header = { ...header, noLegacyArguments: fn.noLegacyArguments };
+  if (fn.declaredLength !== undefined)
+    header = { ...header, declaredLength: fn.declaredLength };
   const receiverSlot = fn.receiverSlot,
     closureEnvironment = fn.closureEnvironment,
     environment = fn.environment;

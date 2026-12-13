@@ -269,10 +269,22 @@ export function bindManagedJitSignatures(
       index = targetClasses.get(target);
     if (type === undefined || index === undefined)
       return reject("JIT closure without an exact surface callback class");
+    const targetType = graph.types[type];
     for (const [witness, witnessType] of witnessTypes) {
       const selected = classOf(witnessType);
       if (!selected.ok) return reject(selected.error);
-      if (selected.value !== index && comparison.assignable(type, witnessType))
+      const candidateType = graph.types[witnessType];
+      // Shorter-arity assignability between unrelated surface classes is
+      // guarded by exact type-flow analysis below (`checkManagedFunctionFlows`);
+      // keep the witness-pair variance gate scoped to equal-arity pairs so
+      // unrelated 0-arg and N-arg surface callbacks do not reject valid Scripts.
+      if (
+        selected.value !== index &&
+        targetType?.kind === "function" &&
+        candidateType?.kind === "function" &&
+        targetType.parameters.length === candidateType.parameters.length &&
+        comparison.assignable(type, witnessType)
+      )
         return reject("callback variance crosses surface classes");
     }
   }

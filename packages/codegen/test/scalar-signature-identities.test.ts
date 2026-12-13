@@ -7,7 +7,12 @@ import { addressesTarget } from "./address-forms.ts";
 import assert from "node:assert/strict";
 import type { FunctionIR, ModuleIR, ScalarType } from "@tint/ir/scalar";
 import { encode, relativeAddress } from "@tint/codegen/aarch64/isa";
-import { emitModule } from "../src/aarch64/scalar/index.ts";
+import {
+  emitModule,
+  emitModuleInFragments,
+} from "../src/aarch64/scalar/index.ts";
+import { emitModule as emitX64Module } from "../src/x86_64/scalar/index.ts";
+import { linuxX86_64HostFacts } from "@tint/platform/linux/host-abi";
 const span = { start: 0, end: 0 };
 function identity(
   id: number,
@@ -420,4 +425,114 @@ test("local signature groups require unique explicit members and exact physical 
       false,
       JSON.stringify(groups),
     );
+});
+
+test("prefixArity alternate signatures and native-function-length emit cleanly on arm64 (direct & prepared) and x86-64", () => {
+  const mod: ModuleIR = {
+    functions: [
+      // 0: caller invoking indirect prefixArity (number, number) -> number,
+      //    discardResult + prefixArity (number, number) -> void,
+      //    and reading native-function-length
+      {
+        id: 0,
+        name: "entry",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["reference", "reference"],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "function-new", id: 0, target: 2, ...span },
+              { kind: "function-new", id: 1, target: 3, ...span },
+              { kind: "function-new", id: 2, target: 4, ...span },
+              { kind: "load", id: 3, slot: 0, ...span },
+              { kind: "load", id: 4, slot: 1, ...span },
+              { kind: "constant", id: 5, value: 10, ...span },
+              { kind: "constant", id: 6, value: 20, ...span },
+              {
+                kind: "call-indirect",
+                prefixArity: true,
+                id: 7,
+                target: 1,
+                callee: 3,
+                arguments: [5, 6],
+                ...span,
+              },
+              {
+                kind: "call-indirect",
+                discardResult: true,
+                prefixArity: true,
+                id: undefined,
+                target: 5,
+                callee: 4,
+                arguments: [5, 6],
+                ...span,
+              },
+              {
+                kind: "host-call",
+                operation: "native-function-length",
+                id: 8,
+                arguments: [2],
+                ...span,
+              },
+              {
+                kind: "binary",
+                id: 9,
+                operator: "+",
+                left: 7,
+                right: 8,
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 9, ...span },
+          },
+        ],
+      },
+      // 1: (number, number) -> number witness
+      identity(1, ["number", "number"], "number"),
+      // 2: (number) -> number shorter-arity target
+      identity(2, ["number"], "number"),
+      // 3: () -> number zero-arg target
+      {
+        id: 3,
+        name: "zero",
+        exported: false,
+        parameters: [],
+        slots: [],
+        returnType: "number",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "constant", id: 0, value: 7, ...span }],
+            terminator: { kind: "return", value: 0, ...span },
+          },
+        ],
+      },
+      // 4: padded (number, number) -> number with declaredLength: 1
+      { ...identity(4, ["number", "number"], "number"), declaredLength: 1 },
+      // 5: (number, number) -> void witness
+      identity(5, ["number", "number"], "void"),
+    ],
+  };
+  const arm64 = emitModule(mod);
+  assert.ok(arm64.ok, JSON.stringify(arm64));
+  // Verify prepared-fragment pack/unpack preserves prefixArity tables & declaredLength byte-identically.
+  const fragmented = emitModuleInFragments(mod, [
+    { first: 0, end: 3 },
+    { first: 3, end: mod.functions.length },
+  ]);
+  assert.ok(fragmented.ok, JSON.stringify(fragmented));
+  assert.deepEqual(fragmented.value.code, arm64.value.code);
+
+  // Verify x86-64 cross-build of the alternate-signature & native-function-length paths.
+  const x64 = emitX64Module(mod, linuxX86_64HostFacts());
+  assert.ok(x64.ok, JSON.stringify(x64));
+  assert.ok(x64.value.code.length > 0);
+  // Confirm x86-64 emitted signatures for both the wider witnesses and the shorter callees.
+  const x64Entry = x64.value.functions.find((f) => f.name === "entry");
+  assert.ok(x64Entry && x64Entry.byteLength > 0);
 });

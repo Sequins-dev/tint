@@ -118,6 +118,7 @@ export interface ExpressionInfo {
   readonly voidValueCall?: boolean | undefined;
   readonly voidCallResults?: readonly number[] | undefined;
   readonly discardCallResult?: boolean | undefined;
+  readonly prefixArityCall?: boolean | undefined;
   readonly typeofFunction?: boolean | undefined;
   /** The value is a BigInt (a reference to js-runtime's BigIntValue record),
    * possibly absent (`bigint | undefined`); operations on it call the
@@ -298,6 +299,7 @@ export interface ExpressionInfo {
     | "string-from-code-points"
     | "string-length"
     | "array-length"
+    | "function-length"
     | "string-starts-with"
     | "string-ends-with"
     | "string-includes"

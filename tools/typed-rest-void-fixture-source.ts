@@ -76,3 +76,173 @@ export function run(): number {
   return 42;
 }
 `;
+
+export const typedCallbackAritySource = `
+type Handler = (event: string, detail: number) => void;
+type Mapper = (x: number, i: number) => number;
+type WideNumbers = (
+  a0: number, a1: number, a2: number, a3: number, a4: number,
+  a5: number, a6: number, a7: number, a8: number, a9: number,
+) => number;
+type WideStrings = (
+  s0: string, s1: string, s2: string, s3: string, s4: string, s5: string,
+) => number;
+
+function mapSum(xs: number[], f: Mapper): number {
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
+    if (x !== undefined) s += f(x, i);
+  }
+  return s;
+}
+function dbl(x: number): number { return x * 2; }
+function constantSeven(): number { return 7; }
+function addTwo(a: number, b: number): number { return a + b; }
+function firstLen(s: string): number { return s.length; }
+function boom(x: number): number {
+  if (x === 2) throw new TypeError("boom");
+  return x;
+}
+let eventLog = 0;
+function on(h: Handler): void {
+  h("ev", 9);
+}
+function recordEvent(e: string): number {
+  eventLog += e.length;
+  return eventLog;
+}
+function inspectLength(h: Mapper): number {
+  return h.length;
+}
+function callWideNumbers(f: WideNumbers): number {
+  return f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+}
+function callWideStrings(f: WideStrings): number {
+  return f("a", "bb", "ccc", "dddd", "eeeee", "ffffff");
+}
+
+export function run(): number {
+  const xs: number[] = [1, 2, 3];
+  // Contextual shorter arrow, function expression, zero-arg arrow, named functions.
+  if (mapSum(xs, (x) => x * 2) !== 12) return 1;
+  if (mapSum(xs, function(x) { return x + 1; }) !== 9) return 2;
+  if (mapSum(xs, () => 5) !== 15) return 3;
+  if (mapSum(xs, dbl) !== 12) return 4;
+  if (mapSum(xs, constantSeven) !== 21) return 5;
+
+  // Void callbacks with shorter arity (both contextual and named discarding return).
+  eventLog = 0;
+  on(() => { eventLog += 1; });
+  on((e) => { eventLog += e.length; });
+  on(recordEvent);
+  if (eventLog !== 5) return 6;
+
+  // Observable Function.prototype.length stays the declared parameter count.
+  const paddedArrow: Mapper = (x) => x * 3;
+  const paddedZero: Mapper = () => 1;
+  const paddedFull: Mapper = (x, i) => x + i;
+  const g: Mapper = dbl;
+  if (
+    paddedArrow.length !== 1 ||
+    paddedArrow["length"] !== 1 ||
+    paddedZero.length !== 0 ||
+    paddedFull.length !== 2 ||
+    dbl.length !== 1 ||
+    g.length !== 1 ||
+    inspectLength((x) => x) !== 1 ||
+    inspectLength(() => 0) !== 0 ||
+    inspectLength(dbl) !== 1 ||
+    inspectLength(constantSeven) !== 0
+  )
+    return 7;
+
+  // Function identity is preserved without wrapping.
+  if (g !== dbl) return 8;
+  if (g(6, 99) !== 12) return 9;
+
+  // Side-effecting extra arguments are still evaluated in source order.
+  let order = 0;
+  const trace = (n: number): number => {
+    order = order * 10 + n;
+    return n;
+  };
+  if (paddedArrow(trace(1), trace(2)) !== 3 || order !== 12) return 10;
+  order = 0;
+  if (g(trace(3), trace(4)) !== 6 || order !== 34) return 11;
+
+  // Throwing shorter callbacks unwind cleanly.
+  let caught = 0;
+  try {
+    mapSum(xs, boom);
+    return 12;
+  } catch (e) {
+    if (e instanceof TypeError) caught++;
+  }
+  try {
+    mapSum(xs, (x) => {
+      if (x === 3) throw new RangeError("arrow-boom");
+      return x;
+    });
+    return 13;
+  } catch (e) {
+    if (e instanceof RangeError) caught++;
+  }
+  if (caught !== 2) return 14;
+
+  // Shorter callbacks stored in a typed array of handlers and called indirectly.
+  const handlers: Mapper[] = [
+    dbl,
+    constantSeven,
+    (x) => x + 10,
+    (x, i) => x + i,
+  ];
+  let indirectSum = 0;
+  for (let i = 0; i < handlers.length; i++) {
+    const h = handlers[i];
+    if (h !== undefined) indirectSum += h(4, i);
+  }
+  // dbl(4)=8, constantSeven()=7, (4+10)=14, (4+3)=7 => 36
+  if (indirectSum !== 36) return 15;
+
+  // Prefix ABI compatibility with register + stack overflow arguments (>8 floats, >4 refs).
+  const wideNums: WideNumbers[] = [addTwo, dbl, constantSeven];
+  const wn0 = wideNums[0], wn1 = wideNums[1], wn2 = wideNums[2];
+  if (
+    wn0 === undefined || wn1 === undefined || wn2 === undefined ||
+    callWideNumbers(wn0) !== 3 ||
+    callWideNumbers(wn1) !== 2 ||
+    callWideNumbers(wn2) !== 7
+  )
+    return 16;
+
+  const wideStrs: WideStrings[] = [firstLen, constantSeven];
+  const ws0 = wideStrs[0], ws1 = wideStrs[1];
+  if (
+    ws0 === undefined || ws1 === undefined ||
+    callWideStrings(ws0) !== 1 ||
+    callWideStrings(ws1) !== 7
+  )
+    return 17;
+
+  return 42;
+}
+`;
+
+export const typedPaddedArrowSource = `
+type Handler = (event: string, detail: number) => void;
+let seen = 0;
+const handlers: Handler[] = [];
+function on(h: Handler): void { handlers.push(h); }
+export function run(): number {
+  seen = 0;
+  handlers.length = 0;
+  on(() => { seen++; });
+  on((e) => { seen += e.length; });
+  on(function(e) { seen += e.length; });
+  for (const h of handlers) h("ab", 1);
+  const f: Handler = (e) => { seen += e.length; };
+  if (f.length !== 1) return 1;
+  return seen === 5 ? 42 : 2;
+}
+`;

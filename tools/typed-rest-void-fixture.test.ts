@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
 import {
+  typedCallbackAritySource,
+  typedPaddedArrowSource,
   typedRestSource,
   typedVoidSource,
 } from "./typed-rest-void-fixture-source.ts";
@@ -12,6 +14,8 @@ import {
 for (const [name, source] of [
   ["typed rest", typedRestSource],
   ["typed void callbacks", typedVoidSource],
+  ["typed callback arity", typedCallbackAritySource],
+  ["typed padded arrows", typedPaddedArrowSource],
 ] as const) {
   test(name + " fixture source holds under Node", async () => {
     const directory = mkdtempSync(join(tmpdir(), "tint-rest-void-"));

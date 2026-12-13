@@ -62,6 +62,7 @@ export function closedWorldHostOperation(operation: string): boolean {
     // A signature query reads immutable closure metadata. Only a separate
     // raw execution capability can use an address to open the call graph.
     case "native-function-signature":
+    case "native-function-length":
     case "process-id":
     case "memory-page-bytes":
     case "processor-count":

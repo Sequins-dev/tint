@@ -301,6 +301,7 @@ export type ClosureIntrinsic =
   | "dynamic-object-delete"
   | "property-delete"
   | "array-length"
+  | "function-length"
   | "string-from-code-units"
   | "string-from-code-points"
   | "string-length"
@@ -355,6 +356,10 @@ export interface ClosureBody {
   readonly scriptEntry: true | undefined;
   readonly noLegacyArguments?: true | undefined;
   readonly parameters: readonly Parameter[];
+  /** Context parameter types padded onto shorter contextual function
+   * expressions so their physical signature matches the context while
+   * `parameters` keeps the declared parameter list. */
+  readonly extraParameters?: readonly number[];
   readonly body: Expression | BlockStatement;
   readonly result: number;
   readonly explicitResult?: boolean;
@@ -447,6 +452,7 @@ export interface CheckedClosures {
   readonly chainReceivers: ReadonlyKeyIndex<Expression, number>;
   readonly restCalls?: ReadonlyKeyIndex<Expression, RestCall>;
   readonly voidResultDiscard?: boolean;
+  readonly shorterArityCallback?: boolean;
   readonly voidValueCalls?: ReadonlyKeyIndex<Expression, boolean>;
   readonly voidValueReturns?: ReadonlySet<number>;
   /** `x as T` assertions from `unknown` to T: checked downcasts, which
@@ -1631,6 +1637,69 @@ function checkClosureModuleLayout(
       (flow) => flow !== undefined && pair(flow.source, flow.target),
     );
   }
+  /** True when a checked value flow assigns a function with fewer parameters
+   * into a wider function type, so indirect calls may receive a shorter-arity
+   * callee whose prefix parameters match. */
+  function requiresShorterArityCallback(): boolean {
+    if (!system.usesShorterArityCallback()) return false;
+    const seen = new Set<number>();
+    function pair(
+      source: number | undefined,
+      target: number | undefined,
+    ): boolean {
+      if (source === undefined || target === undefined || source === target)
+        return false;
+      const left: number = source,
+        right: number = target;
+      const key = left * types.length + right;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      const from = types[left],
+        to = types[right];
+      if (from === undefined || to === undefined) return false;
+      if (from.kind === "union")
+        return from.members.some((member) => pair(member, right));
+      if (to.kind === "union")
+        return to.members.some(
+          (member) =>
+            member !== undefined &&
+            system.assignable(left, member) &&
+            pair(left, member),
+        );
+      if (from.kind === "function" && to.kind === "function") {
+        if (from.parameters.length < to.parameters.length) return true;
+        return (
+          pair(from.result, to.result) ||
+          pair(to.receiver, from.receiver) ||
+          from.parameters.some((parameter, index) =>
+            pair(to.parameters[index], parameter),
+          )
+        );
+      }
+      if (from.kind === "array" && to.kind === "array")
+        return pair(from.element, to.element);
+      if (from.kind === "object" && to.kind === "function")
+        return pair(from.call, right);
+      if (from.kind === "function" && to.kind === "object")
+        return pair(left, to.call);
+      if (from.kind !== "object" || to.kind !== "object") return false;
+      const properties = from.properties;
+      return (
+        pair(from.call, to.call) ||
+        pair(from.construct, to.construct) ||
+        to.properties.some((property) => {
+          if (property === undefined) throw "type flow property invariant";
+          const own = properties.find(
+            (candidate) => candidate?.name === property.name,
+          );
+          return pair(own?.type, property.type);
+        })
+      );
+    }
+    return typeFlows.some(
+      (flow) => flow !== undefined && pair(flow.source, flow.target),
+    );
+  }
   const intrinsics = createKeyIndex<Expression, ClosureIntrinsic>(syntaxHash);
   // Unproven class fields (see checkClass) and the object property reads and
   // updates that may reach them, resolved once every class is checked.
@@ -2478,6 +2547,18 @@ function checkClosureModuleLayout(
       value.members.every((member) => listValueElement(member, path))
     );
   }
+  function isFunctionValue(id: number): boolean {
+    const t = types[id];
+    if (t === undefined) return false;
+    if (t.kind === "function") return true;
+    return (
+      t.kind === "union" &&
+      t.members.length > 0 &&
+      t.members.every(
+        (member) => member !== undefined && isFunctionValue(member),
+      )
+    );
+  }
   function isList(
     type: number,
     seen: Set<number> = new Set<number>(),
@@ -2823,6 +2904,7 @@ function checkClosureModuleLayout(
       operation: checked.value,
     });
     if (op.kind !== "read") {
+      recordTypeFlow(op.value, type, node);
       if (b.mutable && b.captured) callSafeFacts = undefined;
       if (deferred.has(b.id)) present.add(assignedToken(b.id));
       forgetNarrowed(b.id);
@@ -4976,6 +5058,7 @@ function checkClosureModuleLayout(
     inheritStableFacts: boolean = false,
     scriptEntry: true | undefined = undefined,
     noLegacyArguments: true | undefined = undefined,
+    allowShorterArity: boolean = false,
   ): number {
     const savedFacts = present,
       savedCallSafeFacts = callSafeFacts;
@@ -4983,14 +5066,22 @@ function checkClosureModuleLayout(
     try {
       const type = types[signature];
       if (type?.kind !== "function") throw "signature invariant";
-      if (params.length !== type.parameters.length)
-        fail(node, "ARITY", "parameter count does not match context");
       if ((params[params.length - 1]?.rest === true) !== (type.rest === true))
         fail(
           node,
           "TYPE_MISMATCH",
           "rest parameter layout does not match context",
         );
+      if (
+        allowShorterArity && type.rest !== true
+          ? params.length > type.parameters.length
+          : params.length !== type.parameters.length
+      )
+        fail(node, "ARITY", "parameter count does not match context");
+      const extraParameters =
+        params.length < type.parameters.length
+          ? type.parameters.slice(params.length)
+          : undefined;
       const owner = functions.get(node);
       if (owner === undefined) throw "function identity invariant";
       const receiverType = type.receiver;
@@ -5080,6 +5171,7 @@ function checkClosureModuleLayout(
         scriptEntry,
         noLegacyArguments,
         parameters: params,
+        ...(extraParameters === undefined ? {} : { extraParameters }),
         body,
         result,
         ...(returnAnnotation !== undefined ? { explicitResult: true } : {}),
@@ -5108,6 +5200,7 @@ function checkClosureModuleLayout(
             scriptEntry,
             noLegacyArguments,
             parameters: params,
+            ...(extraParameters === undefined ? {} : { extraParameters }),
             body,
             result,
           });
@@ -5127,6 +5220,7 @@ function checkClosureModuleLayout(
             scriptEntry,
             noLegacyArguments,
             parameters: params,
+            ...(extraParameters === undefined ? {} : { extraParameters }),
             body,
             result,
           });
@@ -5896,7 +5990,10 @@ function checkClosureModuleLayout(
     owner?: number,
   ): void {
     const checked = system.writeProperty(receiver, name, value);
-    if (checked.ok) return;
+    if (checked.ok) {
+      recordTypeFlow(value, checked.value, target);
+      return;
+    }
     if (checked.error === "IMMUTABLE" && owner !== undefined) {
       const enclosing = memberClass.get(owner);
       const unwrapped = ungroup(target);
@@ -7336,6 +7433,7 @@ function checkClosureModuleLayout(
             true,
             node.kind === "arrow" ? node.scriptEntry : undefined,
             node.kind === "arrow" ? node.noLegacyArguments : undefined,
+            true,
           );
           if (signature.result === voidType && returned !== voidType)
             result = appendType(
@@ -7614,6 +7712,11 @@ function checkClosureModuleLayout(
             result = number;
             break;
           }
+          if (isFunctionValue(obj) && node.property === "length") {
+            intrinsics.set(node, "function-length");
+            result = number;
+            break;
+          }
           if (dynamicObject(obj) || realmAggregate(obj))
             intrinsics.set(node, "dynamic-object-read");
           const literal = literalProperty(obj, node.property, node);
@@ -7738,7 +7841,8 @@ function checkClosureModuleLayout(
             property === "length" &&
             (isList(object) ||
               isArray(object) ||
-              system.assignable(object, string))
+              system.assignable(object, string) ||
+              isFunctionValue(object))
           ) {
             intrinsics.set(
               node,
@@ -7746,7 +7850,9 @@ function checkClosureModuleLayout(
                 ? "list-length"
                 : isArray(object)
                   ? "array-length"
-                  : "string-length",
+                  : isFunctionValue(object)
+                    ? "function-length"
+                    : "string-length",
             );
             result = number;
             break;
@@ -11376,6 +11482,7 @@ function checkClosureModuleLayout(
                     "invalid finite record property write",
                     true,
                   );
+                recordTypeFlow(result, write.value, node.value);
               }
               if (realmAggregate(receiver))
                 intrinsics.set(node, "dynamic-object-write");
@@ -13282,6 +13389,7 @@ function checkClosureModuleLayout(
       chainReceivers,
       restCalls,
       voidResultDiscard: requiresVoidResultDiscard(),
+      shorterArityCallback: requiresShorterArityCallback(),
       voidValueCalls,
       voidValueReturns,
       downcasts,

@@ -23,6 +23,11 @@ export interface IndirectCallTargets {
   readonly witnessClass: Uint32Array;
   /** Parameter-only classes for calls that explicitly discard the result. */
   readonly discardWitnessClass: Uint32Array;
+  /** Prefix-parameter classes for calls that accept shorter-arity callees. */
+  readonly prefixWitnessClass: Uint32Array;
+  /** Prefix-parameter classes for calls that both accept shorter-arity callees
+   * and discard the result. */
+  readonly discardPrefixWitnessClass: Uint32Array;
   /** Narrower classes of the analyzed module's `call-indirect`
    * instructions, by function and block ID (see indirectCallClass). */
   readonly siteClasses: readonly (
@@ -56,9 +61,13 @@ export function indirectCallClass(
     if (site.op === op) return site.index;
   }
   const classes =
-    op.discardResult === true
-      ? targets.discardWitnessClass
-      : targets.witnessClass;
+    op.prefixArity === true
+      ? op.discardResult === true
+        ? targets.discardPrefixWitnessClass
+        : targets.prefixWitnessClass
+      : op.discardResult === true
+        ? targets.discardWitnessClass
+        : targets.witnessClass;
   return (classes[op.target] ?? 0) - 1;
 }
 
@@ -72,6 +81,21 @@ function parameterKey(fn: FunctionIR): string {
     key += "," + type;
   }
   return key;
+}
+
+/** Ordered parameter prefix keys (0..parameters.length) for non-script entries. */
+function parameterPrefixes(fn: FunctionIR): string[] {
+  const prefixes: string[] = [];
+  let key = "";
+  prefixes.push(key);
+  for (const parameter of fn.parameters) {
+    if (parameter === undefined) throw "call target parameter invariant";
+    const type = fn.slots[parameter];
+    if (type === undefined) throw "call target parameter invariant";
+    key += "," + type;
+    prefixes.push(key);
+  }
+  return prefixes;
 }
 
 /** Scalar types whose values may be function objects. */
@@ -112,6 +136,8 @@ export function indirectCallTargets(
     precise = closed && stableRecordLayouts(module),
     escaped = new Uint8Array(count),
     discarding = new Uint8Array(count),
+    prefixing = new Uint8Array(count),
+    discardPrefixing = new Uint8Array(count),
     members: number[] = [],
     exposed: number[] = [];
   let visited = 0;
@@ -122,8 +148,12 @@ export function indirectCallTargets(
       visited += block.instructions.length;
       for (const op of block.instructions) {
         if (op === undefined) throw "call target instruction invariant";
-        if (op.kind === "call-indirect" && op.discardResult === true)
-          discarding[op.target] = 1;
+        if (op.kind === "call-indirect") {
+          if (op.prefixArity === true) {
+            if (op.discardResult === true) discardPrefixing[op.target] = 1;
+            else prefixing[op.target] = 1;
+          } else if (op.discardResult === true) discarding[op.target] = 1;
+        }
         if (op.kind !== "function-new" && op.kind !== "function-address")
           continue;
         if (escaped[op.target] === 0) {
@@ -138,13 +168,19 @@ export function indirectCallTargets(
   }
   const witnessClass = new Uint32Array(count),
     discardWitnessClass = new Uint32Array(count),
+    prefixWitnessClass = new Uint32Array(count),
+    discardPrefixWitnessClass = new Uint32Array(count),
     siteClasses: ((SiteClass[] | undefined)[] | undefined)[] = [];
   if (!precise) {
     witnessClass.fill(1);
     discardWitnessClass.fill(1);
+    prefixWitnessClass.fill(1);
+    discardPrefixWitnessClass.fill(1);
     return {
       witnessClass,
       discardWitnessClass,
+      prefixWitnessClass,
+      discardPrefixWitnessClass,
       siteClasses,
       classes: [members],
       visited,
@@ -154,10 +190,50 @@ export function indirectCallTargets(
   // address-taken function has get a class only when entries are exposed.
   const byKey = new Map<string, number>(),
     discardKeys = new Set<string>(),
+    prefixTargetsByKey = new Map<string, string[]>(),
+    discardPrefixTargetsByKey = new Map<string, string[]>(),
+    seenPrefixClass = new Set<string>(),
+    seenDiscardPrefixClass = new Set<string>(),
     classes: number[][] = [];
+  function registerPrefixTarget(
+    table: Map<string, string[]>,
+    memberKey: string,
+    classKey: string,
+  ): void {
+    let list = table.get(memberKey);
+    if (list === undefined) {
+      list = [];
+      table.set(memberKey, list);
+    }
+    list.push(classKey);
+  }
   for (const fn of module.functions) {
     if (fn === undefined) throw "call target function invariant";
     if (discarding[fn.id] === 1) discardKeys.add(parameterKey(fn));
+    if (prefixing[fn.id] === 1 && fn.scriptEntry !== true) {
+      const classKey = "p:" + fn.returnType + parameterKey(fn);
+      if (!seenPrefixClass.has(classKey)) {
+        seenPrefixClass.add(classKey);
+        for (const prefix of parameterPrefixes(fn)) {
+          if (prefix === undefined) throw "call target prefix invariant";
+          registerPrefixTarget(
+            prefixTargetsByKey,
+            fn.returnType + prefix,
+            classKey,
+          );
+        }
+      }
+    }
+    if (discardPrefixing[fn.id] === 1 && fn.scriptEntry !== true) {
+      const classKey = "*p:" + parameterKey(fn);
+      if (!seenDiscardPrefixClass.has(classKey)) {
+        seenDiscardPrefixClass.add(classKey);
+        for (const prefix of parameterPrefixes(fn)) {
+          if (prefix === undefined) throw "call target prefix invariant";
+          registerPrefixTarget(discardPrefixTargetsByKey, prefix, classKey);
+        }
+      }
+    }
   }
   function add(key: string, id: number): void {
     let index = byKey.get(key);
@@ -173,8 +249,19 @@ export function indirectCallTargets(
     const fn = module.functions[id];
     if (fn === undefined) throw "call target member invariant";
     const parameters = parameterKey(fn);
-    add(fn.returnType + parameters, id);
+    const exactKey = fn.returnType + parameters;
+    add(exactKey, id);
     if (discardKeys.has(parameters)) add("*" + parameters, id);
+    if (fn.scriptEntry !== true) {
+      const prefixClasses = prefixTargetsByKey.get(exactKey);
+      if (prefixClasses !== undefined)
+        for (const classKey of prefixClasses)
+          if (classKey !== undefined) add(classKey, id);
+      const discardPrefixClasses = discardPrefixTargetsByKey.get(parameters);
+      if (discardPrefixClasses !== undefined)
+        for (const classKey of discardPrefixClasses)
+          if (classKey !== undefined) add(classKey, id);
+    }
   }
   function witness(key: string): number {
     let index = byKey.get(key);
@@ -192,6 +279,10 @@ export function indirectCallTargets(
     witnessClass[fn.id] = witness(fn.returnType + parameters);
     if (discarding[fn.id] === 1)
       discardWitnessClass[fn.id] = witness("*" + parameters);
+    if (prefixing[fn.id] === 1 && fn.scriptEntry !== true)
+      prefixWitnessClass[fn.id] = witness("p:" + fn.returnType + parameters);
+    if (discardPrefixing[fn.id] === 1 && fn.scriptEntry !== true)
+      discardPrefixWitnessClass[fn.id] = witness("*p:" + parameters);
   }
   if (exposed.length > 0)
     for (const reached of classes) {
@@ -205,13 +296,23 @@ export function indirectCallTargets(
   // Exposed entries reach every call with any arguments: keep the
   // signature classes.
   if (exposed.length > 0)
-    return { witnessClass, discardWitnessClass, siteClasses, classes, visited };
+    return {
+      witnessClass,
+      discardWitnessClass,
+      prefixWitnessClass,
+      discardPrefixWitnessClass,
+      siteClasses,
+      classes,
+      visited,
+    };
   const flows = functionFlows(
     module,
     members,
     classes,
     witnessClass,
     discardWitnessClass,
+    prefixWitnessClass,
+    discardPrefixWitnessClass,
     budget - visited,
   );
   if (flows === undefined) return undefined;
@@ -250,7 +351,15 @@ export function indirectCallTargets(
     entries.push({ op: site.op, index: siteIndex });
   }
   if (visited > budget) return undefined;
-  return { witnessClass, discardWitnessClass, siteClasses, classes, visited };
+  return {
+    witnessClass,
+    discardWitnessClass,
+    prefixWitnessClass,
+    discardPrefixWitnessClass,
+    siteClasses,
+    classes,
+    visited,
+  };
 }
 
 /** The address-taken functions reaching one indirect call. */
@@ -315,6 +424,8 @@ function functionFlows(
   classes: readonly (readonly number[])[],
   witnessClass: Uint32Array,
   discardWitnessClass: Uint32Array,
+  prefixWitnessClass: Uint32Array,
+  discardPrefixWitnessClass: Uint32Array,
   budget: number,
 ):
   | {
@@ -676,9 +787,13 @@ function functionFlows(
               passed.push(sources(argument));
             }
             const classIndex =
-              ((op.discardResult === true ? discardWitnessClass : witnessClass)[
-                op.target
-              ] ?? 0) - 1;
+              ((op.prefixArity === true
+                ? op.discardResult === true
+                  ? discardPrefixWitnessClass
+                  : prefixWitnessClass
+                : op.discardResult === true
+                  ? discardWitnessClass
+                  : witnessClass)[op.target] ?? 0) - 1;
             const id = op.id;
             const resultNode = id !== undefined ? newNode() : -1;
             pendingSites.push({

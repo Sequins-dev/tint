@@ -34,6 +34,7 @@ export function parseHostOperation(name: string): HostOperation | undefined {
     case "environment-copy":
     case "native-function-descriptor":
     case "native-function-signature":
+    case "native-function-length":
     case "native-value-function-descriptor":
     case "native-value-function-signature":
     case "native-array-detach":

@@ -3057,4 +3057,73 @@ export function run() {
     : 1;
 }`,
   },
+  {
+    name: "open-callback-arity",
+    typed: `type Mapper = (x: number, i: number) => number;
+type Handler = (event: string, detail: number) => void;
+function mapSum(xs: number[], f: Mapper): number {
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
+    if (x !== undefined) s += f(x, i);
+  }
+  return s;
+}
+function dbl(x: number): number { return x * 2; }
+function on(h: Handler): void { h("click", 7); }
+export function run(): number {
+  let seen = 0;
+  on(() => { seen += 1; });
+  on((e) => { seen += e.length; });
+  const g: Mapper = dbl;
+  const padded: Mapper = (x) => x * 2;
+  const handlers: Mapper[] = [dbl, padded, (x, i) => x + i];
+  let indirect = 0;
+  for (let i = 0; i < handlers.length; i++) {
+    const h = handlers[i];
+    if (h !== undefined) indirect += h(3, i);
+  }
+  return mapSum([1, 2, 3], (x) => x * 2) === 12 &&
+    mapSum([1, 2, 3], dbl) === 12 &&
+    g === dbl &&
+    padded.length === 1 &&
+    dbl.length === 1 &&
+    seen === 6 &&
+    indirect === 17
+    ? 42
+    : 1;
+}`,
+    untyped: `function mapSum(xs, f) {
+  let s = 0;
+  for (let i = 0; i < xs.length; i++) {
+    const x = xs[i];
+    if (x !== undefined) s += f(x, i);
+  }
+  return s;
+}
+function dbl(x) { return x * 2; }
+function on(h) { h("click", 7); }
+export function run() {
+  let seen = 0;
+  on(() => { seen += 1; });
+  on((e) => { seen += e.length; });
+  const g = dbl;
+  const padded = (x) => x * 2;
+  const handlers = [dbl, padded, (x, i) => x + i];
+  let indirect = 0;
+  for (let i = 0; i < handlers.length; i++) {
+    const h = handlers[i];
+    if (h !== undefined) indirect += h(3, i);
+  }
+  return mapSum([1, 2, 3], (x) => x * 2) === 12 &&
+    mapSum([1, 2, 3], dbl) === 12 &&
+    g === dbl &&
+    padded.length === 1 &&
+    dbl.length === 1 &&
+    seen === 6 &&
+    indirect === 17
+    ? 42
+    : 1;
+}`,
+  },
 ];

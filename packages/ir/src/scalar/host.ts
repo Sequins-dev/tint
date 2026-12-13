@@ -33,6 +33,7 @@ export type HostOperation =
   | "environment-copy"
   | "native-function-descriptor"
   | "native-function-signature"
+  | "native-function-length"
   | "native-value-function-descriptor"
   | "native-value-function-signature"
   /** Detach a native typed-array view (a general value): its length becomes
@@ -251,6 +252,7 @@ export function hostParameters(
       ];
     case "native-function-descriptor":
     case "native-function-signature":
+    case "native-function-length":
     case "external-memory-configure":
     case "permanent-function-address":
       return ["reference"];

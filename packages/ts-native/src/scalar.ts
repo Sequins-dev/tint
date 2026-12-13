@@ -3802,11 +3802,29 @@ export function lowerFunction(
   function readLength(
     receiver: number,
     source: Expression,
-    kind: "list-length" | "string-length" | "array-length",
+    kind: "list-length" | "string-length" | "array-length" | "function-length",
     node: Span,
   ): number {
     if (kind === "list-length")
       return listValue(listRuntime(source), "length", [receiver], node);
+    if (kind === "function-length") {
+      if (slots[receiver] !== "reference")
+        receiver = save(
+          coerce(load(receiver, node), "reference", node),
+          "reference",
+          node,
+        );
+      const id = nextValue++;
+      emit({
+        kind: "host-call",
+        operation: "native-function-length",
+        id,
+        arguments: [load(receiver, node)],
+        start: node.start,
+        end: node.end,
+      });
+      return save(id, "number", node);
+    }
     if (kind === "array-length") {
       if (nonNullSlots[receiver] === 1) {
         const target = info(source).nonNullTarget;
@@ -8067,15 +8085,18 @@ export function lowerFunction(
         );
         choose(load(matches, node), call, next, node);
         current = call;
-        const representation = signatures[candidate]?.returnType;
-        if (representation === undefined)
+        const candidateSignature = signatures[candidate];
+        const representation = candidateSignature?.returnType;
+        if (representation === undefined || candidateSignature === undefined)
           throw "callback return signature invariant";
         const id = representation === "void" ? undefined : nextValue++;
         const receiverValue =
           preparedReceiver === undefined
             ? undefined
             : load(preparedReceiver, node);
-        const args = prepared.map((slot) => load(slot, node));
+        const args = prepared
+          .slice(0, candidateSignature.parameters.length)
+          .map((slot) => load(slot, node));
         emit({
           kind: "call-indirect",
           id,
@@ -8134,6 +8155,10 @@ export function lowerFunction(
           ...call,
           ...(info(node).discardCallResult === true
             ? { discardResult: true }
+            : {}),
+          ...(scriptArguments === undefined &&
+          info(node).prefixArityCall === true
+            ? { prefixArity: true }
             : {}),
           callee: operation.callee,
           arguments: operation.arguments,
@@ -11910,7 +11935,8 @@ export function lowerFunction(
         if (
           builtin === "list-length" ||
           builtin === "string-length" ||
-          builtin === "array-length"
+          builtin === "array-length" ||
+          builtin === "function-length"
         )
           return readLength(array, node.object, builtin, node);
         if (nonNullSlots[index] === 1 && slots[index] !== "number")
@@ -12051,7 +12077,11 @@ export function lowerFunction(
           const plan = planPipeline(node, pipelineFacts);
           if (plan !== undefined) return lowerPipeline(plan, node);
         }
-        if (lengthKind === "list-length" || lengthKind === "string-length")
+        if (
+          lengthKind === "list-length" ||
+          lengthKind === "string-length" ||
+          lengthKind === "function-length"
+        )
           return readLength(value(node.object), node.object, lengthKind, node);
         const access =
           records === undefined ? undefined : records.accesses.get(node);
@@ -19197,6 +19227,16 @@ export function lowerFunction(
           }),
     };
   });
+  let declaredLength = 0;
+  for (const parameter of fn.node.parameters) {
+    if (
+      parameter === undefined ||
+      parameter.rest === true ||
+      parameter.initializer !== undefined
+    )
+      break;
+    declaredLength++;
+  }
   return {
     id: fn.id,
     ...(ownedRecord === undefined ? {} : { closureEnvironment: ownedRecord }),
@@ -19204,6 +19244,7 @@ export function lowerFunction(
     name: fn.node.name,
     exported: fn.node.exported,
     parameters,
+    ...(declaredLength === parameters.length ? {} : { declaredLength }),
     slots,
     returnType: fn.returnType,
     entry: 0,

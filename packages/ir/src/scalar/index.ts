@@ -529,6 +529,11 @@ export function verify(
       names.set(f.name, i);
       if (!scalar(f.returnType) && f.returnType !== "void")
         fail("TYPE", "invalid return type");
+      if (
+        f.declaredLength !== undefined &&
+        (!Number.isInteger(f.declaredLength) || f.declaredLength < 0)
+      )
+        fail("TYPE", "invalid declared function length");
       for (const t of f.slots)
         if (t === undefined || !scalar(t)) fail("TYPE", "invalid slot type");
       const debug = f.debug;
@@ -2497,6 +2502,15 @@ export function verify(
               }
               const returnType = target.returnType,
                 resultId = op.id;
+              if (
+                op.kind === "call-indirect" &&
+                op.prefixArity === true &&
+                (scriptArguments !== undefined || target.scriptEntry === true)
+              )
+                fail(
+                  "TYPE",
+                  "prefix arity calls are unsupported on JavaScript entries",
+                );
               if (
                 op.kind === "call-indirect" &&
                 op.discardResult &&

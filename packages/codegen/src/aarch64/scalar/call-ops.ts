@@ -96,6 +96,9 @@ export function emitCallOp(
     deferRememberSlow,
     directReturns,
     discardResultTargets,
+    prefixSignatureTargets,
+    prefixParameterTargets,
+    signatureIds,
     elidedStoreSource,
     emittedDirectStore,
     entryImports,
@@ -965,12 +968,52 @@ export function emitCallOp(
             offset: nativeFunctionSignatureOffset,
           });
           functionSignaturePointer(11, op.target);
-          const alternate =
-            op.discardResult === true &&
+          let alternate: readonly number[] | undefined;
+          if (
             !signatureImports.has(op.target) &&
             (signatureGroups[op.target] ?? 0) === 0
-              ? discardResultTargets.get(parameterKeys[op.target] ?? "")
-              : undefined;
+          ) {
+            const witness = module.functions[op.target];
+            if (
+              op.prefixArity === true &&
+              witness !== undefined &&
+              witness.scriptEntry !== true
+            ) {
+              const collected: number[] = [];
+              const witnessSigId = signatureIds[op.target];
+              let prefix = ":";
+              for (let k = 0; k <= witness.parameters.length; k++) {
+                if (op.discardResult === true) {
+                  const candidates = prefixParameterTargets.get(prefix);
+                  if (candidates !== undefined)
+                    for (const candidate of candidates)
+                      if (
+                        candidate !== undefined &&
+                        signatureIds[candidate] !== witnessSigId
+                      )
+                        collected.push(candidate);
+                } else if (k < witness.parameters.length) {
+                  const candidate = prefixSignatureTargets.get(
+                    witness.returnType + prefix,
+                  );
+                  if (
+                    candidate !== undefined &&
+                    signatureIds[candidate] !== witnessSigId
+                  )
+                    collected.push(candidate);
+                }
+                const slot = witness.parameters[k];
+                if (slot !== undefined) {
+                  const slotType = witness.slots[slot];
+                  if (slotType !== undefined) prefix += slotType + ":";
+                }
+              }
+              if (collected.length > 0) alternate = collected;
+            } else if (op.discardResult === true)
+              alternate = discardResultTargets.get(
+                parameterKeys[op.target] ?? "",
+              );
+          }
           emit({
             op: "sub-reg",
             width: 64,
