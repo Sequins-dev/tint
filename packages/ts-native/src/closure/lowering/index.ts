@@ -7109,15 +7109,17 @@ function lowerEntries(
           paramByBinding.set(id, p);
           paramUsed.push(0);
         }
-        const fnBody = body.body.kind === "block" ? body.body : undefined;
-        const firstStmt =
-          fnBody !== undefined && fnBody.statements.length === 1
-            ? fnBody.statements[0]
-            : undefined;
-        const retExpr =
-          firstStmt !== undefined && firstStmt.kind === "return"
-            ? firstStmt.expression
-            : undefined;
+        const fnBody = body.body;
+        if (fnBody.kind !== "block" || fnBody.statements.length !== 1)
+          fail(
+            "record variant allocation body must return a single object literal",
+          );
+        const firstStmt = fnBody.statements[0];
+        if (firstStmt === undefined || firstStmt.kind !== "return")
+          fail(
+            "record variant allocation body must return a single object literal",
+          );
+        const retExpr = firstStmt.expression;
         if (retExpr === undefined || retExpr.kind !== "object")
           fail(
             "record variant allocation body must return a single object literal",
