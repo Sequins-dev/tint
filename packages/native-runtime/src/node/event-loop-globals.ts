@@ -50,6 +50,15 @@ import {
   processWarningDispatch,
   processWarningEmitter,
 } from "./scheduling.ts";
+import {
+  eventLoopGlobalClearImmediate,
+  eventLoopGlobalClearInterval,
+  eventLoopGlobalClearTimeout,
+  eventLoopGlobalQueueMicrotask,
+  eventLoopGlobalSetImmediate,
+  eventLoopGlobalSetInterval,
+  eventLoopGlobalSetTimeout,
+} from "./event-loop-global-names.ts";
 
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type ScriptCall = (receiver: unknown, args: readonly unknown[]) => unknown;
@@ -2104,9 +2113,9 @@ export function installNodeEventLoopGlobals(
   );
   if (reactor !== undefined) reactor.markBootstrapComplete();
 
-  property(global, "setTimeout", setTimeoutFn);
+  property(global, eventLoopGlobalSetTimeout, setTimeoutFn);
   registerGlobal(
-    "clearTimeout",
+    eventLoopGlobalClearTimeout,
     1,
     (_receiver, args): unknown => {
       clear(args[0], false);
@@ -2118,7 +2127,7 @@ export function installNodeEventLoopGlobals(
     },
   );
   registerGlobal(
-    "setInterval",
+    eventLoopGlobalSetInterval,
     1,
     (_receiver, args): unknown => timer("interval", args),
     (_callee, _receiver, _newTarget, count, first, second): unknown =>
@@ -2130,7 +2139,7 @@ export function installNodeEventLoopGlobals(
       ),
   );
   registerGlobal(
-    "clearInterval",
+    eventLoopGlobalClearInterval,
     1,
     (_receiver, args): unknown => {
       clear(args[0], false);
@@ -2141,10 +2150,10 @@ export function installNodeEventLoopGlobals(
       return undefined;
     },
   );
-  property(global, "setImmediate", setImmediateFn);
-  property(global, "clearImmediate", clearImmediateFn);
+  property(global, eventLoopGlobalSetImmediate, setImmediateFn);
+  property(global, eventLoopGlobalClearImmediate, clearImmediateFn);
   registerGlobal(
-    "queueMicrotask",
+    eventLoopGlobalQueueMicrotask,
     1,
     (_receiver, args): unknown => enqueueMicrotaskCallback(args[0]),
     (_callee, _receiver, _newTarget, count, first, _second): unknown =>

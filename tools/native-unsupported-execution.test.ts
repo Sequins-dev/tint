@@ -77,7 +77,11 @@ test("native hosted program reports unsupported eval instead of letting catch sw
     [],
     [],
     [],
-    { managedBytes: 67108864, allocationCapacity: 1048576 },
+    {
+      nodeEventLoop: false,
+      managedBytes: 67108864,
+      allocationCapacity: 1048576,
+    },
   );
   try {
     if (buildOnly) return;
@@ -132,6 +136,7 @@ test("native program without dynamic compilation throws catchable EvalError for 
     [],
     [],
     {
+      nodeEventLoop: false,
       managedBytes: 67108864,
       allocationCapacity: 1048576,
     },

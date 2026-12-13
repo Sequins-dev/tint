@@ -6,6 +6,14 @@ import {
   loadEntrySourceGraph,
   normalizePosixPath,
 } from "../src/entry-loader.ts";
+import {
+  consoleGlobals,
+  eventLoopCoreGlobals,
+  eventLoopGlobals,
+  networkGlobals,
+  performanceGlobals,
+  streamGlobals,
+} from "../src/general-globals.ts";
 import { projectMappings } from "../src/catalog.ts";
 
 function memoryFileHost(files: Record<string, string>): FileHost<number> {
@@ -242,5 +250,188 @@ test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs and rejects .cjs
     assert.equal(result.ok, false, entry);
     if (!result.ok)
       assert.match(result.error, /CommonJS modules are not supported/, entry);
+  }
+});
+
+test("eventLoopGlobals derives directly from canonical runtime and prelude global lists", () => {
+  const expected = [
+    ...eventLoopCoreGlobals,
+    ...performanceGlobals,
+    ...streamGlobals,
+    ...networkGlobals,
+  ];
+  assert.deepEqual(eventLoopGlobals, expected);
+  for (const name of consoleGlobals) {
+    assert.equal(
+      eventLoopGlobals.includes(name),
+      false,
+      `${name} should not force event-loop linking`,
+    );
+  }
+  for (const coreName of [
+    "setTimeout",
+    "clearTimeout",
+    "setInterval",
+    "clearInterval",
+    "setImmediate",
+    "clearImmediate",
+    "queueMicrotask",
+  ]) {
+    assert.equal(eventLoopCoreGlobals.includes(coreName), true, coreName);
+  }
+});
+
+test("loadEntrySourceGraph auto-detects unshadowed event-loop globals and skips shadowed or unrelated ones", () => {
+  // Every canonical event-loop global referenced bare or via static globalThis
+  // must enable usesNodeEventLoop and record the explicit reference.
+  for (const name of eventLoopGlobals) {
+    const bareHost = memoryFileHost({
+      "/app/main.ts": `export const ref = typeof ${name};\n`,
+    });
+    const bare = loadEntrySourceGraph(bareHost, "/app/main.ts", {
+      target: darwinAArch64Target,
+      mappings: [],
+    });
+    assert.equal(bare.ok, true, name);
+    if (!bare.ok) continue;
+    assert.equal(bare.value.usesNodeEventLoop, true, `bare ${name}`);
+    assert.deepEqual(
+      bare.value.eventLoopGlobalReferences,
+      [{ moduleId: "/app/main.ts", name }],
+      `bare ref ${name}`,
+    );
+
+    const staticRealmHost = memoryFileHost({
+      "/app/main.ts": `export const ref = globalThis.${name};\n`,
+    });
+    const staticRealm = loadEntrySourceGraph(staticRealmHost, "/app/main.ts", {
+      target: darwinAArch64Target,
+      mappings: [],
+    });
+    assert.equal(staticRealm.ok, true, `globalThis.${name}`);
+    if (!staticRealm.ok) continue;
+    assert.equal(
+      staticRealm.value.usesNodeEventLoop,
+      true,
+      `globalThis.${name}`,
+    );
+    assert.deepEqual(
+      staticRealm.value.eventLoopGlobalReferences,
+      [{ moduleId: "/app/main.ts", name }],
+      `globalThis.${name} ref`,
+    );
+  }
+
+  // Ambient `declare` declarations do not shadow runtime globals (ev-min.ts pattern).
+  const ambientHost = memoryFileHost({
+    "/app/ev-min.ts": `
+      declare const console: { log(...values: unknown[]): void };
+      declare function queueMicrotask(callback: () => void): void;
+      declare function setTimeout(callback: () => void, ms: number): unknown;
+      export function run(): number {
+        queueMicrotask(() => {});
+        setTimeout(() => console.log("ok"), 0);
+        return 42;
+      }
+    `,
+  });
+  const ambient = loadEntrySourceGraph(ambientHost, "/app/ev-min.ts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(ambient.ok, true);
+  if (ambient.ok) {
+    assert.equal(ambient.value.usesNodeEventLoop, true);
+    assert.deepEqual(ambient.value.eventLoopGlobalReferences, [
+      { moduleId: "/app/ev-min.ts", name: "queueMicrotask" },
+      { moduleId: "/app/ev-min.ts", name: "setTimeout" },
+    ]);
+  }
+
+  // Indexed / `in` / type-asserted globalThis accesses also detect the global.
+  for (const [source, expectedName] of [
+    [`export const x = globalThis["setImmediate"];\n`, "setImmediate"],
+    [`export const x = "fetch" in globalThis;\n`, "fetch"],
+    [
+      `export const x = (globalThis as Record<string, unknown>).ReadableStream;\n`,
+      "ReadableStream",
+    ],
+  ] as const) {
+    const loaded = loadEntrySourceGraph(
+      memoryFileHost({ "/app/main.ts": source }),
+      "/app/main.ts",
+      { target: darwinAArch64Target, mappings: [] },
+    );
+    assert.equal(loaded.ok, true, source);
+    if (loaded.ok) {
+      assert.equal(loaded.value.usesNodeEventLoop, true, source);
+      assert.deepEqual(
+        loaded.value.eventLoopGlobalReferences,
+        [{ moduleId: "/app/main.ts", name: expectedName }],
+        source,
+      );
+    }
+  }
+
+  // Transitive dependency references propagate to the loaded graph.
+  const transitiveHost = memoryFileHost({
+    "/app/main.ts": `import { schedule } from "./helper.ts"; export const run = () => schedule();\n`,
+    "/app/helper.ts": `export function schedule() { setTimeout(() => {}, 0); return 42; }\n`,
+  });
+  const transitive = loadEntrySourceGraph(transitiveHost, "/app/main.ts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(transitive.ok, true);
+  if (transitive.ok) {
+    assert.equal(transitive.value.usesNodeEventLoop, true);
+    assert.deepEqual(transitive.value.eventLoopGlobalReferences, [
+      { moduleId: "/app/helper.ts", name: "setTimeout" },
+    ]);
+  }
+
+  // Locally shadowed bindings and loop-free globals do NOT trigger usesNodeEventLoop.
+  for (const source of [
+    `function setTimeout() { return 1; } export const x = setTimeout();\n`,
+    `const queueMicrotask = (fn: () => void) => fn(); export const x = queueMicrotask(() => {});\n`,
+    `export function f(fetch: unknown, performance: unknown) { return [fetch, performance]; }\n`,
+    `export function f(globalThis: { setTimeout: () => number }) { return globalThis.setTimeout(); }\n`,
+    `console.log("hello"); export function run(): number { return 42; }\n`,
+    `export const x = structuredClone({ a: 1 });\n`,
+    `export const x = globalThis.Math.abs(-1) + (typeof globalThis.console === "object" ? 1 : 0);\n`,
+    `export const has = "process" in globalThis;\n`,
+  ]) {
+    const loaded = loadEntrySourceGraph(
+      memoryFileHost({ "/app/main.ts": source }),
+      "/app/main.ts",
+      { target: darwinAArch64Target, mappings: [] },
+    );
+    assert.equal(loaded.ok, true, source);
+    if (loaded.ok) {
+      assert.equal(loaded.value.usesNodeEventLoop, false, source);
+      assert.deepEqual(loaded.value.eventLoopGlobalReferences, [], source);
+    }
+  }
+
+  // Dynamic global access conservatively enables usesNodeEventLoop without
+  // recording a false explicit global name.
+  for (const source of [
+    `export function get(key: string) { return (globalThis as Record<string, unknown>)[key]; }\n`,
+    `export const realm = globalThis;\n`,
+    `export function run(code: string) { return eval(code); }\n`,
+    `export const fn = new Function("return 1");\n`,
+    `export const ev = globalThis.eval;\n`,
+    `export const Fn = globalThis.Function;\n`,
+  ]) {
+    const loaded = loadEntrySourceGraph(
+      memoryFileHost({ "/app/main.ts": source }),
+      "/app/main.ts",
+      { target: darwinAArch64Target, mappings: [] },
+    );
+    assert.equal(loaded.ok, true, source);
+    if (loaded.ok) {
+      assert.equal(loaded.value.usesNodeEventLoop, true, source);
+      assert.deepEqual(loaded.value.eventLoopGlobalReferences, [], source);
+    }
   }
 });

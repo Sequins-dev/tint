@@ -26,6 +26,7 @@ test("the compiler targets its own host unless --target names another", () => {
       optimization: undefined,
       requireTyped: false,
       nodeEventLoop: false,
+      noNodeEventLoop: false,
       nodeWorkers: false,
       allowJit: false,
       allowDebugger: false,
@@ -79,6 +80,7 @@ test("the compiler targets its own host unless --target names another", () => {
     optimization: undefined,
     requireTyped: false,
     nodeEventLoop: false,
+    noNodeEventLoop: false,
     nodeWorkers: false,
     allowJit: false,
     allowDebugger: false,
@@ -173,6 +175,16 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
   assert.equal(explicitEntry?.mode, "entry");
   assert.equal(explicitEntry?.root, "script");
   assert.equal(explicitEntry?.nodeEventLoop, true);
+  assert.equal(explicitEntry?.noNodeEventLoop, false);
+
+  const optedOutEntry = parseCompilerArguments(
+    ["--entry", "script", "out", "--no-node-event-loop"],
+    host,
+  );
+  assert.equal(optedOutEntry?.mode, "entry");
+  assert.equal(optedOutEntry?.root, "script");
+  assert.equal(optedOutEntry?.nodeEventLoop, false);
+  assert.equal(optedOutEntry?.noNodeEventLoop, true);
 
   const spec = parseCompilerArguments(
     [
@@ -264,6 +276,11 @@ test("compiler argument errors are usage errors", () => {
     ["src", "out", "--compile-only", "--compile-only"],
     ["src", "out", "--cache-key"],
     ["src", "out", "--cache-key", "a", "--cache-key", "b"],
+    ["app.ts", "out", "--no-node-event-loop", "--no-node-event-loop"],
+    ["app.ts", "out", "--node-event-loop", "--no-node-event-loop"],
+    ["app.ts", "out", "--no-node-event-loop", "--node-event-loop"],
+    ["app.ts", "out", "--node-workers", "--no-node-event-loop"],
+    ["app.ts", "out", "--no-node-event-loop", "--node-workers"],
     ["src", "out", "extra"],
   ])
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));

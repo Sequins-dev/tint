@@ -383,6 +383,7 @@ function sideEffectSuiteBinary(): string {
         [],
         [],
         {
+          nodeEventLoop: false,
           managedBytes: 67108864,
           allocationCapacity: 1048576,
         },

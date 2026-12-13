@@ -22,6 +22,7 @@ Target & execution options:
   --optimization <mode>        Optimization mode: basic, compact, or none.
   --require-typed              Refuse general JavaScript fallback and require typed compilation.
   --node-event-loop            Enable the Node.js event loop and Web/Node globals.
+  --no-node-event-loop         Disable the Node.js event loop (fail if event-loop globals or builtins are used).
   --node-workers               Enable node:worker_threads support (implies --node-event-loop).
   --allow-jit                  Enable executable-memory host capabilities.
   --allow-debugger             Allow attaching a debugger to the produced executable.
@@ -63,6 +64,7 @@ export interface CompilerArguments {
   readonly optimization: "none" | "basic" | "compact" | undefined;
   readonly requireTyped: boolean;
   readonly nodeEventLoop: boolean;
+  readonly noNodeEventLoop: boolean;
   readonly nodeWorkers: boolean;
   readonly allowJit: boolean;
   readonly allowDebugger: boolean;
@@ -199,6 +201,7 @@ export function parseCompilerArguments(
     optimization: "none" | "basic" | "compact" | undefined,
     requireTyped = false,
     nodeEventLoop = false,
+    noNodeEventLoop = false,
     nodeWorkers = false,
     allowJit = false,
     allowDebugger = false,
@@ -234,9 +237,17 @@ export function parseCompilerArguments(
     else if (flag === "--parallel-lower-pilot" && !parallelLowering)
       parallelLowering = true;
     else if (flag === "--require-typed" && !requireTyped) requireTyped = true;
-    else if (flag === "--node-event-loop" && !nodeEventLoop)
+    else if (flag === "--node-event-loop" && !nodeEventLoop && !noNodeEventLoop)
       nodeEventLoop = true;
-    else if (flag === "--node-workers" && !nodeWorkers) nodeWorkers = true;
+    else if (
+      flag === "--no-node-event-loop" &&
+      !noNodeEventLoop &&
+      !nodeEventLoop &&
+      !nodeWorkers
+    )
+      noNodeEventLoop = true;
+    else if (flag === "--node-workers" && !nodeWorkers && !noNodeEventLoop)
+      nodeWorkers = true;
     else if (flag === "--allow-jit" && !allowJit) allowJit = true;
     else if (flag === "--allow-debugger" && !allowDebugger)
       allowDebugger = true;
@@ -369,6 +380,7 @@ export function parseCompilerArguments(
     optimization,
     requireTyped,
     nodeEventLoop,
+    noNodeEventLoop,
     nodeWorkers,
     allowJit,
     allowDebugger,

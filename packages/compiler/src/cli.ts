@@ -103,6 +103,10 @@ import {
   joinPosixPath,
   loadEntrySourceGraph,
 } from "./entry-loader.ts";
+import {
+  findDisabledEventLoopGlobalError,
+  formatDisabledEventLoopGlobalError,
+} from "./general-globals.ts";
 import type {
   CliGeneralLoweringFactory,
   CliGeneralOptions,
@@ -1068,6 +1072,42 @@ function prepareProgramSpecRequest(
   if (specGeneral === null) generalSpec = undefined;
   else if (specGeneral !== undefined) generalSpec = specGeneral;
   else if (!requireTyped) generalSpec = {};
+  if (generalSpec !== undefined && !requireTyped) {
+    const disabledBy = parsed.noNodeEventLoop
+      ? "--no-node-event-loop"
+      : generalSpec.nodeEventLoop === false
+        ? "nodeEventLoop: false"
+        : undefined;
+    if (disabledBy !== undefined) {
+      if (generalSpec.nodeWorkers !== undefined) {
+        report(
+          "node:worker_threads requires the Node event loop (disabled by " +
+            disabledBy +
+            ")",
+        );
+        return undefined;
+      }
+      const globalError = findDisabledEventLoopGlobalError(
+        localModules,
+        disabledBy,
+      );
+      if (globalError !== undefined) {
+        report(globalError);
+        return undefined;
+      }
+      if (parsed.noNodeEventLoop && generalSpec.nodeEventLoop === true) {
+        generalSpec = {
+          functionFallback: generalSpec.functionFallback,
+          nativeScriptCalls: generalSpec.nativeScriptCalls,
+          htmlDDAObjects: generalSpec.htmlDDAObjects,
+          nodeEventLoop: false,
+          nodeVm: generalSpec.nodeVm,
+          nodeWorkers: generalSpec.nodeWorkers,
+          timeZonePath: generalSpec.timeZonePath,
+        };
+      }
+    }
+  }
   let general: GeneralLowering | undefined;
   if (generalSpec !== undefined && createGeneral !== undefined) {
     general = createGeneral(buildTarget.os, buildTarget.arch, generalSpec);
@@ -1948,14 +1988,57 @@ function buildEntryFile(
     report(loaded.error);
     return 1;
   }
+  const disabledEventLoop =
+    parsed.noNodeEventLoop ||
+    (overrides?.nodeEventLoop === false && !parsed.nodeEventLoop);
+  const disabledBy = parsed.noNodeEventLoop
+    ? "--no-node-event-loop"
+    : "nodeEventLoop: false";
+  if (disabledEventLoop) {
+    if (
+      parsed.nodeWorkers ||
+      overrides?.nodeWorkers === true ||
+      loaded.value.usesNodeWorkers
+    ) {
+      report(
+        "node:worker_threads requires the Node event loop (disabled by " +
+          disabledBy +
+          ")",
+      );
+      return 1;
+    }
+    const firstGlobal = loaded.value.eventLoopGlobalReferences[0];
+    if (firstGlobal !== undefined) {
+      report(
+        formatDisabledEventLoopGlobalError(
+          firstGlobal.name,
+          firstGlobal.moduleId,
+          disabledBy,
+        ),
+      );
+      return 1;
+    }
+    const firstBuiltin = loaded.value.eventLoopNodeBuiltins[0];
+    if (firstBuiltin !== undefined) {
+      report(
+        "module '" +
+          firstBuiltin +
+          "' requires the Node event loop (disabled by " +
+          disabledBy +
+          ")",
+      );
+      return 1;
+    }
+  }
   const needsEventLoop =
-    parsed.nodeEventLoop ||
-    overrides?.nodeEventLoop === true ||
-    parsed.nodeWorkers ||
-    overrides?.nodeWorkers === true ||
-    loaded.value.usesNodeEventLoop ||
-    loaded.value.usesNodeWorkers ||
-    loaded.value.usesNodeCrypto;
+    !disabledEventLoop &&
+    (parsed.nodeEventLoop ||
+      overrides?.nodeEventLoop === true ||
+      parsed.nodeWorkers ||
+      overrides?.nodeWorkers === true ||
+      loaded.value.usesNodeEventLoop ||
+      loaded.value.usesNodeWorkers ||
+      loaded.value.usesNodeCrypto);
   const needsWorkers =
     parsed.nodeWorkers ||
     overrides?.nodeWorkers === true ||
@@ -2031,6 +2114,336 @@ function buildEntryFile(
   );
 }
 
+export interface CompilerCliHostOptions {
+  readonly host: FileHost<number>;
+  readonly hostTarget: NativeTarget;
+  readonly report: (message: string) => void;
+  readonly buildParallel?:
+    | ((request: BuildRequest, options: ParallelBuildOptions) => BuildResult)
+    | undefined;
+  readonly createGeneral?: CliGeneralLoweringFactory | undefined;
+  readonly configureMemory?: boolean | undefined;
+}
+
+export function runCompilerCliWithHost(
+  args: readonly string[],
+  options: CompilerCliHostOptions,
+): number {
+  const host = options.host;
+  const hostTarget = options.hostTarget;
+  const report = options.report;
+  const buildParallel = options.buildParallel;
+  const createGeneral = options.createGeneral;
+  const parsed = parseCompilerArguments(args, hostTarget);
+  if (parsed === undefined) {
+    report(compilerUsage);
+    return 64;
+  }
+
+  if (options.configureMemory !== false) {
+    setManagedSoftLimit(
+      computeCompilerSoftOldLimitBytes(
+        parsed.memoryBudgetMiB === undefined
+          ? undefined
+          : parsed.memoryBudgetMiB * 1048576,
+        parsed.workers,
+        parsed.workerHeapMiB * 1048576,
+      ),
+    );
+  }
+
+  const parsedArgs = parsed;
+  const describeCache = new Map<string, GeneralDescribeResponse>();
+  function effectiveCreateGeneral(
+    outputPath: string,
+  ): CliGeneralLoweringFactory | undefined {
+    if (createGeneral !== undefined) return createGeneral;
+    const lowerer = resolveJsLowerBinary(parsedArgs, host);
+    if (lowerer === undefined) return undefined;
+    const spillDir =
+      parsedArgs.spillDirectory ??
+      (outputPath.length > 0 ? parentDirectory(outputPath) : ".");
+    return createSubprocessGeneralLoweringFactory(
+      lowerer,
+      host,
+      spillDir,
+      describeCache,
+    );
+  }
+
+  if (
+    (parsed.mode === "project" || parsed.mode === "entry") &&
+    isCommonJsModuleId(parsed.root)
+  ) {
+    report("CommonJS modules are not supported: " + parsed.root);
+    return 1;
+  }
+
+  if (parsed.mode === "project") {
+    report("sources");
+    const workspace = loadWorkspaceSnapshot(
+      host,
+      parsed.root,
+      parsed.target,
+      report,
+    );
+    if (workspace === undefined) return 1;
+    report("parse");
+    return buildCompilerPreset(
+      workspace,
+      undefined,
+      parsed.output,
+      parsed.metaOutput,
+      parsed,
+      host,
+      report,
+      buildParallel,
+    );
+  }
+
+  if (parsed.mode === "entry") {
+    const runtimeRoot = parsed.runtimeRoot ?? ".";
+    report("sources");
+    const workspace = loadWorkspaceSnapshot(
+      host,
+      runtimeRoot,
+      parsed.target,
+      report,
+    );
+    if (workspace === undefined) return 1;
+    report("parse");
+    return buildEntryFile(
+      workspace,
+      parsed.root,
+      parsed.output,
+      parsed.metaOutput,
+      parsed,
+      host,
+      report,
+      buildParallel,
+      effectiveCreateGeneral(parsed.output),
+      false,
+    );
+  }
+
+  if (parsed.mode === "spec") {
+    const specLoaded = readFile<number>(host, parsed.root, maxInputFileBytes);
+    if (!specLoaded.ok) {
+      report(
+        "cannot read spec " + parsed.root + ": " + specLoaded.error.operation,
+      );
+      return 1;
+    }
+    const specText = new TextDecoder("utf-8", { fatal: true }).decode(
+      specLoaded.value,
+    );
+    const decoded = parseCliBuildSpec(specText);
+    if (!decoded.ok) {
+      report("spec error: " + decoded.error);
+      return 1;
+    }
+    const spec = decoded.value;
+    const specTargetName = spec.target;
+    const effectiveTarget =
+      specTargetName !== undefined && !args.includes("--target")
+        ? nativeTargetNamed(specTargetName)
+        : parsed.target;
+    if (effectiveTarget === undefined) {
+      report("unknown target in spec: " + (specTargetName ?? ""));
+      return 1;
+    }
+    const specDir = dirnamePosixPath(parsed.root);
+    const specRuntimeRoot = spec.runtimeRoot;
+    const runtimeRoot =
+      parsed.runtimeRoot ??
+      (specRuntimeRoot !== undefined
+        ? specRuntimeRoot.startsWith("/") || specDir === "."
+          ? specRuntimeRoot
+          : joinPosixPath(specDir, specRuntimeRoot)
+        : ".");
+    report("sources");
+    const workspace = loadWorkspaceSnapshot(
+      host,
+      runtimeRoot,
+      effectiveTarget,
+      report,
+    );
+    if (workspace === undefined) return 1;
+    report("parse");
+    const metaOutput = parsed.metaOutput ?? spec.metaOutput;
+    if (spec.preset === "compiler") {
+      return buildCompilerPreset(
+        workspace,
+        spec,
+        parsed.output,
+        metaOutput,
+        parsed,
+        host,
+        report,
+        buildParallel,
+      );
+    }
+    return buildProgramSpec(
+      workspace,
+      spec,
+      dirnamePosixPath(parsed.root),
+      [],
+      parsed.output,
+      metaOutput,
+      parsed,
+      host,
+      report,
+      buildParallel,
+      effectiveCreateGeneral(parsed.output),
+      false,
+    );
+  }
+
+  // Batch mode: share workspace snapshot, parsed ASTs, and compiled runtime units.
+  const batchLoaded = readFile<number>(host, parsed.root, maxInputFileBytes);
+  if (!batchLoaded.ok) {
+    report(
+      "cannot read batch " + parsed.root + ": " + batchLoaded.error.operation,
+    );
+    return 1;
+  }
+  const batchText = new TextDecoder("utf-8", { fatal: true }).decode(
+    batchLoaded.value,
+  );
+  const decodedBatch = parseCliBatchSpec(batchText);
+  if (!decodedBatch.ok) {
+    report("batch error: " + decodedBatch.error);
+    return 1;
+  }
+  const batch = decodedBatch.value;
+  const batchDir = dirnamePosixPath(parsed.root);
+  const batchTargetName = batch.target;
+  const batchTarget =
+    batchTargetName !== undefined && !args.includes("--target")
+      ? nativeTargetNamed(batchTargetName)
+      : parsed.target;
+  if (batchTarget === undefined) {
+    report("unknown target in batch: " + (batchTargetName ?? ""));
+    return 1;
+  }
+  const batchRuntimeRoot = batch.runtimeRoot;
+  const runtimeRoot =
+    parsed.runtimeRoot ??
+    (batchRuntimeRoot !== undefined
+      ? batchRuntimeRoot.startsWith("/") || batchDir === "."
+        ? batchRuntimeRoot
+        : joinPosixPath(batchDir, batchRuntimeRoot)
+      : ".");
+  report("sources");
+  const workspace = loadWorkspaceSnapshot(
+    host,
+    runtimeRoot,
+    batchTarget,
+    report,
+  );
+  if (workspace === undefined) return 1;
+
+  for (let itemIndex = 0; itemIndex < batch.builds.length; itemIndex++) {
+    const item = batch.builds[itemIndex];
+    if (item === undefined) continue;
+    const itemEntry = item.entry;
+    if (itemEntry !== undefined) {
+      const entryPath =
+        itemEntry.startsWith("/") || batchDir === "."
+          ? itemEntry
+          : joinPosixPath(batchDir, itemEntry);
+      report(
+        "batch [" +
+          String(itemIndex + 1) +
+          "/" +
+          String(batch.builds.length) +
+          "] " +
+          item.output,
+      );
+      const status = buildEntryFile(
+        workspace,
+        entryPath,
+        item.output,
+        item.metaOutput,
+        parsed,
+        host,
+        report,
+        buildParallel,
+        effectiveCreateGeneral(item.output),
+        true,
+        item,
+      );
+      if (status !== 0) return status;
+      continue;
+    }
+    let spec: CliBuildSpec;
+    let specDir = batchDir;
+    const itemSpec = item.spec;
+    const itemSpecFile = item.specFile;
+    if (itemSpec !== undefined) {
+      spec = itemSpec;
+    } else if (itemSpecFile !== undefined) {
+      const specPath = joinPosixPath(batchDir, itemSpecFile);
+      const loadedSpec = readFile<number>(host, specPath, maxInputFileBytes);
+      if (!loadedSpec.ok) {
+        report(
+          "cannot read spec " + specPath + ": " + loadedSpec.error.operation,
+        );
+        return 1;
+      }
+      const parsedSpec = parseCliBuildSpec(
+        new TextDecoder("utf-8", { fatal: true }).decode(loadedSpec.value),
+      );
+      if (!parsedSpec.ok) {
+        report("spec error (" + specPath + "): " + parsedSpec.error);
+        return 1;
+      }
+      spec = parsedSpec.value;
+      specDir = dirnamePosixPath(specPath);
+    } else {
+      report("batch item " + String(itemIndex) + " missing spec");
+      return 1;
+    }
+    report(
+      "batch [" +
+        String(itemIndex + 1) +
+        "/" +
+        String(batch.builds.length) +
+        "] " +
+        item.output,
+    );
+    const metaOutput = item.metaOutput ?? spec.metaOutput;
+    const status =
+      spec.preset === "compiler"
+        ? buildCompilerPreset(
+            workspace,
+            spec,
+            item.output,
+            metaOutput,
+            parsed,
+            host,
+            report,
+            buildParallel,
+          )
+        : buildProgramSpec(
+            workspace,
+            spec,
+            specDir,
+            [],
+            item.output,
+            metaOutput,
+            parsed,
+            host,
+            report,
+            buildParallel,
+            effectiveCreateGeneral(item.output),
+            true,
+          );
+    if (status !== 0) return status;
+  }
+  return 0;
+}
+
 export function main(): number {
   return runCompilerCli(undefined);
 }
@@ -2063,312 +2476,13 @@ export function runCompilerCli(
       }
       args.push(value);
     }
-    const parsed = parseCompilerArguments(args, hostTarget);
-    if (parsed === undefined) {
-      report(compilerUsage);
-      return 64;
-    }
-
-    setManagedSoftLimit(
-      computeCompilerSoftOldLimitBytes(
-        parsed.memoryBudgetMiB === undefined
-          ? undefined
-          : parsed.memoryBudgetMiB * 1048576,
-        parsed.workers,
-        parsed.workerHeapMiB * 1048576,
-      ),
-    );
-
-    const parsedArgs = parsed;
-    const describeCache = new Map<string, GeneralDescribeResponse>();
-    function effectiveCreateGeneral(
-      outputPath: string,
-    ): CliGeneralLoweringFactory | undefined {
-      if (createGeneral !== undefined) return createGeneral;
-      const lowerer = resolveJsLowerBinary(parsedArgs, host);
-      if (lowerer === undefined) return undefined;
-      const spillDir =
-        parsedArgs.spillDirectory ??
-        (outputPath.length > 0 ? parentDirectory(outputPath) : ".");
-      return createSubprocessGeneralLoweringFactory(
-        lowerer,
-        host,
-        spillDir,
-        describeCache,
-      );
-    }
-
-    if (
-      (parsed.mode === "project" || parsed.mode === "entry") &&
-      isCommonJsModuleId(parsed.root)
-    ) {
-      report("CommonJS modules are not supported: " + parsed.root);
-      return 1;
-    }
-
-    if (parsed.mode === "project") {
-      report("sources");
-      const workspace = loadWorkspaceSnapshot(
-        host,
-        parsed.root,
-        parsed.target,
-        report,
-      );
-      if (workspace === undefined) return 1;
-      report("parse");
-      return buildCompilerPreset(
-        workspace,
-        undefined,
-        parsed.output,
-        parsed.metaOutput,
-        parsed,
-        host,
-        report,
-        buildParallel,
-      );
-    }
-
-    if (parsed.mode === "entry") {
-      const runtimeRoot = parsed.runtimeRoot ?? ".";
-      report("sources");
-      const workspace = loadWorkspaceSnapshot(
-        host,
-        runtimeRoot,
-        parsed.target,
-        report,
-      );
-      if (workspace === undefined) return 1;
-      report("parse");
-      return buildEntryFile(
-        workspace,
-        parsed.root,
-        parsed.output,
-        parsed.metaOutput,
-        parsed,
-        host,
-        report,
-        buildParallel,
-        effectiveCreateGeneral(parsed.output),
-        false,
-      );
-    }
-
-    if (parsed.mode === "spec") {
-      const specLoaded = readFile<number>(host, parsed.root, maxInputFileBytes);
-      if (!specLoaded.ok) {
-        report(
-          "cannot read spec " + parsed.root + ": " + specLoaded.error.operation,
-        );
-        return 1;
-      }
-      const specText = new TextDecoder("utf-8", { fatal: true }).decode(
-        specLoaded.value,
-      );
-      const decoded = parseCliBuildSpec(specText);
-      if (!decoded.ok) {
-        report("spec error: " + decoded.error);
-        return 1;
-      }
-      const spec = decoded.value;
-      const specTargetName = spec.target;
-      const effectiveTarget =
-        specTargetName !== undefined && !args.includes("--target")
-          ? nativeTargetNamed(specTargetName)
-          : parsed.target;
-      if (effectiveTarget === undefined) {
-        report("unknown target in spec: " + (specTargetName ?? ""));
-        return 1;
-      }
-      const specDir = dirnamePosixPath(parsed.root);
-      const specRuntimeRoot = spec.runtimeRoot;
-      const runtimeRoot =
-        parsed.runtimeRoot ??
-        (specRuntimeRoot !== undefined
-          ? specRuntimeRoot.startsWith("/") || specDir === "."
-            ? specRuntimeRoot
-            : joinPosixPath(specDir, specRuntimeRoot)
-          : ".");
-      report("sources");
-      const workspace = loadWorkspaceSnapshot(
-        host,
-        runtimeRoot,
-        effectiveTarget,
-        report,
-      );
-      if (workspace === undefined) return 1;
-      report("parse");
-      const metaOutput = parsed.metaOutput ?? spec.metaOutput;
-      if (spec.preset === "compiler") {
-        return buildCompilerPreset(
-          workspace,
-          spec,
-          parsed.output,
-          metaOutput,
-          parsed,
-          host,
-          report,
-          buildParallel,
-        );
-      }
-      return buildProgramSpec(
-        workspace,
-        spec,
-        dirnamePosixPath(parsed.root),
-        [],
-        parsed.output,
-        metaOutput,
-        parsed,
-        host,
-        report,
-        buildParallel,
-        effectiveCreateGeneral(parsed.output),
-        false,
-      );
-    }
-
-    // Batch mode: share workspace snapshot, parsed ASTs, and compiled runtime units.
-    const batchLoaded = readFile<number>(host, parsed.root, maxInputFileBytes);
-    if (!batchLoaded.ok) {
-      report(
-        "cannot read batch " + parsed.root + ": " + batchLoaded.error.operation,
-      );
-      return 1;
-    }
-    const batchText = new TextDecoder("utf-8", { fatal: true }).decode(
-      batchLoaded.value,
-    );
-    const decodedBatch = parseCliBatchSpec(batchText);
-    if (!decodedBatch.ok) {
-      report("batch error: " + decodedBatch.error);
-      return 1;
-    }
-    const batch = decodedBatch.value;
-    const batchDir = dirnamePosixPath(parsed.root);
-    const batchTargetName = batch.target;
-    const batchTarget =
-      batchTargetName !== undefined && !args.includes("--target")
-        ? nativeTargetNamed(batchTargetName)
-        : parsed.target;
-    if (batchTarget === undefined) {
-      report("unknown target in batch: " + (batchTargetName ?? ""));
-      return 1;
-    }
-    const batchRuntimeRoot = batch.runtimeRoot;
-    const runtimeRoot =
-      parsed.runtimeRoot ??
-      (batchRuntimeRoot !== undefined
-        ? batchRuntimeRoot.startsWith("/") || batchDir === "."
-          ? batchRuntimeRoot
-          : joinPosixPath(batchDir, batchRuntimeRoot)
-        : ".");
-    report("sources");
-    const workspace = loadWorkspaceSnapshot(
+    return runCompilerCliWithHost(args, {
       host,
-      runtimeRoot,
-      batchTarget,
+      hostTarget,
       report,
-    );
-    if (workspace === undefined) return 1;
-
-    for (let itemIndex = 0; itemIndex < batch.builds.length; itemIndex++) {
-      const item = batch.builds[itemIndex];
-      if (item === undefined) continue;
-      const itemEntry = item.entry;
-      if (itemEntry !== undefined) {
-        const entryPath =
-          itemEntry.startsWith("/") || batchDir === "."
-            ? itemEntry
-            : joinPosixPath(batchDir, itemEntry);
-        report(
-          "batch [" +
-            String(itemIndex + 1) +
-            "/" +
-            String(batch.builds.length) +
-            "] " +
-            item.output,
-        );
-        const status = buildEntryFile(
-          workspace,
-          entryPath,
-          item.output,
-          item.metaOutput,
-          parsed,
-          host,
-          report,
-          buildParallel,
-          effectiveCreateGeneral(item.output),
-          true,
-          item,
-        );
-        if (status !== 0) return status;
-        continue;
-      }
-      let spec: CliBuildSpec;
-      let specDir = batchDir;
-      const itemSpec = item.spec;
-      const itemSpecFile = item.specFile;
-      if (itemSpec !== undefined) {
-        spec = itemSpec;
-      } else if (itemSpecFile !== undefined) {
-        const specPath = joinPosixPath(batchDir, itemSpecFile);
-        const loadedSpec = readFile<number>(host, specPath, maxInputFileBytes);
-        if (!loadedSpec.ok) {
-          report(
-            "cannot read spec " + specPath + ": " + loadedSpec.error.operation,
-          );
-          return 1;
-        }
-        const parsedSpec = parseCliBuildSpec(
-          new TextDecoder("utf-8", { fatal: true }).decode(loadedSpec.value),
-        );
-        if (!parsedSpec.ok) {
-          report("spec error (" + specPath + "): " + parsedSpec.error);
-          return 1;
-        }
-        spec = parsedSpec.value;
-        specDir = dirnamePosixPath(specPath);
-      } else {
-        report("batch item " + String(itemIndex) + " missing spec");
-        return 1;
-      }
-      report(
-        "batch [" +
-          String(itemIndex + 1) +
-          "/" +
-          String(batch.builds.length) +
-          "] " +
-          item.output,
-      );
-      const metaOutput = item.metaOutput ?? spec.metaOutput;
-      const status =
-        spec.preset === "compiler"
-          ? buildCompilerPreset(
-              workspace,
-              spec,
-              item.output,
-              metaOutput,
-              parsed,
-              host,
-              report,
-              buildParallel,
-            )
-          : buildProgramSpec(
-              workspace,
-              spec,
-              specDir,
-              [],
-              item.output,
-              metaOutput,
-              parsed,
-              host,
-              report,
-              buildParallel,
-              effectiveCreateGeneral(item.output),
-              true,
-            );
-      if (status !== 0) return status;
-    }
-    return 0;
+      buildParallel,
+      createGeneral,
+    });
   } catch (error) {
     if (typeof error === "function") {
       writeAll((buffer) => host.write(2, buffer), oomMessageBytes);
