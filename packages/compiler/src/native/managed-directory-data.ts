@@ -376,7 +376,13 @@ function copyLayout(layout: RecordLayout): RecordLayout {
         : { stateOffset: field.stateOffset }),
     });
   }
-  return { byteLength: layout.byteLength, fields };
+  return {
+    byteLength: layout.byteLength,
+    fields,
+    ...(layout.variants === undefined
+      ? {}
+      : { variants: layout.variants.slice() }),
+  };
 }
 /** Combine independently derived physical facts with exact semantic classes.
  * Equal layouts never merge classes. Return data snapshots, not source/image IDs. */

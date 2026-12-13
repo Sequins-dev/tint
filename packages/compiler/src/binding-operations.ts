@@ -126,6 +126,7 @@ export function parseRecordOperation(
     case "view-slot":
     case "slot-read":
     case "slot-write":
+    case "record-variant-new":
     case "shape-match":
     case "method-dispatch":
     case "call-dispatch":

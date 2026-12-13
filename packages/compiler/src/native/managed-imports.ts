@@ -15,7 +15,7 @@ import type {
 } from "@tint/codegen/aarch64/scalar";
 import type { X64Module } from "@tint/codegen/x86_64/scalar";
 import {
-  isNativeTypedArray,
+  recordDescriptorWords,
   verify,
   type ScalarType,
   type RecordLayout,
@@ -104,6 +104,19 @@ export function sameManagedRecordLayout(
     )
       return false;
   }
+  const leftVariants = leftLayout.variants,
+    rightVariants = rightLayout.variants;
+  if (leftVariants !== undefined || rightVariants !== undefined) {
+    if (
+      leftVariants === undefined ||
+      rightVariants === undefined ||
+      leftVariants.length !== rightVariants.length
+    )
+      return false;
+    for (let i = 0; i < leftVariants.length; i++) {
+      if (leftVariants[i] !== rightVariants[i]) return false;
+    }
+  }
   return true;
 }
 function validRecordLayout(layout: RecordLayout | undefined): boolean {
@@ -127,32 +140,15 @@ export function managedIdentityDescriptorWords(
     )
       return undefined;
     const concrete = layout;
-    const references: number[] = [],
-      general: number[] = [];
-    for (const field of concrete.fields) {
-      if (field === undefined) return undefined;
-      if (
-        [
-          "primitive",
-          "reference",
-          "optional-reference",
-          "optional-string",
-          "string",
-        ].includes(field.type) ||
-        isNativeTypedArray(field.type)
-      )
-        references.push(field.offset);
-      if (field.type === "general") general.push(field.offset);
-    }
-    const words = [concrete.byteLength, references.length];
-    for (const offset of references) {
-      if (offset === undefined) return undefined;
-      words.push(offset);
-    }
-    words.push(general.length);
-    for (const offset of general) {
-      if (offset === undefined) return undefined;
-      words.push(offset);
+    const words = recordDescriptorWords(concrete);
+    const variants = concrete.variants;
+    if (variants !== undefined) {
+      for (let v = 0; v < variants.length; v++) {
+        for (const word of recordDescriptorWords(concrete, v)) {
+          if (word === undefined) return undefined;
+          words.push(word);
+        }
+      }
     }
     return words;
   }

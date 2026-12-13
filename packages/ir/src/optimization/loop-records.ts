@@ -453,6 +453,7 @@ function tryScalarizeSlot(
       });
     return { fn: undefined, visited };
   };
+  if (layout.variants !== undefined) return miss("record has variants");
   // Find all record-new of `record` inside the loop.
   const allocOps: {
     readonly block: number;

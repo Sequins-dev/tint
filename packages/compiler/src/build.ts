@@ -2331,6 +2331,29 @@ function linkHostedImage(
           type: heapRecordType(debugTypes, record),
           offset: base + descriptor.offset,
         });
+        const variants = record.variants;
+        if (variants !== undefined) {
+          for (let v = 0; v < variants.length; v++) {
+            const variant = variants[v];
+            if (variant === undefined) throw "heap record variant invariant";
+            debugGlobals.push({
+              name:
+                heapDebugRecordVariablePrefix +
+                entry.label +
+                "." +
+                String(descriptor.record) +
+                "v" +
+                String(v),
+              type: heapRecordType(debugTypes, {
+                name: record.name + "#" + String(v),
+                byteLength: variant.byteLength,
+                fields: record.fields.slice(0, variant.fieldCount),
+                flags: record.flags,
+              }),
+              offset: base + descriptor.offset + variant.descriptorOffset,
+            });
+          }
+        }
       }
       const functionDescriptor = entry.native.functionDescriptor;
       if (functionDescriptor !== undefined)

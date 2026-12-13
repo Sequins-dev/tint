@@ -104,6 +104,11 @@ import {
   typedArrayMarker,
   typedArrayScale,
   optionalNumberAbsentLow,
+  recordDescriptorWords,
+  recordVariantByteLength,
+  recordVariantDescriptorOffset,
+  recordVariantDescriptorSpan,
+  recordVariantFieldCount,
   scalarByteLength,
   trackedManagedWrites,
   uncheckedListReadPrefix,
@@ -649,6 +654,11 @@ export function emitModule(
       if (record < functionRecord)
         poolWords("record-prefix:" + String(record), [record]);
       poolWords(name, words);
+      const variants = layout.variants;
+      if (variants !== undefined) {
+        for (let v = 0; v < variants.length; v++)
+          poolWords(name + ":v" + String(v), recordDescriptorWords(layout, v));
+      }
       if (
         managed !== undefined ||
         record === functionRecord ||
@@ -5768,6 +5778,7 @@ export function emitModule(
       op: {
         readonly id: number;
         readonly record: number;
+        readonly variant?: number;
         readonly arguments: readonly (number | undefined)[];
         readonly presence?: readonly (number | undefined)[];
       },
@@ -5776,14 +5787,16 @@ export function emitModule(
     ): void {
       const layout = module.records?.[op.record];
       if (layout === undefined) throw "x86-64 record constructor invariant";
+      const fieldCount = recordVariantFieldCount(layout, op.variant);
+      const byteLength = recordVariantByteLength(layout, op.variant);
       const site = fnLabel + ":record:" + String(op.id);
       // Determine which 8-byte words after the header are fully overwritten
       // by field stores; if at most 2 words remain (e.g. byte state/presence
       // flags or tail padding), zero only those inline and skip clear-allocation.
-      const wordCount = layout.byteLength >>> 3;
+      const wordCount = byteLength >>> 3;
       const covered = new Uint8Array(wordCount);
       covered[0] = 1;
-      for (let index = 0; index < layout.fields.length; index++) {
+      for (let index = 0; index < fieldCount; index++) {
         const field = recordField(op.record, index);
         const bytes = scalarByteLength(field.type);
         if ((field.offset & 7) !== 0 || (bytes & 7) !== 0) continue;
@@ -5796,12 +5809,17 @@ export function emitModule(
       for (let w = 1; w < wordCount; w++) {
         if (covered[w] !== 1) uncovered.push(w * 8);
       }
-      const inlineClear =
-        (layout.byteLength & 7) === 0 && uncovered.length <= 2;
-      emit({ op: "mov", dst: word(10), src: imm(layout.byteLength) });
+      const inlineClear = (byteLength & 7) === 0 && uncovered.length <= 2;
+      emit({ op: "mov", dst: word(10), src: imm(byteLength) });
       allocate(block, siteIndex, site, undefined, inlineClear);
       emit({ op: "mov", dst: r9, src: rax });
       address(scratch, descriptor(op.record));
+      if (op.variant !== undefined)
+        emit({
+          op: "add",
+          dst: scratch,
+          src: imm(recordVariantDescriptorOffset(layout, op.variant)),
+        });
       emit({ op: "mov", dst: mem(9, 0), src: scratch });
       if (inlineClear) {
         for (const offset of uncovered) {
@@ -5809,7 +5827,7 @@ export function emitModule(
             emit({ op: "mov", dst: mem(9, offset), src: imm(0) });
         }
       }
-      for (let index = 0; index < layout.fields.length; index++) {
+      for (let index = 0; index < fieldCount; index++) {
         const field = recordField(op.record, index);
         const value = op.arguments[index];
         for (
@@ -5850,6 +5868,26 @@ export function emitModule(
       define(op.id, "reference");
     }
 
+    function checkRecordDescriptor(
+      objReg: number,
+      record: number,
+      missLabel: string,
+    ): void {
+      const layout = module.records?.[record];
+      const span =
+        layout === undefined ? 0 : recordVariantDescriptorSpan(layout);
+      address(scratch, descriptor(record));
+      if (span > 0) {
+        emit({ op: "mov", dst: rdx, src: mem(objReg, 0) });
+        emit({ op: "sub", dst: rdx, src: scratch });
+        emit({ op: "cmp", dst: rdx, src: imm(span) });
+        branch(emit, "a", missLabel);
+      } else {
+        emit({ op: "cmp", dst: mem(objReg, 0), src: scratch });
+        branch(emit, "ne", missLabel);
+      }
+    }
+
     function guardRecord(
       object: number,
       record: number,
@@ -5858,9 +5896,7 @@ export function emitModule(
       loadGpr(r9, object);
       emit({ op: "test", dst: r9, src: r9 });
       branch(emit, "e", alternate);
-      address(scratch, descriptor(record));
-      emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-      branch(emit, "ne", alternate);
+      checkRecordDescriptor(9, record, alternate);
     }
 
     function transferField(
@@ -8468,9 +8504,7 @@ export function emitModule(
           if (!recordKnown) {
             emit({ op: "test", dst: r9, src: r9 });
             branch(emit, "e", earlyMiss);
-            address(scratch, descriptor(op.objectRecord));
-            emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-            branch(emit, "ne", earlyMiss);
+            checkRecordDescriptor(9, op.objectRecord, earlyMiss);
           }
           emit({ op: "mov", dst: r9, src: mem(9, registerCall.offset) });
           emit({ op: "test", dst: r9, src: r9 });
@@ -8740,9 +8774,7 @@ export function emitModule(
             }
             emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
             if (!recordKnown) {
-              address(scratch, descriptor(op.record));
-              emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-              branch(emit, "ne", missed);
+              checkRecordDescriptor(10, op.record, missed);
             }
             emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
@@ -8840,9 +8872,7 @@ export function emitModule(
             }
             emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
             if (!recordKnown) {
-              address(scratch, descriptor(op.record));
-              emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-              branch(emit, "ne", missed);
+              checkRecordDescriptor(10, op.record, missed);
             }
             emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
             emit({ op: "test", dst: gpr(10), src: gpr(10) });
@@ -9073,9 +9103,7 @@ export function emitModule(
           }
           emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
           if (!recordKnown) {
-            address(scratch, descriptor(op.record));
-            emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-            branch(emit, "ne", missed);
+            checkRecordDescriptor(10, op.record, missed);
           }
           emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
           emit({ op: "test", dst: gpr(10), src: gpr(10) });
@@ -9104,9 +9132,7 @@ export function emitModule(
           emit({ op: "cmp", dst: frame(home(op.object)), src: imm(5) });
           branch(emit, "ne", missed);
           emit({ op: "mov", dst: gpr(10), src: frame(home(op.object) + 8) });
-          address(scratch, descriptor(op.record));
-          emit({ op: "cmp", dst: mem(10, 0), src: scratch });
-          branch(emit, "ne", missed);
+          checkRecordDescriptor(10, op.record, missed);
           emit({ op: "mov", dst: gpr(10), src: mem(10, elements.offset) });
           emit({ op: "test", dst: gpr(10), src: gpr(10) });
           branch(emit, "e", missed);
@@ -9830,10 +9856,29 @@ export function emitModule(
           emit({ op: "test", dst: r9, src: r9 });
           branch(emit, "e", done);
           address(scratch, descriptor(op.record));
-          emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-          if (reflection)
-            emit({ op: "cmovcc", cc: "e", dst: rax, src: scratch });
-          else setBoolean(emit, "e", 0);
+          const testLayout = module.records?.[op.record];
+          const testSpan =
+            testLayout === undefined
+              ? 0
+              : recordVariantDescriptorSpan(testLayout);
+          if (testSpan > 0) {
+            emit({ op: "mov", dst: rdx, src: mem(9, 0) });
+            if (reflection) {
+              emit({ op: "mov", dst: gpr(10), src: rdx });
+              emit({ op: "sub", dst: gpr(10), src: scratch });
+              emit({ op: "cmp", dst: gpr(10), src: imm(testSpan) });
+              emit({ op: "cmovcc", cc: "be", dst: rax, src: rdx });
+            } else {
+              emit({ op: "sub", dst: rdx, src: scratch });
+              emit({ op: "cmp", dst: rdx, src: imm(testSpan) });
+              setBoolean(emit, "be", 0);
+            }
+          } else {
+            emit({ op: "cmp", dst: mem(9, 0), src: scratch });
+            if (reflection)
+              emit({ op: "cmovcc", cc: "e", dst: rax, src: scratch });
+            else setBoolean(emit, "e", 0);
+          }
           emit({ op: "label", name: done });
           if (reflection) numberBits();
           define(op.id, reflection ? "number" : "boolean");
@@ -10661,17 +10706,43 @@ export function emitModule(
                   const rec = group.records[0];
                   if (rec === undefined) throw "dispatch record invariant";
                   address(scratch, descriptor(rec));
-                  emit({ op: "cmp", dst: r10, src: scratch });
-                  branch(emit, "ne", groupMiss);
+                  const recLayout = module.records?.[rec];
+                  const span =
+                    recLayout === undefined
+                      ? 0
+                      : recordVariantDescriptorSpan(recLayout);
+                  if (span > 0) {
+                    emit({ op: "mov", dst: rdx, src: r10 });
+                    emit({ op: "sub", dst: rdx, src: scratch });
+                    emit({ op: "cmp", dst: rdx, src: imm(span) });
+                    branch(emit, "a", groupMiss);
+                  } else {
+                    emit({ op: "cmp", dst: r10, src: scratch });
+                    branch(emit, "ne", groupMiss);
+                  }
                 } else {
                   for (let r = 0; r < group.records.length; r++) {
                     const rec = group.records[r];
                     if (rec === undefined) throw "dispatch record invariant";
                     address(scratch, descriptor(rec));
-                    emit({ op: "cmp", dst: r10, src: scratch });
-                    if (r === group.records.length - 1)
-                      branch(emit, "ne", groupMiss);
-                    else branch(emit, "e", groupHit);
+                    const recLayout = module.records?.[rec];
+                    const span =
+                      recLayout === undefined
+                        ? 0
+                        : recordVariantDescriptorSpan(recLayout);
+                    if (span > 0) {
+                      emit({ op: "mov", dst: rdx, src: r10 });
+                      emit({ op: "sub", dst: rdx, src: scratch });
+                      emit({ op: "cmp", dst: rdx, src: imm(span) });
+                      if (r === group.records.length - 1)
+                        branch(emit, "a", groupMiss);
+                      else branch(emit, "be", groupHit);
+                    } else {
+                      emit({ op: "cmp", dst: r10, src: scratch });
+                      if (r === group.records.length - 1)
+                        branch(emit, "ne", groupMiss);
+                      else branch(emit, "e", groupHit);
+                    }
                   }
                   emit({ op: "label", name: groupHit });
                 }
@@ -10698,9 +10769,7 @@ export function emitModule(
                 emit({ op: "test", dst: r9, src: r9 });
                 branch(emit, "e", alternate);
               }
-              address(scratch, descriptor(op.record));
-              emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-              branch(emit, "ne", alternate);
+              checkRecordDescriptor(9, op.record, alternate);
             } else if (
               (recordGuards === undefined || recordGuards[block.id] !== 1) &&
               !nonNull
@@ -10758,9 +10827,7 @@ export function emitModule(
                 emit({ op: "test", dst: r9, src: r9 });
                 branch(emit, "e", alternate);
               }
-              address(scratch, descriptor(op.record));
-              emit({ op: "cmp", dst: mem(9, 0), src: scratch });
-              branch(emit, "ne", alternate);
+              checkRecordDescriptor(9, op.record, alternate);
             } else if (
               (recordGuards === undefined || recordGuards[block.id] !== 1) &&
               !nonNull
@@ -10842,9 +10909,20 @@ export function emitModule(
               const single = blockSwitch.cases[0];
               if (single === undefined) throw "x86-64 record switch invariant";
               address(scratch, descriptor(single.record));
-              emit({ op: "cmp", dst: r10, src: scratch });
+              const singleLayout = module.records?.[single.record];
+              const singleSpan =
+                singleLayout === undefined
+                  ? 0
+                  : recordVariantDescriptorSpan(singleLayout);
+              if (singleSpan > 0) {
+                emit({ op: "mov", dst: rdx, src: r10 });
+                emit({ op: "sub", dst: rdx, src: scratch });
+                emit({ op: "cmp", dst: rdx, src: imm(singleSpan) });
+              } else {
+                emit({ op: "cmp", dst: r10, src: scratch });
+              }
               emitBranchOnCc(
-                "e",
+                singleSpan > 0 ? "be" : "e",
                 single.target,
                 blockSwitch.failure,
                 nextBlockId,
@@ -10861,7 +10939,8 @@ export function emitModule(
                 (entry) =>
                   entry !== undefined &&
                   entry.record < functionRecord &&
-                  !recordImports.has(entry.record),
+                  !recordImports.has(entry.record) &&
+                  module.records?.[entry.record]?.variants === undefined,
               );
             if (
               !allLocal ||
@@ -10871,8 +10950,20 @@ export function emitModule(
               for (const entry of blockSwitch.cases) {
                 if (entry === undefined) throw "x86-64 record switch invariant";
                 address(scratch, descriptor(entry.record));
-                emit({ op: "cmp", dst: r10, src: scratch });
-                branch(emit, "e", blockLabel(fn.id, entry.target));
+                const entryLayout = module.records?.[entry.record];
+                const entrySpan =
+                  entryLayout === undefined
+                    ? 0
+                    : recordVariantDescriptorSpan(entryLayout);
+                if (entrySpan > 0) {
+                  emit({ op: "mov", dst: rdx, src: r10 });
+                  emit({ op: "sub", dst: rdx, src: scratch });
+                  emit({ op: "cmp", dst: rdx, src: imm(entrySpan) });
+                  branch(emit, "be", blockLabel(fn.id, entry.target));
+                } else {
+                  emit({ op: "cmp", dst: r10, src: scratch });
+                  branch(emit, "e", blockLabel(fn.id, entry.target));
+                }
               }
               if (blockSwitch.failure !== nextBlockId)
                 emit({ op: "jmp", target: label(failLabel) });

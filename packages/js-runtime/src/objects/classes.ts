@@ -36,6 +36,7 @@ import {
 import {
   acceptsPrimitiveContract,
   checkPrimitiveContract,
+  createPrototypeInstance,
   primitiveContractPredicate,
   viewObjectValue,
   callObjectValue,
@@ -488,10 +489,12 @@ export function createBaseClass(
         // newTarget) are created in the caller's realm, not the class realm.
         // A class constructor's own "prototype" is non-writable and
         // non-configurable, so when newTarget === constructor use it directly.
-        const instance = createObject<ScriptPropertyKey, unknown>(
+        const instance = createPrototypeInstance(
           newTarget === constructor
             ? resolvedPrototype
             : constructorPrototype(newTarget, "object", realm, hooks),
+          realm,
+          fields.length,
         );
         const trace = enterExecutionName(
           agent,

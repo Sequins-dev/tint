@@ -88,6 +88,7 @@ import {
   bindElementLength,
   bindRecordOperation,
   bindSlotWrite,
+  bindRecordVariantNew,
   bindShapeMatch,
   bindShapeDispatch,
   bindScriptEntry,
@@ -5760,6 +5761,14 @@ function lowerEntries(
       });
     }
     const boundRecordBindings = new Set<number>();
+    const pendingVariantAllocs: {
+      readonly fn: FunctionIR;
+      readonly record: number;
+      readonly fieldCount: number;
+      readonly fieldTypes: readonly ScalarType[];
+      readonly fieldToParam: readonly (number | undefined)[];
+      readonly span: { readonly start: number; readonly end: number };
+    }[] = [];
     for (const binding of recordTarget?.recordBindings ?? []) {
       if (binding === undefined) fail("record binding invariant");
       const source = binding.function;
@@ -7050,6 +7059,142 @@ function lowerEntries(
         );
         continue;
       }
+      if (binding.operation === "record-variant-new") {
+        const resultType = checked.types[body.result];
+        const record =
+          resultType?.kind === "object"
+            ? recordContracts.forType(body.result)
+            : undefined;
+        const layout =
+          record === undefined ? undefined : recordContracts.records[record];
+        const name = binding.field,
+          count = binding.count;
+        const firstSlot =
+          record === undefined || name === undefined
+            ? undefined
+            : recordContracts.fieldIndex(record, name);
+        if (
+          record === undefined ||
+          layout === undefined ||
+          firstSlot === undefined ||
+          count === undefined ||
+          !Number.isSafeInteger(count) ||
+          count < 0 ||
+          firstSlot + count >= layout.fields.length ||
+          fn.returnType !== "reference" ||
+          fn.closureEnvironment !== undefined ||
+          fn.environment !== undefined ||
+          fn.receiverSlot !== undefined ||
+          body.parameters.some((p) => p.initializer !== undefined)
+        )
+          fail(
+            "record variant allocation bindings return a record with trailing general slots",
+          );
+        const fieldCount = firstSlot + count;
+        const fieldToParam: (number | undefined)[] = [];
+        const fieldTypes: ScalarType[] = [];
+        for (let f = 0; f < fieldCount; f++) {
+          const placed = layout.fields[f];
+          if (placed === undefined) throw "record variant layout invariant";
+          fieldTypes.push(placed.type);
+          fieldToParam.push(undefined);
+        }
+        const paramByBinding = new Map<number, number>();
+        const paramUsed: number[] = [];
+        for (let p = 0; p < body.parameters.length; p++) {
+          const param = body.parameters[p];
+          const id = bindingId(param);
+          if (id < 0 || paramByBinding.has(id))
+            fail("record variant allocation parameter binding invariant");
+          paramByBinding.set(id, p);
+          paramUsed.push(0);
+        }
+        const fnBody = body.body.kind === "block" ? body.body : undefined;
+        const firstStmt =
+          fnBody !== undefined && fnBody.statements.length === 1
+            ? fnBody.statements[0]
+            : undefined;
+        const retExpr =
+          firstStmt !== undefined && firstStmt.kind === "return"
+            ? firstStmt.expression
+            : undefined;
+        if (retExpr === undefined || retExpr.kind !== "object")
+          fail(
+            "record variant allocation body must return a single object literal",
+          );
+        for (const prop of retExpr.properties) {
+          if (
+            prop === undefined ||
+            prop.kind === "spread" ||
+            prop.computed === true ||
+            prop.keyExpression !== undefined
+          )
+            fail(
+              "record variant allocation literal must contain static named properties",
+            );
+          const fieldIndex = recordContracts.fieldIndex(record, prop.name);
+          if (fieldIndex === undefined)
+            fail(
+              "record variant allocation literal property must match record field",
+            );
+          const val = prop.value;
+          if (val.kind !== "identifier")
+            fail(
+              "record variant allocation literal properties must be parameters or undefined",
+            );
+          const refBinding = referenceBindings.get(val);
+          const p =
+            refBinding === undefined
+              ? undefined
+              : paramByBinding.get(refBinding);
+          if (p !== undefined) {
+            const paramSlot = fn.parameters[p];
+            if (
+              paramSlot === undefined ||
+              fieldIndex >= fieldCount ||
+              fieldToParam[fieldIndex] !== undefined ||
+              paramUsed[p] !== 0 ||
+              fn.slots[paramSlot] !== fieldTypes[fieldIndex]
+            )
+              fail(
+                "record variant allocation parameter must match a unique variant field by name and type",
+              );
+            fieldToParam[fieldIndex] = p;
+            paramUsed[p] = 1;
+          } else if (refBinding !== undefined || val.name !== "undefined") {
+            fail(
+              "record variant allocation omitted property must initialize to undefined",
+            );
+          }
+        }
+        for (let p = 0; p < paramUsed.length; p++) {
+          if (paramUsed[p] !== 1)
+            fail(
+              "every record variant allocation parameter must initialize a variant field",
+            );
+        }
+        for (let f = 0; f < fieldCount; f++) {
+          if (fieldToParam[f] !== undefined) continue;
+          const ft = fieldTypes[f];
+          if (
+            ft !== "optional-reference" &&
+            ft !== "general" &&
+            ft !== "optional-string"
+          )
+            fail(
+              "record variant allocation may omit only optional-reference, general, or optional-string fields",
+            );
+        }
+        pendingVariantAllocs.push({
+          fn,
+          record,
+          fieldCount,
+          fieldTypes,
+          fieldToParam,
+          span: { start: body.node.start, end: body.node.end },
+        });
+        continue;
+      }
       if (binding.operation === "shape-match") {
         const resultType = checked.types[body.result];
         let objectRecord: number | undefined = undefined;
@@ -7395,6 +7540,34 @@ function lowerEntries(
         { start: body.node.start, end: body.node.end },
       );
     }
+    const recordVariants = new Map<number, number[]>();
+    if (pendingVariantAllocs.length > 0 && recordContracts !== undefined) {
+      for (const entry of pendingVariantAllocs) {
+        if (entry === undefined) throw "record variant entry invariant";
+        let list = recordVariants.get(entry.record);
+        if (list === undefined) {
+          list = [];
+          recordVariants.set(entry.record, list);
+        }
+        if (list.indexOf(entry.fieldCount) < 0) list.push(entry.fieldCount);
+      }
+      for (const [, list] of recordVariants) list.sort((a, b) => a - b);
+      for (const entry of pendingVariantAllocs) {
+        if (entry === undefined) throw "record variant entry invariant";
+        const list = recordVariants.get(entry.record);
+        const variant =
+          list === undefined ? -1 : list.indexOf(entry.fieldCount);
+        if (variant < 0) throw "record variant index invariant";
+        functions[entry.fn.id] = bindRecordVariantNew(
+          entry.fn,
+          entry.record,
+          variant,
+          entry.fieldTypes,
+          entry.fieldToParam,
+          entry.span,
+        );
+      }
+    }
     for (const binding of recordTarget?.functionAddressBindings ?? []) {
       if (binding === undefined) throw "function address binding invariant";
       const stubId = targetIds[binding.function],
@@ -7431,12 +7604,20 @@ function lowerEntries(
           : {
               functions,
               records:
-                recordTarget?.debug === true
+                recordTarget?.debug === true || recordVariants.size > 0
                   ? recordContracts.records.map((layout, id) => {
-                      const names = recordContracts.debugNames(id);
-                      return names === undefined
-                        ? layout
-                        : { ...layout, debug: names };
+                      const names =
+                        recordTarget?.debug === true
+                          ? recordContracts.debugNames(id)
+                          : undefined;
+                      const variants = recordVariants.get(id);
+                      if (names === undefined && variants === undefined)
+                        return layout;
+                      return {
+                        ...layout,
+                        ...(variants === undefined ? {} : { variants }),
+                        ...(names === undefined ? {} : { debug: names }),
+                      };
                     })
                   : recordContracts.records,
             },

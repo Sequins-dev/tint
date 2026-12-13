@@ -3,6 +3,10 @@ import { encodeFloat64 } from "@tint/foundation/binary/bytes";
 import type { WordBuffer } from "@tint/foundation/binary/word-buffer";
 import type { NumberIndex } from "@tint/foundation/collections/key-index";
 import {
+  recordVariantByteLength,
+  recordVariantDescriptorOffset,
+  recordVariantDescriptorSpan,
+  recordVariantFieldCount,
   scalarByteLength,
   type Block as IRBlock,
   type FunctionIR,
@@ -166,14 +170,28 @@ export function emitRecordNew(
     case "record-new": {
       const layout = module.records?.[op.record];
       if (layout === undefined) throw "record constructor invariant";
+      const fieldCount = recordVariantFieldCount(layout, op.variant);
+      const byteLength = recordVariantByteLength(layout, op.variant);
       const recordBatchKind = currentBatchKind;
       allocate(
         () => {},
-        (rd) => imm(rd, layout.byteLength),
+        (rd) => imm(rd, byteLength),
         floatSaveBytes !== 0,
-        layout.byteLength,
+        byteLength,
       );
       descriptorPointer(op.record);
+      if (op.variant !== undefined) {
+        const delta = recordVariantDescriptorOffset(layout, op.variant);
+        emit({
+          op: "add-imm",
+          width: 64,
+          rd: 11,
+          rn: 11,
+          immediate: delta,
+          shift: 0,
+          setFlags: false,
+        });
+      }
       emit({ op: "str", width: 64, rt: 11, rn: 9, offset: 0 });
       /** x9 + offset in x12 when STR cannot reach it. */
       function fieldBase(offset: number): number {
@@ -193,7 +211,7 @@ export function emitRecordNew(
       }
       // Zero words are stored last, adjacent pairs with one STP.
       const zeroWords: number[] = [];
-      for (let i = 0; i < layout.fields.length; i++) {
+      for (let i = 0; i < fieldCount; i++) {
         const field = layout.fields[i],
           arg = op.arguments[i];
         if (field === undefined) throw "record field invariant";
@@ -215,7 +233,8 @@ export function emitRecordNew(
               field.stateOffset === undefined &&
               field.presenceOffset === undefined &&
               offset <= 504 &&
-              offset % 8 === 0
+              offset % 8 === 0 &&
+              i + 1 < fieldCount
                 ? layout.fields[i + 1]
                 : undefined,
             nextNumArg =
@@ -1539,6 +1558,7 @@ export function emitScriptEntry(
         forwardable.delete(fusedMiss);
       const owner = fn.id;
       const neMisses: number[] = [];
+      const hiMisses: number[] = [];
       const cbzMisses: {
         readonly index: number;
         readonly rt: number;
@@ -1549,6 +1569,14 @@ export function emitScriptEntry(
         else {
           neMisses.push(instructions.length);
           emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        }
+      }
+      function missHi(): void {
+        if (fusedMiss !== undefined)
+          branch({ op: "b.cond", condition: "hi" }, owner, fusedMiss);
+        else {
+          hiMisses.push(instructions.length);
+          emit({ op: "b.cond", condition: "hi", displacement: 0 });
         }
       }
       function missZero(rt: number): void {
@@ -1579,17 +1607,43 @@ export function emitScriptEntry(
       if (!recordKnown) {
         emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
         descriptorPointer(op.objectRecord);
-        emit({
-          op: "sub-reg",
-          width: 64,
-          rd: "zr",
-          rn: 9,
-          rm: 11,
-          shift: "lsl",
-          amount: 0,
-          setFlags: true,
-        });
-        missNe();
+        const objLayout = module.records?.[op.objectRecord];
+        const variantSpan =
+          objLayout === undefined ? 0 : recordVariantDescriptorSpan(objLayout);
+        if (variantSpan > 0) {
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: 9,
+            rn: 9,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: false,
+          });
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            immediate: variantSpan,
+            shift: 0,
+            setFlags: true,
+          });
+          missHi();
+        } else {
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: true,
+          });
+          missNe();
+        }
       }
       emit({
         op: "ldr",
@@ -1776,6 +1830,12 @@ export function emitScriptEntry(
               condition: "ne",
               displacement: (missAt - site) * 4,
             });
+          for (const site of hiMisses)
+            farBranch(site, {
+              op: "b.cond",
+              condition: "hi",
+              displacement: (missAt - site) * 4,
+            });
           for (const site of cbzMisses)
             farBranch(site.index, {
               op: "cbz",
@@ -1899,6 +1959,12 @@ export function emitScriptEntry(
           patchInstruction(site, {
             op: "b.cond",
             condition: "ne",
+            displacement: (missAt - site) * 4,
+          });
+        for (const site of hiMisses)
+          patchInstruction(site, {
+            op: "b.cond",
+            condition: "hi",
             displacement: (missAt - site) * 4,
           });
         for (const site of cbzMisses)
@@ -2544,17 +2610,43 @@ export function emitElementAccess(
         missUnless(false);
         emit({ op: "ldr", width: 64, rt: 9, rn: 10, offset: 0 });
         descriptorPointer(op.record);
-        emit({
-          op: "sub-reg",
-          width: 64,
-          rd: "zr",
-          rn: 9,
-          rm: 11,
-          shift: "lsl",
-          amount: 0,
-          setFlags: true,
-        });
-        missUnless(false);
+        const recLayout = module.records?.[op.record];
+        const variantSpan =
+          recLayout === undefined ? 0 : recordVariantDescriptorSpan(recLayout);
+        if (variantSpan > 0) {
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: 9,
+            rn: 9,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: false,
+          });
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            immediate: variantSpan + 1,
+            shift: 0,
+            setFlags: true,
+          });
+          missUnless(true);
+        } else {
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: "zr",
+            rn: 9,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: true,
+          });
+          missUnless(false);
+        }
         emit({
           op: "ldr",
           width: 64,

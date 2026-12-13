@@ -117,9 +117,14 @@ export function scalarReplaceRecords(
     for (const op of block.instructions) {
       if (op === undefined) throw "record instruction invariant";
       if (visited++ >= budget) return undefined;
-      if (op.kind !== "record-new") continue;
+      if (op.kind !== "record-new" || op.variant !== undefined) continue;
       const layout = module.records?.[op.record];
-      if (layout === undefined || layout.fields.length === 0) continue;
+      if (
+        layout === undefined ||
+        layout.fields.length === 0 ||
+        layout.variants !== undefined
+      )
+        continue;
       let supported = true;
       for (let index = 0; index < layout.fields.length; index++) {
         const field = layout.fields[index];

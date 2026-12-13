@@ -3181,3 +3181,105 @@ test("general-element, general-slot, and polymorphic property-store instructions
   assert.equal(polyStoreModule(4, 1).ok, false);
   assert.equal(polyStoreModule(0, 1).ok, false);
 });
+
+test("record size-class variants validate trailing general fields, arity, and descriptor offsets", () => {
+  const baseFields: readonly RecordField[] = [
+    { offset: 8, type: "optional-reference", mutable: true },
+    { offset: 16, type: "number", mutable: true },
+    { offset: 24, type: "general", mutable: true },
+    { offset: 40, type: "general", mutable: true },
+    { offset: 56, type: "general", mutable: true },
+    { offset: 72, type: "general", mutable: true },
+  ];
+  const variantLayout: RecordLayout = {
+    byteLength: 88,
+    fields: baseFields,
+    variants: [2, 4],
+  };
+  const okMod: ModuleIR = {
+    records: [variantLayout],
+    functions: [
+      {
+        id: 0,
+        name: "alloc0",
+        exported: true,
+        parameters: [0, 1],
+        slots: ["optional-reference", "number"],
+        returnType: "reference",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              {
+                kind: "record-new",
+                id: 2,
+                record: 0,
+                variant: 0,
+                arguments: [0, 1],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 2, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  assert.ok(verify(okMod).ok, JSON.stringify(verify(okMod)));
+  // Wrong argument count for variant 1 (expects 4 fields).
+  assert.equal(
+    verify({
+      ...okMod,
+      functions: [
+        {
+          ...okMod.functions[0]!,
+          blocks: [
+            {
+              id: 0,
+              instructions: [
+                { kind: "load", id: 0, slot: 0, ...span },
+                { kind: "load", id: 1, slot: 1, ...span },
+                {
+                  kind: "record-new",
+                  id: 2,
+                  record: 0,
+                  variant: 1,
+                  arguments: [0, 1],
+                  ...span,
+                },
+              ],
+              terminator: { kind: "return", value: 2, ...span },
+            },
+          ],
+        },
+      ],
+    }).ok,
+    false,
+  );
+  // Out-of-order or empty variants rejected.
+  assert.equal(
+    verify({
+      records: [{ byteLength: 88, fields: baseFields, variants: [] }],
+      functions: [],
+    }).ok,
+    false,
+  );
+  assert.equal(
+    verify({
+      records: [{ byteLength: 88, fields: baseFields, variants: [4, 2] }],
+      functions: [],
+    }).ok,
+    false,
+  );
+  // Truncating a non-general field rejected.
+  assert.equal(
+    verify({
+      records: [{ byteLength: 88, fields: baseFields, variants: [1] }],
+      functions: [],
+    }).ok,
+    false,
+  );
+});

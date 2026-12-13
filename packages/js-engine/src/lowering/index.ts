@@ -202,6 +202,14 @@ export const propertyCacheNames: readonly string[] = [
   "readCallCallee",
   "readCallEntry",
   "packedArrayLength",
+  "allocOrdinaryObject0",
+  "allocOrdinaryObject1",
+  "allocOrdinaryObject2",
+  "allocOrdinaryObject3",
+  "allocOrdinaryObject4",
+  "allocOrdinaryObject5",
+  "allocOrdinaryObject6",
+  "allocOrdinaryObject7",
 ];
 export interface PropertyCacheBinding {
   readonly module: string;
@@ -214,6 +222,7 @@ export interface PropertyCacheBinding {
     | "object-tag-view"
     | "slot-read"
     | "slot-write"
+    | "record-variant-new"
     | "shape-match"
     | "method-dispatch"
     | "call-dispatch"
@@ -394,6 +403,62 @@ export function propertyCacheBindings(
       operation: "element-length",
       field: "internalArrayElements",
       siteField: "length",
+    },
+    {
+      module,
+      name: "allocOrdinaryObject0",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 0,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject1",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 1,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject2",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 2,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject3",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 3,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject4",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 4,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject5",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 5,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject6",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 6,
+    },
+    {
+      module,
+      name: "allocOrdinaryObject7",
+      operation: "record-variant-new",
+      field: "internalValue0",
+      count: 7,
     },
   ];
 }
@@ -7718,7 +7783,8 @@ function lowerScriptEntry(
             lSite,
           ];
           for (const fv of fieldVars) args.push(id(fv, span));
-          args.push(member(id("$global"), "hooks", span));
+          if (fieldVars.length > 0)
+            args.push(member(id("$global"), "hooks", span));
           const inst = temporary(
             runtimeCall(`createLiteralObject${fieldVars.length}`, args, span),
           );
@@ -16995,6 +17061,19 @@ function lowerScriptEntry(
                 objectLiteralSite(literalKeys, node),
                 { ...at(node), kind: "array", elements: values },
                 member(id("$global"), "hooks", node),
+              ],
+              node,
+            ),
+          );
+        }
+        if (node.properties.length === 0) {
+          usesObjectLiterals = true;
+          return temporary(
+            runtimeCall(
+              "createLiteralObject0",
+              [
+                member(id("$errors"), "objectPrototype", node),
+                objectLiteralSite([], node),
               ],
               node,
             ),

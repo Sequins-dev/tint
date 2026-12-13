@@ -33,7 +33,7 @@ const corpus = [
   {
     source:
       "with({}){x}try{throw 1}catch(e){}label:for(const x of [1]){break label}",
-    sha256: "3c06f69780d3a6d9ebdc15974405c594554728167748238ffb74f66c525026e6",
+    sha256: "3dba2c0be85d5d0814d7f855b0009c917f3af2efd4f1a8a3ce09ada64089c772",
   },
   {
     source:
@@ -188,7 +188,7 @@ test("direct-eval sites keep a stable typed lowering contract", () => {
   assert.ok(result.ok, JSON.stringify(result));
   assert.equal(
     createHash("sha256").update(syntaxShapeJSON(result.value)).digest("hex"),
-    "62e1d280d68e80e534f389822a3714ee558438c777f80c92f805685484178402",
+    "c858e91ff044d55dec08a948d1dcf3534d06ab7f3332c242f9ebe19a9380a511",
   );
 });
 

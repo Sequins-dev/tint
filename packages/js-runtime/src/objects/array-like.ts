@@ -1,8 +1,9 @@
 import { viewObjectValue } from "./values.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import {
+  allocOrdinaryObject0,
   getProperty,
-  objectFlagsPackedArray,
+  objectFlagsPackedArray0,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -29,14 +30,12 @@ import {
 export function createArray0(
   realm: ErrorRealm,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: {
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
       numberCount: 0,
@@ -50,17 +49,9 @@ export function createArray0(
       queueCount: 0,
       queueMode: 0,
     },
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 function createGeneralArray1(
@@ -74,14 +65,12 @@ function createGeneralArray1(
     numbers = new Float64Array(firstCapacity);
     writeGeneralSlot(generalTags, generalRefs, numbers, 0, v0);
   }
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: {
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
       numberCount: 0,
@@ -95,17 +84,9 @@ function createGeneralArray1(
       queueCount: 0,
       queueMode: 0,
     },
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 function createGeneralArray2(
@@ -124,14 +105,12 @@ function createGeneralArray2(
     numbers = new Float64Array(firstCapacity);
     writeGeneralSlot(generalTags, generalRefs, numbers, 1, v1);
   }
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: {
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
       numberCount: 0,
@@ -145,17 +124,9 @@ function createGeneralArray2(
       queueCount: 0,
       queueMode: 0,
     },
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 function createGeneralArray3(
@@ -179,14 +150,12 @@ function createGeneralArray3(
     numbers = new Float64Array(firstCapacity);
     writeGeneralSlot(generalTags, generalRefs, numbers, 2, v2);
   }
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: {
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
       numberCount: 0,
@@ -200,17 +169,9 @@ function createGeneralArray3(
       queueCount: 0,
       queueMode: 0,
     },
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 function createGeneralArray4(
@@ -239,14 +200,12 @@ function createGeneralArray4(
     numbers = new Float64Array(firstCapacity);
     writeGeneralSlot(generalTags, generalRefs, numbers, 3, v3);
   }
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: {
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
       numberCount: 0,
@@ -260,17 +219,9 @@ function createGeneralArray4(
       queueCount: 0,
       queueMode: 0,
     },
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 export function createArray1(
@@ -280,14 +231,12 @@ export function createArray1(
   if (typeof v0 === "number") {
     const numbers = new Float64Array(firstCapacity);
     numbers[0] = v0;
-    return {
-      internalShape: realm.arrayChildShape,
-      prototype: realm.arrayPrototype,
-      internalFlags: objectFlagsPackedArray,
-      internalPropertyEpoch: 0,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: {
+    return allocOrdinaryObject0(
+      realm.arrayChildShape,
+      realm.arrayPrototype,
+      objectFlagsPackedArray0,
+      0,
+      {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
         numberCount: 1,
@@ -301,17 +250,9 @@ export function createArray1(
         queueCount: 0,
         queueMode: 0,
       },
-      internalMethods: realm.arrayMethods,
-      internalRareSlots: undefined,
-      internalValue0: undefined,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      realm.arrayMethods,
+      undefined,
+    );
   }
   return createGeneralArray1(v0, realm);
 }
@@ -325,14 +266,12 @@ export function createArray2(
     const numbers = new Float64Array(firstCapacity);
     numbers[0] = v0;
     numbers[1] = v1;
-    return {
-      internalShape: realm.arrayChildShape,
-      prototype: realm.arrayPrototype,
-      internalFlags: objectFlagsPackedArray,
-      internalPropertyEpoch: 0,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: {
+    return allocOrdinaryObject0(
+      realm.arrayChildShape,
+      realm.arrayPrototype,
+      objectFlagsPackedArray0,
+      0,
+      {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
         numberCount: 2,
@@ -346,17 +285,9 @@ export function createArray2(
         queueCount: 0,
         queueMode: 0,
       },
-      internalMethods: realm.arrayMethods,
-      internalRareSlots: undefined,
-      internalValue0: undefined,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      realm.arrayMethods,
+      undefined,
+    );
   }
   return createGeneralArray2(v0, v1, realm);
 }
@@ -376,14 +307,12 @@ export function createArray3(
     numbers[0] = v0;
     numbers[1] = v1;
     numbers[2] = v2;
-    return {
-      internalShape: realm.arrayChildShape,
-      prototype: realm.arrayPrototype,
-      internalFlags: objectFlagsPackedArray,
-      internalPropertyEpoch: 0,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: {
+    return allocOrdinaryObject0(
+      realm.arrayChildShape,
+      realm.arrayPrototype,
+      objectFlagsPackedArray0,
+      0,
+      {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
         numberCount: 3,
@@ -397,17 +326,9 @@ export function createArray3(
         queueCount: 0,
         queueMode: 0,
       },
-      internalMethods: realm.arrayMethods,
-      internalRareSlots: undefined,
-      internalValue0: undefined,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      realm.arrayMethods,
+      undefined,
+    );
   }
   return createGeneralArray3(v0, v1, v2, realm);
 }
@@ -430,14 +351,12 @@ export function createArray4(
     numbers[1] = v1;
     numbers[2] = v2;
     numbers[3] = v3;
-    return {
-      internalShape: realm.arrayChildShape,
-      prototype: realm.arrayPrototype,
-      internalFlags: objectFlagsPackedArray,
-      internalPropertyEpoch: 0,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: {
+    return allocOrdinaryObject0(
+      realm.arrayChildShape,
+      realm.arrayPrototype,
+      objectFlagsPackedArray0,
+      0,
+      {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
         numberCount: 4,
@@ -451,17 +370,9 @@ export function createArray4(
         queueCount: 0,
         queueMode: 0,
       },
-      internalMethods: realm.arrayMethods,
-      internalRareSlots: undefined,
-      internalValue0: undefined,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      realm.arrayMethods,
+      undefined,
+    );
   }
   return createGeneralArray4(v0, v1, v2, v3, realm);
 }

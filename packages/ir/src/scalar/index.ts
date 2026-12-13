@@ -335,6 +335,102 @@ export function extendRecordLayout(
   }
   return { byteLength: extension.byteLength, fields: placed };
 }
+/** Whether a scalar type is traced as a single managed reference field in a
+ * record descriptor. General values are traced separately by tag. */
+export function isRecordReferenceFieldType(type: ScalarType): boolean {
+  return (
+    type === "primitive" ||
+    type === "reference" ||
+    type === "optional-reference" ||
+    type === "optional-string" ||
+    type === "string" ||
+    isNativeTypedArray(type)
+  );
+}
+/** Field count of `layout` or of its `variant`-th size-class variant. */
+export function recordVariantFieldCount(
+  layout: RecordLayout,
+  variant: number | undefined,
+): number {
+  if (variant === undefined) return layout.fields.length;
+  const count = layout.variants?.[variant];
+  if (count === undefined) throw "record variant invariant";
+  return count;
+}
+/** Byte length of `layout` or of its `variant`-th size-class variant. */
+export function recordVariantByteLength(
+  layout: RecordLayout,
+  variant: number | undefined,
+): number {
+  if (variant === undefined) return layout.byteLength;
+  const count = recordVariantFieldCount(layout, variant);
+  const firstTruncated = layout.fields[count];
+  if (firstTruncated === undefined) throw "record variant invariant";
+  return firstTruncated.offset;
+}
+/** GC descriptor words `[byteLength, refCount, ...refOffsets, genCount, ...genOffsets]`
+ * for `layout` or for its `variant`-th size-class variant. */
+export function recordDescriptorWords(
+  layout: RecordLayout,
+  variant?: number,
+): number[] {
+  const fieldCount = recordVariantFieldCount(layout, variant);
+  const byteLength = recordVariantByteLength(layout, variant);
+  const references: number[] = [];
+  const generals: number[] = [];
+  for (let i = 0; i < fieldCount; i++) {
+    const field = layout.fields[i];
+    if (field === undefined) throw "record field invariant";
+    if (field.type === "general") generals.push(field.offset);
+    else if (isRecordReferenceFieldType(field.type))
+      references.push(field.offset);
+  }
+  const words = [byteLength, references.length];
+  for (const offset of references) {
+    if (offset === undefined) throw "record descriptor invariant";
+    words.push(offset);
+  }
+  words.push(generals.length);
+  for (const offset of generals) {
+    if (offset === undefined) throw "record descriptor invariant";
+    words.push(offset);
+  }
+  return words;
+}
+/** Byte offset of variant `variant`'s GC descriptor from the canonical
+ * descriptor of `layout` (variants are emitted consecutively right after the
+ * canonical descriptor). */
+export function recordVariantDescriptorOffset(
+  layout: RecordLayout,
+  variant: number,
+): number {
+  const variants = layout.variants;
+  if (variants === undefined || variant < 0 || variant >= variants.length)
+    throw "record variant invariant";
+  let offset = recordDescriptorWords(layout).length * 8;
+  for (let i = 0; i < variant; i++)
+    offset += recordDescriptorWords(layout, i).length * 8;
+  return offset;
+}
+/** Maximum byte offset from the canonical descriptor to any variant descriptor
+ * of `layout` (0 when `layout` has no variants). */
+export function recordVariantDescriptorSpan(layout: RecordLayout): number {
+  const variants = layout.variants;
+  if (variants === undefined || variants.length === 0) return 0;
+  return recordVariantDescriptorOffset(layout, variants.length - 1);
+}
+/** Total extra bytes occupied by all variant descriptors appended immediately
+ * after `layout`'s canonical descriptor (0 when `layout` has no variants). */
+export function recordVariantExtraDescriptorBytes(
+  layout: RecordLayout,
+): number {
+  const variants = layout.variants;
+  if (variants === undefined || variants.length === 0) return 0;
+  let bytes = 0;
+  for (let i = 0; i < variants.length; i++)
+    bytes += recordDescriptorWords(layout, i).length * 8;
+  return bytes;
+}
 /** `optional-number` is one NaN-boxed binary64 word: a present number is its
  * own IEEE-754 bits and `undefined` is the reserved signalling NaN
  * 0xFFF7_FFFF_FFFF_FFFF (these are its high and low 32-bit halves).
@@ -517,6 +613,66 @@ export function verify(
           )
             fail("GRAPH", "invalid or overlapping record presence tag");
         }
+      }
+      const variants = record.variants;
+      if (variants !== undefined) {
+        if (variants.length === 0)
+          fail("GRAPH", "record variants must be non-empty");
+        let previous = -1;
+        for (const count of variants) {
+          if (
+            count === undefined ||
+            !natural(count) ||
+            count <= previous ||
+            count >= record.fields.length
+          )
+            fail("GRAPH", "invalid or unordered record variant field count");
+          previous = count;
+        }
+        const minCount = variants[0];
+        const minField =
+          minCount === undefined ? undefined : record.fields[minCount];
+        if (minCount === undefined || minField === undefined)
+          fail("GRAPH", "invalid record variant prefix");
+        const minByteLength = minField.offset;
+        if (
+          minByteLength < recordHeaderBytes ||
+          minByteLength % recordAllocationAlignment !== 0
+        )
+          fail("GRAPH", "invalid record variant extent");
+        for (let i = 0; i < minCount; i++) {
+          const field = record.fields[i];
+          if (
+            field === undefined ||
+            field.offset + scalarByteLength(field.type) > minByteLength ||
+            (field.stateOffset !== undefined &&
+              field.stateOffset >= minByteLength) ||
+            (field.presenceOffset !== undefined &&
+              field.presenceOffset >= minByteLength)
+          )
+            fail("GRAPH", "record variant truncates prefix field");
+        }
+        for (let i = minCount; i < record.fields.length; i++) {
+          const field = record.fields[i];
+          if (
+            field === undefined ||
+            field.type !== "general" ||
+            field.stateOffset !== undefined ||
+            field.presenceOffset !== undefined ||
+            field.offset !== minByteLength + (i - minCount) * 16
+          )
+            fail(
+              "GRAPH",
+              "record variants may truncate only contiguous trailing general fields",
+            );
+        }
+        if (
+          minByteLength + (record.fields.length - minCount) * 16 !==
+          record.byteLength
+        )
+          fail("GRAPH", "record variants must end at record byte length");
+        if (recordVariantDescriptorSpan(record) > 4094)
+          fail("GRAPH", "record variant descriptor span exceeds limit");
       }
     }
     const names = createStringIndex<number>();
@@ -2075,11 +2231,18 @@ export function verify(
               const record = module.records?.[op.record];
               if (!natural(op.record) || record === undefined)
                 fail("GRAPH", "unknown record constructor");
-              if (op.arguments.length !== record.fields.length)
+              let expectedFields = record.fields.length;
+              if (op.variant !== undefined) {
+                const variantCount = record.variants?.[op.variant];
+                if (!natural(op.variant) || variantCount === undefined)
+                  fail("GRAPH", "unknown record constructor variant");
+                expectedFields = variantCount;
+              }
+              if (op.arguments.length !== expectedFields)
                 fail("TYPE", "record construction requires every field");
               if (
                 op.presence !== undefined &&
-                op.presence.length !== record.fields.length
+                op.presence.length !== expectedFields
               )
                 fail("TYPE", "record presence overrides require every field");
               for (let i = 0; i < op.arguments.length; i++) {

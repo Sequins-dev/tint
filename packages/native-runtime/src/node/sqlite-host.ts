@@ -950,7 +950,7 @@ function bindStatementValues(
           }
           if (target !== undefined) {
             const value =
-              (kind & 8) === 0 && k < 8
+              (kind & 8) === 0 && k < shape.inlineCapacity
                 ? readInlineValue(firstObj, k)
                 : getProperty<ScriptPropertyKey, unknown>(
                     firstObj,
@@ -1271,6 +1271,7 @@ export function sqliteAll(
           count <= 8 &&
           (firstRow.internalFlags & 2) === 0 &&
           firstShape !== undefined &&
+          firstShape.inlineCapacity === 8 &&
           firstShape.keys.length === count;
         if (canReuseShape && firstShape !== undefined) {
           do {

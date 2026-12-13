@@ -19,12 +19,13 @@ import {
   type ArrayElements,
 } from "./array-elements.ts";
 import {
+  allocOrdinaryObject0,
   getOwnProperty,
   noteObservedObjectMutation,
   objectFlagContractObserved,
   objectFlagDictionary,
   objectFlagExtensible,
-  objectFlagsPackedArray,
+  objectFlagsPackedArray0,
   objectFlagUsedAsPrototype,
   propertyEpoch,
   restoreObservedPackedArray,
@@ -106,25 +107,15 @@ function createPackedArrayObject(
   realm: ErrorRealm,
   elements: ArrayElements<ScriptPropertyKey, unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  return {
-    internalShape: realm.arrayChildShape,
-    prototype: realm.arrayPrototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: elements,
-    internalMethods: realm.arrayMethods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+  return allocOrdinaryObject0(
+    realm.arrayChildShape,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    elements,
+    realm.arrayMethods,
+    undefined,
+  );
 }
 
 function resetElementsEmpty(

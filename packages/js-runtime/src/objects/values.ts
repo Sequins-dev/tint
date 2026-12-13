@@ -11,12 +11,25 @@ import { scriptPropertyKeyOrder } from "./symbols.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import type { Descriptor } from "../descriptors/index.ts";
 import {
+  allocOrdinaryObject0,
+  allocOrdinaryObject1,
+  allocOrdinaryObject2,
+  allocOrdinaryObject3,
+  allocOrdinaryObject4,
+  allocOrdinaryObject5,
+  allocOrdinaryObject6,
+  allocOrdinaryObject7,
   createObject,
+  createSizedObject,
   createDataProperty,
+  ensureRareSlots,
+  maxChildShapeKeys,
+  objectInlineCapacityShift,
   ordinaryGetOwnProperty,
   findOrdinaryProperty,
   isOrdinaryPrototypeChain,
   propertyEpoch,
+  prototypeChildShape,
   ensureExoticSlots,
   ensurePrototypeChildShape,
   getProperty,
@@ -222,14 +235,78 @@ export function enumerateObjectValue(
  * target's "prototype": an ordinary object with that prototype, or with the
  * realm's Object.prototype when the value is not an object. Constructs the
  * fast-mode object directly without generic createObject indirection. */
-export function createSourceInstance(
-  prototype: unknown,
+/** Allocate a constructor instance with `proto`, applying per-prototype
+ * 8-allocation slack tracking (for non-Object.prototype prototypes) so
+ * settled class and function constructors allocate exact inline-slot classes. */
+export function createPrototypeInstance(
+  proto: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
   realm: ErrorRealm,
-): unknown {
-  const proto =
-    viewObjectValue(prototype, realm.objectPrototype) ?? realm.objectPrototype;
+  minCapacity: number = 0,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  if (proto === undefined)
+    return createObject<ScriptPropertyKey, unknown>(undefined);
   if ((proto.internalFlags & objectFlagUsedAsPrototype) === 0)
     markPrototype<ScriptPropertyKey, unknown>(proto);
+  const rare = proto.internalRareSlots;
+  if (rare !== undefined) {
+    const settled = rare.internalSettledCapacity;
+    if (settled >= 0) {
+      if (settled === 0)
+        return allocOrdinaryObject0(
+          prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
+          proto,
+          objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
+          0,
+          undefined,
+          undefined,
+          undefined,
+        );
+      if (settled < 8) return createSizedObject(proto, settled);
+    } else if (proto !== realm.objectPrototype) {
+      const prev = rare.internalSlackSample;
+      if (prev !== undefined) {
+        if ((prev.internalFlags & objectFlagDictionary) !== 0) {
+          rare.internalSlackMaxKeys = 8;
+        } else {
+          const prevShape = prev.internalShape;
+          const prevKeys = prevShape === undefined ? 0 : prevShape.keys.length;
+          if (prevKeys > rare.internalSlackMaxKeys)
+            rare.internalSlackMaxKeys = prevKeys;
+        }
+      }
+      if (minCapacity > rare.internalSlackMaxKeys)
+        rare.internalSlackMaxKeys = minCapacity;
+      const remaining = rare.internalSlackCount - 1;
+      rare.internalSlackCount = remaining;
+      if (remaining <= 0) {
+        rare.internalSlackSample = undefined;
+        const treeKeys = maxChildShapeKeys<ScriptPropertyKey, unknown>(
+          rare.internalChildShape,
+        );
+        const maxKeys =
+          treeKeys > rare.internalSlackMaxKeys
+            ? treeKeys
+            : rare.internalSlackMaxKeys;
+        const cap = maxKeys > 8 ? 8 : maxKeys;
+        rare.internalSettledCapacity = cap;
+        if (cap === 0)
+          return allocOrdinaryObject0(
+            prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
+            proto,
+            objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
+            0,
+            undefined,
+            undefined,
+            undefined,
+          );
+        if (cap < 8) return createSizedObject(proto, cap);
+      }
+    }
+  } else if (proto !== realm.objectPrototype) {
+    const created = ensureRareSlots<ScriptPropertyKey, unknown>(proto);
+    created.internalSlackCount = 7;
+    if (minCapacity > 0) created.internalSlackMaxKeys = minCapacity;
+  }
   const instance: OrdinaryObject<ScriptPropertyKey, unknown> = {
     internalShape: proto.internalRareSlots?.internalChildShape,
     prototype: proto,
@@ -249,7 +326,22 @@ export function createSourceInstance(
     internalValue6: undefined,
     internalValue7: undefined,
   };
+  const rareAfter = proto.internalRareSlots;
+  if (
+    rareAfter !== undefined &&
+    rareAfter.internalSettledCapacity < 0 &&
+    proto !== realm.objectPrototype
+  )
+    rareAfter.internalSlackSample = instance;
   return instance;
+}
+export function createSourceInstance(
+  prototype: unknown,
+  realm: ErrorRealm,
+): unknown {
+  const proto =
+    viewObjectValue(prototype, realm.objectPrototype) ?? realm.objectPrototype;
+  return createPrototypeInstance(proto, realm);
 }
 
 /** Side-effect-free ordinary own/inherited data property lookup on an object
@@ -348,7 +440,8 @@ export function warmConstructSite(
     }
     cursor = cursor.prototype;
   }
-  const probe = createObject<ScriptPropertyKey, unknown>(proto);
+  const capacity = keys.length > 8 ? 8 : keys.length;
+  const probe = createSizedObject(proto, capacity);
   for (let index = 0; index < keys.length; index++) {
     const key = keys[index];
     if (key === undefined) throw "CONSTRUCT_SITE_INVARIANT";
@@ -367,12 +460,16 @@ export function warmConstructSite(
     (probe.internalFlags & objectFlagDictionary) !== 0 ||
     reached === undefined ||
     !reached.shared ||
+    reached.inlineCapacity !== capacity ||
     reached.keys.length !== keys.length
   )
     return false;
   site.constructCtor = target;
   site.constructProto = proto;
-  site.constructRoot = proto.internalRareSlots?.internalChildShape;
+  site.constructRoot = prototypeChildShape<ScriptPropertyKey, unknown>(
+    proto,
+    capacity,
+  );
   site.constructShape = reached;
   site.constructEpoch = propertyEpoch.propertyEpochTick;
   return true;
@@ -554,25 +651,13 @@ export function createConstructedObject1(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 1,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject1(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 1) << objectInlineCapacityShift),
+      1,
+      v0,
+    );
   return undefined;
 }
 export function createConstructedObject2(
@@ -589,25 +674,14 @@ export function createConstructedObject2(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 2,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject2(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 2) << objectInlineCapacityShift),
+      2,
+      v0,
+      v1,
+    );
   return undefined;
 }
 export function createConstructedObject3(
@@ -625,25 +699,15 @@ export function createConstructedObject3(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 3,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject3(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 3) << objectInlineCapacityShift),
+      3,
+      v0,
+      v1,
+      v2,
+    );
   return undefined;
 }
 export function createConstructedObject4(
@@ -662,25 +726,16 @@ export function createConstructedObject4(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 4,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: v3,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject4(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 4) << objectInlineCapacityShift),
+      4,
+      v0,
+      v1,
+      v2,
+      v3,
+    );
   return undefined;
 }
 export function createConstructedObject5(
@@ -700,25 +755,17 @@ export function createConstructedObject5(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 5,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: v3,
-      internalValue4: v4,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject5(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 5) << objectInlineCapacityShift),
+      5,
+      v0,
+      v1,
+      v2,
+      v3,
+      v4,
+    );
   return undefined;
 }
 export function createConstructedObject6(
@@ -739,25 +786,18 @@ export function createConstructedObject6(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 6,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: v3,
-      internalValue4: v4,
-      internalValue5: v5,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject6(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 6) << objectInlineCapacityShift),
+      6,
+      v0,
+      v1,
+      v2,
+      v3,
+      v4,
+      v5,
+    );
   return undefined;
 }
 export function createConstructedObject7(
@@ -779,25 +819,19 @@ export function createConstructedObject7(
     (!recheckEpoch ||
       site.constructEpoch === site.constructEpochRef.propertyEpochTick)
   )
-    return {
-      internalShape: shape,
-      prototype: proto,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 7,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: v3,
-      internalValue4: v4,
-      internalValue5: v5,
-      internalValue6: v6,
-      internalValue7: undefined,
-    };
+    return allocOrdinaryObject7(
+      shape,
+      proto,
+      objectFlagExtensible | ((8 - 7) << objectInlineCapacityShift),
+      7,
+      v0,
+      v1,
+      v2,
+      v3,
+      v4,
+      v5,
+      v6,
+    );
   return undefined;
 }
 export function createConstructedObject8(
@@ -1343,8 +1377,9 @@ export function readPropertyValueSlot(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
   index: number,
 ): unknown {
-  if (index >= 8) {
-    const offset = index - 8;
+  const capacity = 8 - ((object.internalFlags >>> 9) & 15);
+  if (index >= capacity) {
+    const offset = index - capacity;
     let chunkIndex = offset >>> 4;
     let chunk: PropertySpill<unknown> | undefined = object.internalValues;
     while (chunkIndex > 0 && chunk !== undefined) {
@@ -1477,7 +1512,10 @@ export function cachedOwnPropertyValue(
     const raw = -slot / Number.MIN_VALUE;
     return readPropertyValueSlot(
       object,
-      8 + ((raw >>> 16) << 4) + (((raw & 0xffff) - 2) >>> 1),
+      8 -
+        ((object.internalFlags >>> 9) & 15) +
+        ((raw >>> 16) << 4) +
+        (((raw & 0xffff) - 2) >>> 1),
     );
   }
   return readPropertyValueSlot(object, (slot / Number.MIN_VALUE - 2) / 2);
@@ -1536,7 +1574,10 @@ export function cachedInheritedPropertyValue(
     const raw = -slot / Number.MIN_VALUE;
     return readPropertyValueSlot(
       object,
-      8 + ((raw >>> 16) << 4) + (((raw & 0xffff) - 2) >>> 1),
+      8 -
+        ((object.internalFlags >>> 9) & 15) +
+        ((raw >>> 16) << 4) +
+        (((raw & 0xffff) - 2) >>> 1),
     );
   }
   return readPropertyValueSlot(object, (slot / Number.MIN_VALUE - 2) / 2);

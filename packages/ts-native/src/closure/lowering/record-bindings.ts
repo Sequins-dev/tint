@@ -25,6 +25,11 @@ export type RecordOperation =
   /** `(record: T, index: number, value: F): void`: store `value` into mutable
    * field `field + index` of the record's `count` consecutive fields of type F. */
   | "slot-write"
+  /** `(...fields): R`: allocate a smaller size-class variant of record `R`
+   * truncating trailing general-value fields starting at `field` to `count`
+   * inline slots. Parameters map to record fields by name; omitted optional
+   * fields are zero-initialized. */
+  | "record-variant-new"
   /** `(value: unknown, shape: ScriptShape | undefined): OrdinaryObject | undefined`:
    * returns `value` narrowed to `OrdinaryObject` iff `shape !== undefined`,
    * `value` is tag-5, and its word-0 `internalShape` equals `shape`. */
@@ -1088,6 +1093,108 @@ export interface ShapeDispatchLayout {
   readonly target1Field?: number;
   readonly target2Field?: number;
   readonly target3Field?: number;
+}
+
+/** The body of a record-variant-new binding: loads every parameter, fills
+ * omitted optional fields with none constants, and allocates the variant
+ * record in one `record-new` instruction. */
+export function bindRecordVariantNew(
+  fn: FunctionIR,
+  record: number,
+  variant: number,
+  fieldTypes: readonly ScalarType[],
+  fieldToParam: readonly (number | undefined)[],
+  span: Span,
+): FunctionIR {
+  const instructions: Instruction[] = [];
+  const loadedParams: number[] = [];
+  for (let i = 0; i < fn.parameters.length; i++) {
+    const slot = fn.parameters[i];
+    if (slot === undefined) throw "record variant parameter invariant";
+    loadedParams.push(instructions.length);
+    instructions.push({
+      start: span.start,
+      end: span.end,
+      kind: "load",
+      id: instructions.length,
+      slot,
+    });
+  }
+  let refNoneId = -1,
+    genNoneId = -1,
+    strNoneId = -1;
+  const args: number[] = [];
+  for (let f = 0; f < fieldTypes.length; f++) {
+    const paramIndex = fieldToParam[f];
+    if (paramIndex !== undefined) {
+      const val = loadedParams[paramIndex];
+      if (val === undefined) throw "record variant parameter invariant";
+      args.push(val);
+      continue;
+    }
+    const type = fieldTypes[f];
+    if (type === "optional-reference") {
+      if (refNoneId < 0) {
+        refNoneId = instructions.length;
+        instructions.push({
+          start: span.start,
+          end: span.end,
+          kind: "reference-none",
+          id: refNoneId,
+        });
+      }
+      args.push(refNoneId);
+    } else if (type === "general") {
+      if (genNoneId < 0) {
+        genNoneId = instructions.length;
+        instructions.push({
+          start: span.start,
+          end: span.end,
+          kind: "general-none",
+          id: genNoneId,
+        });
+      }
+      args.push(genNoneId);
+    } else if (type === "optional-string") {
+      if (strNoneId < 0) {
+        strNoneId = instructions.length;
+        instructions.push({
+          start: span.start,
+          end: span.end,
+          kind: "string-none",
+          id: strNoneId,
+        });
+      }
+      args.push(strNoneId);
+    } else {
+      throw "record variant default field invariant";
+    }
+  }
+  const resultId = instructions.length;
+  instructions.push({
+    start: span.start,
+    end: span.end,
+    kind: "record-new",
+    id: resultId,
+    record,
+    variant,
+    arguments: args,
+  });
+  return {
+    ...fn,
+    slots: parameterSlots(fn),
+    ...(fn.debug === undefined
+      ? {}
+      : { debug: parameterDebug(fn.debug, fn.parameters.length) }),
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions,
+        terminator: { ...span, kind: "return", value: resultId },
+      },
+    ],
+  };
 }
 
 /** The body of a shape-match binding: one IR shape-match instruction checking

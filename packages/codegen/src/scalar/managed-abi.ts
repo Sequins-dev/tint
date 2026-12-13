@@ -213,6 +213,9 @@ export function bindManagedABI(
       recordLayout: {
         byteLength: layout.byteLength,
         fields: layout.fields.map((field) => ({ ...field })),
+        ...(layout.variants === undefined
+          ? {}
+          : { variants: layout.variants.slice() }),
       },
     });
   }

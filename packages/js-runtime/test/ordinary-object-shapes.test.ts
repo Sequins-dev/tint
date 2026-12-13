@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  computeShapeGroupSlots,
+  createLiteralObject0,
+  createLiteralObject2,
   createObject,
+  createObjectLiteralSite,
+  createSizedObject,
   createDataProperty,
   createScriptPropertyCache,
   createScriptPropertyStubCache,
@@ -19,6 +24,8 @@ import {
   inlineSpillSlotBits,
   lookupCachedScriptProperty,
   lookupCachedStringPrimitiveProperty,
+  maxChildShapeKeys,
+  objectInlineCapacity,
   propertyCacheEntries,
   propertyInheritedCacheEntries,
   ownKeys,
@@ -29,6 +36,7 @@ import {
   storeCachedScriptProperty,
   stringPrimitiveShape,
   unusedPropertyShape,
+  useDictionaryProperties,
   deleteProperty,
   type ObjectHooks,
   type OrdinaryObject,
@@ -841,4 +849,108 @@ test("a store site caches up to 4 polymorphic receiver shapes across overwrites 
   assert.equal(site.storeShape1, shape(s1));
   assert.equal(site.storeShape2, s2Before);
   assert.equal(site.storeShape3, s3Before);
+});
+
+test("size-classed objects keep separate shapes per capacity, spill past their class while preserving identity, and bound inline caches", () => {
+  const prototype = object(undefined);
+  const litSite = createObjectLiteralSite(["left", "right"]);
+  const small = createLiteralObject2(prototype, litSite, 10, 20, hooks);
+  const small2 = createLiteralObject2(prototype, litSite, 30, 40, hooks);
+  const wide = point(prototype, ["left", "right"]);
+  assert.equal(objectInlineCapacity(small), 2);
+  assert.equal(objectInlineCapacity(small2), 2);
+  assert.equal(objectInlineCapacity(wide), 8);
+  assert.equal(shape(small), shape(small2));
+  assert.notEqual(shape(small), shape(wide));
+  assert.equal(small.internalShape?.inlineCapacity, 2);
+  assert.equal(wide.internalShape?.inlineCapacity, 8);
+
+  // Transition past inlineCapacity=2 spills to internalValues and preserves identity.
+  const sameRef = small;
+  const extraSite = createScriptPropertyCache("extra");
+  assert.ok(storeCachedScriptProperty(small, "extra", 99, extraSite, 10));
+  assert.equal(small, sameRef);
+  assert.equal(small.internalValues?.v0, 99);
+  assert.equal(small.internalValue2, undefined);
+  assert.equal(small.internalShape?.inlineCapacity, 2);
+  // Spilled transition must NOT populate inline property-store IC.
+  assert.equal(extraSite.storeShape, unusedPropertyShape);
+
+  // Spilled read encodes spill chunk 0 word 2 and avoids own entry 0.
+  const stubs = createScriptPropertyStubCache();
+  const readSite = createScriptPropertyCache("extra");
+  assert.equal(
+    lookupCachedScriptProperty(small, "extra", readSite, false, stubs, 10),
+    small,
+  );
+  assert.equal(readSite.ownShape, unusedPropertyShape);
+  assert.equal(readSite.ownShape1, shape(small));
+  assert.equal(readSite.ownSlot1, inlineSpillSlotBits(0, 2));
+  assert.equal(cachedScriptPropertyValue(small, readSite), 99);
+
+  // computeShapeGroupSlots accepts in-capacity slots and rejects spilled ones.
+  assert.notEqual(computeShapeGroupSlots(small, ["left", "right"], 0), -1);
+  assert.equal(computeShapeGroupSlots(small, ["left", "extra"], 0), -1);
+  assert.notEqual(computeShapeGroupSlots(wide, ["left", "right"], 0), -1);
+
+  // Converting to dictionary preserves spilled properties cleanly.
+  useDictionaryProperties(small);
+  assert.equal(
+    getProperty<ScriptPropertyKey, unknown>(small, "left", small, hooks),
+    10,
+  );
+  assert.equal(
+    getProperty<ScriptPropertyKey, unknown>(small, "right", small, hooks),
+    20,
+  );
+  assert.equal(
+    getProperty<ScriptPropertyKey, unknown>(small, "extra", small, hooks),
+    99,
+  );
+});
+
+test("empty literal and prototype constructor slack tracking settle to observed slot counts", () => {
+  const prototype = object(undefined);
+  // Empty `{}` site with no added properties settles to capacity 0 after 8 samples.
+  const emptySite = createObjectLiteralSite([]);
+  for (let i = 0; i < 8; i++) createLiteralObject0(prototype, emptySite);
+  assert.equal(emptySite.slack, 0);
+  assert.equal(emptySite.sample, undefined);
+  assert.equal(emptySite.capacity, 0);
+  const settledEmpty = createLiteralObject0(prototype, emptySite);
+  assert.equal(objectInlineCapacity(settledEmpty), 0);
+
+  // Empty `{}` site that receives 3 properties settles to capacity 3.
+  const growSite = createObjectLiteralSite([]);
+  for (let i = 0; i < 8; i++) {
+    const o = createLiteralObject0(prototype, growSite);
+    createDataProperty<ScriptPropertyKey, unknown>(o, "x", i, hooks);
+    createDataProperty<ScriptPropertyKey, unknown>(o, "y", i + 1, hooks);
+    createDataProperty<ScriptPropertyKey, unknown>(o, "z", i + 2, hooks);
+  }
+  assert.equal(growSite.slack, 0);
+  assert.equal(growSite.capacity, 3);
+  const settled3 = createLiteralObject0(prototype, growSite);
+  assert.equal(objectInlineCapacity(settled3), 3);
+
+  // Prototype child-shape tree traversal observes the settled max key count.
+  const emptyProto = createObject<ScriptPropertyKey, unknown>(prototype);
+  assert.equal(
+    maxChildShapeKeys(emptyProto.internalRareSlots?.internalChildShape),
+    0,
+  );
+  const pairProto = createObject<ScriptPropertyKey, unknown>(prototype);
+  const pairInst = createObject<ScriptPropertyKey, unknown>(pairProto);
+  createDataProperty<ScriptPropertyKey, unknown>(pairInst, "a", 1, hooks);
+  createDataProperty<ScriptPropertyKey, unknown>(pairInst, "b", 2, hooks);
+  assert.equal(
+    maxChildShapeKeys(pairProto.internalRareSlots?.internalChildShape),
+    2,
+  );
+
+  // Direct createSizedObject supports every capacity 0..8.
+  for (let cap = 0; cap <= 8; cap++) {
+    const obj = createSizedObject(prototype, cap);
+    assert.equal(objectInlineCapacity(obj), cap);
+  }
 });

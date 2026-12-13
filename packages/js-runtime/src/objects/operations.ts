@@ -105,9 +105,10 @@ export interface PropertySpill<Value> {
   v14: Value | undefined;
   v15: Value | undefined;
 }
-/** Packed boolean flags stored in the low 8 bits of `OrdinaryObject.internalFlags`.
- * Bits 8..31 (24 signed bits via `>> 8`) hold an optional host handle tag (0 when
- * absent), preserved across all bitwise flag updates. */
+/** Packed boolean flags stored in the low 9 bits of `OrdinaryObject.internalFlags`
+ * (bits 0..8), inline general-slot capacity deficit `8 - capacity` in bits 9..12,
+ * and an optional host handle tag in bits 13..31 (0 when absent), preserved across
+ * all bitwise flag updates. */
 export const objectFlagExtensible = 1;
 export const objectFlagDictionary = 2;
 export const objectFlagUsedAsPrototype = 4;
@@ -124,6 +125,19 @@ export const objectFlagContractObserved = 64;
 export const objectFlagContractObservedChild = 128;
 /** Set on transparent per-reference contract views (Option 3 provenance). */
 export const objectFlagContractView = 256;
+/** Inline general-slot capacity encoding in bits 9..12 of `internalFlags`.
+ * Stores `deficit = 8 - capacity` (0..8), so 0 is the canonical 8-slot layout
+ * and existing `internalFlags` literals stay valid with capacity 8. */
+export const objectInlineCapacityShift: number = 9;
+export const objectInlineCapacityMask: number = 15 << objectInlineCapacityShift;
+export function objectInlineCapacityFlags(capacity: number): number {
+  return (8 - capacity) << objectInlineCapacityShift;
+}
+export function objectInlineCapacity<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+): number {
+  return 8 - ((object.internalFlags >>> objectInlineCapacityShift) & 15);
+}
 
 export interface ContractViewData<Key, Value> {
   readonly target: OrdinaryObject<Key, Value>;
@@ -139,6 +153,9 @@ export function unwrapContractView<Key, Value>(
 export const contractObservationEpoch = { value: 1 };
 export const objectFlagsPackedArray =
   objectFlagExtensible | objectFlagDictionary | objectFlagArrayData;
+/** Packed array flags for 0-inline-slot size-class array allocations (80 B). */
+export const objectFlagsPackedArray0: number =
+  objectFlagsPackedArray | ((8 - 0) << objectInlineCapacityShift);
 
 /** Internal object state with optional runtime capabilities. Keys must be canonical;
  * values and callable handles belong to the embedding runtime. Mutate through this module. */
@@ -196,6 +213,21 @@ export interface OrdinaryRareSlots<Key, Value> {
   /** Root of the shared shapes of objects whose [[Prototype]] is this
    * object, so equal shapes also imply the same prototype. */
   internalChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
+  /** Per-capacity root shapes (`0..7`) for size-classed children whose
+   * [[Prototype]] is this object; allocated lazily when a child uses a
+   * capacity below 8. */
+  internalChildShapes:
+    (OrdinaryPropertyShape<Key, Value> | undefined)[] | undefined;
+  /** Remaining constructor warmup allocations for prototype-based slack
+   * tracking (`createPrototypeInstance`); starts at 8 and settles at 0. */
+  internalSlackCount: number;
+  /** Settled inline-slot capacity (`0..8`) for instances constructed with this
+   * object as `[[Prototype]]`, or `-1` while slack tracking is still active. */
+  internalSettledCapacity: number;
+  /** Maximum own key count observed across warmup samples on this prototype. */
+  internalSlackMaxKeys: number;
+  /** Most recently allocated warmup instance for this prototype (cleared once settled). */
+  internalSlackSample: OrdinaryObject<Key, Value> | undefined;
   /** Internal [[Call]], never a named/inherited JavaScript property. */
   readonly internalCall: ObjectCall<Value> | undefined;
   readonly internalConstruct: ObjectConstruct<Value> | undefined;
@@ -540,6 +572,10 @@ export interface OrdinaryPropertyShape<Key, Value> {
   /** Back-pointer from a contracted shape to its uncontracted twin so
    * observed-only objects can restore fast inline stores on first write. */
   uncontractedShape: OrdinaryPropertyShape<Key, Value> | undefined;
+  /** Fixed inline general-slot capacity (`0..8`) of every object holding this
+   * shape. Properties at `index < inlineCapacity` live in `internalValue0..7`;
+   * properties at `index >= inlineCapacity` spill into `internalValues`. */
+  readonly inlineCapacity: number;
 }
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 export type ScriptShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
@@ -874,6 +910,11 @@ export function ensureRareSlots<Key, Value>(
   const created: OrdinaryRareSlots<Key, Value> = {
     properties: undefined,
     internalChildShape: undefined,
+    internalChildShapes: undefined,
+    internalSlackCount: 8,
+    internalSettledCapacity: -1,
+    internalSlackMaxKeys: 0,
+    internalSlackSample: undefined,
     internalCall: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
@@ -1010,6 +1051,7 @@ function contractedOfShape<Key, Value>(
     index: shape.index,
     contractedShape: undefined,
     uncontractedShape: shape,
+    inlineCapacity: shape.inlineCapacity,
   };
   created.contractedShape = created;
   shape.contractedShape = created;
@@ -1248,6 +1290,11 @@ export function createContractViewObject<Key, Value>(
     internalRareSlots: {
       properties: undefined,
       internalChildShape: undefined,
+      internalChildShapes: undefined,
+      internalSlackCount: 8,
+      internalSettledCapacity: -1,
+      internalSlackMaxKeys: 0,
+      internalSlackSample: undefined,
       internalCall,
       internalConstruct,
       internalExoticSlots: undefined,
@@ -1324,6 +1371,11 @@ function allocateObject<Key, Value>(
             ? new Map<Key, Descriptor<Value>>()
             : undefined,
           internalChildShape: undefined,
+          internalChildShapes: undefined,
+          internalSlackCount: 8,
+          internalSettledCapacity: -1,
+          internalSlackMaxKeys: 0,
+          internalSlackSample: undefined,
           internalCall,
           internalConstruct,
           internalExoticSlots: undefined,
@@ -1985,11 +2037,499 @@ export interface ObjectLiteralSite {
   prototype: ScriptObject | undefined;
   root: ScriptShape | undefined;
   shape: ScriptShape | undefined;
+  /** Remaining warmup samples for empty `{}` literal slack tracking (0 = settled). */
+  slack: number;
+  /** Settled inline capacity (`0..8`) for empty `{}` literal sites. */
+  capacity: number;
+  /** Maximum own key count observed during warmup at an empty `{}` literal site. */
+  maxKeys: number;
+  /** Most recently allocated warmup sample at an empty `{}` site (cleared once settled). */
+  sample: ScriptObject | undefined;
 }
 export function createObjectLiteralSite(
   keys: readonly ScriptPropertyKey[],
 ): ObjectLiteralSite {
-  return { keys, prototype: undefined, root: undefined, shape: undefined };
+  return {
+    keys,
+    prototype: undefined,
+    root: undefined,
+    shape: undefined,
+    slack: 8,
+    capacity: 8,
+    maxKeys: 0,
+    sample: undefined,
+  };
+}
+/** Per-size-class `OrdinaryObject` allocators (`0..7` inline general slots).
+ * Native builds bind each to IR `record-new` with the corresponding truncated
+ * record variant and GC descriptor; Node builds execute the plain literal. */
+export function allocOrdinaryObject0(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalArrayElements: ArrayElements<ScriptPropertyKey, unknown> | undefined,
+  internalMethods:
+    ObjectInternalMethods<ScriptPropertyKey, unknown> | undefined,
+  internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements,
+    internalMethods,
+    internalRareSlots,
+    internalValue0: undefined,
+    internalValue1: undefined,
+    internalValue2: undefined,
+    internalValue3: undefined,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject1(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1: undefined,
+    internalValue2: undefined,
+    internalValue3: undefined,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject2(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2: undefined,
+    internalValue3: undefined,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject3(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+  internalValue2: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2,
+    internalValue3: undefined,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject4(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+  internalValue2: unknown,
+  internalValue3: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2,
+    internalValue3,
+    internalValue4: undefined,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject5(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+  internalValue2: unknown,
+  internalValue3: unknown,
+  internalValue4: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2,
+    internalValue3,
+    internalValue4,
+    internalValue5: undefined,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject6(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+  internalValue2: unknown,
+  internalValue3: unknown,
+  internalValue4: unknown,
+  internalValue5: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2,
+    internalValue3,
+    internalValue4,
+    internalValue5,
+    internalValue6: undefined,
+    internalValue7: undefined,
+  };
+}
+export function allocOrdinaryObject7(
+  internalShape: ScriptShape | undefined,
+  prototype: ScriptObject | undefined,
+  internalFlags: number,
+  internalPropertyEpoch: number,
+  internalValue0: unknown,
+  internalValue1: unknown,
+  internalValue2: unknown,
+  internalValue3: unknown,
+  internalValue4: unknown,
+  internalValue5: unknown,
+  internalValue6: unknown,
+): ScriptObject {
+  return {
+    internalShape,
+    prototype,
+    internalFlags,
+    internalPropertyEpoch,
+    internalValues: undefined,
+    internalRegisterCall: undefined,
+    internalArrayElements: undefined,
+    internalMethods: undefined,
+    internalRareSlots: undefined,
+    internalValue0,
+    internalValue1,
+    internalValue2,
+    internalValue3,
+    internalValue4,
+    internalValue5,
+    internalValue6,
+    internalValue7: undefined,
+  };
+}
+/** Look up a prototype's shared root child shape for `capacity` (`0..8`). */
+export function prototypeChildShape<Key, Value>(
+  prototype: OrdinaryObject<Key, Value> | undefined,
+  capacity: number,
+): OrdinaryPropertyShape<Key, Value> | undefined {
+  if (prototype === undefined) return undefined;
+  const rare = prototype.internalRareSlots;
+  if (rare === undefined) return undefined;
+  if (capacity === propertySlots) return rare.internalChildShape;
+  const shapes = rare.internalChildShapes;
+  return shapes === undefined ? undefined : shapes[capacity];
+}
+/** Maximum own key count observed anywhere in a prototype's shared child shape
+ * tree (bounded traversal for prototype-based constructor slack tracking). */
+export function maxChildShapeKeys<Key, Value>(
+  root: OrdinaryPropertyShape<Key, Value> | undefined,
+): number {
+  if (root === undefined) return 0;
+  let maxKeys = root.keys.length;
+  const stack: OrdinaryPropertyShape<Key, Value>[] = [root];
+  let visited = 0;
+  while (stack.length > 0 && visited < 64) {
+    const current = stack.pop();
+    if (current === undefined) break;
+    visited++;
+    if (current.keys.length > maxKeys) {
+      maxKeys = current.keys.length;
+      if (maxKeys >= propertySlots) return propertySlots;
+    }
+    let child = current.firstSuccessor;
+    while (child !== undefined && visited + stack.length < 64) {
+      stack.push(child);
+      child = child.nextSibling;
+    }
+  }
+  return maxKeys;
+}
+/** Allocate a fast-mode ScriptObject with `prototype`, pre-resolved `root`
+ * shape, and exact inline general-slot `capacity` (`0..8`). */
+export function createSizedObjectWithRoot(
+  prototype: ScriptObject | undefined,
+  root: ScriptShape | undefined,
+  capacity: number,
+): ScriptObject {
+  const flags = objectFlagExtensible | objectInlineCapacityFlags(capacity);
+  switch (capacity) {
+    case 0:
+      return allocOrdinaryObject0(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+      );
+    case 1:
+      return allocOrdinaryObject1(root, prototype, flags, 0, undefined);
+    case 2:
+      return allocOrdinaryObject2(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+      );
+    case 3:
+      return allocOrdinaryObject3(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+      );
+    case 4:
+      return allocOrdinaryObject4(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
+    case 5:
+      return allocOrdinaryObject5(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
+    case 6:
+      return allocOrdinaryObject6(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
+    case 7:
+      return allocOrdinaryObject7(
+        root,
+        prototype,
+        flags,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      );
+    default:
+      return {
+        internalShape: root,
+        prototype,
+        internalFlags: objectFlagExtensible,
+        internalPropertyEpoch: 0,
+        internalValues: undefined,
+        internalRegisterCall: undefined,
+        internalArrayElements: undefined,
+        internalMethods: undefined,
+        internalRareSlots: undefined,
+        internalValue0: undefined,
+        internalValue1: undefined,
+        internalValue2: undefined,
+        internalValue3: undefined,
+        internalValue4: undefined,
+        internalValue5: undefined,
+        internalValue6: undefined,
+        internalValue7: undefined,
+      };
+  }
+}
+/** Allocate a fast-mode ScriptObject with `prototype` and exact inline
+ * general-slot `capacity` (`0..8`), marking `prototype` as used-as-prototype. */
+export function createSizedObject(
+  prototype: ScriptObject | undefined,
+  capacity: number,
+): ScriptObject {
+  if (
+    prototype !== undefined &&
+    (prototype.internalFlags & objectFlagUsedAsPrototype) === 0
+  )
+    markPrototype<ScriptPropertyKey, unknown>(prototype);
+  return createSizedObjectWithRoot(
+    prototype,
+    prototypeChildShape<ScriptPropertyKey, unknown>(prototype, capacity),
+    capacity,
+  );
+}
+function createLiteralObject0Slow(
+  prototype: ScriptObject,
+  site: ObjectLiteralSite,
+): ScriptObject {
+  if (site.slack > 0) {
+    const prev = site.sample;
+    if (
+      prev !== undefined &&
+      (prev.internalFlags & objectFlagDictionary) === 0
+    ) {
+      const prevShape = prev.internalShape;
+      const n = prevShape === undefined ? 0 : prevShape.keys.length;
+      if (n > site.maxKeys) site.maxKeys = n;
+    }
+    site.slack--;
+    if (site.slack === 0) {
+      site.sample = undefined;
+      const settled =
+        site.maxKeys > propertySlots ? propertySlots : site.maxKeys;
+      site.capacity = settled;
+      site.prototype = prototype;
+      if ((prototype.internalFlags & objectFlagUsedAsPrototype) === 0)
+        markPrototype<ScriptPropertyKey, unknown>(prototype);
+      site.root = prototypeChildShape<ScriptPropertyKey, unknown>(
+        prototype,
+        settled,
+      );
+      return createSizedObjectWithRoot(prototype, site.root, settled);
+    }
+    const obj = createObject<ScriptPropertyKey, unknown>(prototype);
+    site.sample = obj;
+    return obj;
+  }
+  return createSizedObject(prototype, site.capacity);
+}
+/** Empty object literal `{}` allocator with 8-sample per-site slack tracking:
+ * settles to the observed final inline slot count (`0..8`) and clears its
+ * warmup sample reference once settled. */
+export function createLiteralObject0(
+  prototype: ScriptObject,
+  site: ObjectLiteralSite,
+): ScriptObject {
+  if (site.slack === 0 && site.prototype === prototype) {
+    const cap = site.capacity;
+    const root =
+      site.root ??
+      prototypeChildShape<ScriptPropertyKey, unknown>(prototype, cap);
+    if (root !== undefined && site.root === undefined) site.root = root;
+    if (cap === 0)
+      return allocOrdinaryObject0(
+        root,
+        prototype,
+        objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
+        0,
+        undefined,
+        undefined,
+        undefined,
+      );
+    return createSizedObjectWithRoot(prototype, root, cap);
+  }
+  return createLiteralObject0Slow(prototype, site);
 }
 /** A new ordinary object with `prototype` and the site's keys defined as data
  * properties with `values`, as the literal's CreateDataPropertyOrThrow steps
@@ -2006,11 +2546,16 @@ export function createLiteralObject(
   values: readonly unknown[],
   hooks: ObjectHooks<unknown>,
 ): ScriptObject {
-  const object = createObject<ScriptPropertyKey, unknown>(prototype);
   const keys = site.keys;
   if (values.length !== keys.length) throw "OBJECT_LITERAL_INVARIANT";
+  const capacity = keys.length > propertySlots ? propertySlots : keys.length;
+  const object = createSizedObject(prototype, capacity);
   const shape = site.shape;
-  if (shape !== undefined && object.internalShape === site.root) {
+  if (
+    shape !== undefined &&
+    shape.inlineCapacity === capacity &&
+    object.internalShape === site.root
+  ) {
     for (let index = 0; index < keys.length; index++)
       setFastValue<ScriptPropertyKey, unknown>(object, index, values[index]);
     object.internalShape = shape;
@@ -2036,10 +2581,14 @@ export function createLiteralObject(
     (object.internalFlags & objectFlagDictionary) === 0 &&
     reached !== undefined &&
     reached.shared &&
+    reached.inlineCapacity === capacity &&
     reached.keys.length === keys.length
   ) {
     site.prototype = prototype;
-    site.root = prototype.internalRareSlots?.internalChildShape;
+    site.root = prototypeChildShape<ScriptPropertyKey, unknown>(
+      prototype,
+      capacity,
+    );
     site.shape = reached;
   }
   return object;
@@ -2264,25 +2813,13 @@ export function createLiteralObject1(
 ): ScriptObject {
   const shape = site.shape;
   if (shape !== undefined && site.prototype === prototype)
-    return {
-      internalShape: shape,
+    return allocOrdinaryObject1(
+      shape,
       prototype,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 1,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: undefined,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      objectFlagExtensible | ((8 - 1) << objectInlineCapacityShift),
+      1,
+      v0,
+    );
   return createLiteralObject1Slow(prototype, site, v0, hooks);
 }
 export function createLiteralObject2(
@@ -2294,25 +2831,14 @@ export function createLiteralObject2(
 ): ScriptObject {
   const shape = site.shape;
   if (shape !== undefined && site.prototype === prototype)
-    return {
-      internalShape: shape,
+    return allocOrdinaryObject2(
+      shape,
       prototype,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 2,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: undefined,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      objectFlagExtensible | ((8 - 2) << objectInlineCapacityShift),
+      2,
+      v0,
+      v1,
+    );
   return createLiteralObject2Slow(prototype, site, v0, v1, hooks);
 }
 export function createLiteralObject3(
@@ -2325,25 +2851,15 @@ export function createLiteralObject3(
 ): ScriptObject {
   const shape = site.shape;
   if (shape !== undefined && site.prototype === prototype)
-    return {
-      internalShape: shape,
+    return allocOrdinaryObject3(
+      shape,
       prototype,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 3,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: undefined,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      objectFlagExtensible | ((8 - 3) << objectInlineCapacityShift),
+      3,
+      v0,
+      v1,
+      v2,
+    );
   return createLiteralObject3Slow(prototype, site, v0, v1, v2, hooks);
 }
 export function createLiteralObject4(
@@ -2357,25 +2873,16 @@ export function createLiteralObject4(
 ): ScriptObject {
   const shape = site.shape;
   if (shape !== undefined && site.prototype === prototype)
-    return {
-      internalShape: shape,
+    return allocOrdinaryObject4(
+      shape,
       prototype,
-      internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 4,
-      internalValues: undefined,
-      internalRegisterCall: undefined,
-      internalArrayElements: undefined,
-      internalMethods: undefined,
-      internalRareSlots: undefined,
-      internalValue0: v0,
-      internalValue1: v1,
-      internalValue2: v2,
-      internalValue3: v3,
-      internalValue4: undefined,
-      internalValue5: undefined,
-      internalValue6: undefined,
-      internalValue7: undefined,
-    };
+      objectFlagExtensible | ((8 - 4) << objectInlineCapacityShift),
+      4,
+      v0,
+      v1,
+      v2,
+      v3,
+    );
   return createLiteralObject4Slow(prototype, site, v0, v1, v2, v3, hooks);
 }
 /** Define one literal accessor half; the other half survives repeated definitions. */
@@ -2789,7 +3296,7 @@ function noteStructureChange<Key, Value>(
  * setFastValue are the only places that locate a key's value from its
  * shape position, the extension point for values held outside the
  * object's own slots. */
-export const propertySlots = 8;
+export const propertySlots: number = 8;
 /** Slots per PropertySpill chunk. */
 const propertySpillSlots = 16;
 function createPropertySpill<Value>(): PropertySpill<Value> {
@@ -2914,25 +3421,28 @@ export function storedValue<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   index: number,
 ): Value | undefined {
-  switch (index) {
-    case 0:
-      return object.internalValue0;
-    case 1:
-      return object.internalValue1;
-    case 2:
-      return object.internalValue2;
-    case 3:
-      return object.internalValue3;
-    case 4:
-      return object.internalValue4;
-    case 5:
-      return object.internalValue5;
-    case 6:
-      return object.internalValue6;
-    case 7:
-      return object.internalValue7;
+  const capacity = objectInlineCapacity<Key, Value>(object);
+  if (index < capacity) {
+    switch (index) {
+      case 0:
+        return object.internalValue0;
+      case 1:
+        return object.internalValue1;
+      case 2:
+        return object.internalValue2;
+      case 3:
+        return object.internalValue3;
+      case 4:
+        return object.internalValue4;
+      case 5:
+        return object.internalValue5;
+      case 6:
+        return object.internalValue6;
+      case 7:
+        return object.internalValue7;
+    }
   }
-  const spillIndex = index - propertySlots;
+  const spillIndex = index - capacity;
   let chunkIndex = spillIndex >>> 4;
   let chunk: PropertySpill<Value> | undefined = object.internalValues;
   while (chunkIndex > 0 && chunk !== undefined) {
@@ -2961,33 +3471,36 @@ export function setFastValue<Key, Value>(
 ): void {
   if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
     propertyEpoch.propertyEpochTick++;
-  switch (index) {
-    case 0:
-      object.internalValue0 = value;
-      return;
-    case 1:
-      object.internalValue1 = value;
-      return;
-    case 2:
-      object.internalValue2 = value;
-      return;
-    case 3:
-      object.internalValue3 = value;
-      return;
-    case 4:
-      object.internalValue4 = value;
-      return;
-    case 5:
-      object.internalValue5 = value;
-      return;
-    case 6:
-      object.internalValue6 = value;
-      return;
-    case 7:
-      object.internalValue7 = value;
-      return;
+  const capacity = objectInlineCapacity<Key, Value>(object);
+  if (index < capacity) {
+    switch (index) {
+      case 0:
+        object.internalValue0 = value;
+        return;
+      case 1:
+        object.internalValue1 = value;
+        return;
+      case 2:
+        object.internalValue2 = value;
+        return;
+      case 3:
+        object.internalValue3 = value;
+        return;
+      case 4:
+        object.internalValue4 = value;
+        return;
+      case 5:
+        object.internalValue5 = value;
+        return;
+      case 6:
+        object.internalValue6 = value;
+        return;
+      case 7:
+        object.internalValue7 = value;
+        return;
+    }
   }
-  const spillIndex = index - propertySlots;
+  const spillIndex = index - capacity;
   let chunkIndex = spillIndex >>> 4;
   let chunk: PropertySpill<Value>;
   const existing = object.internalValues;
@@ -3156,14 +3669,15 @@ export function useDictionaryProperties<Key, Value>(
   object.internalFlags |= objectFlagDictionary;
   object.internalShape = undefined;
   object.internalValues = undefined;
-  object.internalValue0 = undefined;
-  object.internalValue1 = undefined;
-  object.internalValue2 = undefined;
-  object.internalValue3 = undefined;
-  object.internalValue4 = undefined;
-  object.internalValue5 = undefined;
-  object.internalValue6 = undefined;
-  object.internalValue7 = undefined;
+  const capacity = objectInlineCapacity<Key, Value>(object);
+  if (capacity > 0) object.internalValue0 = undefined;
+  if (capacity > 1) object.internalValue1 = undefined;
+  if (capacity > 2) object.internalValue2 = undefined;
+  if (capacity > 3) object.internalValue3 = undefined;
+  if (capacity > 4) object.internalValue4 = undefined;
+  if (capacity > 5) object.internalValue5 = undefined;
+  if (capacity > 6) object.internalValue6 = undefined;
+  if (capacity > 7) object.internalValue7 = undefined;
   noteStructureChange<Key, Value>(object);
 }
 /** Whether an ordinary object has an own property `key`, without exotic
@@ -3217,19 +3731,17 @@ function rootPropertyShape<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   undefinedValue: Value,
 ): OrdinaryPropertyShape<Key, Value> {
+  const capacity = objectInlineCapacity<Key, Value>(object);
   const prototype =
     (object.internalFlags & objectFlagUsedAsPrototype) !== 0
       ? undefined
       : object.prototype;
-  const shared =
-    prototype === undefined
-      ? undefined
-      : prototype.internalRareSlots?.internalChildShape;
+  const shared = prototypeChildShape<Key, Value>(prototype, capacity);
   if (shared !== undefined) return shared;
   const root: OrdinaryPropertyShape<Key, Value> = {
     keys: [],
     kinds: [],
-    hash: emptyPropertyShapeHash,
+    hash: (emptyPropertyShapeHash ^ Math.imul(capacity, 0x9e3779b1)) >>> 0,
     shared: prototype !== undefined,
     firstSuccessor: undefined,
     nextSibling: undefined,
@@ -3238,9 +3750,29 @@ function rootPropertyShape<Key, Value>(
     index: undefined,
     contractedShape: undefined,
     uncontractedShape: undefined,
+    inlineCapacity: capacity,
   };
-  if (prototype !== undefined)
-    ensureRareSlots<Key, Value>(prototype).internalChildShape = root;
+  if (prototype !== undefined) {
+    const rare = ensureRareSlots<Key, Value>(prototype);
+    if (capacity === propertySlots) rare.internalChildShape = root;
+    else {
+      let shapes = rare.internalChildShapes;
+      if (shapes === undefined) {
+        shapes = [
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ];
+        rare.internalChildShapes = shapes;
+      }
+      shapes[capacity] = root;
+    }
+  }
   return root;
 }
 /** Never the shape of an object: an empty cache entry holds it, so an object
@@ -3257,6 +3789,7 @@ export const unusedPropertyShape: ScriptShape = {
   index: undefined,
   contractedShape: undefined,
   uncontractedShape: undefined,
+  inlineCapacity: propertySlots,
 };
 /** Sentinel shape for String primitives on inherited method sites: never
  * installed on any object, so object hits never match it while tag-3 string
@@ -3273,6 +3806,7 @@ export const stringPrimitiveShape: ScriptShape = {
   index: undefined,
   contractedShape: undefined,
   uncontractedShape: undefined,
+  inlineCapacity: 0,
 };
 /** Shapes past this many keys, or past this many successors of one shape,
  * stay private to their object so dictionary-like use cannot grow the
@@ -3310,6 +3844,7 @@ function transitionPropertyShape<Key, Value>(
     index: undefined,
     contractedShape: undefined,
     uncontractedShape: undefined,
+    inlineCapacity: shape.inlineCapacity,
   };
   if (linked) {
     shape.firstSuccessor = next;
@@ -3433,6 +3968,7 @@ export function ensureArrayChildShape(prototype: ScriptObject): ScriptShape {
     index: undefined,
     contractedShape: undefined,
     uncontractedShape: undefined,
+    inlineCapacity: 0,
   };
   rare.internalArrayChildShape = created;
   return created;
@@ -3708,10 +4244,15 @@ function inlineEntryIndex(
   return empty;
 }
 /** Encode an own fast-mode property's slot bits: positive word index for
- * in-place slots 0..7, negative (chunk << 16 | chunkWord) for spilled slots. */
-function ownSlotBits(offset: number, slotWord: number): number {
-  if (offset < propertySlots) return inlineSlotBits(slotWord + offset * 2);
-  const spillIndex = offset - propertySlots;
+ * in-place slots `0..inlineCapacity-1`, negative `(chunk << 16 | chunkWord)`
+ * for spilled slots `>= inlineCapacity`. */
+function ownSlotBits(
+  offset: number,
+  slotWord: number,
+  inlineCapacity: number,
+): number {
+  if (offset < inlineCapacity) return inlineSlotBits(slotWord + offset * 2);
+  const spillIndex = offset - inlineCapacity;
   return inlineSpillSlotBits(
     spillIndex >>> 4,
     2 + (spillIndex & (propertySpillSlots - 1)) * 2,
@@ -3746,10 +4287,11 @@ function sampleEvictInlineEntry(
   megamorphicEvictClock.value = tick;
   if ((tick & 63) !== 0) return;
   if (holder === object) {
-    const bits = ownSlotBits(offset, slotWord);
+    const inlineCapacity = shape.inlineCapacity;
+    const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
-      // Entry 0 only caches non-spilled inline slots (`offset < propertySlots`).
-      const spilled = offset >= propertySlots;
+      // Entry 0 only caches non-spilled inline slots (`offset < inlineCapacity`).
+      const spilled = offset >= inlineCapacity;
       const start = spilled ? 1 : 0;
       if (inlineEntryIndex(cache, false, shape, start) >= 0) return;
       const slotIndex = spilled
@@ -3787,9 +4329,10 @@ function addInlineEntry(
   slotWord: number,
 ): void {
   if (holder === object) {
-    const bits = ownSlotBits(offset, slotWord);
+    const inlineCapacity = shape.inlineCapacity;
+    const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
-      const start = offset >= propertySlots ? 1 : 0;
+      const start = offset >= inlineCapacity ? 1 : 0;
       const index = inlineEntryIndex(cache, false, shape, start);
       if (index >= 0) {
         setOwnEntry(cache, index, shape, bits);
@@ -3879,7 +4422,7 @@ export function lookupCachedScriptProperty(
         if (
           (!cache.method &&
             (cache.ownShape3 === unusedPropertyShape ||
-              (stub.offset < propertySlots &&
+              (stub.offset < shape.inlineCapacity &&
                 cache.ownShape === unusedPropertyShape))) ||
           (cache.method &&
             (cache.inheritedEpoch !== propertyEpoch.propertyEpochTick ||
@@ -4243,7 +4786,7 @@ export function storeCachedScriptProperty(
     if (!inlineWritableData(shape.kinds[index] ?? 0)) return false;
     setFastValue<ScriptPropertyKey, unknown>(object, index, value);
     if (
-      index < propertySlots &&
+      index < shape.inlineCapacity &&
       (object.internalFlags & objectFlagUsedAsPrototype) === 0
     ) {
       recordStoreCache(
@@ -4278,7 +4821,7 @@ export function storeCachedScriptProperty(
   );
   const next = object.internalShape;
   if (
-    added < propertySlots &&
+    added < base.inlineCapacity &&
     next !== undefined &&
     (object.internalFlags & objectFlagUsedAsPrototype) === 0
   ) {
@@ -4741,7 +5284,7 @@ export function computeShapeGroupSlots(
     const key = keys[i];
     if (key === undefined) return -1;
     const slot = shapeKeyIndex<ScriptPropertyKey, unknown>(shape, key);
-    if (slot < 0 || slot >= propertySlots) return -1;
+    if (slot < 0 || slot >= shape.inlineCapacity) return -1;
     if (exactOrder && slot !== i) return -1;
     const kind = shape.kinds[slot] ?? 0;
     if ((kind & propertyNotInlineData) !== 0) return -1;

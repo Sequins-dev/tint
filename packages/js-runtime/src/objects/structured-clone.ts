@@ -40,6 +40,7 @@ import {
   stepScriptIterator,
 } from "./iteration.ts";
 import {
+  allocOrdinaryObject0,
   createObjectLiteralSite,
   ensureExoticSlots,
   exoticSlots,
@@ -62,7 +63,7 @@ import {
   objectFlagDictionary,
   objectFlagExtensible,
   objectFlagUsedAsPrototype,
-  objectFlagsPackedArray,
+  objectFlagsPackedArray0,
 } from "./operations.ts";
 import { createRegExpLiteral } from "./regexp-runtime.ts";
 import { createSetData } from "./set-data.ts";
@@ -127,25 +128,15 @@ function createMarkedPackedArrayObject(
   elements: ArrayElements<ScriptPropertyKey, unknown>,
   methods: ObjectInternalMethods<ScriptPropertyKey, unknown>,
 ): ScriptObject {
-  return {
-    internalShape: shape,
+  return allocOrdinaryObject0(
+    shape,
     prototype,
-    internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
-    internalRegisterCall: undefined,
-    internalArrayElements: elements,
-    internalMethods: methods,
-    internalRareSlots: undefined,
-    internalValue0: undefined,
-    internalValue1: undefined,
-    internalValue2: undefined,
-    internalValue3: undefined,
-    internalValue4: undefined,
-    internalValue5: undefined,
-    internalValue6: undefined,
-    internalValue7: undefined,
-  };
+    objectFlagsPackedArray0,
+    0,
+    elements,
+    methods,
+    undefined,
+  );
 }
 
 /** Fresh ordinary object when `prototype` is already marked as a prototype. */
@@ -934,7 +925,7 @@ function serializeWorkerGraph(
           tag(tagObject);
           return tag(endObject);
         }
-        if (slots.length > 8) contiguous = false;
+        if (slots.length > shape.inlineCapacity) contiguous = false;
         entry = { shape, id: encodedShapes.length, keys, slots, contiguous };
         encodedShapes.push(entry);
         tag(tagNewShape);

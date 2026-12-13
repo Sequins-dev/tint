@@ -319,10 +319,23 @@ function isScriptInlineIntrinsic(fn: FunctionIR): boolean {
   if (block === undefined || block.terminator.kind !== "return") return false;
   const count = block.instructions.length;
   if (count === 0) return false;
-  for (let i = 0; i < count - 1; i++)
-    if (block.instructions[i]?.kind !== "load") return false;
   const last = block.instructions[count - 1];
   if (last === undefined) return false;
+  if (last.kind === "record-new" && last.variant !== undefined) {
+    for (let i = 0; i < count - 1; i++) {
+      const k = block.instructions[i]?.kind;
+      if (
+        k !== "load" &&
+        k !== "reference-none" &&
+        k !== "general-none" &&
+        k !== "string-none"
+      )
+        return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < count - 1; i++)
+    if (block.instructions[i]?.kind !== "load") return false;
   return (
     last.kind === "property-load" ||
     last.kind === "property-store" ||

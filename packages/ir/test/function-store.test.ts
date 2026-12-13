@@ -1697,3 +1697,26 @@ test("packed functions round-trip declaredLength and prefixArity call-indirect m
   };
   assert.deepStrictEqual(withoutUndefined(roundTrip(fn)), withoutUndefined(fn));
 });
+
+test("packed functions preserve record-new variant index", () => {
+  const fn: FunctionIR = {
+    ...minimal(10),
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          {
+            kind: "record-new",
+            id: 1,
+            record: 2,
+            variant: 3,
+            arguments: [0],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  assert.deepStrictEqual(withoutUndefined(roundTrip(fn)), withoutUndefined(fn));
+});
