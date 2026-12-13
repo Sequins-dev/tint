@@ -88,6 +88,7 @@ test("hosted fixture auto-detects event-loop globals on default options and matc
     {
       managedBytes: 67108864,
       allocationCapacity: 1048576,
+      optimization: "none",
     },
   );
   try {
@@ -163,7 +164,9 @@ test("CLI entry build auto-detects event-loop globals without flags and --no-nod
         const jsLower = process.env.TINT_JS_LOWER;
         if (jsLower !== undefined && jsLower.length > 0)
           fullArgs.push("--js-lower", jsLower);
-        const cacheDir = process.env.TINT_FIXTURE_CACHE_DIR;
+        const cacheDir =
+          process.env.TINT_FIXTURE_CACHE_DIRECTORY ??
+          process.env.TINT_FIXTURE_CACHE_DIR;
         if (cacheDir !== undefined && cacheDir.length > 0)
           fullArgs.push("--runtime-cache-dir", cacheDir);
         const run = spawnSync(nativeCompiler, fullArgs, {
@@ -234,6 +237,8 @@ test("CLI entry build auto-detects event-loop globals without flags and --no-nod
       "67108864",
       "--allocation-capacity",
       "1048576",
+      "--optimization",
+      "none",
     ]);
     assert.equal(cli.status, 0, cli.output);
     assert.equal(existsSync(outPath), true);
