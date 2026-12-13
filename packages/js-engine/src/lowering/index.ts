@@ -736,6 +736,7 @@ interface CallableOptions {
   /** Hidden dynamic-body carrier receives [callee, newTarget, ...arguments]. */
   readonly packed?: boolean;
   readonly baseConstructor?: boolean;
+  readonly onNativeClassEntry?: ((entry: Expression) => void) | undefined;
   readonly inferredName?: Expression | undefined;
   readonly codeStrict?: boolean;
   readonly functionName?: Expression | undefined;
@@ -13365,7 +13366,7 @@ function lowerScriptEntry(
     const addedInlineSpan = !activeInlineSpans.has(span.start);
     if (addedInlineSpan) activeInlineSpans.add(span.start);
     const localTailEnds = new Map<number, number>();
-    if (!raw && !suspending && !hasResultContract)
+    if (!raw && !suspending && !hasResultContract && !options.baseConstructor)
       for (const candidate of collectTailCalls(body, { strict: codeStrict })) {
         if (candidate === undefined) throw "TAIL_POSITION_CALL_INVARIANT";
         if (numericCallAt(candidate) === undefined)
@@ -13405,15 +13406,16 @@ function lowerScriptEntry(
     const materializesArguments =
       nativeEntry &&
       ((hasArguments && forwardingSites === undefined) || hasRest);
-    const nativeName = nativeEntry
-      ? temporary(
-          runtimeCall(
-            "propertyFunctionName",
-            [functionName ?? text("", span)],
-            span,
-          ),
-        )
-      : undefined;
+    const nativeName =
+      nativeEntry && !options.baseConstructor
+        ? temporary(
+            runtimeCall(
+              "propertyFunctionName",
+              [functionName ?? text("", span)],
+              span,
+            ),
+          )
+        : undefined;
     if (nativeEntry) usesNativeScriptCalls = true;
     const wideRegister = codeStrict && parameters.length > 2;
     const register =
@@ -14187,7 +14189,6 @@ function lowerScriptEntry(
       !suspending &&
       !derived &&
       !options.classFieldInitializer &&
-      !options.baseConstructor &&
       !evalBody &&
       !evalParameters &&
       functionDeclarations.variables.every((name) => hoistedNames.has(name)) &&
@@ -15330,7 +15331,6 @@ function lowerScriptEntry(
           : "visible";
     const callerPolicy = text(callerPolicyName, span);
     if (nativeEntry) {
-      if (nativeName === undefined) throw "SCRIPT_NATIVE_NAME_INVARIANT";
       const optionalList: TypeNode = {
         ...at(span),
         kind: "union",
@@ -15338,14 +15338,37 @@ function lowerScriptEntry(
       };
       const args = [calleeName, receiverName, newTargetName, incomingArguments];
       const begin = statements.length;
+      if (options.baseConstructor) {
+        // Class constructors throw TypeError when invoked without `new`
+        // before parameter defaults or body statements run.
+        statements.push({
+          ...at(span),
+          kind: "if",
+          test: {
+            ...at(span),
+            kind: "binary",
+            operator: "===",
+            left: id(newTargetName, span),
+            right: id("undefined", span),
+          },
+          consequent: {
+            ...at(span),
+            kind: "throw",
+            expression: runtimeCall(
+              "createRuntimeError",
+              [id("$errors", span), text("type", span)],
+              span,
+            ),
+          },
+          alternate: undefined,
+        });
+      }
       // Called with actual operands, the entry links an activation record
       // into its frame (codegen), which names its callee for stack traces
       // and caller reflection. Called with a list, the source function's
       // heap bookkeeping describes it (sourceFunction).
       statements.push(callbackBody);
       const nativeParameters: Parameter[] = [];
-      const bridgeParameters: Parameter[] = [];
-      const bridgeArguments: Expression[] = [];
       for (const name of args) {
         if (name === undefined) throw "SCRIPT_NATIVE_HEADER_INVARIANT";
         nativeParameters.push({
@@ -15353,18 +15376,6 @@ function lowerScriptEntry(
           name,
           type: name === incomingArguments ? optionalList : named("unknown"),
         });
-      }
-      for (const name of [receiverName, argsName, calleeName, newTargetName]) {
-        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
-        bridgeParameters.push({
-          ...at(span),
-          name,
-          type: name === argsName ? list : named("unknown"),
-        });
-      }
-      for (const name of [calleeName, receiverName, newTargetName, argsName]) {
-        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
-        bridgeArguments.push(id(name, span));
       }
       const noLegacyArguments: true | undefined =
         callerPolicyName !== "legacy" ? true : undefined;
@@ -15381,6 +15392,49 @@ function lowerScriptEntry(
           statements: statements.splice(begin),
         },
       });
+      if (options.baseConstructor) {
+        const classBridgeParameters: Parameter[] = [
+          { ...at(span), name: receiverName, type: named("unknown") },
+          { ...at(span), name: argsName, type: list },
+          { ...at(span), name: newTargetName, type: named("unknown") },
+        ];
+        const classBridge: Expression = {
+          ...at(span),
+          kind: "arrow",
+          parameters: classBridgeParameters,
+          returnType: named("unknown"),
+          body: {
+            ...at(span),
+            kind: "call",
+            scriptCall: true,
+            callee: nativeBody,
+            arguments: [
+              id("undefined", span),
+              id(receiverName, span),
+              id(newTargetName, span),
+              id(argsName, span),
+            ],
+          },
+        };
+        const onEntry = options.onNativeClassEntry;
+        if (onEntry !== undefined) onEntry(nativeBody);
+        return classBridge;
+      }
+      if (nativeName === undefined) throw "SCRIPT_NATIVE_NAME_INVARIANT";
+      const bridgeParameters: Parameter[] = [];
+      const bridgeArguments: Expression[] = [];
+      for (const name of [receiverName, argsName, calleeName, newTargetName]) {
+        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
+        bridgeParameters.push({
+          ...at(span),
+          name,
+          type: name === argsName ? list : named("unknown"),
+        });
+      }
+      for (const name of [calleeName, receiverName, newTargetName, argsName]) {
+        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
+        bridgeArguments.push(id(name, span));
+      }
       const bridge: Expression = {
         ...at(span),
         kind: "arrow",
@@ -15795,20 +15849,122 @@ function lowerScriptEntry(
         node,
       ),
     );
+    let hasInstanceElements = false;
+    if (heritage === undefined && !decorated) {
+      if (constructor !== undefined && constructor.kind === "method") {
+        for (const param of constructor.parameters) {
+          if (
+            param !== undefined &&
+            param.kind !== "pattern-parameter" &&
+            param.parameterProperty !== undefined
+          ) {
+            hasInstanceElements = true;
+            break;
+          }
+        }
+      }
+      if (!hasInstanceElements) {
+        for (const element of node.elements) {
+          if (
+            element === undefined ||
+            element.kind === "static-block" ||
+            element.ambient !== undefined ||
+            element.static
+          )
+            continue;
+          if (element.kind === "field" || element.private) {
+            hasInstanceElements = true;
+            break;
+          }
+        }
+      }
+    }
+    const canUseNativeBaseClassEntry =
+      nativeScriptCalls &&
+      !compactResults &&
+      heritage === undefined &&
+      !decorated &&
+      !hasInstanceElements;
     let body: Expression = id("undefined", node),
       length = 0;
+    let nativeClassEntry: Expression | undefined = undefined;
     if (constructor !== undefined && constructor.kind === "method") {
       const ctorBody = constructor.body;
       if (ctorBody !== undefined) {
         body = callable(constructor.parameters, ctorBody, false, constructor, {
-          raw: true,
+          raw: !canUseNativeBaseClassEntry,
           codeStrict: true,
           homeObject: prototype,
           derived: heritage !== undefined,
           baseConstructor: heritage === undefined,
+          onNativeClassEntry: canUseNativeBaseClassEntry
+            ? (entry: Expression): void => {
+                nativeClassEntry = entry;
+              }
+            : undefined,
         });
         length = expectedArgumentCount(constructor.parameters);
       }
+    } else if (canUseNativeBaseClassEntry) {
+      usesNativeScriptCalls = true;
+      const emptyCallee = "$callee" + serial++,
+        emptyReceiver = "$receiver" + serial++,
+        emptyTarget = "$newTarget" + serial++,
+        emptyArgs = "$args" + serial++;
+      const emptyOptionalList: TypeNode = {
+        ...at(node),
+        kind: "union",
+        members: [
+          {
+            ...at(node),
+            kind: "array",
+            readonly: true,
+            element: named("unknown"),
+          },
+          named("undefined"),
+        ],
+      };
+      nativeClassEntry = temporary({
+        ...at(node),
+        kind: "arrow",
+        scriptEntry: true,
+        noLegacyArguments: true,
+        parameters: [
+          { ...at(node), name: emptyCallee, type: named("unknown") },
+          { ...at(node), name: emptyReceiver, type: named("unknown") },
+          { ...at(node), name: emptyTarget, type: named("unknown") },
+          { ...at(node), name: emptyArgs, type: emptyOptionalList },
+        ],
+        returnType: named("unknown"),
+        body: {
+          ...at(node),
+          kind: "block",
+          statements: [
+            {
+              ...at(node),
+              kind: "if",
+              test: {
+                ...at(node),
+                kind: "binary",
+                operator: "===",
+                left: id(emptyTarget, node),
+                right: id("undefined", node),
+              },
+              consequent: {
+                ...at(node),
+                kind: "throw",
+                expression: runtimeCall(
+                  "createRuntimeError",
+                  [id("$errors", node), text("type", node)],
+                  node,
+                ),
+              },
+              alternate: undefined,
+            },
+            { ...at(node), kind: "return", expression: id("undefined", node) },
+          ],
+        },
+      });
     }
     const constructorArgs: Expression[] = [
       className === undefined
@@ -15827,10 +15983,14 @@ function lowerScriptEntry(
     if (heritage !== undefined)
       constructorArgs.push(member(heritage, "constructorParent", node));
     constructorArgs.push(prototype, instancePrivate);
+    const resolvedNativeClassEntry = nativeClassEntry;
     if (decorated)
       constructorArgs.push(
         member(decorationState, "instanceInitializers", node),
       );
+    else if (resolvedNativeClassEntry !== undefined) {
+      constructorArgs.push(id("undefined", node), resolvedNativeClassEntry);
+    }
     const classSource: Span =
       node.sourceStart === undefined
         ? node
@@ -16426,6 +16586,18 @@ function lowerScriptEntry(
       });
     }
     if (!decorated) initializeClassName(result);
+    const inlineClassCtor =
+      !decorated && heritage === undefined
+        ? inlineCandidatePlan?.ctorBySpan.get(node.start)
+        : undefined;
+    if (inlineClassCtor !== undefined && inlineClassCtor.slotIndex >= 0) {
+      expression({
+        ...at(node),
+        kind: "assignment",
+        target: slotField("$fc", inlineClassCtor.slotIndex, node),
+        value: result,
+      });
+    }
     expression(
       runtimeCall(
         "initializeClassPrivateMethods",

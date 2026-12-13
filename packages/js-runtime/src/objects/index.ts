@@ -17,6 +17,7 @@ export {
   cachedGlobalChain,
   absentGlobalChainValue,
   warmGlobalChain,
+  createConstructedObject0,
   createConstructedObject1,
   createConstructedObject2,
   createConstructedObject3,

@@ -584,3 +584,28 @@ test("public accessor metadata uses the source parameter length", () => {
     .set as objects.OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(objects.getOwnProperty(setter, "length")?.value, 0);
 });
+
+test("createBaseClass publishes constructible script entry when scriptInvoke is provided", () => {
+  const realm = objects.createErrorRealm(
+    objects.createObject<ScriptPropertyKey, unknown>(undefined),
+    hooks,
+  );
+  const scriptInvoke = () => undefined;
+  const cls = objects.createBaseClass(
+    "FastBase",
+    1,
+    undefined,
+    [],
+    realm,
+    hooks,
+    undefined,
+    [],
+    undefined,
+    scriptInvoke,
+  );
+  assert.ok(cls.internalRegisterCall !== undefined);
+  assert.equal(cls.internalRegisterCall.constructible, true);
+  assert.equal(cls.internalRegisterCall.callerPolicy, "opaque");
+  assert.equal(cls.internalRegisterCall.traceName, "FastBase");
+  assert.equal(cls.internalRegisterCall.scriptInvoke, scriptInvoke);
+});

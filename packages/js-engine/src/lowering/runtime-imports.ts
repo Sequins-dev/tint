@@ -220,6 +220,7 @@ export function scriptRuntimeImports(
               "createSourceInstance",
               "createConstructSite",
               "warmConstructSite",
+              "createConstructedObject0",
               "createConstructedObject1",
               "createConstructedObject2",
               "createConstructedObject3",

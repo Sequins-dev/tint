@@ -3187,6 +3187,30 @@ export function ordinaryHasOwnProperty<Key, Value>(
 }
 
 const emptyPropertyShapeHash = 2166136261;
+/** Ensure a prototype has a shared empty root shape so 0-field constructed
+ * instances share one root shape and hit prototype method inline caches. */
+export function ensurePrototypeChildShape<Key, Value>(
+  prototype: OrdinaryObject<Key, Value>,
+  undefinedValue: Value,
+): OrdinaryPropertyShape<Key, Value> {
+  const existing = prototype.internalRareSlots?.internalChildShape;
+  if (existing !== undefined) return existing;
+  const root: OrdinaryPropertyShape<Key, Value> = {
+    keys: [],
+    kinds: [],
+    hash: emptyPropertyShapeHash,
+    shared: true,
+    firstSuccessor: undefined,
+    nextSibling: undefined,
+    successors: 0,
+    undefinedValue,
+    index: undefined,
+    contractedShape: undefined,
+    uncontractedShape: undefined,
+  };
+  ensureRareSlots<Key, Value>(prototype).internalChildShape = root;
+  return root;
+}
 /** Shared shapes start at the prototype's root. Shapes of objects with a
  * null prototype, and of prototypes, stay private to the object. */
 function rootPropertyShape<Key, Value>(

@@ -1,5 +1,6 @@
 import {
   type BlockStatement,
+  type ClassDefinition,
   type Expression,
   type Parameter,
   type Span,
@@ -740,6 +741,7 @@ function simpleParameterNames(
       param.rest ||
       param.initializer !== undefined ||
       param.type !== undefined ||
+      param.parameterProperty !== undefined ||
       param.name === "arguments" ||
       param.name === "eval" ||
       seen.has(param.name)
@@ -1770,10 +1772,57 @@ interface ConstructorAnalysis {
   readonly freeIdentifiers: readonly string[];
 }
 
+function stmtContainsReturnOrThrow(stmt: Statement | undefined): boolean {
+  if (stmt === undefined) return false;
+  switch (stmt.kind) {
+    case "return":
+    case "throw":
+      return true;
+    case "block":
+      for (const child of stmt.statements) {
+        if (stmtContainsReturnOrThrow(child)) return true;
+      }
+      return false;
+    case "if":
+      return (
+        stmtContainsReturnOrThrow(stmt.consequent) ||
+        stmtContainsReturnOrThrow(stmt.alternate)
+      );
+    case "switch":
+      for (const clause of stmt.clauses) {
+        if (clause === undefined) continue;
+        for (const child of clause.statements) {
+          if (stmtContainsReturnOrThrow(child)) return true;
+        }
+      }
+      return false;
+    case "while":
+    case "do-while":
+    case "for":
+    case "for-in":
+    case "for-of":
+    case "for-in-assignment":
+    case "for-of-assignment":
+    case "label":
+    case "with":
+      return stmtContainsReturnOrThrow(stmt.body);
+    case "try":
+      return (
+        stmtContainsReturnOrThrow(stmt.body) ||
+        (stmt.handler !== undefined &&
+          stmtContainsReturnOrThrow(stmt.handler.body)) ||
+        stmtContainsReturnOrThrow(stmt.finalizer)
+      );
+    default:
+      return false;
+  }
+}
+
 function analyzeConstructorBody(
   body: BlockStatement,
   paramNames: readonly string[],
   enclosingLocals: ReadonlySet<string>,
+  allowEmpty: boolean = false,
 ): ConstructorAnalysis {
   const fail: ConstructorAnalysis = {
     ok: false,
@@ -1782,11 +1831,17 @@ function analyzeConstructorBody(
     nodeCount: 0,
     freeIdentifiers: [],
   };
-  if (
-    body.statements.length === 0 ||
-    body.statements.length > maxInlineStatements
-  )
-    return fail;
+  if (body.statements.length === 0) {
+    if (!allowEmpty) return fail;
+    return {
+      ok: true,
+      setupStatements: [],
+      fields: [],
+      nodeCount: 1,
+      freeIdentifiers: [],
+    };
+  }
+  if (body.statements.length > maxInlineStatements) return fail;
   const setupStatements: Statement[] = [];
   const fields: ConstructorFieldInit[] = [];
   const seenKeys = new Set<string>();
@@ -1856,12 +1911,12 @@ function analyzeConstructorBody(
     if (inFields) return fail;
     setupStatements.push(stmt);
   }
-  if (fields.length === 0 || fields.length > 8) return fail;
+  if ((!allowEmpty && fields.length === 0) || fields.length > 8) return fail;
   // Build a synthetic pure body containing the setup statements and field value
   // expressions (evaluated into dummy variable declarations) and reuse analyzeBody!
   const synthetic: Statement[] = [];
   for (const stmt of setupStatements) {
-    if (stmt.kind === "return" || stmt.kind === "throw") return fail;
+    if (stmtContainsReturnOrThrow(stmt)) return fail;
     synthetic.push(stmt);
   }
   for (let i: number = 0; i < fields.length; i++) {
@@ -2022,13 +2077,19 @@ export function collectInlineCandidates(
     generatorFlag: boolean | undefined,
     enclosingLocals: ReadonlySet<string>,
     isForwardingInit: boolean,
+    allowEmpty: boolean = false,
   ): ConstructorCandidate | undefined {
     const existing = ctorBySpan.get(spanStart);
     if (existing !== undefined) return existing;
     if (asyncFlag || generatorFlag) return undefined;
     const paramNames = simpleParameterNames(parameters);
     if (paramNames === undefined) return undefined;
-    const analysis = analyzeConstructorBody(body, paramNames, enclosingLocals);
+    const analysis = analyzeConstructorBody(
+      body,
+      paramNames,
+      enclosingLocals,
+      allowEmpty,
+    );
     if (!analysis.ok) return undefined;
     const candidate: ConstructorCandidate = {
       spanStart,
@@ -2043,6 +2104,85 @@ export function collectInlineCandidates(
     };
     ctorBySpan.set(spanStart, candidate);
     return candidate;
+  }
+
+  function tryRegisterClassConstructor(
+    def: ClassDefinition,
+    enclosingLocals: ReadonlySet<string>,
+  ): ConstructorCandidate | undefined {
+    if (def.heritage !== undefined) return undefined;
+    const defDecorators = def.decorators;
+    if (defDecorators !== undefined && defDecorators.length !== 0)
+      return undefined;
+    let ctorElement:
+      | {
+          readonly parameters: readonly Parameter[];
+          readonly body: BlockStatement;
+          readonly async?: boolean | undefined;
+          readonly generator?: boolean | undefined;
+        }
+      | undefined = undefined;
+    for (const el of def.elements) {
+      if (el === undefined) return undefined;
+      if (el.kind === "static-block" || el.ambient !== undefined) continue;
+      const elDecorators = el.decorators;
+      if (elDecorators !== undefined && elDecorators.length !== 0)
+        return undefined;
+      if (!el.static) {
+        if (el.kind === "field" || el.private === true) return undefined;
+        const elKey = el.key;
+        if (
+          el.kind === "method" &&
+          !el.computed &&
+          elKey.kind === "string" &&
+          elKey.value === "constructor"
+        ) {
+          const elBody = el.body;
+          if (elBody === undefined) return undefined;
+          ctorElement = {
+            parameters: el.parameters,
+            body: elBody,
+            async: el.async,
+            generator: el.generator,
+          };
+        }
+      }
+    }
+    if (ctorElement === undefined) {
+      const existing = ctorBySpan.get(def.start);
+      if (existing !== undefined) return existing;
+      const candidate: ConstructorCandidate = {
+        spanStart: def.start,
+        strict: true,
+        parameters: [],
+        setupStatements: [],
+        fields: [],
+        freeIdentifiers: [],
+        nodeCount: 1,
+        isForwardingInit: false,
+        slotIndex: -1,
+      };
+      ctorBySpan.set(def.start, candidate);
+      return candidate;
+    }
+    let ctorLocals: ReadonlySet<string> = enclosingLocals;
+    const defName = def.name;
+    if (defName !== undefined && defName !== "") {
+      const copy = cloneStringSet(enclosingLocals);
+      copy.add(defName);
+      ctorLocals = copy;
+    }
+    return tryRegisterConstructor(
+      def.start,
+      ctorElement.parameters,
+      ctorElement.body,
+      true,
+      ctorElement.async,
+      ctorElement.generator,
+      ctorLocals,
+      false,
+      true,
+    );
   }
 
   function tryRegisterFunction(
@@ -2091,7 +2231,7 @@ export function collectInlineCandidates(
       if (stmt === undefined) return;
       if (stmt.kind === "variable") {
         for (const decl of stmt.declarations) collectBindingNames(decl, target);
-      } else if (stmt.kind === "function") {
+      } else if (stmt.kind === "function" || stmt.kind === "class") {
         if (stmt.name !== "") target.add(stmt.name);
       } else if (stmt.kind === "block") {
         for (const child of stmt.statements) walk(child);
@@ -2127,6 +2267,60 @@ export function collectInlineCandidates(
     atTopLevel: boolean,
     enclosingFunctionStart: number,
   ): void {
+    function scanClassDefinition(def: ClassDefinition): void {
+      const defDecorators = def.decorators;
+      if (defDecorators !== undefined) {
+        for (const dec of defDecorators) scanExpr(dec);
+      }
+      scanExpr(def.heritage);
+      const classLocals = cloneStringSet(enclosingLocals);
+      const defName = def.name;
+      if (defName !== undefined && defName !== "") classLocals.add(defName);
+      for (const el of def.elements) {
+        if (el === undefined) continue;
+        if (el.kind === "static-block") {
+          const blockLocals = cloneStringSet(classLocals);
+          collectLocalDeclsInto(el.body.statements, blockLocals);
+          collectCallNamesAndMethods(
+            el.body.statements,
+            true,
+            blockLocals,
+            false,
+            el.start,
+          );
+          continue;
+        }
+        if (el.ambient !== undefined) continue;
+        const elDecorators = el.decorators;
+        if (elDecorators !== undefined) {
+          for (const dec of elDecorators) scanExpr(dec);
+        }
+        if (el.computed) scanExpr(el.key);
+        if (el.kind === "field") {
+          scanExpr(el.initializer);
+        } else {
+          const elBody = el.body;
+          if (elBody !== undefined) {
+            const nextLocals = cloneStringSet(classLocals);
+            for (const p of el.parameters) {
+              if (p === undefined) continue;
+              if (p.kind === "pattern-parameter")
+                collectBindingNames(p.pattern, nextLocals);
+              else nextLocals.add(p.name);
+            }
+            collectLocalDeclsInto(elBody.statements, nextLocals);
+            collectCallNamesAndMethods(
+              elBody.statements,
+              true,
+              nextLocals,
+              false,
+              el.start,
+            );
+          }
+        }
+      }
+    }
+
     function scanExpr(expr: Expression | undefined): void {
       if (expr === undefined) return;
       switch (expr.kind) {
@@ -2407,6 +2601,9 @@ export function collectInlineCandidates(
           }
           return;
         }
+        case "class-expression":
+          scanClassDefinition(expr.definition);
+          return;
         case "await":
           scanExpr(expr.expression);
           return;
@@ -2514,6 +2711,9 @@ export function collectInlineCandidates(
           );
           return;
         }
+        case "class":
+          scanClassDefinition(stmt.definition);
+          return;
         case "export-default":
           scanExpr(stmt.value);
           return;
@@ -2525,20 +2725,29 @@ export function collectInlineCandidates(
     for (const stmt of stmts) scanStmt(stmt);
   }
 
-  // Pass 1: register top-level function declarations so property aliases can find them.
+  // Pass 1: register top-level function and base class declarations so call/new
+  // sites and property aliases can find them.
   const emptyLocals = new Set<string>();
   const topDeclCounts = new Map<string, number>();
   for (const stmt of statements) {
-    if (stmt !== undefined && stmt.kind === "function") {
+    if (stmt === undefined) continue;
+    if (stmt.kind === "function" || stmt.kind === "class") {
       topDeclCounts.set(stmt.name, (topDeclCounts.get(stmt.name) ?? 0) + 1);
+    } else if (stmt.kind === "variable") {
+      for (const decl of stmt.declarations) {
+        if (
+          decl !== undefined &&
+          decl.kind !== "object-binding" &&
+          decl.kind !== "array-binding"
+        ) {
+          topDeclCounts.set(decl.name, (topDeclCounts.get(decl.name) ?? 0) + 1);
+        }
+      }
     }
   }
   for (const stmt of statements) {
-    if (
-      stmt !== undefined &&
-      stmt.kind === "function" &&
-      topDeclCounts.get(stmt.name) === 1
-    ) {
+    if (stmt === undefined) continue;
+    if (stmt.kind === "function" && topDeclCounts.get(stmt.name) === 1) {
       const fnBody = stmt.body;
       if (fnBody.kind !== "block") continue;
       const cand = tryRegisterFunction(
@@ -2563,9 +2772,40 @@ export function collectInlineCandidates(
         stmt.generator,
         emptyLocals,
         false,
+        true,
       );
       if (ctorCand !== undefined) {
         addUniqueCtor(ctorByIdentifier, stmt.name, ctorCand);
+      }
+    } else if (stmt.kind === "class" && topDeclCounts.get(stmt.name) === 1) {
+      const ctorCand = tryRegisterClassConstructor(
+        stmt.definition,
+        emptyLocals,
+      );
+      if (ctorCand !== undefined) {
+        addUniqueCtor(ctorByIdentifier, stmt.name, ctorCand);
+      }
+    } else if (stmt.kind === "variable") {
+      for (const decl of stmt.declarations) {
+        if (
+          decl === undefined ||
+          decl.kind === "object-binding" ||
+          decl.kind === "array-binding" ||
+          topDeclCounts.get(decl.name) !== 1
+        )
+          continue;
+        const declInit = decl.initializer;
+        if (declInit === undefined) continue;
+        const init = unwrapGroup(declInit);
+        if (init.kind === "class-expression") {
+          const ctorCand = tryRegisterClassConstructor(
+            init.definition,
+            emptyLocals,
+          );
+          if (ctorCand !== undefined) {
+            addUniqueCtor(ctorByIdentifier, decl.name, ctorCand);
+          }
+        }
       }
     }
   }
