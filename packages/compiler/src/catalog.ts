@@ -3327,6 +3327,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/abort-listener.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/assert-strict.ts",
       packageId: "native-runtime",
     },
@@ -3748,6 +3752,14 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/web-event-source.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-fetch-decode.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/web-fetch-types.ts",
       packageId: "native-runtime",
     },
     {

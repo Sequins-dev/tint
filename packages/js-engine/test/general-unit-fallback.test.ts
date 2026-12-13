@@ -541,3 +541,131 @@ export class CloseEvent {}`,
   assert.equal(noPreludeObjectImports.includes("defineOwnProperty"), false);
   assert.equal(noPreludeObjectImports.includes("getOwnProperty"), false);
 });
+
+test("Web networking prelude installs granular lazy sub-module getters and lazy module loader", () => {
+  const mk = (id: string, text: string) => {
+    const parsed = parseModule(createSourceTextView(text));
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    return {
+      id,
+      module: parsed.value,
+      dependencies: new Map<string, string>(),
+    };
+  };
+  const entry = mk(
+    "app/main.ts",
+    "export function run(): number { return typeof Headers === 'function' && typeof fetch === 'function' ? 42 : 0; }\n",
+  );
+  const sub = (id: string, body: string) =>
+    mk("packages/native-runtime/src/node/" + id, body);
+  const fetchTypesMod = sub(
+    "web-fetch-types.ts",
+    "export class Headers {}\nexport class Request {}\nexport class Response {}\nexport class Blob {}\nexport class File {}\nexport class FormData {}\n",
+  );
+  const fetchMod = sub("web-fetch.ts", "export async function fetch() {}\n");
+  const wsMod = sub("web-socket.ts", "export class WebSocket {}\n");
+  const esMod = sub("web-event-source.ts", "export class EventSource {}\n");
+  const eventsMod = sub(
+    "web-network-events.ts",
+    "export class CloseEvent {}\nexport class MessageEvent {}\n",
+  );
+  const httpClientMod = sub("http-client.ts", "export function request() {}\n");
+  const httpsMod = sub("https.ts", "export function request() {}\n");
+  const netMod = sub("net.ts", "export class Socket {}\n");
+  const perfMod = sub("perf-hooks.ts", "export const performance = {};\n");
+  const dcMod = sub("diagnostics-channel.ts", "export function channel() {}\n");
+  const decodeMod = sub(
+    "web-fetch-decode.ts",
+    "export function createContentDecoder() {}\n",
+  );
+  const networkMod = sub("web-network.ts", "export const stub = 1;\n");
+  const lowering = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+    nodeEventLoop: {
+      globals: "ev-globals",
+      driver: "ev-driver",
+      clock: "ev-clock",
+      reactor: "ev-reactor",
+      performance: perfMod.id,
+      webNetwork: networkMod.id,
+    },
+  });
+  const modules = [
+    entry,
+    networkMod,
+    fetchTypesMod,
+    fetchMod,
+    wsMod,
+    esMod,
+    eventsMod,
+    httpClientMod,
+    httpsMod,
+    netMod,
+    perfMod,
+    dcMod,
+    decodeMod,
+  ];
+  const result = lowering.lower({
+    modules,
+    available: modules,
+    entry: entry.id,
+    start: "run",
+    boundaries: [],
+    sourceValidated: false,
+  });
+  assert.ok(result.ok, result.ok ? "" : result.error);
+  const host = result.value.modules.find(({ id }) => id === result.value.entry);
+  assert.ok(host);
+  const objectImports =
+    host.module.imports
+      .find((imp) => imp.specifier === "objects")
+      ?.bindings.map(({ imported }) => imported) ?? [];
+  assert.equal(objectImports.includes("registeredSymbol"), true);
+  const startFn = host.module.statements.find(
+    (s) => s.kind === "function" && s.name === "run",
+  );
+  assert.ok(startFn && startFn.kind === "function");
+  const lazyTargetIndices: number[] = [];
+  let hasLoaderSymbol = false;
+  let hasEnsurePerfPrerequisite = false;
+  const visit = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    const record = node as Record<string, unknown>;
+    if (record.kind === "string" && record.value === "tint.network.loadModule")
+      hasLoaderSymbol = true;
+    if (
+      record.kind === "call" &&
+      typeof record.callee === "object" &&
+      record.callee !== null &&
+      (record.callee as Record<string, unknown>).kind === "identifier" &&
+      (record.callee as Record<string, unknown>).name === "installLazyPrelude"
+    ) {
+      const args = Array.isArray(record.arguments) ? record.arguments : [];
+      const firstArg = args[0] as Record<string, unknown> | undefined;
+      if (firstArg?.kind === "number" && typeof firstArg.value === "number")
+        lazyTargetIndices.push(firstArg.value);
+      const thirdArg = args[2] as Record<string, unknown> | undefined;
+      if (
+        thirdArg?.kind === "identifier" &&
+        thirdArg.name === "ensurePerfPrelude"
+      )
+        hasEnsurePerfPrerequisite = true;
+    }
+    for (const value of Object.values(record)) visit(value);
+  };
+  visit(startFn.body);
+  // 1 performance prelude + 5 granular networking sub-module preludes (never aggregate web-network.ts).
+  assert.equal(lazyTargetIndices.length, 6);
+  assert.equal(lazyTargetIndices.includes(1), false);
+  assert.equal(hasLoaderSymbol, true);
+  assert.equal(hasEnsurePerfPrerequisite, false);
+});

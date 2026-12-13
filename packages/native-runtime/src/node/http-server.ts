@@ -17,16 +17,29 @@ import {
   type HeaderMap,
 } from "./http-message.ts";
 import type { Completion } from "./stream.ts";
-import { channel } from "./diagnostics-channel.ts";
+import { channel, type Channel } from "./diagnostics-channel.ts";
 import {
   emitPerfEntry,
   hasPerfObserver,
   perfNow,
 } from "./perf-hooks-bridge.ts";
 
-const onServerRequestStart = channel("http.server.request.start");
-const onServerResponseCreated = channel("http.server.response.created");
-const onServerResponseFinish = channel("http.server.response.finish");
+interface HttpServerChannels {
+  readonly requestStart: Channel;
+  readonly responseCreated: Channel;
+  readonly responseFinish: Channel;
+}
+let serverChannels: HttpServerChannels | undefined;
+function getServerChannels(): HttpServerChannels {
+  if (serverChannels === undefined) {
+    serverChannels = {
+      requestStart: channel("http.server.request.start"),
+      responseCreated: channel("http.server.response.created"),
+      responseFinish: channel("http.server.response.finish"),
+    };
+  }
+  return serverChannels;
+}
 
 export const STATUS_CODES: Record<number, string> = {
   100: "Continue",
@@ -515,6 +528,7 @@ export class Server extends NetServer {
           const perfStart = hasPerfObserver("http") ? perfNow() : -1;
           connection.response = response;
           response._setSocket(socket, true);
+          const onServerResponseCreated = getServerChannels().responseCreated;
           if (onServerResponseCreated.hasSubscribers)
             onServerResponseCreated.publish({ request: message, response });
           responseDone = false;
@@ -549,6 +563,7 @@ export class Server extends NetServer {
                 },
               );
             }
+            const onServerResponseFinish = getServerChannels().responseFinish;
             if (onServerResponseFinish.hasSubscribers)
               onServerResponseFinish.publish({
                 request: message,
@@ -567,6 +582,7 @@ export class Server extends NetServer {
             advance();
             response._closeClean();
           });
+          const onServerRequestStart = getServerChannels().requestStart;
           if (onServerRequestStart.hasSubscribers)
             onServerRequestStart.publish({
               request: message,

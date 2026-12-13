@@ -100,6 +100,8 @@ export function checkBoundaries(
     "http-server.ts",
     "http2-hpack.ts",
     "web-fetch.ts",
+    "web-fetch-types.ts",
+    "web-fetch-decode.ts",
     "web-socket.ts",
     "tls-host.ts",
     "tls-runtime.ts",

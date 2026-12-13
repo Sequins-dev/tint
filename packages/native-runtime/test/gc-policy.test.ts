@@ -18,6 +18,7 @@ import {
   dynamicMaxYoungCapacity,
   dynamicMinOldBytes,
   dynamicMinYoungCapacity,
+  dynamicOldHeadroomYoungCap,
   nextDynamicNurseryAfterMajor,
   nextDynamicNurseryAfterMinor,
   shouldRunIdleReduction,
@@ -481,4 +482,96 @@ test("idle memory reducer skips quiet heaps, runs on growth/oversized nursery, a
     ),
     true,
   );
+});
+
+test("dynamic nursery headroom cap prevents major-on-every-nursery-fill thrashing under high live occupancy", () => {
+  // 128 MiB managed heap -> 64 MiB active space -> 16 MiB maxYoung, 48 MiB oldCapacity
+  const maxYoung = 16 * MiB;
+  const minYoung = 2 * MiB;
+  const oldCap = 48 * MiB;
+
+  // Before a major has measured live bytes (0), no headroom cap applies.
+  assert.equal(dynamicOldHeadroomYoungCap(oldCap, 0), oldCap);
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(maxYoung, 0, 20 * MiB, oldCap, 0),
+    maxYoung,
+  );
+
+  // Low/moderate live occupancy (20 MiB live, 28 MiB free -> 2/3 * 28 MiB = 18.6 MiB >= 16 MiB):
+  // full 16 MiB nursery ceiling is preserved.
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(maxYoung, 0, 20 * MiB, oldCap, 20 * MiB),
+    maxYoung,
+  );
+
+  // High live occupancy (36 MiB live, 12 MiB free < 16 MiB maxYoung):
+  // capping to 2/3 * 12 MiB = 8 MiB leaves 4 MiB of old-space promotion slack
+  // so subsequent minors can evacuate instead of forcing a full major on every fill.
+  const eff36 = dynamicEffectiveMaxYoungCapacity(
+    maxYoung,
+    0,
+    36 * MiB,
+    oldCap,
+    36 * MiB,
+  );
+  assert.equal(eff36, 8 * MiB);
+  assert.ok(eff36 < oldCap - 36 * MiB);
+
+  // Rapid low-survival churn after that major must not grow the nursery back
+  // above free old space (oldCap - 36 MiB = 12 MiB).
+  const grown = Math.min(
+    eff36,
+    nextDynamicNurseryAfterMinor(
+      eff36,
+      minYoung,
+      eff36,
+      eff36,
+      64 * KiB,
+      10,
+      1,
+    ),
+  );
+  assert.equal(grown, 8 * MiB);
+
+  // Very tight occupancy (45 MiB live, 3 MiB free): shrinks cleanly to 2 MiB.
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(maxYoung, 0, 45 * MiB, oldCap, 45 * MiB),
+    2 * MiB,
+  );
+
+  // Nearly full (47.5 MiB live, 512 KiB free): stays 512-byte aligned and fits in freeOld.
+  const effTight = dynamicEffectiveMaxYoungCapacity(
+    maxYoung,
+    0,
+    47 * MiB + 512 * KiB,
+    oldCap,
+    47 * MiB + 512 * KiB,
+  );
+  assert.ok(effTight >= 512 && effTight <= 512 * KiB && effTight % 512 === 0);
+
+  // Large heaps with ample free old space remain unaffected.
+  assert.equal(
+    dynamicEffectiveMaxYoungCapacity(
+      256 * MiB,
+      0,
+      512 * MiB,
+      1792 * MiB,
+      512 * MiB,
+    ),
+    dynamicLargeHeapMaxYoungBytes,
+  );
+
+  // Off-heap external array bytes do not consume oldCapacity: when liveInHeap +
+  // externalLiveBytes >= oldCapacity, soft old limit still leaves headroom so
+  // minors do not immediately re-trigger back-to-back majors at the same occupancy.
+  const limitWithExternal = computeDynamicSoftOldLimit(
+    56 * MiB,
+    8 * MiB,
+    oldCap,
+    2.0,
+    oldCap,
+    20 * MiB,
+  );
+  assert.equal(limitWithExternal, 64 * MiB);
+  assert.ok(limitWithExternal > 56 * MiB);
 });

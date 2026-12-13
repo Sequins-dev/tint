@@ -1,4 +1,4 @@
-import { addAbortListener } from "./events.ts";
+import { addAbortListener } from "./abort-listener.ts";
 import { codedError } from "./coded-errors.ts";
 import { StreamChange } from "./stream-state.ts";
 import { disturbReadableStream } from "./stream-web-disturbance.ts";

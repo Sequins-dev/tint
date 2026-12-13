@@ -21,12 +21,26 @@ import {
   validateHeaderName,
   type HeaderInput,
 } from "./http-message.ts";
-import { channel } from "./diagnostics-channel.ts";
+import { channel, type Channel } from "./diagnostics-channel.ts";
 
-const onClientRequestCreated = channel("http.client.request.created");
-const onClientRequestStart = channel("http.client.request.start");
-const onClientRequestError = channel("http.client.request.error");
-const onClientResponseFinish = channel("http.client.response.finish");
+interface HttpClientChannels {
+  readonly created: Channel;
+  readonly start: Channel;
+  readonly error: Channel;
+  readonly finish: Channel;
+}
+let clientChannels: HttpClientChannels | undefined;
+function getClientChannels(): HttpClientChannels {
+  if (clientChannels === undefined) {
+    clientChannels = {
+      created: channel("http.client.request.created"),
+      start: channel("http.client.request.start"),
+      error: channel("http.client.request.error"),
+      finish: channel("http.client.response.finish"),
+    };
+  }
+  return clientChannels;
+}
 
 export interface AgentOptions {
   keepAlive?: boolean;
@@ -481,8 +495,10 @@ export class ClientRequest extends OutgoingMessage {
     }
     if (config._diagnostics !== false && hasPerfObserver("http"))
       this.#perfStart = perfNow();
-    if (config._diagnostics !== false && onClientRequestCreated.hasSubscribers)
-      onClientRequestCreated.publish({ request: this });
+    if (config._diagnostics !== false) {
+      const ch = getClientChannels().created;
+      if (ch.hasSubscribers) ch.publish({ request: this });
+    }
     queueMicrotask(() => {
       if (this.destroyed) return;
       try {
@@ -500,12 +516,10 @@ export class ClientRequest extends OutgoingMessage {
   }
   override _seal(): void {
     const alreadySent = this.headersSent;
-    if (
-      !alreadySent &&
-      this.#options._diagnostics !== false &&
-      onClientRequestStart.hasSubscribers
-    )
-      onClientRequestStart.publish({ request: this });
+    if (!alreadySent && this.#options._diagnostics !== false) {
+      const ch = getClientChannels().start;
+      if (ch.hasSubscribers) ch.publish({ request: this });
+    }
     super._seal();
   }
   override _startLine(): string {
@@ -569,14 +583,14 @@ export class ClientRequest extends OutgoingMessage {
           this.#head = head;
           this.#current = message;
           this.res = message;
-          if (
-            this.#options._diagnostics !== false &&
-            onClientResponseFinish.hasSubscribers
-          )
-            onClientResponseFinish.publish({
-              request: this,
-              response: message,
-            });
+          if (this.#options._diagnostics !== false) {
+            const ch = getClientChannels().finish;
+            if (ch.hasSubscribers)
+              ch.publish({
+                request: this,
+                response: message,
+              });
+          }
           if (!this.emit("response", message)) message.resume();
           return this.method === "HEAD" || status === 204 || status === 304
             ? "empty"
@@ -718,12 +732,10 @@ export class ClientRequest extends OutgoingMessage {
     const cause =
       error ??
       (this.res === null && !this.aborted ? reset("socket hang up") : null);
-    if (
-      cause !== null &&
-      this.#options._diagnostics !== false &&
-      onClientRequestError.hasSubscribers
-    )
-      onClientRequestError.publish({ request: this, error: cause });
+    if (cause !== null && this.#options._diagnostics !== false) {
+      const ch = getClientChannels().error;
+      if (ch.hasSubscribers) ch.publish({ request: this, error: cause });
+    }
     done(cause);
   }
 }

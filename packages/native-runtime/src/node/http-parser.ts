@@ -39,16 +39,25 @@ export const METHODS = [
   "UNLOCK",
   "UNSUBSCRIBE",
 ];
-const METHOD_SET = new Set(METHODS);
+let methodSet: Set<string> | undefined;
+function getMethodSet(): Set<string> {
+  if (methodSet === undefined) methodSet = new Set(METHODS);
+  return methodSet;
+}
 export const token = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 export const invalidField = /[^\t\x20-\x7e\x80-\xff]/;
-const TOKEN_CHAR = new Uint8Array(128);
-{
-  const extra = "!#$%&'*+-.^_`|~";
-  for (let i = 0; i < extra.length; i++) TOKEN_CHAR[extra.charCodeAt(i)] = 1;
-  for (let c = 48; c <= 57; c++) TOKEN_CHAR[c] = 1;
-  for (let c = 65; c <= 90; c++) TOKEN_CHAR[c] = 1;
-  for (let c = 97; c <= 122; c++) TOKEN_CHAR[c] = 1;
+let tokenCharTable: Uint8Array | undefined;
+function getTokenCharTable(): Uint8Array {
+  if (tokenCharTable === undefined) {
+    const table = new Uint8Array(128);
+    const extra = "!#$%&'*+-.^_`|~";
+    for (let i = 0; i < extra.length; i++) table[extra.charCodeAt(i)] = 1;
+    for (let c = 48; c <= 57; c++) table[c] = 1;
+    for (let c = 65; c <= 90; c++) table[c] = 1;
+    for (let c = 97; c <= 122; c++) table[c] = 1;
+    tokenCharTable = table;
+  }
+  return tokenCharTable;
 }
 export function isValidHeaderToken(
   value: string,
@@ -56,9 +65,10 @@ export function isValidHeaderToken(
   end = value.length,
 ): boolean {
   if (end <= start) return false;
+  const table = getTokenCharTable();
   for (let i = start; i < end; i++) {
     const c = value.charCodeAt(i);
-    if (c >= 128 || TOKEN_CHAR[c] !== 1) return false;
+    if (c >= 128 || table[c] !== 1) return false;
   }
   return true;
 }
@@ -75,26 +85,32 @@ export function isValidHeaderValue(
 }
 
 export type Headers = Record<string, string | string[] | undefined>;
-const singleton = new Set([
-  "age",
-  "authorization",
-  "content-length",
-  "content-type",
-  "etag",
-  "expires",
-  "from",
-  "host",
-  "if-modified-since",
-  "if-unmodified-since",
-  "last-modified",
-  "location",
-  "max-forwards",
-  "proxy-authorization",
-  "referer",
-  "retry-after",
-  "server",
-  "user-agent",
-]);
+let singletonSet: Set<string> | undefined;
+function getSingletonSet(): Set<string> {
+  if (singletonSet === undefined) {
+    singletonSet = new Set([
+      "age",
+      "authorization",
+      "content-length",
+      "content-type",
+      "etag",
+      "expires",
+      "from",
+      "host",
+      "if-modified-since",
+      "if-unmodified-since",
+      "last-modified",
+      "location",
+      "max-forwards",
+      "proxy-authorization",
+      "referer",
+      "retry-after",
+      "server",
+      "user-agent",
+    ]);
+  }
+  return singletonSet;
+}
 function addHeaderEntry(
   result: Headers,
   name: string,
@@ -110,7 +126,7 @@ function addHeaderEntry(
     }
     next = [value];
   } else if (before === undefined) next = value;
-  else if (join || !singleton.has(name))
+  else if (join || !getSingletonSet().has(name))
     next = String(before) + (name === "cookie" ? "; " : ", ") + value;
   else return;
   if (name === "__proto__")
@@ -316,7 +332,7 @@ function parseHead(text: string, request: boolean, join: boolean): ParsedHead {
     if (minor !== 48 && minor !== 49) throw parseError("HPE_INVALID_URL");
     version = minor === 48 ? "1.0" : "1.1";
     method = text.slice(0, sp1);
-    if (!METHOD_SET.has(method)) throw parseError("HPE_INVALID_METHOD");
+    if (!getMethodSet().has(method)) throw parseError("HPE_INVALID_METHOD");
     for (let i = sp1 + 1; i < sp2; i++) {
       const c = text.charCodeAt(i);
       if (c <= 0x20 || c === 0x7f) throw parseError("HPE_INVALID_URL");

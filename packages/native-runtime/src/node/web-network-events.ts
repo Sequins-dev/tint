@@ -77,6 +77,18 @@ export class ErrorEvent extends Event {
     this.error = init.error === undefined ? null : init.error;
   }
 }
+Object.defineProperty(MessageEvent.prototype, Symbol.toStringTag, {
+  value: "MessageEvent",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(CloseEvent.prototype, Symbol.toStringTag, {
+  value: "CloseEvent",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
 Object.defineProperty(ErrorEvent.prototype, Symbol.toStringTag, {
   value: "ErrorEvent",
   writable: false,
