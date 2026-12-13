@@ -3731,7 +3731,7 @@ function checkApplication(
     }
   }
   let realmBufferSpans:
-    { readonly start: number; readonly end: number }[] | undefined;
+    { readonly start: number; readonly end: number }[] | undefined = undefined;
   const ffiModules = request.nodeFfiRealmModules;
   if (ffiModules !== undefined) {
     realmBufferSpans = [];
@@ -3745,7 +3745,7 @@ function checkApplication(
       request.nodeFfiRealmModules === undefined && realmImports.size === 0
         ? undefined
         : realmImports,
-    ...(realmBufferSpans === undefined ? {} : { realmBufferSpans }),
+    realmBufferSpans,
     cViews: foreignViewRegistry(
       request.foreignLibraries ?? [],
       linkedProgram.exports,

@@ -567,7 +567,8 @@ export interface ClosureCheckOptions {
   readonly realmImports?: ReadonlyMap<string, "callable" | "value"> | undefined;
   /** Source spans (e.g. `nodeFfiRealmModules` ranges) where `new ArrayBuffer(...)`
    * constructs a realm ArrayBuffer instead of a native ArrayBuffer. */
-  readonly realmBufferSpans?: readonly Span[] | undefined;
+  readonly realmBufferSpans?:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
 }
 export function checkClosureModule(
   module: Module,
