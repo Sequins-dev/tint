@@ -4,6 +4,7 @@ import {
   installSharedArrayBufferIntrinsics,
   programRealmCore,
   processAtomicWaitEvents,
+  serializeWorkerError,
   type ErrorRealm,
   type OrdinaryObject,
   type ScriptPropertyKey,
@@ -64,8 +65,34 @@ interface NodeWorkerHost {
 }
 export interface NodeWorkerSession {
   readonly exports: NodeWorkerThreads;
+  notifyOnline(): void;
   checkpointAtomicWaits(): number;
   close(): void;
+}
+
+/** Serialize an uncaught worker exception or rejection into the lifecycle
+ * record following Node's error_serdes rules. Preserves the allocation-free
+ * out-of-memory path when the heap is exhausted. */
+export function reportWorkerError(
+  control: NativeWorkerTurnControl,
+  error: unknown,
+  realm: ErrorRealm,
+): void {
+  if (control.stopRequested()) return;
+  if (control.heapExhausted() || typeof error === "function") throw error;
+  let bytes: Uint8Array | undefined = undefined;
+  try {
+    bytes = serializeWorkerError(error, realm);
+  } catch (serializeError) {
+    if (control.heapExhausted() || typeof serializeError === "function")
+      throw serializeError;
+    bytes = undefined;
+  }
+  if (bytes !== undefined) {
+    if (control.reportSerializedError(bytes)) return;
+    if (control.heapExhausted()) return;
+  }
+  control.reportUnserializableError();
 }
 
 const MiB = 1048576;
@@ -247,6 +274,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       return {
         resourceLimits,
         launch: (request: NodeWorkerLaunch): NativeWorkerLifecycle => {
+          const onSerializedError = request.onSerializedError;
           const start: NativeWorkerRequest = {
             threadId: nextThreadId(),
             moduleId,
@@ -256,6 +284,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
             engine: imageEngine,
             waiters: waitEvents,
             parentPort: request.parentPort,
+            ...(onSerializedError === undefined ? {} : { onSerializedError }),
             onError: (message: string, code?: string): void =>
               request.onError(message, code),
             onExit: (status: number): void => request.onExit(status),
@@ -315,6 +344,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
   }
   return {
     exports: threads,
+    notifyOnline: (): void => threads.notifyOnline(),
     checkpointAtomicWaits,
     close: (): void => {
       try {

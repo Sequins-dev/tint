@@ -93,6 +93,10 @@ export interface NativeWorkerMessages {
     value: unknown,
     transfer: readonly unknown[],
   ): void;
+  /** Sends an in-band worker-online control packet ahead of user messages. */
+  sendOnline(target: NativeMessagePort): void;
+  /** True when `entry` is the worker-online control packet. */
+  isOnlineControl(entry: NativeAgentPacketEntry): boolean;
   /** Decodes a received packet into this realm and releases the packet to
    * `port` before returning. When `transferredPorts` is provided, every
    * transferred MessagePort in the packet is appended to it in transfer order. */
@@ -109,6 +113,8 @@ export interface NativeWorkerMessages {
 // bytes, then padding to eight), the serialized value, then the grant table:
 // a varint count and, per grant, a kind byte and varint fields.
 const payloadStart = nativeAgentPacketHeader + 8;
+// Control packets have used === 1 (normal messages always have used >= 10).
+const controlOnline = 1;
 const grantBuffer = 97; // a
 const grantPort = 112; // p
 const grantShared = 115; // s
@@ -789,10 +795,28 @@ export function createNativeWorkerMessages(
       }
     }
   }
+  function sendOnline(target: NativeMessagePort): void {
+    if (!target.isOpen()) return;
+    const packet = target.allocate(1);
+    const bytes = packets.view(packet.base, packet.byteLength);
+    bytes[nativeAgentPacketHeader] = controlOnline;
+    if (!target.send(packet, 1)) target.release(packet);
+  }
+  function isOnlineControl(entry: NativeAgentPacketEntry): boolean {
+    return (
+      entry.used === 1 &&
+      packets.view(entry.packet.base, entry.packet.byteLength)[
+        nativeAgentPacketHeader
+      ] === controlOnline
+    );
+  }
   return {
     send,
+    sendOnline,
+    isOnlineControl,
     receive,
     discard: (entry): void => {
+      if (entry.used === 1) return;
       const bytes = packets.view(entry.packet.base, entry.packet.byteLength);
       const end = nativeAgentPacketHeader + entry.used;
       const table = grantTable(bytes, end);

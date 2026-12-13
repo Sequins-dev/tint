@@ -38,6 +38,44 @@ if (!isMainThread && workerData.mode === "noop") {
       );
       parentPort.close();
     });
+} else if (!isMainThread && workerData.mode === "online") {
+  parentPort.postMessage("hello");
+  parentPort.close();
+} else if (!isMainThread && workerData.mode === "throw-typed") {
+  const err = new TypeError("tt");
+  err.code = "E_CUSTOM";
+  err.extra = 5;
+  throw err;
+} else if (!isMainThread && workerData.mode === "throw-value") {
+  throw 42;
+} else if (!isMainThread && workerData.mode === "throw-object") {
+  throw { plain: true };
+} else if (!isMainThread && workerData.mode === "reject") {
+  Promise.reject(new RangeError("rr"));
+} else if (!isMainThread && workerData.mode === "reject-handled") {
+  const p = Promise.reject(new Error("handled"));
+  p.catch(() => {});
+  parentPort.close();
+} else if (!isMainThread && workerData.mode === "late-throw") {
+  parentPort.once("message", () => {
+    throw new SyntaxError("late-syntax");
+  });
+  parentPort.postMessage("ready");
+} else if (!isMainThread && workerData.mode === "late-reject") {
+  parentPort.once("message", () => {
+    Promise.reject(new URIError("late-uri"));
+  });
+  parentPort.postMessage("ready");
+} else if (!isMainThread && workerData.mode === "throw-after-close") {
+  parentPort.close();
+  throw new EvalError("after-close");
+} else if (!isMainThread && workerData.mode === "throw-unserializable") {
+  throw {
+    fn() {},
+    [Symbol.for("nodejs.util.inspect.custom")]() {
+      throw new Error("no inspect");
+    },
+  };
 } else if (!isMainThread && workerData.mode === "oom-callback") {
   parentPort.on("message", (msg) => {
     if (msg === "boom") {
@@ -243,6 +281,272 @@ async function verifyLifecycle(filename) {
     order.join(",") !== "worker failed,exit"
   )
     return 13;
+
+  // w.online: 'online' fires once with 0 args before any 'message' and 'exit'.
+  {
+    const w = new Worker(filename, { workerData: { mode: "online" } });
+    const events = [];
+    let onlineCount = 0;
+    let onlineArgCount = -1;
+    w.on("online", (...args) => {
+      onlineCount++;
+      onlineArgCount = args.length;
+      events.push("online");
+    });
+    w.on("message", (m) => events.push("message:" + String(m)));
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 0 ||
+      onlineCount !== 1 ||
+      onlineArgCount !== 0 ||
+      events.join(",") !== "online,message:hello,exit:0"
+    )
+      return 105;
+  }
+
+  // w.throwTyped: built-in Error subclass, name, message, stack, own props.
+  {
+    const w = new Worker(filename, { workerData: { mode: "throw-typed" } });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      !(caught instanceof TypeError) ||
+      caught.name !== "TypeError" ||
+      caught.message !== "tt" ||
+      caught.code !== "E_CUSTOM" ||
+      caught.extra !== 5 ||
+      typeof caught.stack !== "string" ||
+      !caught.stack.includes("tt")
+    )
+      return 106;
+  }
+
+  // w.throwValue: primitive 42 arrives as 42.
+  {
+    const w = new Worker(filename, { workerData: { mode: "throw-value" } });
+    const events = [];
+    let caught;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      caught !== 42
+    )
+      return 107;
+  }
+
+  // w.throwObject: plain object arrives cloned as-is.
+  {
+    const w = new Worker(filename, { workerData: { mode: "throw-object" } });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      caught === null ||
+      typeof caught !== "object" ||
+      caught instanceof Error ||
+      caught.plain !== true
+    )
+      return 108;
+  }
+
+  // w.reject: top-level unhandled rejection emits 'online', 'error'(RangeError), 'exit'(1).
+  {
+    const w = new Worker(filename, { workerData: { mode: "reject" } });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      !(caught instanceof RangeError) ||
+      caught.name !== "RangeError" ||
+      caught.message !== "rr" ||
+      typeof caught.stack !== "string" ||
+      !caught.stack.includes("rr")
+    )
+      return 109;
+  }
+
+  // Handled rejection does not emit 'error' and exits with code 0.
+  {
+    const w = new Worker(filename, { workerData: { mode: "reject-handled" } });
+    const events = [];
+    w.on("online", () => events.push("online"));
+    w.on("error", () => events.push("error"));
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (code !== 0 || events.join(",") !== "online,exit:0") return 110;
+  }
+
+  // w.lateThrow: throw in a message handler preserves SyntaxError class & order.
+  {
+    const w = new Worker(filename, { workerData: { mode: "late-throw" } });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("message", (m) => {
+      events.push("message:" + String(m));
+      if (m === "ready") w.postMessage("go");
+    });
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,message:ready,error,exit:1" ||
+      !(caught instanceof SyntaxError) ||
+      caught.name !== "SyntaxError" ||
+      caught.message !== "late-syntax"
+    )
+      return 111;
+  }
+
+  // Unhandled rejection in a message handler emits 'error'(URIError) and 'exit'(1).
+  {
+    const w = new Worker(filename, { workerData: { mode: "late-reject" } });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("message", (m) => {
+      events.push("message:" + String(m));
+      if (m === "ready") w.postMessage("go");
+    });
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,message:ready,error,exit:1" ||
+      !(caught instanceof URIError) ||
+      caught.message !== "late-uri"
+    )
+      return 112;
+  }
+
+  // Throw after parentPort.close() still delivers structured EvalError.
+  {
+    const w = new Worker(filename, {
+      workerData: { mode: "throw-after-close" },
+    });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      !(caught instanceof EvalError) ||
+      caught.message !== "after-close"
+    )
+      return 113;
+  }
+
+  // Unserializable throw emits ERR_WORKER_UNSERIALIZABLE_ERROR.
+  {
+    const w = new Worker(filename, {
+      workerData: { mode: "throw-unserializable" },
+    });
+    const events = [];
+    let caught = null;
+    w.on("online", () => events.push("online"));
+    w.on("error", (e) => {
+      caught = e;
+      events.push("error");
+    });
+    const code = await new Promise((resolve) => {
+      w.on("exit", (c) => {
+        events.push("exit:" + String(c));
+        resolve(c);
+      });
+    });
+    if (
+      code !== 1 ||
+      events.join(",") !== "online,error,exit:1" ||
+      !(caught instanceof Error) ||
+      caught.code !== "ERR_WORKER_UNSERIALIZABLE_ERROR" ||
+      caught.message !== "Serializing an uncaught exception failed"
+    )
+      return 114;
+  }
+
   const running = new Worker(filename, { workerData: { mode: "stop" } });
   try {
     const childError = new Promise((resolve, reject) => {

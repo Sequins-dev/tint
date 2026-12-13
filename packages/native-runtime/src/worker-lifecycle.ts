@@ -109,6 +109,10 @@ export interface NativeWorkerTurnControl {
   interruptibleWaiting(waiting: SharedBlockWaiting): SharedBlockWaiting;
   /** Claim the parent channel only after the receiver can adopt it. */
   claimParentPort(ports: NativeMessagePorts): NativeMessagePort | undefined;
+  /** Record a structured-clone error payload in the lifecycle record. */
+  reportSerializedError(bytes: Uint8Array): boolean;
+  /** Record ERR_WORKER_UNSERIALIZABLE_ERROR in the lifecycle record. */
+  reportUnserializableError(): void;
 }
 export interface NativeWorkerEngineGrant {
   readonly sequence: number;
@@ -120,6 +124,9 @@ export interface NativeWorkerEngineGrant {
 export const workerOutOfMemoryCode = "ERR_WORKER_OUT_OF_MEMORY";
 export const workerOutOfMemoryMessage =
   "Worker terminated due to reaching memory limit: JS heap out of memory";
+export const workerUnserializableErrorCode = "ERR_WORKER_UNSERIALIZABLE_ERROR";
+export const workerUnserializableErrorMessage =
+  "Serializing an uncaught exception failed";
 
 export interface NativeWorkerRequest {
   readonly threadId: number;
@@ -132,6 +139,7 @@ export interface NativeWorkerRequest {
   readonly youngBytes?: number;
   readonly engine?: NativeWorkerEngineGrant;
   onUnclaimedParentPort?(grant: NativeMessagePortGrant): void;
+  onSerializedError?(bytes: Uint8Array): void;
   onError(message: string, code?: string): void;
   onExit(status: number): void;
 }
@@ -157,8 +165,14 @@ const BLOCK_BYTES = 168;
 const BLOCK_ENGINE = 176;
 const STRINGS = 184;
 const FAILURE_CODE = nativeWorkerFailureCodeOffset;
+const ERROR_PAYLOAD_BASE = 208;
+const ERROR_PAYLOAD_CAPACITY = 216;
+const ERROR_PAYLOAD_BYTES = 224;
+const MAX_ERROR_PAYLOAD_BYTES = 64 * 1024 * 1024;
 const FAILURE_OUT_OF_MEMORY = nativeWorkerFailureOutOfMemory;
 const FAILURE_UNCAUGHT = 2;
+const FAILURE_SERIALIZED = 3;
+const FAILURE_UNSERIALIZABLE = 4;
 
 /** Launch from the current image. The owner watches a nonblocking exit pipe.
  * Worker code uses its own hosted context and shares only scalar startup data. */
@@ -260,6 +274,50 @@ export function startNativeWorker(
       throw "NATIVE_WORKER_EXIT_RECORD";
     const failure = errors.receive();
     const failureCode = readNumber(memory, record, FAILURE_CODE, scratch);
+    const payloadBase = readNumber(memory, record, ERROR_PAYLOAD_BASE, scratch);
+    const payloadCapacity = readNumber(
+      memory,
+      record,
+      ERROR_PAYLOAD_CAPACITY,
+      scratch,
+    );
+    const payloadBytes = readNumber(
+      memory,
+      record,
+      ERROR_PAYLOAD_BYTES,
+      scratch,
+    );
+    let serializedError: Uint8Array | undefined = undefined;
+    if (payloadBase !== 0 && payloadCapacity > 0) {
+      try {
+        if (
+          failureCode === FAILURE_SERIALIZED &&
+          payloadBytes > 0 &&
+          payloadBytes <= payloadCapacity
+        ) {
+          const copy = new Uint8Array(payloadBytes);
+          let ok = true;
+          for (let i = 0; i < payloadBytes; i++) {
+            const value = memory.readSharedUnsigned(
+              payloadBase,
+              payloadCapacity,
+              i,
+              1,
+              0,
+            );
+            if (value < 0) {
+              ok = false;
+              break;
+            }
+            copy[i] = value;
+          }
+          if (ok) serializedError = copy;
+        }
+      } finally {
+        if (memory.unmapMemory(payloadBase, payloadCapacity) !== 0)
+          throw "NATIVE_WORKER_ERROR_PAYLOAD_RELEASE";
+      }
+    }
     const entered = readNumber(memory, record, ENTERED, scratch) !== 0;
     const port = request.parentPort;
     const unclaimed =
@@ -272,12 +330,31 @@ export function startNativeWorker(
       runtime.loop.enqueuePending((): void =>
         request.onError("worker detach failed: " + String(detachStatus)),
       );
-    if (failure !== undefined)
-      runtime.loop.enqueuePending((): void => request.onError(failure));
-    else if (failureCode === FAILURE_OUT_OF_MEMORY)
+    const deliverSerialized = request.onSerializedError;
+    if (failureCode === FAILURE_OUT_OF_MEMORY)
       runtime.loop.enqueuePending((): void =>
         request.onError(workerOutOfMemoryMessage, workerOutOfMemoryCode),
       );
+    else if (
+      failureCode === FAILURE_SERIALIZED &&
+      serializedError !== undefined &&
+      deliverSerialized !== undefined
+    ) {
+      const payload = serializedError;
+      runtime.loop.enqueuePending((): void => deliverSerialized(payload));
+    } else if (failureCode === FAILURE_SERIALIZED)
+      runtime.loop.enqueuePending((): void =>
+        request.onError("uncaught worker exception"),
+      );
+    else if (failureCode === FAILURE_UNSERIALIZABLE)
+      runtime.loop.enqueuePending((): void =>
+        request.onError(
+          workerUnserializableErrorMessage,
+          workerUnserializableErrorCode,
+        ),
+      );
+    else if (failure !== undefined)
+      runtime.loop.enqueuePending((): void => request.onError(failure));
     else if (failureCode === FAILURE_UNCAUGHT)
       runtime.loop.enqueuePending((): void =>
         request.onError("uncaught worker exception"),
@@ -508,6 +585,39 @@ export function runNativeWorker(
       writeNumber(memory, record, PARENT_PORT, 0);
       return adopted;
     },
+    reportSerializedError: (payload): boolean => {
+      if (readNumber(memory, record, FAILURE_CODE, scratch) !== 0) return false;
+      const length = payload.length;
+      if (length <= 0 || length > MAX_ERROR_PAYLOAD_BYTES) return false;
+      const capacity = Math.ceil(length / MAPPING_BYTES) * MAPPING_BYTES;
+      const payloadBase = memory.mapMemory(capacity);
+      if (!integer(payloadBase) || payloadBase <= 0 || payloadBase % 8 !== 0)
+        return false;
+      for (let i = 0; i < length; i++) {
+        if (
+          memory.writeSharedUnsigned(
+            payloadBase,
+            capacity,
+            i,
+            1,
+            payload[i] ?? 0,
+            0,
+          ) !== 0
+        ) {
+          memory.unmapMemory(payloadBase, capacity);
+          return false;
+        }
+      }
+      writeNumber(memory, record, ERROR_PAYLOAD_BASE, payloadBase);
+      writeNumber(memory, record, ERROR_PAYLOAD_CAPACITY, capacity);
+      writeNumber(memory, record, ERROR_PAYLOAD_BYTES, length);
+      writeNumber(memory, record, FAILURE_CODE, FAILURE_SERIALIZED);
+      return true;
+    },
+    reportUnserializableError: (): void => {
+      if (readNumber(memory, record, FAILURE_CODE, scratch) !== 0) return;
+      writeNumber(memory, record, FAILURE_CODE, FAILURE_UNSERIALIZABLE);
+    },
   };
   writeNumber(memory, record, ENTERED, 1);
   if (stopRequested()) return 1;
@@ -529,6 +639,7 @@ export function runNativeWorker(
       writeNumber(memory, record, FAILURE_CODE, FAILURE_OUT_OF_MEMORY);
       return 1;
     }
+    if (readNumber(memory, record, FAILURE_CODE, scratch) !== 0) return 1;
     const text =
       typeof error === "string" ? error : "uncaught worker exception";
     try {

@@ -1152,3 +1152,145 @@ test("structuredClone round-trips DOMException across realms, accepts iterable t
     },
   );
 });
+
+test("serializeWorkerError preserves built-in Error classes, stack, own fields, primitives, objects, and rejects unserializable values", () => {
+  const source = isolate();
+  const target = isolate();
+  o.installErrorIntrinsics(source.root, source.realm, source.hooks);
+  o.installErrorIntrinsics(target.root, target.realm, target.hooks);
+
+  // 1. All 7 built-in Error subclasses keep class, name, message, stack, and own enumerable properties.
+  for (const [kind, ctorName] of [
+    ["error", "Error"],
+    ["eval", "EvalError"],
+    ["range", "RangeError"],
+    ["reference", "ReferenceError"],
+    ["syntax", "SyntaxError"],
+    ["type", "TypeError"],
+    ["uri", "URIError"],
+  ] as const) {
+    const err = o.createRuntimeError(source.realm, kind, "msg-" + kind);
+    o.createDataProperty(err, "code", "E_" + kind.toUpperCase(), source.hooks);
+    o.createDataProperty(err, "extra", 5, source.hooks);
+    const bytes = codec.serializeWorkerError(err, source.realm);
+    assert.ok(bytes !== undefined, kind);
+    const copy = codec.deserializeWorkerError(
+      bytes,
+      target.realm,
+    ) as ObjectValue;
+    assert.equal(copy.prototype, target.realm.prototypes.get(kind));
+    assert.equal(o.getProperty(copy, "name", copy, target.hooks), ctorName);
+    assert.equal(
+      o.getProperty(copy, "message", copy, target.hooks),
+      "msg-" + kind,
+    );
+    assert.equal(
+      o.getProperty(copy, "code", copy, target.hooks),
+      "E_" + kind.toUpperCase(),
+    );
+    assert.equal(o.getProperty(copy, "extra", copy, target.hooks), 5);
+    const stack = o.getProperty(copy, "stack", copy, target.hooks);
+    assert.equal(typeof stack, "string");
+    assert.ok((stack as string).includes("msg-" + kind));
+  }
+
+  // 2. Subclass with custom name keeps built-in prototype, custom name, cause, and cyclic self-ref.
+  const subProto = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.realm.prototypes.get("type"),
+  );
+  const subErr = o.createObject<objects.ScriptPropertyKey, unknown>(subProto);
+  const subSlots = o.ensureExoticSlots(subErr);
+  subSlots.internalErrorData = true;
+  subSlots.internalErrorStack = "TypeError: sub\n    at test";
+  o.builtinProperty(subErr, "message", "sub", true, true, source.hooks);
+  o.createDataProperty(subErr, "name", "MyCustomTypeError", source.hooks);
+  o.createDataProperty(subErr, "self", subErr, source.hooks);
+  o.builtinProperty(
+    subErr,
+    "cause",
+    o.createRuntimeError(source.realm, "range", "inner"),
+    true,
+    true,
+    source.hooks,
+  );
+  const subBytes = codec.serializeWorkerError(subErr, source.realm);
+  assert.ok(subBytes !== undefined);
+  const subCopy = codec.deserializeWorkerError(
+    subBytes,
+    target.realm,
+  ) as ObjectValue;
+  assert.equal(subCopy.prototype, target.realm.prototypes.get("type"));
+  assert.equal(
+    o.getProperty(subCopy, "name", subCopy, target.hooks),
+    "MyCustomTypeError",
+  );
+  assert.equal(o.getProperty(subCopy, "self", subCopy, target.hooks), subCopy);
+  const causeCopy = o.getProperty(
+    subCopy,
+    "cause",
+    subCopy,
+    target.hooks,
+  ) as ObjectValue;
+  assert.equal(causeCopy.prototype, target.realm.prototypes.get("range"));
+  assert.equal(
+    o.getProperty(causeCopy, "message", causeCopy, target.hooks),
+    "inner",
+  );
+
+  // 3. Error with an uncloneable own property still serializes the Error and its cloneable properties.
+  const errWithFn = o.createRuntimeError(source.realm, "type", "has-fn");
+  o.createDataProperty(errWithFn, "code", "E_OK", source.hooks);
+  o.createDataProperty(
+    errWithFn,
+    "bad",
+    o.createCallableObject(source.realm.functionPrototype, () => undefined),
+    source.hooks,
+  );
+  const filteredBytes = codec.serializeWorkerError(errWithFn, source.realm);
+  assert.ok(filteredBytes !== undefined);
+  const filteredCopy = codec.deserializeWorkerError(
+    filteredBytes,
+    target.realm,
+  ) as ObjectValue;
+  assert.equal(filteredCopy.prototype, target.realm.prototypes.get("type"));
+  assert.equal(
+    o.getProperty(filteredCopy, "message", filteredCopy, target.hooks),
+    "has-fn",
+  );
+  assert.equal(
+    o.getProperty(filteredCopy, "code", filteredCopy, target.hooks),
+    "E_OK",
+  );
+  assert.equal(o.getOwnProperty(filteredCopy, "bad"), undefined);
+
+  // 4. Primitives and plain objects round-trip as-is.
+  const numBytes = codec.serializeWorkerError(42, source.realm);
+  assert.ok(numBytes !== undefined);
+  assert.equal(codec.deserializeWorkerError(numBytes, target.realm), 42);
+
+  const plain = o.createObject<objects.ScriptPropertyKey, unknown>(source.root);
+  o.createDataProperty(plain, "plain", true, source.hooks);
+  const plainBytes = codec.serializeWorkerError(plain, source.realm);
+  assert.ok(plainBytes !== undefined);
+  const plainCopy = codec.deserializeWorkerError(
+    plainBytes,
+    target.realm,
+  ) as ObjectValue;
+  assert.equal(plainCopy.prototype, target.root);
+  assert.equal(
+    o.getProperty(plainCopy, "plain", plainCopy, target.hooks),
+    true,
+  );
+
+  // 5. Unserializable non-Error values return undefined.
+  const fn = o.createCallableObject(
+    source.realm.functionPrototype,
+    () => undefined,
+  );
+  assert.equal(codec.serializeWorkerError(fn, source.realm), undefined);
+  const objWithFn = o.createObject<objects.ScriptPropertyKey, unknown>(
+    source.root,
+  );
+  o.createDataProperty(objWithFn, "fn", fn, source.hooks);
+  assert.equal(codec.serializeWorkerError(objWithFn, source.realm), undefined);
+});

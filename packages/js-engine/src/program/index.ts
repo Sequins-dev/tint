@@ -2217,7 +2217,7 @@ function typedGuestDispatch(count: number): string {
   for (let k = 0; k < count; k++)
     cases += "case " + k + ":status=typedWorker" + k + "();break;";
   return (
-    "{let status=0;switch(moduleId){" +
+    "{if(control?.stopRequested()!==true)session.notifyOnline();let status=0;switch(moduleId){" +
     cases +
     'default:throw "unknown typed Worker entry";}events.loop.run("callback");return failed?1:status;}'
   );
@@ -2409,7 +2409,7 @@ import {createReactor${workers === undefined && blockingJobs === undefined ? "" 
     workers === undefined
       ? ""
       : `
-import {startNodeWorkerHost,type NodeWorkerSession} from "worker-host";
+import {startNodeWorkerHost,reportWorkerError,type NodeWorkerSession} from "worker-host";
 import {${threadHostFactory}} from "worker-platform";
 import {runNativeWorker,type NativeWorkerTurnControl} from "worker-lifecycle";
 import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHost,type NativeWaiterParkingHost} from "worker-shared";`;
@@ -2613,12 +2613,8 @@ function runIsolate(moduleId:number,threadId:number,control:NativeWorkerTurnCont
   if(activeControl!==undefined){
    if(activeControl.stopRequested())return;
    if(activeControl.heapExhausted()||typeof error==="function")throw error;
-   const exception=viewObjectValue(error,object);
-   if(exception!==undefined){
-    const message=getProperty<ScriptPropertyKey,unknown>(exception,"message",exception,hooks);
-    if(typeof message==="string")throw message;
-   }
-   throw describe(error,hooks,realm);
+   reportWorkerError(activeControl,error,realm);
+   return;
   }`;
   const argumentNames: string[] = [];
   const mixedArity = mixed?.arity ?? 0;
@@ -2988,7 +2984,7 @@ ${adapters}${mixedAdapter}${entryWrapper}
   return isEngineAbort(realm,error)&&!isUnsupportedExecutionAbort(error);
  }
  ${processHelpers}
- function report(error:unknown):void{if(isFatalEngineAbort(error))throw error;failed=true;${workerError}emit(2,formatUncaughtError(error,hooks,realm));}
+ function report(error:unknown):void{if(isFatalEngineAbort(error))throw error;if(failed)return;failed=true;${workerError}emit(2,formatUncaughtError(error,hooks,realm));}
  function reportUnsupported():number{failed=true;const reason=realm.unsupportedReason??"unimplemented runtime operation";${workers === undefined ? "" : 'const activeControl=control;if(activeControl!==undefined){if(activeControl.stopRequested())return 70;throw "Unsupported execution: "+reason;}'}emit(2,"Unsupported execution: "+reason+"\\n");return 70;}
  function handleUncaught(error:unknown,origin:string):boolean{
   if(isFatalEngineAbort(error))throw error;
@@ -3108,6 +3104,7 @@ ${edges}
  ${perfIndex < 0 ? "" : `${networkIndex < 0 ? "" : "const ensurePerfPrelude="}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
  ${lazyGlobalPreludeSource(streamsIndex, streamGlobals)}
  ${lazyGlobalPreludeSource(networkIndex, networkGlobals, perfIndex < 0 ? undefined : "ensurePerfPrelude")}
+ ${workers === undefined ? "" : "if(threadId!==0&&control?.stopRequested()!==true)workerHost?.notifyOnline();"}
  const root=record(${workers === undefined ? String(entry) : "moduleId"});
  const loadPromise=loadRequestedModules(root,hooks,undefined);
  ignorePromise(loadPromise);

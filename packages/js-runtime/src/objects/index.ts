@@ -714,8 +714,10 @@ export {
   type PropertyValueRule,
 } from "./property-contracts.ts";
 export {
+  deserializeWorkerError,
   deserializeWorkerValue,
   installStructuredClone,
+  serializeWorkerError,
   serializeWorkerValue,
   throwWorkerCloneError,
   type WorkerCloneAttachments,
