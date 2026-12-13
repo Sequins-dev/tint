@@ -1,4 +1,3 @@
-import { formatNumberForLocale } from "./intl-number-format.ts";
 import {
   numberToString,
   numberToFixed,
@@ -12,13 +11,31 @@ import {
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
-import type { ObjectHooks } from "./operations.ts";
+import { exoticSlots, type ObjectHooks } from "./operations.ts";
+import { viewObjectValue } from "./values.ts";
+
+export function extractNumberReceiver(
+  receiver: unknown,
+  realm: ErrorRealm,
+): number {
+  if (typeof receiver === "number") return receiver;
+  const object = viewObjectValue(receiver, realm.objectPrototype);
+  const data =
+    object === undefined
+      ? undefined
+      : exoticSlots(object).internalPrimitiveData;
+  if (data === undefined || data.kind !== "number")
+    throw createRuntimeError(realm, "type");
+  const value = data.value;
+  if (typeof value !== "number") throw createRuntimeError(realm, "type");
+  return value;
+}
 
 /** Receiver extraction precedes digit coercion. Range-check order differs for fixed. */
-export function installNumberFormattingMethods(
+export function installNumberFormattingBasic(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
-  extract: (receiver: unknown) => unknown,
+  extract?: (receiver: unknown) => unknown,
 ): void {
   function install(name: string): void {
     builtinProperty(
@@ -27,13 +44,14 @@ export function installNumberFormattingMethods(
       builtinFunction(
         realm.functionPrototype,
         name,
-        name === "toLocaleString" ? 0 : 1,
+        1,
         (receiver, args): unknown => {
-          const value = extract(receiver);
-          if (typeof value !== "number")
-            throw "NUMBER_FORMAT_PAYLOAD_INVARIANT";
-          if (name === "toLocaleString")
-            return formatNumberForLocale(value, args[0], args[1], realm, hooks);
+          const raw =
+            extract === undefined
+              ? extractNumberReceiver(receiver, realm)
+              : extract(receiver);
+          if (typeof raw !== "number") throw "NUMBER_FORMAT_PAYLOAD_INVARIANT";
+          const value = raw;
           if (name === "toPrecision" && args[0] === undefined)
             return numberToString(value);
           const converted = numberValue(args[0], hooks, realm);
@@ -67,5 +85,4 @@ export function installNumberFormattingMethods(
   install("toFixed");
   install("toExponential");
   install("toPrecision");
-  install("toLocaleString");
 }

@@ -4007,6 +4007,7 @@ function lowerScriptEntry(
   let excludesHTMLDDAObjects = false;
   let usesRelationalFallback = false;
   let usesUnaryFallback = false;
+  let usesRegExpLiterals = false;
   let usesLooseEqualityFallback = false;
   let usesPrimitiveContracts = false;
   const hoistedSchemas = new Map<string, string>();
@@ -16685,6 +16686,7 @@ function lowerScriptEntry(
       case "class-expression":
         return classValue(node.definition, inferredName);
       case "regexp":
+        usesRegExpLiterals = true;
         return runtimeCall(
           "createRegExpLiteral",
           [
@@ -21952,6 +21954,7 @@ function lowerScriptEntry(
     usesSmallArrays,
     usesUnaryFallback,
     globalChainInitializers.length !== 0,
+    entryKind !== "module" || usesRegExpLiterals,
   );
   const imports: ImportDeclaration[] = [];
   for (const imp of runtimeImports) if (imp !== undefined) imports.push(imp);

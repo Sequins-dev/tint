@@ -343,11 +343,11 @@ test("default matching budget permits linear scans of large inputs while explici
 });
 
 test("string properties match joined Unicode corpora without exhausting the default budget", async () => {
-  const { stringPropertyNames, stringPropertyValues } =
+  const { stringPropertyNames, stringPropertyValueList } =
     await import("../src/regexp/engine/string-property-data.ts");
   const all: string[] = [];
   for (let i = 0; i < stringPropertyNames.length; i++) {
-    const values = stringPropertyValues[i]!;
+    const values = stringPropertyValueList(i)!;
     all.push(...values);
     const compiled = compileRegExp(
       String.raw`^\p{${stringPropertyNames[i]}}+$`,

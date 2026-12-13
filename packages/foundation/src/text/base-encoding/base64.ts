@@ -12,12 +12,22 @@ function alphabetBytes(text: string): Uint8Array {
   return bytes;
 }
 
-const base64Table = alphabetBytes(
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-);
-const base64UrlTable = alphabetBytes(
-  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
-);
+let cachedBase64Table: Uint8Array | undefined = undefined;
+let cachedBase64UrlTable: Uint8Array | undefined = undefined;
+function getBase64Table(alphabet: Base64Alphabet): Uint8Array {
+  if (alphabet === "base64url") {
+    if (cachedBase64UrlTable === undefined)
+      cachedBase64UrlTable = alphabetBytes(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+      );
+    return cachedBase64UrlTable;
+  }
+  if (cachedBase64Table === undefined)
+    cachedBase64Table = alphabetBytes(
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    );
+  return cachedBase64Table;
+}
 
 function skipWhitespace(source: string, index: number): number {
   while (index < source.length) {
@@ -131,7 +141,7 @@ export function encodeBase64(
 ): string | undefined {
   if (!validByteWindow(source, offset, length)) return undefined;
   if (length === 0) return "";
-  const table = alphabet === "base64url" ? base64UrlTable : base64Table;
+  const table = getBase64Table(alphabet);
   const fullGroups = Math.floor(length / 3);
   const rem = length - fullGroups * 3;
   const outLength =

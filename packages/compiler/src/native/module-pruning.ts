@@ -177,6 +177,7 @@ export function pruneUnusedModules(
       if (module === undefined) return;
       for (const declaration of module.module.imports) {
         if (declaration === undefined) throw "module pruning invariant";
+        if (declaration.typeOnly) continue;
         const target = module.dependencies.get(declaration.specifier);
         if (target !== undefined) visit(target);
       }
@@ -306,13 +307,26 @@ export function pruneUnusedModules(
   const all = "*all*",
     none: readonly string[] = [];
   const used = new Map<string, Set<string>>(),
+    linkUsed = new Map<string, Set<string>>(),
     retained = new Set<string>(),
     processed = new Set<string>(),
     queue: string[] = [];
-  function link(id: string): void {
-    if (processed.has(id)) return;
-    processed.add(id);
-    queue.push(id);
+  function link(id: string, names: readonly string[] = none): void {
+    const existing = linkUsed.get(id);
+    let grew = false;
+    if (names.length !== 0) {
+      const set = existing ?? new Set<string>();
+      if (existing === undefined) linkUsed.set(id, set);
+      for (const name of names)
+        if (name !== undefined && !set.has(name)) {
+          set.add(name);
+          grew = true;
+        }
+    }
+    if (!processed.has(id) || grew) {
+      processed.add(id);
+      queue.push(id);
+    }
   }
   function retain(id: string, names: readonly string[]): void {
     const existing = used.get(id);
@@ -337,8 +351,12 @@ export function pruneUnusedModules(
     if (id === undefined) throw "module pruning invariant";
     const module = byId.get(id);
     if (module === undefined) continue;
-    const names = used.get(id) ?? new Set<string>();
-    const everything = names.has(all);
+    const isRetained = retained.has(id);
+    const retainedNames = isRetained ? used.get(id) : undefined;
+    const linkedNames = linkUsed.get(id);
+    const everything =
+      (retainedNames !== undefined && retainedNames.has(all)) ||
+      (linkedNames !== undefined && linkedNames.has(all));
     for (const statement of module.module.statements) {
       if (statement === undefined) throw "module pruning invariant";
       if (statement.kind === "import") {
@@ -351,6 +369,10 @@ export function pruneUnusedModules(
           continue;
         }
         if (declaration.bindings.length === 0) {
+          if (!isRetained) {
+            link(target);
+            continue;
+          }
           // A side-effect import evaluates its target and uses no export;
           // the entry's imports are the program's roots.
           retain(
@@ -367,7 +389,8 @@ export function pruneUnusedModules(
           if (binding.namespace) namespace = true;
           else imported.push(binding.imported);
         }
-        retain(target, namespace ? [all] : imported);
+        if (isRetained) retain(target, namespace ? [all] : imported);
+        else link(target, namespace ? [all] : imported);
         continue;
       }
       if (statement.kind !== "export") continue;
@@ -386,17 +409,46 @@ export function pruneUnusedModules(
         if (everything) namespace = true;
         else {
           const provided = exportNames(target);
-          for (const name of names)
-            if (name !== "default" && provided.has(name)) forwarded.push(name);
+          if (retainedNames !== undefined)
+            for (const name of retainedNames)
+              if (name !== "default" && provided.has(name))
+                forwarded.push(name);
+          if (linkedNames !== undefined)
+            for (const name of linkedNames)
+              if (name !== "default" && provided.has(name))
+                forwarded.push(name);
         }
       } else
         for (const binding of bindings) {
           if (binding === undefined) throw "module pruning invariant";
           if (binding.typeOnly) continue;
-          if (!everything && !names.has(binding.exported)) continue;
+          const needed =
+            everything ||
+            (retainedNames !== undefined &&
+              retainedNames.has(binding.exported)) ||
+            (linkedNames !== undefined && linkedNames.has(binding.exported));
+          if (!needed) continue;
           if (binding.namespace) namespace = true;
           else forwarded.push(binding.local);
         }
+      if (!isRetained) {
+        if (namespace) link(target, [all]);
+        else if (forwarded.length !== 0) link(target, forwarded);
+        else {
+          const types = typeExportNames(target);
+          const forwardsType =
+            bindings === undefined
+              ? types.size !== 0
+              : bindings.some(
+                  (binding) =>
+                    binding !== undefined &&
+                    !binding.namespace &&
+                    types.has(binding.local),
+                );
+          if (forwardsType) link(target);
+        }
+        continue;
+      }
       if (namespace) retain(target, [all]);
       else if (forwarded.length !== 0) retain(target, forwarded);
       else if (!retained.has(target))
@@ -406,8 +458,18 @@ export function pruneUnusedModules(
             if (effect === undefined) throw "module pruning invariant";
             retain(effect, none);
           }
-          // The rewrite keeps its type names as a type-only re-export.
-          if (typeExportNames(target).size !== 0) link(target);
+          // The rewrite keeps only type names this re-export actually forwards.
+          const types = typeExportNames(target);
+          const forwardsType =
+            bindings === undefined
+              ? types.size !== 0
+              : bindings.some(
+                  (binding) =>
+                    binding !== undefined &&
+                    !binding.namespace &&
+                    types.has(binding.local),
+                );
+          if (forwardsType) link(target);
         }
     }
   }
@@ -457,6 +519,8 @@ export function pruneUnusedModules(
         for (const name of typeExportNames(target))
           starCounts.set(name, (starCounts.get(name) ?? 0) + 1);
     }
+    const moduleIsRetained = retained.has(module.id);
+    const linkedNames = moduleIsRetained ? undefined : linkUsed.get(module.id);
     for (const statement of module.module.statements) {
       if (statement === undefined) throw "module pruning invariant";
       if (statement.kind !== "export") {
@@ -469,39 +533,68 @@ export function pruneUnusedModules(
         source === undefined
           ? undefined
           : module.dependencies.get(source.specifier);
+      let keepForLink = false;
+      if (
+        !moduleIsRetained &&
+        linkedNames !== undefined &&
+        source !== undefined &&
+        target !== undefined
+      ) {
+        if (linkedNames.has(all)) keepForLink = true;
+        else if (declaration.bindings === undefined) {
+          const provided = exportNames(target);
+          for (const name of linkedNames)
+            if (name !== "default" && provided.has(name)) {
+              keepForLink = true;
+              break;
+            }
+        } else {
+          for (const binding of declaration.bindings)
+            if (
+              binding !== undefined &&
+              !binding.typeOnly &&
+              linkedNames.has(binding.exported)
+            ) {
+              keepForLink = true;
+              break;
+            }
+        }
+      }
       if (
         source === undefined ||
         target === undefined ||
         source.typeOnly ||
         declaration.typeOnly ||
-        retained.has(target)
+        retained.has(target) ||
+        keepForLink
       ) {
         statements.push(statement);
         continue;
       }
       const added: ImportDeclaration[] = [];
       replaced.set(source, added);
-      for (const effect of effects(target)) {
-        if (effect === undefined) throw "module pruning invariant";
-        // A reserved specifier cannot collide with a source specifier.
-        const specifier = "\u0000effect:" + effect;
-        dependencies.set(specifier, effect);
-        const effectImport: ImportDeclaration = {
-          specifier,
-          specifierSpan: { start: statement.start, end: statement.start },
-          typeOnly: false,
-          bindings: [],
-          start: statement.start,
-          end: statement.start,
-        };
-        added.push(effectImport);
-        statements.push({
-          kind: "import",
-          declaration: effectImport,
-          start: statement.start,
-          end: statement.start,
-        });
-      }
+      if (moduleIsRetained)
+        for (const effect of effects(target)) {
+          if (effect === undefined) throw "module pruning invariant";
+          // A reserved specifier cannot collide with a source specifier.
+          const specifier = "\u0000effect:" + effect;
+          dependencies.set(specifier, effect);
+          const effectImport: ImportDeclaration = {
+            specifier,
+            specifierSpan: { start: statement.start, end: statement.start },
+            typeOnly: false,
+            bindings: [],
+            start: statement.start,
+            end: statement.start,
+          };
+          added.push(effectImport);
+          statements.push({
+            kind: "import",
+            declaration: effectImport,
+            start: statement.start,
+            end: statement.start,
+          });
+        }
       // Type names stay resolvable through a type-only re-export, which
       // the linker links without evaluating the target.
       const types = typeExportNames(target);

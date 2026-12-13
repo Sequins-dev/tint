@@ -76,6 +76,7 @@ import {
   builtinFunction,
   builtinAccessor,
 } from "./intrinsics.ts";
+import type { ProgramRealmCore } from "./program-realm-core.ts";
 import { installObjectPrototype } from "./object-prototype.ts";
 import { createPrimitiveObject } from "./boxed-primitives.ts";
 import type { TemplateCacheEntry } from "./templates.ts";
@@ -1869,4 +1870,10 @@ export function formatUncaughtError(
     }
   }
   return body + "\n\n" + nodeDiagnosticsVersion + "\n";
+}
+
+export function installProgramErrorIntrinsics(core: ProgramRealmCore): void {
+  if (core.installed.has("installErrorIntrinsics")) return;
+  installErrorIntrinsics(core.object, core.realm, core.hooks);
+  core.installed.add("installErrorIntrinsics");
 }

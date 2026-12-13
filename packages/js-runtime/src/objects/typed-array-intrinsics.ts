@@ -1,3 +1,5 @@
+import type { ProgramRealmCore } from "./program-realm-core.ts";
+import { installProgramArrayBufferIntrinsics } from "./array-buffer.ts";
 import { installUint8ArrayCodecs } from "./uint8array-codecs.ts";
 import { installTypedArrayRanges } from "./typed-array-ranges.ts";
 import { installTypedArraySorting } from "./typed-array-sorting.ts";
@@ -232,4 +234,13 @@ export function installTypedArrayIntrinsics(
   installTypedArrayCopying(realm, hooks, constructors);
   installTypedArraySorting(realm, hooks, constructors);
   installTypedArrayRanges(realm, hooks, constructors);
+}
+
+export function installProgramTypedArrayIntrinsics(
+  core: ProgramRealmCore,
+): void {
+  if (core.typedArrayInstalled) return;
+  installProgramArrayBufferIntrinsics(core);
+  installTypedArrayIntrinsics(core.object, core.realm, core.hooks, "little");
+  core.typedArrayInstalled = true;
 }

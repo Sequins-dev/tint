@@ -89,6 +89,7 @@ export function scriptRuntimeImports(
   usesSmallArrays: boolean = false,
   usesUnaryFallback: boolean = false,
   usesGlobalChains: boolean = false,
+  usesRegExpLiterals: boolean = true,
 ): readonly ImportDeclaration[] {
   if (
     (usesImportMeta && declarations !== "module") ||
@@ -173,7 +174,7 @@ export function scriptRuntimeImports(
         "isOrdinaryObject",
         "viewTypeofObject",
         "createBigIntLiteral",
-        "createRegExpLiteral",
+        ...(usesRegExpLiterals ? ["createRegExpLiteral"] : []),
         "scriptBoolean",
         ...(usesNullishEquality || declarations === "all"
           ? ["scriptIsHTMLDDA"]

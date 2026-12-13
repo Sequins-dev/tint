@@ -30,23 +30,9 @@ import {
   setRegExpLastIndex,
 } from "./regexp-runtime.ts";
 /** IsRegExp observes @@match before inspecting the internal brand. */
-export function isRegExpValue(
-  value: unknown,
-  realm: ErrorRealm,
-  hooks: ObjectHooks<unknown>,
-): boolean {
-  const object = viewObjectValue(value, realm.objectPrototype);
-  if (object === undefined) return false;
-  const matcher = getProperty<ScriptPropertyKey, unknown>(
-    object,
-    wellKnownSymbol(realm.symbolRegistry, "match"),
-    value,
-    hooks,
-  );
-  return matcher === undefined
-    ? exoticSlots(object).internalRegExpData !== undefined
-    : scriptBoolean(matcher, realm.objectPrototype);
-}
+import type { ProgramRealmCore } from "./program-realm-core.ts";
+import { isRegExpValue } from "./regexp-check.ts";
+export { isRegExpValue };
 export function installRegExpIntrinsics(
   global: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
@@ -347,4 +333,10 @@ export function installRegExpIntrinsics(
     hooks,
   );
   builtinProperty(global, "RegExp", constructor, true, true, hooks);
+}
+
+export function installProgramRegExpIntrinsics(core: ProgramRealmCore): void {
+  if (core.installed.has("installRegExpIntrinsics")) return;
+  installRegExpIntrinsics(core.object, core.realm, core.hooks);
+  core.installed.add("installRegExpIntrinsics");
 }

@@ -464,3 +464,80 @@ test("a link without origins produces the same program and records none", () => 
   assert.ok(count > 0);
   unrecorded.value.origins.forEach(() => assert.fail("origin recorded"));
 });
+
+test("linked-only modules do not promote value imports into evaluated modules", () => {
+  // `entry` only imports a type from `typeOnlyMod`, which imports a value
+  // from `heavyBarrel`. `heavyBarrel` also re-exports a side-effectful
+  // module `effect`. Because `typeOnlyMod` is never evaluated, `heavyBarrel`
+  // must stay linked-only (not retained) so `effect` is NOT pulled in.
+  const modules = [
+    source(
+      "entry",
+      'import type { T } from "./type-only.ts";\nexport function run(x: T): number { return x.n; }',
+      { "./type-only.ts": "type-only" },
+    ),
+    source(
+      "type-only",
+      'import { helper } from "./heavy-barrel.ts";\nexport interface T { readonly n: number }\nexport function unused(x: T): number { return helper(x.n); }',
+      { "./heavy-barrel.ts": "heavy-barrel" },
+    ),
+    source(
+      "heavy-barrel",
+      'export { helper } from "./helper.ts";\nexport { effect } from "./effect.ts";',
+      { "./helper.ts": "helper", "./effect.ts": "effect" },
+    ),
+    source("helper", "export function helper(n: number): number { return n; }"),
+    source(
+      "effect",
+      'export const log: string[] = [];\nlog.push("side-effect");\nexport function effect(): number { return log.length; }',
+    ),
+  ];
+  const pruned = pruneUnusedModules(modules, "entry");
+  const reached = reachable(pruned, "entry");
+  assert.ok(reached.includes("type-only"));
+  assert.ok(reached.includes("helper"));
+  assert.ok(!reached.includes("effect"));
+  // And the linker links the pruned graph without missing exports.
+  const linked = linkModules(pruned, "entry", [], { evaluation: "instance" });
+  assert.ok(linked.ok, JSON.stringify(linked));
+});
+
+test("retained barrel also keeps exports needed by linked-only importers", () => {
+  // `sharedBarrel` is retained for `used`, while `typeOnlyMod` (linked only
+  // via `import type`) imports `extra` from `sharedBarrel`. The linker must
+  // still resolve `extra` while dropping `unused`.
+  const modules = [
+    source(
+      "entry",
+      'import { used } from "./shared-barrel.ts";\nimport type { T } from "./type-only.ts";\nexport function run(x: T): number { return used() + x.n; }',
+      {
+        "./shared-barrel.ts": "shared-barrel",
+        "./type-only.ts": "type-only",
+      },
+    ),
+    source(
+      "type-only",
+      'import { extra } from "./shared-barrel.ts";\nexport interface T { readonly n: number }\nexport function unused(x: T): number { return extra(x.n); }',
+      { "./shared-barrel.ts": "shared-barrel" },
+    ),
+    source(
+      "shared-barrel",
+      'export { used } from "./used.ts";\nexport { extra } from "./extra.ts";\nexport { unused } from "./unused.ts";',
+      {
+        "./used.ts": "used",
+        "./extra.ts": "extra",
+        "./unused.ts": "unused",
+      },
+    ),
+    source("used", "export function used(): number { return 1; }"),
+    source("extra", "export function extra(n: number): number { return n; }"),
+    source("unused", "export function unused(): number { return 2; }"),
+  ];
+  const pruned = pruneUnusedModules(modules, "entry");
+  const reached = reachable(pruned, "entry");
+  assert.ok(reached.includes("used"));
+  assert.ok(reached.includes("extra"));
+  assert.ok(!reached.includes("unused"));
+  const linked = linkModules(pruned, "entry", [], { evaluation: "instance" });
+  assert.ok(linked.ok, JSON.stringify(linked));
+});
