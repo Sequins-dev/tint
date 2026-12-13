@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createSourceText } from "@tint/source/text";
 import { parseModule, type Module } from "@tint/typescript/syntax";
 import {
+  closedWorldIntrinsics,
   generalIntrinsics,
   intrinsicInstallers,
 } from "../src/program/intrinsics.ts";
@@ -263,4 +264,168 @@ test("general lowering wires weak, shared-memory, and date capabilities selectiv
       operation: "random-word",
     },
   ]);
+});
+
+test("closedWorldIntrinsics prunes unreferenced sub-installers in closed programs", () => {
+  const jsonOnly = closedWorldIntrinsics([
+    parse(
+      "const obj = JSON.parse('{\"a\":1}'); export function run() { return obj.a; }",
+    ),
+  ]);
+  assert.equal(jsonOnly.closedWorld, true);
+  assert.equal(jsonOnly.json, true);
+  assert.equal(jsonOnly.jsonParse, true);
+  assert.equal(jsonOnly.jsonStringify, false);
+  assert.equal(jsonOnly.date, false);
+  assert.equal(jsonOnly.bigInt, false);
+  assert.equal(jsonOnly.uri, false);
+  assert.equal(jsonOnly.numberFormattingBasic, false);
+  assert.equal(jsonOnly.numberLocaleString, false);
+  assert.equal(jsonOnly.stringRegExp, false);
+  assert.equal(jsonOnly.stringHTML, false);
+  assert.equal(jsonOnly.stringBasicCasing, false);
+  assert.equal(jsonOnly.stringLocaleCasing, false);
+  assert.equal(jsonOnly.stringLocaleCompare, false);
+  assert.equal(jsonOnly.stringNormalize, false);
+  assert.equal(jsonOnly.arrayPrototypeCore, false);
+  assert.equal(jsonOnly.arrayComposition, false);
+  assert.equal(jsonOnly.arrayCopying, false);
+  assert.equal(jsonOnly.arraySorting, false);
+  assert.equal(jsonOnly.arraySyncFactories, false);
+  assert.equal(jsonOnly.arrayFromAsync, false);
+  assert.equal(jsonOnly.iteratorFrom, false);
+  assert.equal(jsonOnly.iteratorConsumers, false);
+  assert.equal(jsonOnly.iteratorSearch, false);
+  assert.equal(jsonOnly.iteratorHelpers, false);
+
+  const protoCalls = closedWorldIntrinsics([
+    parse(
+      'export function run(xs, s, n) { return xs.map((x) => x * 2).toSorted().concat([9]) && s.toUpperCase().normalize("NFC") && n.toFixed(2) && 1n; }',
+    ),
+  ]);
+  assert.equal(protoCalls.closedWorld, true);
+  assert.equal(protoCalls.arrayPrototypeCore, true);
+  assert.equal(protoCalls.arrayCopying, true);
+  assert.equal(protoCalls.arrayComposition, true);
+  assert.equal(protoCalls.arraySorting, false);
+  assert.equal(protoCalls.stringBasicCasing, true);
+  assert.equal(protoCalls.stringLocaleCasing, false);
+  assert.equal(protoCalls.stringNormalize, true);
+  assert.equal(protoCalls.stringLocaleCompare, false);
+  assert.equal(protoCalls.numberFormattingBasic, true);
+  assert.equal(protoCalls.numberLocaleString, false);
+  assert.equal(protoCalls.bigInt, true);
+
+  const localeAndUri = closedWorldIntrinsics([
+    parse(
+      'export function run(s, n) { return encodeURI(s) + s.localeCompare("b") + s.toLocaleLowerCase() + n.toLocaleString(); }',
+    ),
+  ]);
+  assert.equal(localeAndUri.closedWorld, true);
+  assert.equal(localeAndUri.uri, true);
+  assert.equal(localeAndUri.stringLocaleCompare, true);
+  assert.equal(localeAndUri.stringLocaleCasing, true);
+  assert.equal(localeAndUri.numberLocaleString, true);
+});
+
+test("closedWorldIntrinsics falls back to open-world when prototypes or dynamic access are observable", () => {
+  const openWorldCases = [
+    "export const g = globalThis;",
+    "export const v = eval('1');",
+    "export const f = Function('return 1');",
+    "export const r = Reflect.ownKeys({});",
+    "export const p = new Proxy({}, {});",
+    "export const i = Intl.NumberFormat;",
+    "export const t = Temporal.Now;",
+    "export const k = Object.getOwnPropertyNames(Array.prototype);",
+    "export const d = Object.getOwnPropertyDescriptors(String.prototype);",
+    "export const m = Array.prototype;",
+    "export function f(o, k) { return o[k]; }",
+    "export function f(o) { const out = []; for (const k in o) out.push(k); return out; }",
+    "export function f(o) { return { ...o }; }",
+    "export function f(o) { const { a, ...rest } = o; return rest; }",
+    "export function f(o, k) { const { [k]: v } = o; return v; }",
+  ];
+  for (const text of openWorldCases) {
+    const plan = closedWorldIntrinsics([parse(text)]);
+    assert.equal(plan.closedWorld, false, text);
+    assert.equal(plan.stringLocaleCompare, true, text);
+    assert.equal(plan.stringNormalize, true, text);
+    assert.equal(plan.numberLocaleString, true, text);
+    assert.equal(plan.arrayPrototypeCore, true, text);
+    assert.equal(plan.iteratorHelpers, true, text);
+  }
+  // Numeric literal indexing stays closed-world (does not observe prototype method names).
+  const numericIndex = closedWorldIntrinsics([
+    parse("export function f(xs) { return xs[0] + xs[1]; }"),
+  ]);
+  assert.equal(numericIndex.closedWorld, true);
+  // String literal indexing stays closed-world and records the member name.
+  const stringIndex = closedWorldIntrinsics([
+    parse('export function f(s) { return s["normalize"](); }'),
+  ]);
+  assert.equal(stringIndex.closedWorld, true);
+  assert.equal(stringIndex.stringNormalize, true);
+  assert.equal(stringIndex.stringLocaleCompare, false);
+});
+
+test("general lowering emits modular sub-installers and pruned stubs for closed-world programs only", async () => {
+  const { createGeneralLowering } = await import("../src/program/index.ts");
+  const lowering = createGeneralLowering({
+    runtime: {
+      objects: "objects",
+      modules: "modules",
+      globalEnvironment: "global",
+      environmentRecords: "records",
+    },
+  });
+  function hostImports(source: string): string[] {
+    const main = { id: "main", module: parse(source), dependencies: new Map() };
+    const result = lowering.lower({
+      modules: [main],
+      available: [main],
+      entry: "main",
+      start: "run",
+      boundaries: [],
+    });
+    assert.ok(result.ok, JSON.stringify(result));
+    const host = result.value.modules.find((m) => m.id === result.value.entry);
+    assert.ok(host);
+    const names: string[] = [];
+    for (const imp of host.module.imports) {
+      if (host.dependencies.get(imp.specifier) === "objects") {
+        for (const binding of imp.bindings) {
+          if (!binding.typeOnly && !binding.namespace)
+            names.push(binding.imported);
+        }
+      }
+    }
+    return names;
+  }
+
+  const closedImports = hostImports(
+    "const x = JSON.parse('{\"n\":1}'); export function run() { return x.n; }",
+  );
+  assert.ok(closedImports.includes("installCorePrimitiveIntrinsics"));
+  assert.ok(closedImports.includes("installJSONCore"));
+  assert.ok(closedImports.includes("installJSONParseMethod"));
+  assert.ok(closedImports.includes("installProgramArrayCoreIntrinsics"));
+  assert.ok(closedImports.includes("installIteratorConstructorBase"));
+  assert.ok(closedImports.includes("installPrunedMethod"));
+  assert.ok(closedImports.includes("installPrunedMethods"));
+  assert.ok(!closedImports.includes("installPrimitiveIntrinsics"));
+  assert.ok(!closedImports.includes("installProgramArrayIntrinsics"));
+  assert.ok(!closedImports.includes("installIteratorConstructor"));
+  assert.ok(!closedImports.includes("installJSONStringifyMethod"));
+  assert.ok(!closedImports.includes("installStringLocaleCompare"));
+  assert.ok(!closedImports.includes("installNumberLocaleString"));
+
+  const openImports = hostImports(
+    "export function run() { return Object.getOwnPropertyNames(Array.prototype).length; }",
+  );
+  assert.ok(openImports.includes("installPrimitiveIntrinsics"));
+  assert.ok(openImports.includes("installProgramArrayIntrinsics"));
+  assert.ok(openImports.includes("installIteratorConstructor"));
+  assert.ok(!openImports.includes("installPrunedMethod"));
+  assert.ok(!openImports.includes("installPrunedMethods"));
 });

@@ -1731,6 +1731,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/array-core.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/array-elements.ts",
       packageId: "js-runtime",
     },
@@ -1755,6 +1759,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/array-prototype-methods.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/array-prototype.ts",
       packageId: "js-runtime",
     },
@@ -1764,6 +1772,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/js-runtime/src/objects/array-species.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/array-sync-factories.ts",
       packageId: "js-runtime",
     },
     {
@@ -2255,6 +2267,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/iterator-constructor-base.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/iterator-constructor.ts",
       packageId: "js-runtime",
     },
@@ -2295,11 +2311,19 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/json-parse-intrinsic.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/json-parse.ts",
       packageId: "js-runtime",
     },
     {
       id: "packages/js-runtime/src/objects/json-string.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/json-stringify-intrinsic.ts",
       packageId: "js-runtime",
     },
     {
@@ -2423,6 +2447,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/number-locale-format.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/number-log.ts",
       packageId: "js-runtime",
     },
@@ -2507,6 +2535,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/primitive-core.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/primitive-intrinsics.ts",
       packageId: "js-runtime",
     },
@@ -2516,6 +2548,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/js-runtime/src/objects/private-values.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/program-realm-core.ts",
       packageId: "js-runtime",
     },
     {
@@ -2559,11 +2595,19 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/pruned-intrinsics.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/objects/record-views.ts",
       packageId: "js-runtime",
     },
     {
       id: "packages/js-runtime/src/objects/reflect-intrinsics.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/regexp-check.ts",
       packageId: "js-runtime",
     },
     {
@@ -2656,6 +2700,14 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/js-runtime/src/objects/string-html.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/string-locale-casing.ts",
+      packageId: "js-runtime",
+    },
+    {
+      id: "packages/js-runtime/src/objects/string-normalize.ts",
       packageId: "js-runtime",
     },
     {

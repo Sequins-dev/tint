@@ -519,6 +519,7 @@
     "packages/js-runtime/test/ordinary-object-prototype-chain.test.ts",
     "packages/js-runtime/test/ordinary-object-proxy-intrinsics.test.ts",
     "packages/js-runtime/test/ordinary-object-proxy-realms.test.ts",
+    "packages/js-runtime/test/ordinary-object-pruned-intrinsics.test.ts",
     "packages/js-runtime/test/ordinary-object-regexp-escape.test.ts",
     "packages/js-runtime/test/ordinary-object-regexp-legacy.test.ts",
     "packages/js-runtime/test/ordinary-object-regexp.test.ts",

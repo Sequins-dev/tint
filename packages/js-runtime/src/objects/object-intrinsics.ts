@@ -1,3 +1,4 @@
+import type { ProgramRealmCore } from "./program-realm-core.ts";
 import { groupByProperty } from "./grouping.ts";
 import { addEntriesFromIterable } from "./entry-iteration.ts";
 import { createArray2, createArrayFromList } from "./array-like.ts";
@@ -915,4 +916,10 @@ export function installObjectIntrinsics(
     testIntegrity(args[0], true),
   );
   builtinProperty(global, "Object", constructor, true, true, hooks);
+}
+
+export function installProgramObjectIntrinsics(core: ProgramRealmCore): void {
+  if (core.objectInstalled) return;
+  installObjectIntrinsics(core.object, core.realm, core.hooks);
+  core.objectInstalled = true;
 }

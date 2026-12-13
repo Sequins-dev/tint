@@ -8,8 +8,7 @@ import {
 import type { CompiledClassEntry, CompiledClassSet } from "./model.ts";
 import {
   stringPropertyNames,
-  stringPropertyValues,
-  foldedStringPropertyValues,
+  stringPropertyValueList,
   stringPropertyMaxLengths,
 } from "./string-property-data.ts";
 export interface Character {
@@ -111,9 +110,7 @@ function propertyEnds(
   ignoreCase: boolean,
 ): number[] {
   const index = stringPropertyNames.indexOf(property);
-  const values = ignoreCase
-    ? foldedStringPropertyValues[index]
-    : stringPropertyValues[index];
+  const values = stringPropertyValueList(index, ignoreCase);
   const maxLength = stringPropertyMaxLengths[index];
   if (values === undefined || maxLength === undefined)
     throw "REGEXP_STRING_PROPERTY_INVARIANT";

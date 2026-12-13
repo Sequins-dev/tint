@@ -998,6 +998,7 @@ const dispatchFamilyWords = 2;
 /** Bytes before each record descriptor that hold its dispatch family words
  * and record index. */
 const descriptorPrefixBytes = dispatchFamilyWords * 8 + 8;
+export const nativeRecordDescriptorPrefixBytes = descriptorPrefixBytes;
 /** Codegen analyses that still have a per-function size limit. */
 export type CodegenAnalysis =
   | "slot-homes"

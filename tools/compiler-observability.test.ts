@@ -289,6 +289,25 @@ test("observing a build leaves the image byte-identical and writes every report"
     }
     assert.equal(size.ir?.passes.length, statistics.passes.length);
     assert.match(log, /IR size by pass/);
+    assert.match(log, /__text section:/);
+    assert.ok(size.text);
+    const machText = machOSections(observed).find(
+      (section) => section.section === "__text",
+    );
+    assert.ok(machText);
+    assert.equal(size.text.total, machText.size);
+    assert.equal(
+      size.text.extents.reduce((sum, extent) => sum + extent.byteLength, 0),
+      size.text.total,
+    );
+    assert.equal(
+      Object.values(size.text.byKind).reduce((sum, bytes) => sum + bytes, 0),
+      size.text.total,
+    );
+    assert.equal(size.text.byKind.startup, 4096);
+    assert.ok((size.text.byKind.code ?? 0) > 0);
+    assert.ok((size.text.byKind["stack-maps"] ?? 0) > 0);
+    assert.ok((size.text.byKind["record-descriptors"] ?? 0) > 0);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -707,6 +726,31 @@ test("code size comparison groups instances and gates growth", () => {
   const text = formatCodeSizeComparison(comparison);
   assert.match(text, /total 150 -> 190 bytes: \+40 \(\+26\.67%\)/);
   assert.match(text, /1 functions grown:\n\s+\+60/);
+  const withTextComparison = compareCodeSize(
+    {
+      ...base,
+      text: {
+        total: 1000,
+        byKind: { code: 150, "string-literals": 800, startup: 50 },
+        extents: [],
+        largestStrings: [],
+      },
+    },
+    {
+      ...head,
+      text: {
+        total: 440,
+        byKind: { code: 190, "string-literals": 200, startup: 50 },
+        extents: [],
+        largestStrings: [],
+      },
+    },
+  );
+  assert.equal(withTextComparison.text?.base, 1000);
+  assert.equal(withTextComparison.text?.head, 440);
+  const withTextFormatted = formatCodeSizeComparison(withTextComparison);
+  assert.match(withTextFormatted, /__text 1000 -> 440 bytes: -560 \(-56%\)/);
+  assert.match(withTextFormatted, /string-literals\s+800 ->\s+200\s+-600/);
   const directory = mkdtempSync(join(tmpdir(), "tint-code-size-"));
   try {
     writeFileSync(join(directory, "base.json"), JSON.stringify(base));

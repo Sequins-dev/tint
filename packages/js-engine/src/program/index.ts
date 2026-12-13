@@ -60,7 +60,10 @@ import {
   moduleHasExplicitAnnotations,
   type ImportedTypeDeclaration,
 } from "../lowering/type-contracts.ts";
-import { createGeneralIntrinsicPlan } from "./intrinsics.ts";
+import {
+  createGeneralIntrinsicPlan,
+  type ClosedWorldIntrinsicPlan,
+} from "./intrinsics.ts";
 import {
   planFunctionFallback,
   planTypedCompanions,
@@ -1241,6 +1244,18 @@ function lowerGeneralProgram(
   const useIdleMemory =
     eventLoop !== undefined && eventLoop.memory !== undefined;
   const useGcTrace = useIdleMemory && options.sharedMemory !== undefined;
+  const rawClosedWorldPlan = installers.closedWorldPlan();
+  const closedWorldPlan =
+    rawClosedWorldPlan.closedWorld &&
+    options.evalService === undefined &&
+    options.nodeVm === undefined &&
+    workers === undefined &&
+    request.boundaries.length === 0 &&
+    mixed === undefined &&
+    companions === undefined &&
+    !typedWorkerEntry
+      ? rawClosedWorldPlan
+      : undefined;
   const text = generalHostSource(
     imports,
     creates,
@@ -1275,6 +1290,7 @@ function lowerGeneralProgram(
     blockingJobs,
     useIdleMemory,
     useGcTrace,
+    closedWorldPlan,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -2191,15 +2207,62 @@ function generalHostSource(
   },
   useIdleMemory: boolean = false,
   useGcTrace: boolean = false,
+  closedWorld?: ClosedWorldIntrinsicPlan,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
   const programInstallers: string[] = [];
+  function addProgramImport(name: string): void {
+    if (!programInstallers.includes(name)) programInstallers.push(name);
+  }
+  function emitPrunedOne(
+    target: string,
+    name: string,
+    length: number,
+    label: string,
+  ): void {
+    addProgramImport("installPrunedMethod");
+    installs +=
+      " installPrunedMethod(" +
+      target +
+      "," +
+      quoteString(name) +
+      "," +
+      String(length) +
+      ",realm,hooks," +
+      quoteString(label) +
+      ");\n";
+  }
+  function emitPrunedMany(
+    target: string,
+    prefix: string,
+    names: readonly string[],
+    lengths: readonly number[],
+  ): void {
+    addProgramImport("installPrunedMethods");
+    let lengthLiterals = "";
+    for (let i = 0; i < lengths.length; i++) {
+      const len = lengths[i];
+      if (len === undefined) continue;
+      if (i > 0) lengthLiterals += ",";
+      lengthLiterals += String(len);
+    }
+    installs +=
+      " installPrunedMethods(" +
+      target +
+      "," +
+      quoteString(prefix) +
+      "," +
+      quoteStringArray(names) +
+      ",[" +
+      lengthLiterals +
+      "],realm,hooks);\n";
+  }
   for (const installer of installers) {
     if (installer === undefined) throw "general installer invariant";
     if (installer === "installPromiseIntrinsics") {
       installs += " installProgramPromiseIntrinsics(core);\n";
-      programInstallers.push("installProgramPromiseIntrinsics");
+      addProgramImport("installProgramPromiseIntrinsics");
       continue;
     }
     if (installer === "installObjectIntrinsics") {
@@ -2207,26 +2270,116 @@ function generalHostSource(
       continue;
     }
     if (installer === "installArrayIntrinsics") {
+      if (closedWorld !== undefined) {
+        addProgramImport("installProgramArrayCoreIntrinsics");
+        installs +=
+          " {const arrayCtor=installProgramArrayCoreIntrinsics(core);\n";
+        if (closedWorld.arrayPrototypeCore) {
+          addProgramImport("installArrayPrototypeCoreMethods");
+          installs += " installArrayPrototypeCoreMethods(realm,hooks);\n";
+        } else {
+          emitPrunedMany(
+            "realm.arrayPrototype",
+            "Array.prototype",
+            [
+              "push",
+              "pop",
+              "shift",
+              "unshift",
+              "splice",
+              "at",
+              "slice",
+              "fill",
+              "copyWithin",
+              "reverse",
+              "indexOf",
+              "lastIndexOf",
+              "includes",
+              "find",
+              "findIndex",
+              "findLast",
+              "findLastIndex",
+              "every",
+              "some",
+              "forEach",
+              "reduce",
+              "reduceRight",
+              "filter",
+              "map",
+              "toLocaleString",
+            ],
+            [
+              1, 0, 0, 1, 2, 1, 2, 1, 2, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+              1, 1, 0,
+            ],
+          );
+        }
+        if (closedWorld.arrayComposition) {
+          addProgramImport("installArrayComposition");
+          installs += " installArrayComposition(realm,hooks);\n";
+        } else {
+          emitPrunedMany(
+            "realm.arrayPrototype",
+            "Array.prototype",
+            ["concat", "flat", "flatMap"],
+            [1, 0, 1],
+          );
+        }
+        if (closedWorld.arrayCopying) {
+          addProgramImport("installArrayCopying");
+          installs += " installArrayCopying(realm,hooks);\n";
+        } else {
+          emitPrunedMany(
+            "realm.arrayPrototype",
+            "Array.prototype",
+            ["toReversed", "toSorted", "toSpliced", "with"],
+            [0, 1, 2, 2],
+          );
+        }
+        if (closedWorld.arraySorting) {
+          addProgramImport("installArraySorting");
+          installs += " installArraySorting(realm,hooks);\n";
+        } else {
+          emitPrunedOne(
+            "realm.arrayPrototype",
+            "sort",
+            1,
+            "Array.prototype.sort",
+          );
+        }
+        if (closedWorld.arraySyncFactories) {
+          addProgramImport("installArraySyncFactories");
+          installs += " installArraySyncFactories(arrayCtor,realm,hooks);\n";
+        } else {
+          emitPrunedMany("arrayCtor", "Array", ["of", "from"], [0, 1]);
+        }
+        if (closedWorld.arrayFromAsync) {
+          addProgramImport("installArrayFromAsyncFactory");
+          installs += " installArrayFromAsyncFactory(arrayCtor,realm,hooks);\n";
+        } else {
+          emitPrunedOne("arrayCtor", "fromAsync", 1, "Array.fromAsync");
+        }
+        installs += ' }\n core.installed.add("installArrayIntrinsics");\n';
+        continue;
+      }
       installs += " installProgramArrayIntrinsics(core);\n";
-      programInstallers.push("installProgramArrayIntrinsics");
+      addProgramImport("installProgramArrayIntrinsics");
       continue;
     }
     if (installer === "installArrayBufferIntrinsics") {
       installs += " installProgramArrayBufferIntrinsics(core);\n";
-      programInstallers.push("installProgramArrayBufferIntrinsics");
+      addProgramImport("installProgramArrayBufferIntrinsics");
       continue;
     }
     if (installer === "installTypedArrayIntrinsics") {
       installs += " installProgramTypedArrayIntrinsics(core);\n";
-      programInstallers.push("installProgramTypedArrayIntrinsics");
+      addProgramImport("installProgramTypedArrayIntrinsics");
       continue;
     }
     if (installer === "installSharedArrayBufferIntrinsics") {
       if (workers !== undefined || !useSharedMemory) continue;
-      programInstallers.push(
-        "installSharedArrayBufferIntrinsics",
-        "rejectUnsupportedExecution",
-      );
+      addProgramImport("installSharedArrayBufferIntrinsics");
+      addProgramImport("rejectUnsupportedExecution");
       installs += useWeakStorage
         ? ' {const shared=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:Number.MAX_SAFE_INTEGER,maxReservedBytes:Number.MAX_SAFE_INTEGER},nativeSharedAtomicMemoryHost(),undefined,{createWeakSlot:(key:unknown,value:unknown,ephemeron:boolean):unknown=>createWeakSlot(key,value,ephemeron),weakSlotKey:(cell:unknown):unknown=>weakSlotKey(cell),collectGarbage:():void=>{collectGarbage();}});if(!shared.ok)rejectUnsupportedExecution(realm);else installSharedArrayBufferIntrinsics(object,realm,hooks,shared.value);}\n core.installed.add("installSharedArrayBufferIntrinsics");\n'
         : ' {const shared=createNativeSharedBlockService(nativeSharedMemoryHost(),{pageSize:16384,maxBlocks:Number.MAX_SAFE_INTEGER,maxReservedBytes:Number.MAX_SAFE_INTEGER},nativeSharedAtomicMemoryHost());if(!shared.ok)rejectUnsupportedExecution(realm);else installSharedArrayBufferIntrinsics(object,realm,hooks,shared.value);}\n core.installed.add("installSharedArrayBufferIntrinsics");\n';
@@ -2234,7 +2387,7 @@ function generalHostSource(
     }
     if (installer === "installAtomicsIntrinsics") {
       if (workers !== undefined) continue;
-      programInstallers.push("installAtomicsIntrinsics");
+      addProgramImport("installAtomicsIntrinsics");
       installs +=
         ' installAtomicsIntrinsics(object,realm,hooks,{lockFree1:true,lockFree2:true,lockFree8:true});\n core.installed.add("installAtomicsIntrinsics");\n';
       continue;
@@ -2255,14 +2408,209 @@ function generalHostSource(
       installer === "installPrimitiveIntrinsics" &&
       dateTimeZonePath !== undefined
     ) {
-      programInstallers.push("installDateTimeZone");
+      addProgramImport("installDateTimeZone");
       installs +=
         " realm.wallClockMilliseconds=():number=>wallClockMilliseconds();\n" +
         " {const tzBytes=readFile<number>(createNativeFileHost()," +
         quoteString(dateTimeZonePath) +
         ",1048576);if(tzBytes.ok){const tzZone=createTzifZone(tzBytes.value);if(tzZone.ok)installDateTimeZone(realm,tzZone.value);}}\n";
     }
-    programInstallers.push(installer);
+    if (
+      installer === "installPrimitiveIntrinsics" &&
+      closedWorld !== undefined
+    ) {
+      if (closedWorld.date) {
+        addProgramImport("installDateIntrinsics");
+        installs += " installDateIntrinsics(object,realm,hooks);\n";
+      }
+      if (closedWorld.bigInt) {
+        addProgramImport("installBigIntIntrinsics");
+        installs += " installBigIntIntrinsics(object,realm,hooks);\n";
+      }
+      if (closedWorld.uri) {
+        addProgramImport("installURIIntrinsics");
+        installs += " installURIIntrinsics(object,realm,hooks);\n";
+      }
+      if (closedWorld.json) {
+        addProgramImport("installJSONCore");
+        installs += " {const jsonObj=installJSONCore(object,realm,hooks);\n";
+        if (closedWorld.jsonStringify) {
+          addProgramImport("installJSONStringifyMethod");
+          installs += " installJSONStringifyMethod(jsonObj,realm,hooks);\n";
+        } else {
+          emitPrunedOne("jsonObj", "stringify", 3, "JSON.stringify");
+        }
+        if (closedWorld.jsonParse) {
+          addProgramImport("installJSONParseMethod");
+          installs += " installJSONParseMethod(jsonObj,realm,hooks);\n";
+        } else {
+          emitPrunedOne("jsonObj", "parse", 2, "JSON.parse");
+        }
+        installs += " }\n";
+      }
+      addProgramImport("installCorePrimitiveIntrinsics");
+      installs += " installCorePrimitiveIntrinsics(object,realm,hooks);\n";
+      if (closedWorld.numberFormattingBasic) {
+        addProgramImport("installNumberFormattingBasic");
+        installs += " installNumberFormattingBasic(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.numberPrototype",
+          "Number.prototype",
+          ["toFixed", "toExponential", "toPrecision"],
+          [1, 1, 1],
+        );
+      }
+      if (closedWorld.numberLocaleString) {
+        addProgramImport("installNumberLocaleString");
+        installs += " installNumberLocaleString(realm,hooks);\n";
+      } else {
+        emitPrunedOne(
+          "realm.numberPrototype",
+          "toLocaleString",
+          0,
+          "Number.prototype.toLocaleString",
+        );
+      }
+      if (closedWorld.stringRegExp) {
+        addProgramImport("installStringRegExpMethods");
+        installs += " installStringRegExpMethods(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.stringPrototype",
+          "String.prototype",
+          ["split", "replace", "replaceAll", "match", "matchAll", "search"],
+          [2, 2, 2, 1, 1, 1],
+        );
+      }
+      if (closedWorld.stringHTML) {
+        addProgramImport("installStringHTMLMethods");
+        installs += " installStringHTMLMethods(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.stringPrototype",
+          "String.prototype",
+          [
+            "anchor",
+            "big",
+            "blink",
+            "bold",
+            "fixed",
+            "fontcolor",
+            "fontsize",
+            "italics",
+            "link",
+            "small",
+            "strike",
+            "sub",
+            "sup",
+          ],
+          [1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 0, 0],
+        );
+      }
+      if (closedWorld.stringBasicCasing) {
+        addProgramImport("installStringBasicCasingMethods");
+        installs += " installStringBasicCasingMethods(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.stringPrototype",
+          "String.prototype",
+          ["toLowerCase", "toUpperCase"],
+          [0, 0],
+        );
+      }
+      if (closedWorld.stringLocaleCasing) {
+        addProgramImport("installStringLocaleCasingMethods");
+        installs += " installStringLocaleCasingMethods(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.stringPrototype",
+          "String.prototype",
+          ["toLocaleLowerCase", "toLocaleUpperCase"],
+          [0, 0],
+        );
+      }
+      if (closedWorld.stringLocaleCompare) {
+        addProgramImport("installStringLocaleCompare");
+        installs += " installStringLocaleCompare(realm,hooks);\n";
+      } else {
+        emitPrunedOne(
+          "realm.stringPrototype",
+          "localeCompare",
+          1,
+          "String.prototype.localeCompare",
+        );
+      }
+      if (closedWorld.stringNormalize) {
+        addProgramImport("installStringNormalizeMethod");
+        installs += " installStringNormalizeMethod(realm,hooks);\n";
+      } else {
+        emitPrunedOne(
+          "realm.stringPrototype",
+          "normalize",
+          0,
+          "String.prototype.normalize",
+        );
+      }
+      installs += ' core.installed.add("installPrimitiveIntrinsics");\n';
+      continue;
+    }
+    if (
+      installer === "installIteratorConstructor" &&
+      closedWorld !== undefined
+    ) {
+      addProgramImport("installIteratorConstructorBase");
+      installs +=
+        " {const iteratorCtor=installIteratorConstructorBase(object,realm,hooks);\n";
+      if (closedWorld.iteratorFrom) {
+        addProgramImport("installIteratorFrom");
+        installs += " installIteratorFrom(iteratorCtor,realm,hooks);\n";
+      } else {
+        emitPrunedOne("iteratorCtor", "from", 1, "Iterator.from");
+      }
+      if (closedWorld.iteratorConsumers) {
+        addProgramImport("installIteratorConsumers");
+        installs += " installIteratorConsumers(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.iteratorPrototype",
+          "Iterator.prototype",
+          ["toArray", "forEach", "some", "every", "find", "reduce"],
+          [0, 1, 1, 1, 1, 1],
+        );
+      }
+      if (closedWorld.iteratorSearch) {
+        addProgramImport("installIteratorSearch");
+        installs += " installIteratorSearch(realm,hooks);\n";
+      } else {
+        emitPrunedMany(
+          "realm.iteratorPrototype",
+          "Iterator.prototype",
+          ["includes", "join"],
+          [1, 1],
+        );
+      }
+      if (closedWorld.iteratorHelpers) {
+        addProgramImport("installIteratorHelpers");
+        installs += " installIteratorHelpers(realm,hooks,iteratorCtor);\n";
+      } else {
+        emitPrunedMany(
+          "realm.iteratorPrototype",
+          "Iterator.prototype",
+          ["map", "filter", "flatMap", "take", "drop", "chunks", "windows"],
+          [1, 1, 1, 1, 1, 1, 1],
+        );
+        emitPrunedMany(
+          "iteratorCtor",
+          "Iterator",
+          ["concat", "zip", "zipKeyed"],
+          [0, 1, 1],
+        );
+      }
+      installs += ' }\n core.installed.add("installIteratorConstructor");\n';
+      continue;
+    }
+    addProgramImport(installer);
     const extraArgs =
       installer === "installMathIntrinsics"
         ? useRandom

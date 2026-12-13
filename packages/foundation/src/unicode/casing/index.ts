@@ -21,9 +21,23 @@ function requiredProperty(name: string): string {
   if (ranges === undefined) throw "UNICODE_CASING_PROPERTY_INVARIANT";
   return ranges;
 }
-const cased = requiredProperty("Cased");
-const ignorable = requiredProperty("Case_Ignorable");
-const softDotted = requiredProperty("Soft_Dotted");
+let cachedCased: string | undefined = undefined;
+let cachedIgnorable: string | undefined = undefined;
+let cachedSoftDotted: string | undefined = undefined;
+function getCased(): string {
+  if (cachedCased === undefined) cachedCased = requiredProperty("Cased");
+  return cachedCased;
+}
+function getIgnorable(): string {
+  if (cachedIgnorable === undefined)
+    cachedIgnorable = requiredProperty("Case_Ignorable");
+  return cachedIgnorable;
+}
+function getSoftDotted(): string {
+  if (cachedSoftDotted === undefined)
+    cachedSoftDotted = requiredProperty("Soft_Dotted");
+  return cachedSoftDotted;
+}
 
 /** O(1) inline casing for common BMP European ranges (Latin-1, Latin Extended-A
  * 0x0100..0x0131, Greek 0x0386..0x03ce); returns 0 if unchanged, > 0 for single
@@ -109,8 +123,8 @@ function precedingCased(text: string, offset: number): boolean {
         point = ((high - 0xd800) << 10) + (point - 0xdc00) + 0x10000;
       }
     }
-    if (!containsUnicodeRangeSet(ignorable, point))
-      return containsUnicodeRangeSet(cased, point);
+    if (!containsUnicodeRangeSet(getIgnorable(), point))
+      return containsUnicodeRangeSet(getCased(), point);
   }
   return false;
 }
@@ -130,8 +144,8 @@ function followingCased(text: string, offset: number): boolean {
         point = ((point - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
       }
     }
-    if (!containsUnicodeRangeSet(ignorable, point))
-      return containsUnicodeRangeSet(cased, point);
+    if (!containsUnicodeRangeSet(getIgnorable(), point))
+      return containsUnicodeRangeSet(getCased(), point);
   }
   return false;
 }
@@ -436,7 +450,11 @@ function afterBase(text: string, offset: number, dotted: boolean): boolean {
         point = (high - 0xd800) * 1024 + point - 0xdc00 + 65536;
       }
     }
-    if (dotted ? containsUnicodeRangeSet(softDotted, point) : point === 0x0049)
+    if (
+      dotted
+        ? containsUnicodeRangeSet(getSoftDotted(), point)
+        : point === 0x0049
+    )
       return true;
     const combining = canonicalCombiningClass(point);
     if (combining === 0 || combining === 230) return false;

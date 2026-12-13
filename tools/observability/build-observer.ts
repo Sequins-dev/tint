@@ -11,7 +11,11 @@ import {
   type PassEvent,
   type PassReport,
 } from "@tint/ir/optimization";
-import type { BuildRequest, ImageFunctionRange } from "@tint/compiler/build";
+import type {
+  BuildRequest,
+  ImageFunctionRange,
+  ImageTextLayout,
+} from "@tint/compiler/build";
 import type { LocatedRemark } from "@tint/compiler/native";
 import { formatFunction, functionSize } from "../ir-dump/format.ts";
 import {
@@ -188,6 +192,7 @@ export function createBuildObservation(
       removed: string[];
     }[] = [];
   let emitted: readonly ImageFunctionRange[] | undefined,
+    emittedExtents: ImageTextLayout | undefined,
     tracked = new Map<string, Tracked>(),
     inputSize: { instructions: number; blocks: number } | undefined,
     clock = 0;
@@ -394,6 +399,9 @@ export function createBuildObservation(
             onEmittedFunctions: (functions: readonly ImageFunctionRange[]) => {
               emitted = functions;
             },
+            onEmittedExtents: (layout: ImageTextLayout) => {
+              emittedExtents = layout;
+            },
           }
         : {}),
     },
@@ -453,6 +461,7 @@ export function createBuildObservation(
           inputSize,
           irPasses,
           (fn) => (fn.module === "program" ? sourceName(fn.name) : undefined),
+          emittedExtents,
         );
         writeFileSync(
           output + ".code-size.json",

@@ -7,7 +7,7 @@ import {
   tangent,
 } from "@tint/foundation/numeric/binary64-trigonometry";
 import { numberAtan, numberAtan2 } from "./number-angle.ts";
-const pi = Math.PI,
+const pi = 3.141592653589793,
   turn = 2 * pi,
   degree = pi / 180,
   dayMS = 86400000;

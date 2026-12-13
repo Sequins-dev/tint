@@ -1,3 +1,4 @@
+import type { ProgramRealmCore } from "./program-realm-core.ts";
 import { speciesConstructor } from "./species.ts";
 import { constructObject } from "./call.ts";
 import {
@@ -360,4 +361,12 @@ export function installArrayBufferIntrinsics(
   transfer("transfer", "preserve-resizability");
   transfer("transferToFixedLength", "fixed-length");
   transfer("transferToImmutable", "immutable");
+}
+
+export function installProgramArrayBufferIntrinsics(
+  core: ProgramRealmCore,
+): void {
+  if (core.arrayBufferInstalled) return;
+  installArrayBufferIntrinsics(core.object, core.realm, core.hooks);
+  core.arrayBufferInstalled = true;
 }

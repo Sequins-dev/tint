@@ -23,6 +23,7 @@ import {
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
+import type { ProgramRealmCore } from "./program-realm-core.ts";
 import {
   builtinFunctionMetadata,
   builtinFunction,
@@ -449,4 +450,16 @@ export function installPromiseIntrinsics(
   );
   builtinProperty(global, "Promise", constructor, true, true, hooks);
   return constructor;
+}
+
+export function installProgramPromiseIntrinsics(core: ProgramRealmCore): void {
+  const { object, realm, hooks } = core;
+  if (realm.promiseConstructor === undefined)
+    installPromiseIntrinsics(
+      object,
+      realm,
+      hooks,
+      realm.promiseRejectionTracker,
+    );
+  core.installed.add("installPromiseIntrinsics");
 }

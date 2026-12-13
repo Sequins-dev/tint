@@ -87,7 +87,16 @@ export {
 export { installSetIntrinsics } from "./set-intrinsics.ts";
 export { installMapIntrinsics } from "./map-intrinsics.ts";
 export { installIteratorConstructor } from "./iterator-constructor.ts";
-export { installRegExpIntrinsics, isRegExpValue } from "./regexp-intrinsics.ts";
+export { installIteratorConstructorBase } from "./iterator-constructor-base.ts";
+export { installIteratorFrom } from "./iterator-from.ts";
+export { installIteratorConsumers } from "./iterator-consumers.ts";
+export { installIteratorSearch } from "./iterator-search.ts";
+export { installIteratorHelpers } from "./iterator-helpers.ts";
+export {
+  installRegExpIntrinsics,
+  installProgramRegExpIntrinsics,
+} from "./regexp-intrinsics.ts";
+export { isRegExpValue } from "./regexp-check.ts";
 export { createRegExpLiteral } from "./regexp-runtime.ts";
 export type { RegExpData } from "./regexp-data.ts";
 export {
@@ -299,6 +308,35 @@ export {
 export { objectValueHasProperty } from "./membership.ts";
 export { looselyEqual, looselyEqualOrThrow } from "./equality.ts";
 export { installPrimitiveIntrinsics } from "./primitive-intrinsics.ts";
+export { installCorePrimitiveIntrinsics } from "./primitive-core.ts";
+export { installDateIntrinsics } from "./date-intrinsics.ts";
+export { installBigIntIntrinsics } from "./bigint-intrinsics.ts";
+export { installURIIntrinsics } from "./uri-intrinsics.ts";
+export { installJSONIntrinsics } from "./json-intrinsics.ts";
+export {
+  installJSONCore,
+  installJSONParseMethod,
+} from "./json-parse-intrinsic.ts";
+export { installJSONStringifyMethod } from "./json-stringify-intrinsic.ts";
+export { installNumberFormattingBasic } from "./number-format.ts";
+export {
+  installNumberLocaleString,
+  installNumberFormattingMethods,
+} from "./number-locale-format.ts";
+export { installStringRegExpMethods } from "./string-regexp.ts";
+export { installStringHTMLMethods } from "./string-html.ts";
+export { installStringBasicCasingMethods } from "./string-casing.ts";
+export {
+  installStringLocaleCasingMethods,
+  installStringCasingMethods,
+} from "./string-locale-casing.ts";
+export { installStringLocaleCompare } from "./intl-collator.ts";
+export { installStringNormalizeMethod } from "./string-normalize.ts";
+export {
+  prunedIntrinsicError,
+  installPrunedMethod,
+  installPrunedMethods,
+} from "./pruned-intrinsics.ts";
 export { installMathIntrinsics } from "./math-intrinsics.ts";
 export { toObjectValue, requireObjectCoercible } from "./boxing.ts";
 export {
@@ -472,8 +510,24 @@ export {
   type ArgumentsParameterMap,
 } from "./arguments.ts";
 export { createArrayObject, type ArrayObjectHooks } from "./arrays.ts";
-export { installArrayIntrinsics } from "./array-intrinsics.ts";
-export { installObjectIntrinsics } from "./object-intrinsics.ts";
+export {
+  installArrayIntrinsics,
+  installProgramArrayIntrinsics,
+} from "./array-intrinsics.ts";
+export {
+  installArrayCoreIntrinsics,
+  installProgramArrayCoreIntrinsics,
+} from "./array-core.ts";
+export { installArrayPrototypeCoreMethods } from "./array-prototype-methods.ts";
+export { installArrayComposition } from "./array-composition.ts";
+export { installArrayCopying } from "./array-copying.ts";
+export { installArraySorting } from "./array-sorting.ts";
+export { installArraySyncFactories } from "./array-sync-factories.ts";
+export { installArrayFromAsyncFactory } from "./array-factories.ts";
+export {
+  installObjectIntrinsics,
+  installProgramObjectIntrinsics,
+} from "./object-intrinsics.ts";
 export { createBoundFunction } from "./bound-functions.ts";
 export { installFunctionIntrinsics } from "./function-intrinsics.ts";
 
@@ -687,18 +741,17 @@ export {
   type ClassFieldDecoration,
 } from "./class-decorators.ts";
 export {
-  ecmascriptConstructorGroups,
   programRealmCore,
   createProgramRealmCore,
-  installProgramObjectIntrinsics,
-  installProgramConstructorGroup,
-  installProgramArrayBufferIntrinsics,
-  installProgramTypedArrayIntrinsics,
-  installProgramPromiseIntrinsics,
-  installProgramArrayIntrinsics,
-  installProgramErrorIntrinsics,
-  installProgramRegExpIntrinsics,
   type ProgramRealmCore,
+} from "./program-realm-core.ts";
+export { installProgramErrorIntrinsics } from "./errors.ts";
+export { installProgramArrayBufferIntrinsics } from "./array-buffer.ts";
+export { installProgramTypedArrayIntrinsics } from "./typed-array-intrinsics.ts";
+export { installProgramPromiseIntrinsics } from "./promise-intrinsics.ts";
+export {
+  ecmascriptConstructorGroups,
+  installProgramConstructorGroup,
 } from "./program-realm.ts";
 export {
   acceptsPropertyContractValue,

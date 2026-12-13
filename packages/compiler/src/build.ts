@@ -53,6 +53,7 @@ import {
 import type { PreparedLoweringExecutor } from "@tint/ts-native/scalar";
 import {
   emitModule,
+  nativeRecordDescriptorPrefixBytes,
   type Emission,
   type EmissionOptions,
   type EmissionRange,
@@ -69,6 +70,45 @@ export interface ImageFunctionRange {
   readonly name: string;
   readonly offset: number;
   readonly byteLength: number;
+}
+/** A category of bytes in the executable's `__text` section. */
+export type ImageExtentKind =
+  | "startup"
+  | "code"
+  | "helpers"
+  | "callback-thunks"
+  | "cell-helpers"
+  | "string-literals"
+  | "record-descriptors"
+  | "dispatch-sets"
+  | "signatures"
+  | "managed-imports"
+  | "stack-maps"
+  | "diagnostics"
+  | "cstrings"
+  | "trace-table"
+  | "padding";
+/** One attributed byte-count slice of `__text` (see onEmittedExtents). */
+export interface ImageTextExtent {
+  readonly module: "image" | "allocator" | "runtime" | "program";
+  readonly kind: ImageExtentKind;
+  readonly offset: number;
+  readonly byteLength: number;
+  readonly count?: number;
+}
+/** One large read-only string literal inside `__text` (e.g. Unicode/CLDR tables). */
+export interface ImageStringSample {
+  readonly module: "allocator" | "runtime" | "program";
+  readonly offset: number;
+  readonly byteLength: number;
+  readonly length: number;
+  readonly preview: string;
+}
+/** Complete byte attribution of the executable's `__text` payload. */
+export interface ImageTextLayout {
+  readonly textBytes: number;
+  readonly extents: readonly ImageTextExtent[];
+  readonly largestStrings: readonly ImageStringSample[];
 }
 /** A program operation range at an image offset (see onOperationRanges). */
 export interface ImageOperationRange extends NativeOperationRange {
@@ -95,6 +135,7 @@ import type { ModuleIR } from "@tint/ir/scalar";
 import {
   planHostedEntry,
   type HostDiagnostics,
+  type HostedDiagnostics,
   type HostSignpostSite,
 } from "@tint/codegen/aarch64/startup";
 import { signpostNames } from "@tint/codegen/aarch64/diagnostics";
@@ -228,6 +269,10 @@ export interface BuildRequest extends ModuleRequest {
   readonly onEmittedFunctions?: (
     functions: readonly ImageFunctionRange[],
   ) => void;
+  /** Analysis tooling: full byte breakdown of the executable's `__text`
+   * payload (function code, helpers, literal pools, descriptors, stack maps,
+   * diagnostics and trace tables). */
+  readonly onEmittedExtents?: (layout: ImageTextLayout) => void;
   /** Diagnostics: observes the program's optimization (pass events and
    * remarks); the emitted image is unchanged. */
   readonly optimizationObserver?: ProgramOptimizationObserver;
@@ -2391,6 +2436,25 @@ function linkHostedImage(
       traceTable = table.value;
     }
   }
+  const reportExtents = request.onEmittedExtents;
+  if (reportExtents !== undefined) {
+    reportExtents(
+      collectAArch64TextLayout(
+        hostedCode.byteLength + (traceTable?.length ?? 0),
+        hosted.value.moduleOffsets,
+        [compiled.allocator, compiled.runtime.native, programNative],
+        [
+          compiled.allocator.code.length,
+          compiled.runtime.native.code.length,
+          programCode?.byteLength ?? programNative.code.length,
+        ],
+        hostedDiagnostics,
+        traceTable === undefined
+          ? undefined
+          : { offset: hostedCode.byteLength, byteLength: traceTable.length },
+      ),
+    );
+  }
   const references: AArch64AddressReference[] = [];
   for (const reference of hosted.value.imports) {
     if (reference === undefined) throw "image reference invariant";
@@ -2802,4 +2866,275 @@ function collectorSignposts(
   }
   if (sites.length === 0) return "no collector functions to signpost";
   return sites;
+}
+function stringLiteralPreview(value: string): string {
+  const limit = 72;
+  const end = value.length < limit ? value.length : limit;
+  let out = "";
+  for (let i = 0; i < end; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) out += value.charAt(i);
+    else if (code === 10) out += "\\n";
+    else if (code === 13) out += "\\r";
+    else if (code === 9) out += "\\t";
+    else out += "\\x" + (code < 16 ? "0" : "") + code.toString(16);
+  }
+  if (value.length > limit) out += "...";
+  return out;
+}
+function collectAArch64TextLayout(
+  textBytes: number,
+  moduleOffsets: readonly number[],
+  natives: readonly NativeModule[],
+  moduleLengths: readonly number[],
+  diagnostics: HostedDiagnostics | undefined,
+  traceTable:
+    { readonly offset: number; readonly byteLength: number } | undefined,
+): ImageTextLayout {
+  const extents: ImageTextExtent[] = [];
+  const largestStrings: ImageStringSample[] = [];
+  let attributed = 0;
+  function pushExtent(
+    module: "image" | "allocator" | "runtime" | "program",
+    kind: ImageExtentKind,
+    offset: number,
+    byteLength: number,
+    count?: number,
+  ): void {
+    if (byteLength <= 0) return;
+    attributed += byteLength;
+    if (count === undefined) extents.push({ module, kind, offset, byteLength });
+    else extents.push({ module, kind, offset, byteLength, count });
+  }
+  const firstModuleOffset = moduleOffsets[0];
+  if (firstModuleOffset !== undefined && firstModuleOffset > 0)
+    pushExtent("image", "startup", 0, firstModuleOffset);
+  for (let index = 0; index < natives.length; index++) {
+    const native = natives[index];
+    const base = moduleOffsets[index];
+    const moduleLength = moduleLengths[index];
+    if (
+      native === undefined ||
+      base === undefined ||
+      moduleLength === undefined
+    )
+      continue;
+    const module: "allocator" | "runtime" | "program" =
+      index === 0 ? "allocator" : index === 1 ? "runtime" : "program";
+    const beforeModule = attributed;
+    let codeBytes = 0;
+    let codeCount = 0;
+    let codeStart = -1;
+    for (const fn of native.functions) {
+      if (fn === undefined || fn.import === true) continue;
+      if (codeStart < 0 || fn.offset < codeStart) codeStart = fn.offset;
+      codeBytes += fn.byteLength;
+      codeCount += 1;
+    }
+    pushExtent(
+      module,
+      "code",
+      base + (codeStart < 0 ? 0 : codeStart),
+      codeBytes,
+      codeCount,
+    );
+    let helperBytes = 0;
+    let helperStart = -1;
+    for (const helper of native.helpers) {
+      if (helper === undefined) continue;
+      if (helperStart < 0 || helper.offset < helperStart)
+        helperStart = helper.offset;
+      helperBytes += helper.byteLength;
+    }
+    pushExtent(
+      module,
+      "helpers",
+      base + (helperStart < 0 ? 0 : helperStart),
+      helperBytes,
+      native.helpers.length,
+    );
+    const thunks = native.callbackThunks;
+    if (thunks !== undefined && thunks.byteLength > 0)
+      pushExtent(
+        module,
+        "callback-thunks",
+        base + thunks.offset,
+        thunks.byteLength,
+        thunks.thunks.length,
+      );
+    let cellBytes = 0;
+    let cellStart = -1;
+    for (const cell of native.cellHelpers) {
+      if (cell === undefined) continue;
+      if (cellStart < 0 || cell.offset < cellStart) cellStart = cell.offset;
+      cellBytes += cell.byteLength;
+    }
+    pushExtent(
+      module,
+      "cell-helpers",
+      base + (cellStart < 0 ? 0 : cellStart),
+      cellBytes,
+      native.cellHelpers.length,
+    );
+    let stringBytes = 0;
+    let stringStart = -1;
+    for (const literal of native.strings) {
+      if (literal === undefined) continue;
+      if (stringStart < 0 || literal.offset < stringStart)
+        stringStart = literal.offset;
+      stringBytes += literal.byteLength;
+      if (literal.byteLength >= 256) {
+        const sample: ImageStringSample = {
+          module,
+          offset: base + literal.offset,
+          byteLength: literal.byteLength,
+          length: literal.value.length,
+          preview: stringLiteralPreview(literal.value),
+        };
+        let insertAt = largestStrings.length;
+        for (let pos = 0; pos < largestStrings.length; pos++) {
+          const existing = largestStrings[pos];
+          if (
+            existing !== undefined &&
+            sample.byteLength > existing.byteLength
+          ) {
+            insertAt = pos;
+            break;
+          }
+        }
+        if (insertAt < 25) {
+          largestStrings.splice(insertAt, 0, sample);
+          if (largestStrings.length > 25) largestStrings.pop();
+        }
+      }
+    }
+    pushExtent(
+      module,
+      "string-literals",
+      base + (stringStart < 0 ? 0 : stringStart),
+      stringBytes,
+      native.strings.length,
+    );
+    let recordBytes = 0;
+    let recordStart = -1;
+    let recordEnd = -1;
+    for (const record of native.records) {
+      if (record === undefined) continue;
+      const start = record.offset - nativeRecordDescriptorPrefixBytes;
+      const end =
+        record.offset +
+        24 +
+        (record.referenceOffsets.length + record.generalOffsets.length) * 8;
+      if (recordStart < 0 || start < recordStart) recordStart = start;
+      if (end > recordEnd) recordEnd = end;
+      recordBytes += end - start;
+    }
+    pushExtent(
+      module,
+      "record-descriptors",
+      base + (recordStart < 0 ? 0 : recordStart),
+      recordBytes,
+      native.records.length,
+    );
+    let signatureBytes = 0;
+    let signatureStart = -1;
+    for (const signature of native.signatures) {
+      if (signature === undefined) continue;
+      if (signatureStart < 0 || signature.offset < signatureStart)
+        signatureStart = signature.offset;
+      signatureBytes += signature.byteLength;
+    }
+    let managedImportBytes = 0;
+    let managedImportStart = -1;
+    for (const imported of native.managedImports) {
+      if (imported === undefined) continue;
+      if (managedImportStart < 0 || imported.offset < managedImportStart)
+        managedImportStart = imported.offset;
+      managedImportBytes += imported.byteLength;
+    }
+    let stackMapBytes = 0;
+    let stackMapEntries = 0;
+    let stackMapStart = -1;
+    for (const table of native.stackMaps) {
+      if (table === undefined) continue;
+      if (stackMapStart < 0 || table.tableOffset < stackMapStart)
+        stackMapStart = table.tableOffset;
+      stackMapBytes += table.byteLength;
+      stackMapEntries += table.entries;
+    }
+    if (recordEnd >= 0) {
+      let nextStart = moduleLength;
+      if (signatureStart >= recordEnd && signatureStart < nextStart)
+        nextStart = signatureStart;
+      if (managedImportStart >= recordEnd && managedImportStart < nextStart)
+        nextStart = managedImportStart;
+      if (stackMapStart >= recordEnd && stackMapStart < nextStart)
+        nextStart = stackMapStart;
+      if (nextStart > recordEnd)
+        pushExtent(
+          module,
+          "dispatch-sets",
+          base + recordEnd,
+          nextStart - recordEnd,
+        );
+    }
+    pushExtent(
+      module,
+      "signatures",
+      base + (signatureStart < 0 ? 0 : signatureStart),
+      signatureBytes,
+      native.signatures.length,
+    );
+    pushExtent(
+      module,
+      "managed-imports",
+      base + (managedImportStart < 0 ? 0 : managedImportStart),
+      managedImportBytes,
+      native.managedImports.length,
+    );
+    pushExtent(
+      module,
+      "stack-maps",
+      base + (stackMapStart < 0 ? 0 : stackMapStart),
+      stackMapBytes,
+      stackMapEntries,
+    );
+    const moduleAttributed = attributed - beforeModule;
+    if (moduleLength > moduleAttributed)
+      pushExtent(module, "padding", base, moduleLength - moduleAttributed);
+  }
+  if (diagnostics !== undefined) {
+    let routineBytes = 0;
+    let routineStart = -1;
+    for (const routine of diagnostics.routines) {
+      if (routine === undefined) continue;
+      if (routineStart < 0 || routine.offset < routineStart)
+        routineStart = routine.offset;
+      routineBytes += routine.byteLength;
+    }
+    pushExtent(
+      "image",
+      "diagnostics",
+      routineStart < 0 ? 0 : routineStart,
+      routineBytes,
+      diagnostics.routines.length,
+    );
+    if (diagnostics.cstring.byteLength > 0)
+      pushExtent(
+        "image",
+        "cstrings",
+        diagnostics.cstring.offset,
+        diagnostics.cstring.byteLength,
+      );
+  }
+  if (traceTable !== undefined && traceTable.byteLength > 0)
+    pushExtent(
+      "image",
+      "trace-table",
+      traceTable.offset,
+      traceTable.byteLength,
+    );
+  if (textBytes > attributed)
+    pushExtent("image", "padding", 0, textBytes - attributed);
+  return { textBytes, extents, largestStrings };
 }

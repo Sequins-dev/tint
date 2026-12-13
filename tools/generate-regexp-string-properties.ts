@@ -58,25 +58,23 @@ output +=
   "export const stringPropertyNames: readonly string[] = " +
   JSON.stringify(names) +
   ";\n";
-output +=
-  "export const stringPropertyValues: readonly (readonly string[])[] = [\n";
+output += "const stringPropertyPackedValues: readonly string[] = [\n";
 for (const name of names)
   output +=
     JSON.stringify([...new Set(properties.get(name)!)].sort().join("\0")) +
-    '.split("\\0"),\n';
+    ",\n";
 output += "];\n";
 function fold(text: string): string {
   return Array.from(text, (character) =>
     String.fromCodePoint(canonicalize(character.codePointAt(0)!, true)),
   ).join("");
 }
-output +=
-  "export const foldedStringPropertyValues: readonly (readonly string[])[] = [\n";
+output += "const foldedStringPropertyPackedValues: readonly string[] = [\n";
 for (const name of names)
   output +=
     JSON.stringify(
       [...new Set(properties.get(name)!.map(fold))].sort().join("\0"),
-    ) + '.split("\\0"),\n';
+    ) + ",\n";
 output += "];\n";
 output +=
   "export const stringPropertyMaxLengths: readonly number[] = " +
@@ -90,6 +88,26 @@ output +=
     ),
   ) +
   ";\n";
+output += `const cachedStringPropertyValues: (readonly string[] | undefined)[] = [];
+const cachedFoldedStringPropertyValues: (readonly string[] | undefined)[] = [];
+export function stringPropertyValueList(
+  index: number,
+  folded: boolean = false,
+): readonly string[] | undefined {
+  const packed = folded
+    ? foldedStringPropertyPackedValues[index]
+    : stringPropertyPackedValues[index];
+  if (packed === undefined) return undefined;
+  const cache = folded
+    ? cachedFoldedStringPropertyValues
+    : cachedStringPropertyValues;
+  const existing = cache[index];
+  if (existing !== undefined) return existing;
+  const values = packed.split("\\0");
+  cache[index] = values;
+  return values;
+}
+`;
 writeFileSync(
   "packages/foundation/src/regexp/engine/string-property-data.ts",
   output,

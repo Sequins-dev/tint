@@ -15,7 +15,7 @@ import {
   allocateRegExpObject,
   initializeRegExpObject,
 } from "./regexp-runtime.ts";
-import { isRegExpValue } from "./regexp-intrinsics.ts";
+import { isRegExpValue } from "./regexp-check.ts";
 import { substituteMatch } from "./substitution.ts";
 
 function protocolMethod(

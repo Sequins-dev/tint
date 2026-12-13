@@ -45,7 +45,11 @@ function buildHexBytes(): string[] {
     table.push("%" + alphabet.charAt(byte >> 4) + alphabet.charAt(byte & 15));
   return table;
 }
-const hexBytes: readonly string[] = buildHexBytes();
+let cachedHexBytes: readonly string[] | undefined = undefined;
+function getHexBytes(): readonly string[] {
+  if (cachedHexBytes === undefined) cachedHexBytes = buildHexBytes();
+  return cachedHexBytes;
+}
 
 // Encode table entries for ASCII code points 0..127:
 // 0 = passthrough, 1 = percent-encode, 2 = encode as '+' (form space).
@@ -82,22 +86,58 @@ const fragmentEncodeSet = ' "<>`';
 const queryEncodeSet = ' "#<>';
 const specialQueryEncodeSet = " \"#<>'";
 
-const formEncodeTable = buildEncodeTable("form");
-const c0EncodeTable = buildEncodeTable("");
-const userInfoEncodeTable = buildEncodeTable(userInfoEncodeSet);
-const pathEncodeTable = buildEncodeTable(pathEncodeSet);
-const fragmentEncodeTable = buildEncodeTable(fragmentEncodeSet);
-const queryEncodeTable = buildEncodeTable(queryEncodeSet);
-const specialQueryEncodeTable = buildEncodeTable(specialQueryEncodeSet);
+let cachedFormEncodeTable: Uint8Array | undefined = undefined;
+let cachedC0EncodeTable: Uint8Array | undefined = undefined;
+let cachedUserInfoEncodeTable: Uint8Array | undefined = undefined;
+let cachedPathEncodeTable: Uint8Array | undefined = undefined;
+let cachedFragmentEncodeTable: Uint8Array | undefined = undefined;
+let cachedQueryEncodeTable: Uint8Array | undefined = undefined;
+let cachedSpecialQueryEncodeTable: Uint8Array | undefined = undefined;
+
+function getFormEncodeTable(): Uint8Array {
+  if (cachedFormEncodeTable === undefined)
+    cachedFormEncodeTable = buildEncodeTable("form");
+  return cachedFormEncodeTable;
+}
+function getC0EncodeTable(): Uint8Array {
+  if (cachedC0EncodeTable === undefined)
+    cachedC0EncodeTable = buildEncodeTable("");
+  return cachedC0EncodeTable;
+}
+function getUserInfoEncodeTable(): Uint8Array {
+  if (cachedUserInfoEncodeTable === undefined)
+    cachedUserInfoEncodeTable = buildEncodeTable(userInfoEncodeSet);
+  return cachedUserInfoEncodeTable;
+}
+function getPathEncodeTable(): Uint8Array {
+  if (cachedPathEncodeTable === undefined)
+    cachedPathEncodeTable = buildEncodeTable(pathEncodeSet);
+  return cachedPathEncodeTable;
+}
+function getFragmentEncodeTable(): Uint8Array {
+  if (cachedFragmentEncodeTable === undefined)
+    cachedFragmentEncodeTable = buildEncodeTable(fragmentEncodeSet);
+  return cachedFragmentEncodeTable;
+}
+function getQueryEncodeTable(): Uint8Array {
+  if (cachedQueryEncodeTable === undefined)
+    cachedQueryEncodeTable = buildEncodeTable(queryEncodeSet);
+  return cachedQueryEncodeTable;
+}
+function getSpecialQueryEncodeTable(): Uint8Array {
+  if (cachedSpecialQueryEncodeTable === undefined)
+    cachedSpecialQueryEncodeTable = buildEncodeTable(specialQueryEncodeSet);
+  return cachedSpecialQueryEncodeTable;
+}
 
 function encodeTableFor(set: string): Uint8Array {
-  if (set === "form") return formEncodeTable;
-  if (set === "") return c0EncodeTable;
-  if (set === pathEncodeSet) return pathEncodeTable;
-  if (set === specialQueryEncodeSet) return specialQueryEncodeTable;
-  if (set === queryEncodeSet) return queryEncodeTable;
-  if (set === fragmentEncodeSet) return fragmentEncodeTable;
-  if (set === userInfoEncodeSet) return userInfoEncodeTable;
+  if (set === "form") return getFormEncodeTable();
+  if (set === "") return getC0EncodeTable();
+  if (set === pathEncodeSet) return getPathEncodeTable();
+  if (set === specialQueryEncodeSet) return getSpecialQueryEncodeTable();
+  if (set === queryEncodeSet) return getQueryEncodeTable();
+  if (set === fragmentEncodeSet) return getFragmentEncodeTable();
+  if (set === userInfoEncodeSet) return getUserInfoEncodeTable();
   return buildEncodeTable(set);
 }
 
@@ -112,6 +152,7 @@ function encodeWithTable(text: string, table: Uint8Array): string {
     }
   }
   if (first < 0) return text;
+  const hexBytes = getHexBytes();
   const chunks: string[] = [];
   if (first > 0) chunks.push(text.slice(0, first));
   let runStart = -1;
@@ -485,9 +526,15 @@ function buildForbiddenHostTable(): Uint8Array {
     table[commonForbiddenHost.charCodeAt(i)] = 1;
   return table;
 }
-const forbiddenDomainTable = buildForbiddenHostTable();
+let cachedForbiddenDomainTable: Uint8Array | undefined = undefined;
+function getForbiddenDomainTable(): Uint8Array {
+  if (cachedForbiddenDomainTable === undefined)
+    cachedForbiddenDomainTable = buildForbiddenHostTable();
+  return cachedForbiddenDomainTable;
+}
 
 function domain(host: string): string | undefined {
+  const forbiddenDomainTable = getForbiddenDomainTable();
   const decoded = percentDecode(host, false);
   let hasNonASCII = false;
   let hasUpper = false;
@@ -537,7 +584,7 @@ function domain(host: string): string | undefined {
 function encodeQuery(value: string, special: boolean): string {
   return encodeWithTable(
     value,
-    special ? specialQueryEncodeTable : queryEncodeTable,
+    special ? getSpecialQueryEncodeTable() : getQueryEncodeTable(),
   );
 }
 
@@ -681,12 +728,12 @@ function authority(data: URLData, text: string): boolean {
   const colon = userInfo.indexOf(":");
   data.username = encodeWithTable(
     colon < 0 ? userInfo : userInfo.slice(0, colon),
-    userInfoEncodeTable,
+    getUserInfoEncodeTable(),
   );
   if (colon >= 0)
     data.password = encodeWithTable(
       userInfo.slice(colon + 1),
-      userInfoEncodeTable,
+      getUserInfoEncodeTable(),
     );
   const host = text.slice(at + 1);
   return host !== "" && updateHost(data, host, false);
@@ -731,7 +778,7 @@ export function normalizePath(path: string, file: boolean): string {
       if (i === parts.length - 1) output.push("");
     } else if (file && output.length === 1 && drive(part))
       output.push(part.charAt(0) + ":");
-    else output.push(encodeWithTable(part, pathEncodeTable));
+    else output.push(encodeWithTable(part, getPathEncodeTable()));
   }
   const joined = output.join("/");
   return joined === "" && path.startsWith("/") ? "/" : joined;
@@ -757,6 +804,7 @@ export function stripURLTabs(text: string): string {
     }
   }
   if (first < 0) return text;
+  const hexBytes = getHexBytes();
   const chunks: string[] = [];
   if (first > 0) chunks.push(text.slice(0, first));
   let start = first + 1;
@@ -786,7 +834,7 @@ export function parseURL(
   let query: string | undefined, fragment: string | undefined;
   const hash = body.indexOf("#");
   if (hash >= 0) {
-    fragment = encodeWithTable(body.slice(hash + 1), fragmentEncodeTable);
+    fragment = encodeWithTable(body.slice(hash + 1), getFragmentEncodeTable());
     body = body.slice(0, hash);
   }
   const q = body.indexOf("?");
@@ -859,7 +907,7 @@ export function parseURL(
     data.path = normalizePath(body, false);
   } else {
     data.opaque = true;
-    data.path = encodeWithTable(body, c0EncodeTable);
+    data.path = encodeWithTable(body, getC0EncodeTable());
     if (
       (query !== undefined || fragment !== undefined) &&
       data.path.endsWith(" ")
@@ -921,7 +969,7 @@ export function setHash(data: URLData, value: string): void {
   else
     data.fragment = encodeWithTable(
       stripURLTabs(value.startsWith("#") ? value.slice(1) : value),
-      fragmentEncodeTable,
+      getFragmentEncodeTable(),
     );
 }
 export function setProtocol(data: URLData, value: string): void {
@@ -983,9 +1031,9 @@ export function serializeParameters(pairs: readonly URLParameter[]): string {
     const pair = pairs[i];
     if (pair !== undefined)
       parts.push(
-        encodeWithTable(pair.name, formEncodeTable) +
+        encodeWithTable(pair.name, getFormEncodeTable()) +
           "=" +
-          encodeWithTable(pair.value, formEncodeTable),
+          encodeWithTable(pair.value, getFormEncodeTable()),
       );
   }
   return parts.join("&");

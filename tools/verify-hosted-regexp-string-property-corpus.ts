@@ -2,11 +2,11 @@ import { verifyHostedFixture } from "./hosted-fixture.ts";
 verifyHostedFixture(
   `
 import {compileRegExp,executeRegExp} from "engine";
-import {stringPropertyNames,stringPropertyValues} from "data";
+import {stringPropertyNames,stringPropertyValueList} from "data";
 export function run():number {
  const slash=String.fromCharCode(92),all:string[]=[];
  for(let i=0;i<stringPropertyNames.length;i++) {
-  const name=stringPropertyNames[i],values=stringPropertyValues[i];if(name===undefined||values===undefined)return 1;
+  const name=stringPropertyNames[i],values=stringPropertyValueList(i);if(name===undefined||values===undefined)return 1;
   const compiled=compileRegExp("^"+slash+"p{"+name+"}+$","v");if(!compiled.ok)return 2;
   if(executeRegExp(compiled.value,values.join("")).kind!=="match")return 3;
   const input=values.join("");
