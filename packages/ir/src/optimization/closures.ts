@@ -1,4 +1,5 @@
 import {
+  instructionMayThrow,
   instructionResult,
   naturalLoops,
   retainDebugValues,
@@ -9,6 +10,7 @@ import {
   type Instruction,
   type ModuleIR,
   type ScalarType,
+  type Terminator,
 } from "../scalar/index.ts";
 import { compactReachableBlocks } from "./control-flow.ts";
 import type { RemarkSink } from "./observer.ts";
@@ -18,6 +20,511 @@ import type { RemarkSink } from "./observer.ts";
  * across all subsequent optimization, verification, and emission passes.
  * Tiny closures keep their direct body so escaping callbacks incur no thunk. */
 const thunkBlockThreshold = 16;
+
+function isRefFoldableGeneralTest(type: string): boolean {
+  return (
+    type === "object" ||
+    type === "undefined" ||
+    type === "number" ||
+    type === "boolean" ||
+    type === "string" ||
+    type === "null" ||
+    type === "nullish" ||
+    type === "absent"
+  );
+}
+
+/** True when `fn` takes a `"general"` receiver slot that is never written and
+ * only inspected by `general-is` (object/primitive tag checks) or unboxed via
+ * `general-value type=reference`. Such a method can expose a `$direct$ref` twin
+ * taking the proven `"reference"` receiver directly without boxing/unboxing. */
+function canUseRefReceiverTwin(fn: FunctionIR): boolean {
+  const recvSlot = fn.receiverSlot;
+  if (
+    recvSlot === undefined ||
+    fn.slots[recvSlot] !== "general" ||
+    fn.scriptEntry === true ||
+    fn.environment !== undefined ||
+    fn.import === true ||
+    fn.parameters.includes(recvSlot)
+  )
+    return false;
+  for (const block of fn.blocks) {
+    if (block === undefined) return false;
+    if (block.exception?.slot === recvSlot) return false;
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.operation === "read" &&
+      term.slot === recvSlot
+    )
+      return false;
+    const recvLoads = new Set<number>();
+    let invalid = false;
+    const rejectRecv = (id: number): void => {
+      if (recvLoads.has(id)) invalid = true;
+    };
+    for (const op of block.instructions) {
+      if (op === undefined) return false;
+      if (op.kind === "store" && op.slot === recvSlot) return false;
+      if (op.kind === "load" && op.slot === recvSlot) {
+        recvLoads.add(op.id);
+        continue;
+      }
+      if (
+        op.kind === "general-is" &&
+        recvLoads.has(op.value) &&
+        isRefFoldableGeneralTest(op.type)
+      )
+        continue;
+      if (
+        op.kind === "general-value" &&
+        op.type === "reference" &&
+        recvLoads.has(op.value)
+      )
+        continue;
+      visitInstructionOperands(op, rejectRecv);
+      if (invalid) return false;
+    }
+    visitTerminatorOperands(term, rejectRecv);
+    if (invalid) return false;
+  }
+  return true;
+}
+
+/** True when `fn` (already verified by `canUseRefReceiverTwin`) traps
+ * immediately on any non-object receiver before any observable side effect.
+ * Allows replacing a large original closure body with a compact 3-block
+ * forwarding thunk to its `$direct$ref` twin. */
+function canRefThunkOnNonObjectTrap(fn: FunctionIR): boolean {
+  const recvSlot = fn.receiverSlot;
+  if (recvSlot === undefined) return false;
+  const entry = fn.blocks[fn.entry];
+  if (entry === undefined || entry.exception !== undefined) return false;
+  const term = entry.terminator;
+  if (term.kind !== "branch") return false;
+  const recvLoads = new Set<number>();
+  let isObjId = -1;
+  for (const op of entry.instructions) {
+    if (op === undefined) return false;
+    if (op.kind === "load" && op.slot === recvSlot) {
+      recvLoads.add(op.id);
+      continue;
+    }
+    if (
+      op.kind === "general-is" &&
+      op.type === "object" &&
+      recvLoads.has(op.value)
+    ) {
+      isObjId = op.id;
+      continue;
+    }
+    if (
+      op.kind === "constant" ||
+      op.kind === "undefined" ||
+      op.kind === "boolean-none" ||
+      op.kind === "reference-none" ||
+      op.kind === "string-none" ||
+      op.kind === "general-none" ||
+      op.kind === "general-null"
+    )
+      continue;
+    return false;
+  }
+  if (term.condition !== isObjId) return false;
+  const other = fn.blocks[term.alternate];
+  if (other === undefined || other.exception !== undefined) return false;
+  const otherTerm = other.terminator;
+  if (otherTerm.kind !== "jump") return false;
+  const noneIds = new Set<number>();
+  let noneSlot = -1;
+  for (const op of other.instructions) {
+    if (op === undefined) return false;
+    if (op.kind === "reference-none") {
+      noneIds.add(op.id);
+    } else if (
+      op.kind === "store" &&
+      noneIds.has(op.value) &&
+      fn.slots[op.slot] === "optional-reference"
+    ) {
+      if (noneSlot !== -1 && noneSlot !== op.slot) return false;
+      noneSlot = op.slot;
+    } else {
+      return false;
+    }
+  }
+  if (noneSlot < 0) return false;
+  const join = fn.blocks[otherTerm.target];
+  if (join === undefined || join.exception !== undefined) return false;
+  const slotLoads = new Set<number>();
+  for (const op of join.instructions) {
+    if (op === undefined) return false;
+    if (op.kind === "load") {
+      if (op.slot === noneSlot) slotLoads.add(op.id);
+      continue;
+    }
+    if (op.kind === "constant") continue;
+    if (op.kind === "reference-value" && slotLoads.has(op.value)) return true;
+    return false;
+  }
+  return false;
+}
+
+/** Eliminate an `optional-reference` receiver box slot (`receiverReference`) on
+ * a `$direct$ref` twin when every store to that slot writes
+ * `reference-wrap(load(recvSlot))` and such a store executes unconditionally on
+ * the entry jump chain before any load of the slot. */
+function foldRefReceiverBoxSlot(fn: FunctionIR, recvSlot: number): FunctionIR {
+  const candidates = new Set<number>();
+  for (let s = 0; s < fn.slots.length; s++) {
+    if (fn.slots[s] === "optional-reference" && !fn.parameters.includes(s))
+      candidates.add(s);
+  }
+  if (candidates.size === 0) return fn;
+  const storeBlocks = new Map<number, Set<number>>();
+  for (const block of fn.blocks) {
+    if (block === undefined) return fn;
+    if (block.exception !== undefined) candidates.delete(block.exception.slot);
+    const term = block.terminator;
+    if (
+      term.kind === "record" ||
+      term.kind === "record-cell" ||
+      term.kind === "cell"
+    )
+      candidates.delete(term.slot);
+    const recvLoads = new Set<number>();
+    const wrappedRecv = new Set<number>();
+    for (const op of block.instructions) {
+      if (op === undefined) return fn;
+      if (op.kind === "load" && op.slot === recvSlot) {
+        recvLoads.add(op.id);
+      } else if (op.kind === "reference-wrap" && recvLoads.has(op.value)) {
+        wrappedRecv.add(op.id);
+      } else if (op.kind === "store" && candidates.has(op.slot)) {
+        if (wrappedRecv.has(op.value)) {
+          let set = storeBlocks.get(op.slot);
+          if (set === undefined) {
+            set = new Set<number>();
+            storeBlocks.set(op.slot, set);
+          }
+          set.add(block.id);
+        } else {
+          candidates.delete(op.slot);
+        }
+      }
+    }
+  }
+  if (candidates.size === 0) return fn;
+  // Verify each surviving candidate is stored along the straight-line entry
+  // jump prefix before any load of that candidate.
+  const proven = new Set<number>();
+  const seen = new Set<number>();
+  const loadedBeforeStore = new Set<number>();
+  let curId = fn.entry;
+  while (!seen.has(curId)) {
+    seen.add(curId);
+    const block = fn.blocks[curId];
+    if (block === undefined) break;
+    for (const op of block.instructions) {
+      if (op === undefined) break;
+      if (op.kind === "load" && candidates.has(op.slot) && !proven.has(op.slot))
+        loadedBeforeStore.add(op.slot);
+      else if (
+        op.kind === "store" &&
+        candidates.has(op.slot) &&
+        !loadedBeforeStore.has(op.slot)
+      )
+        proven.add(op.slot);
+    }
+    const bTerm = block.terminator;
+    if (bTerm.kind !== "jump") break;
+    curId = bTerm.target;
+  }
+  if (proven.size === 0) return fn;
+  // Replace `reference-value(load(s))` -> `load(recvSlot)` for every proven s.
+  let changed = false;
+  const rewrittenBlocks: Block[] = [];
+  for (const block of fn.blocks) {
+    if (block === undefined) return fn;
+    const boxLoads = new Set<number>();
+    let insts: Instruction[] | undefined;
+    for (let i = 0; i < block.instructions.length; i++) {
+      const op = block.instructions[i];
+      if (op === undefined) return fn;
+      if (op.kind === "load" && proven.has(op.slot)) {
+        boxLoads.add(op.id);
+        if (insts !== undefined) insts.push(op);
+      } else if (op.kind === "reference-value" && boxLoads.has(op.value)) {
+        if (insts === undefined) insts = block.instructions.slice(0, i);
+        insts.push({
+          kind: "load",
+          id: op.id,
+          slot: recvSlot,
+          start: op.start,
+          end: op.end,
+          ...(op.inline === undefined ? {} : { inline: op.inline }),
+        });
+        changed = true;
+      } else if (insts !== undefined) {
+        insts.push(op);
+      }
+    }
+    rewrittenBlocks.push(
+      insts === undefined ? block : { ...block, instructions: insts },
+    );
+  }
+  if (!changed) return fn;
+  // Drop stores and dead pure ops for any proven box slot that now has zero
+  // live reads.
+  const stillRead = new Set<number>();
+  for (const block of rewrittenBlocks) {
+    const used = new Set<number>();
+    const mark = (id: number): void => {
+      used.add(id);
+    };
+    visitTerminatorOperands(block.terminator, mark);
+    for (let i = block.instructions.length - 1; i >= 0; i--) {
+      const op = block.instructions[i];
+      if (op === undefined) continue;
+      if (op.kind === "load" && proven.has(op.slot)) {
+        if (used.has(op.id)) stillRead.add(op.slot);
+        continue;
+      }
+      visitInstructionOperands(op, mark);
+    }
+  }
+  const deadBoxSlots = new Set<number>();
+  for (const s of proven) if (!stillRead.has(s)) deadBoxSlots.add(s);
+  const finalBlocks: Block[] = [];
+  for (const block of rewrittenBlocks) {
+    let insts: Instruction[] | undefined;
+    if (deadBoxSlots.size > 0) {
+      for (let i = 0; i < block.instructions.length; i++) {
+        const op = block.instructions[i];
+        if (op === undefined) continue;
+        if (op.kind === "store" && deadBoxSlots.has(op.slot)) {
+          if (insts === undefined) insts = block.instructions.slice(0, i);
+          continue;
+        }
+        if (insts !== undefined) insts.push(op);
+      }
+    }
+    const base =
+      insts === undefined ? block : { ...block, instructions: insts };
+    finalBlocks.push(trimDeadPureOps(base));
+  }
+  const debug =
+    fn.debug === undefined ? undefined : retainDebugValues(fn, finalBlocks);
+  return debug === undefined
+    ? { ...fn, blocks: finalBlocks }
+    : { ...fn, blocks: finalBlocks, debug };
+}
+
+function isPureDevirtTrimOp(op: Instruction): boolean {
+  switch (op.kind) {
+    case "load":
+    case "constant":
+    case "string-literal":
+    case "general-wrap":
+    case "general-none":
+    case "general-null":
+    case "reference-wrap":
+    case "reference-none":
+    case "optional-wrap":
+    case "undefined":
+    case "boolean-wrap":
+    case "boolean-none":
+    case "string-wrap":
+    case "string-none":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function trimDeadPureOps(block: Block): Block {
+  const used = new Set<number>();
+  const add = (id: number): void => {
+    used.add(id);
+  };
+  visitTerminatorOperands(block.terminator, add);
+  let drop: Uint8Array | undefined;
+  for (let i = block.instructions.length - 1; i >= 0; i--) {
+    const op = block.instructions[i];
+    if (op === undefined) continue;
+    const id = instructionResult(op);
+    if (id !== undefined && !used.has(id) && isPureDevirtTrimOp(op)) {
+      if (drop === undefined) drop = new Uint8Array(block.instructions.length);
+      drop[i] = 1;
+    } else {
+      visitInstructionOperands(op, add);
+    }
+  }
+  if (drop === undefined) return block;
+  const instructions: Instruction[] = [];
+  for (let i = 0; i < block.instructions.length; i++) {
+    const op = block.instructions[i];
+    if (op !== undefined && drop[i] === 0) instructions.push(op);
+  }
+  return { ...block, instructions };
+}
+
+/** Alpha-equivalent structural key for tail-merging devirtualized call blocks
+ * that invoke the same direct target with identical operands, result store,
+ * exception handler, and terminator. */
+function tailMergeCallBlockKey(block: Block): string | undefined {
+  const term = block.terminator;
+  if (term.kind !== "jump" && term.kind !== "return") return undefined;
+  const localIds = new Map<number, number>();
+  let nextLocal = 0;
+  let hasCall = false;
+  const ref = (id: number): string | undefined => {
+    const mapped = localIds.get(id);
+    return mapped === undefined ? undefined : String(mapped);
+  };
+  const parts: string[] = [];
+  for (const op of block.instructions) {
+    if (op === undefined) return undefined;
+    let desc: string;
+    switch (op.kind) {
+      case "constant":
+        desc =
+          "c:" +
+          typeof op.value +
+          ":" +
+          (typeof op.value === "number" && op.value === 0 && 1 / op.value < 0
+            ? "-0"
+            : String(op.value));
+        break;
+      case "string-literal":
+        desc = "s:" + String(op.value.length) + ":" + op.value;
+        break;
+      case "load":
+        desc = "l:" + String(op.slot);
+        break;
+      case "store": {
+        const v = ref(op.value);
+        if (v === undefined) return undefined;
+        desc = "st:" + String(op.slot) + ":" + v;
+        break;
+      }
+      case "call": {
+        hasCall = true;
+        const argRefs: string[] = [];
+        for (const a of op.arguments) {
+          if (a === undefined) return undefined;
+          const r = ref(a);
+          if (r === undefined) return undefined;
+          argRefs.push(r);
+        }
+        desc =
+          "call:" +
+          String(op.target) +
+          ":" +
+          (op.id !== undefined ? "1" : "0") +
+          ":" +
+          (op.environment ?? "") +
+          ":" +
+          String(op.start) +
+          ":" +
+          String(op.end) +
+          ":" +
+          (op.inline === undefined ? "" : String(op.inline)) +
+          ":" +
+          argRefs.join(",");
+        break;
+      }
+      case "general-wrap":
+      case "reference-wrap":
+      case "optional-wrap":
+      case "boolean-wrap":
+      case "string-wrap": {
+        const v = ref(op.value);
+        if (v === undefined) return undefined;
+        desc = op.kind + ":" + v;
+        break;
+      }
+      case "general-none":
+      case "general-null":
+      case "reference-none":
+      case "undefined":
+      case "boolean-none":
+      case "string-none":
+        desc = op.kind;
+        break;
+      case "reference-value": {
+        const v = ref(op.value);
+        if (v === undefined) return undefined;
+        desc = "rv:" + (op.type ?? "") + ":" + v;
+        break;
+      }
+      case "general-value": {
+        const v = ref(op.value);
+        if (v === undefined) return undefined;
+        desc = "gv:" + op.type + ":" + v;
+        break;
+      }
+      case "unary": {
+        const v = ref(op.operand);
+        if (v === undefined) return undefined;
+        desc = "u:" + op.operator + ":" + v;
+        break;
+      }
+      case "binary": {
+        const l = ref(op.left);
+        const r = ref(op.right);
+        if (l === undefined || r === undefined) return undefined;
+        desc = "b:" + op.operator + ":" + l + ":" + r;
+        break;
+      }
+      default:
+        return undefined;
+    }
+    const id = instructionResult(op);
+    if (id !== undefined) localIds.set(id, nextLocal++);
+    parts.push(desc);
+  }
+  if (!hasCall) return undefined;
+  if (term.kind === "jump") {
+    parts.push("j:" + String(term.target));
+  } else {
+    if (term.value === undefined) parts.push("r:");
+    else {
+      const rv = ref(term.value);
+      if (rv === undefined) return undefined;
+      parts.push("r:" + rv);
+    }
+  }
+  const ex = block.exception;
+  if (ex !== undefined)
+    parts.push("ex:" + String(ex.target) + ":" + String(ex.slot));
+  return parts.join("|");
+}
+
+function redirectTerminator(
+  term: Terminator,
+  redirect: ReadonlyMap<number, number>,
+): Terminator {
+  if (term.kind === "jump") {
+    const next = redirect.get(term.target);
+    return next === undefined ? term : { ...term, target: next };
+  }
+  if (
+    term.kind === "branch" ||
+    term.kind === "record" ||
+    term.kind === "record-cell" ||
+    term.kind === "cell"
+  ) {
+    const cons = redirect.get(term.consequent) ?? term.consequent;
+    const alt = redirect.get(term.alternate) ?? term.alternate;
+    return cons === term.consequent && alt === term.alternate
+      ? term
+      : { ...term, consequent: cons, alternate: alt };
+  }
+  return term;
+}
 
 export interface ClosureDevirtualization {
   readonly module: ModuleIR;
@@ -137,6 +644,7 @@ export function devirtualizeClosureCalls(
   let visited = 0,
     rewritten = 0;
   const twins: (number | undefined)[] = [],
+    refTwins: (number | undefined)[] = [],
     added: FunctionIR[] = [];
   function eligible(target: number): boolean {
     const fn = module.functions[target];
@@ -150,12 +658,26 @@ export function devirtualizeClosureCalls(
   for (const fn of module.functions)
     if (fn !== undefined) byName.set(fn.name, fn.id);
   for (const fn of module.functions) {
-    if (fn === undefined || !fn.name.endsWith("$direct")) continue;
-    const original = byName.get(fn.name.slice(0, fn.name.length - 7));
-    if (original !== undefined) twins[original] = fn.id;
+    if (fn === undefined) continue;
+    if (fn.name.endsWith("$direct$ref")) {
+      const original = byName.get(fn.name.slice(0, fn.name.length - 11));
+      if (original !== undefined) refTwins[original] = fn.id;
+    } else if (fn.name.endsWith("$direct")) {
+      const original = byName.get(fn.name.slice(0, fn.name.length - 7));
+      if (original !== undefined) twins[original] = fn.id;
+    }
   }
   /** Closure targets given a direct twin, in twin order. */
-  const reserved: number[] = [];
+  const reserved: { readonly target: number; readonly refReceiver: boolean }[] =
+    [];
+  const refEligibleCache = new Map<number, boolean>();
+  function isRefTwinEligible(fn: FunctionIR): boolean {
+    const cached = refEligibleCache.get(fn.id);
+    if (cached !== undefined) return cached;
+    const ok = canUseRefReceiverTwin(fn);
+    refEligibleCache.set(fn.id, ok);
+    return ok;
+  }
   // Pre-scan `function-new` sites to prove when every closure created for a
   // target passes a fresh `record-new` matching `target.closureEnvironment`.
   // Whole-function slot facts catch cross-block `record-new` -> `store` ->
@@ -368,7 +890,7 @@ export function devirtualizeClosureCalls(
       envUsageCache.set(fn.id, res);
       return res;
     }
-    const existingTwinId = twins[fn.id];
+    const existingTwinId = twins[fn.id] ?? refTwins[fn.id];
     const existingTwin =
       existingTwinId !== undefined
         ? module.functions[existingTwinId]
@@ -517,21 +1039,44 @@ export function devirtualizeClosureCalls(
       return target;
     }
     const id = workingFunctionCount + reserved.length;
-    reserved.push(target);
+    reserved.push({ target, refReceiver: false });
     twins[target] = id;
+    return id;
+  }
+  /** Reference-receiver direct twin of a method closure: takes the proven
+   * `"reference"` receiver directly without `general-wrap` / `general-is`. */
+  function directRef(target: number): number | undefined {
+    const fn = module.functions[target];
+    if (fn === undefined) throw "closure target invariant";
+    const existing = refTwins[target];
+    if (existing !== undefined) return existing;
+    const id = workingFunctionCount + reserved.length;
+    reserved.push({ target, refReceiver: true });
+    refTwins[target] = id;
     return id;
   }
   /** The twin of a closure body: its receiver and environment are trailing
    * parameters, in that order, so the twin is an ordinary (inlinable)
-   * function. */
-  function twin(fn: FunctionIR, id: number): FunctionIR | undefined {
+   * function. When `refReceiver` is true, the receiver parameter slot is
+   * specialized from `"general"` to `"reference"`, folding its entry tag checks
+   * and `receiverReference` unboxing diamond directly. */
+  function twin(
+    fn: FunctionIR,
+    id: number,
+    refReceiver: boolean = false,
+  ): FunctionIR | undefined {
     const envInfo = analyzeClosureEnv(fn);
     const needsEnv = fn.closureEnvironment !== undefined && envInfo.needsEnv;
     const environmentSlot = fn.slots.length;
+    const recvSlot = refReceiver ? fn.receiverSlot : undefined;
+    let foldedBranch = false;
     const blocks: Block[] = [];
     for (const block of fn.blocks) {
       if (block === undefined) throw "closure block invariant";
       let instructions: Instruction[] | undefined;
+      const recvLoads = recvSlot === undefined ? undefined : new Set<number>();
+      const foldedCond =
+        recvSlot === undefined ? undefined : new Map<number, boolean>();
       for (let i = 0; i < block.instructions.length; i++) {
         const op = block.instructions[i];
         if (op === undefined) throw "closure instruction invariant";
@@ -561,6 +1106,45 @@ export function devirtualizeClosureCalls(
             instructions = block.instructions.slice(0, i);
           continue;
         }
+        if (recvSlot !== undefined && recvLoads !== undefined) {
+          if (op.kind === "load" && op.slot === recvSlot) {
+            recvLoads.add(op.id);
+          } else if (
+            op.kind === "general-is" &&
+            recvLoads.has(op.value) &&
+            isRefFoldableGeneralTest(op.type)
+          ) {
+            const value = op.type === "object";
+            if (instructions === undefined)
+              instructions = block.instructions.slice(0, i);
+            instructions.push({
+              kind: "constant",
+              id: op.id,
+              value,
+              start: op.start,
+              end: op.end,
+              ...(op.inline === undefined ? {} : { inline: op.inline }),
+            });
+            foldedCond?.set(op.id, value);
+            continue;
+          } else if (
+            op.kind === "general-value" &&
+            op.type === "reference" &&
+            recvLoads.has(op.value)
+          ) {
+            if (instructions === undefined)
+              instructions = block.instructions.slice(0, i);
+            instructions.push({
+              kind: "load",
+              id: op.id,
+              slot: recvSlot,
+              start: op.start,
+              end: op.end,
+              ...(op.inline === undefined ? {} : { inline: op.inline }),
+            });
+            continue;
+          }
+        }
         if (instructions !== undefined) instructions.push(op);
       }
       let terminator = block.terminator;
@@ -578,6 +1162,22 @@ export function devirtualizeClosureCalls(
             ? {}
             : { inline: terminator.inline }),
         };
+      } else if (
+        terminator.kind === "branch" &&
+        foldedCond !== undefined &&
+        foldedCond.has(terminator.condition)
+      ) {
+        const cond = foldedCond.get(terminator.condition);
+        terminator = {
+          kind: "jump",
+          target: cond ? terminator.consequent : terminator.alternate,
+          start: terminator.start,
+          end: terminator.end,
+          ...(terminator.inline === undefined
+            ? {}
+            : { inline: terminator.inline }),
+        };
+        foldedBranch = true;
       }
       blocks.push(
         instructions === undefined && terminator === block.terminator
@@ -590,6 +1190,7 @@ export function devirtualizeClosureCalls(
       );
     }
     const slots = fn.slots.slice();
+    if (recvSlot !== undefined) slots[recvSlot] = "reference";
     const parameters = fn.parameters.slice();
     if (fn.receiverSlot !== undefined) parameters.push(fn.receiverSlot);
     if (needsEnv) {
@@ -600,9 +1201,9 @@ export function devirtualizeClosureCalls(
     // round may have left inline sites its instructions refer to.
     const debug =
       fn.debug === undefined ? undefined : retainDebugValues(fn, blocks);
-    const twin: FunctionIR = {
+    const twinFn: FunctionIR = {
       id,
-      name: fn.name + "$direct",
+      name: fn.name + (refReceiver ? "$direct$ref" : "$direct"),
       exported: false,
       parameters,
       ...(fn.declaredLength === undefined
@@ -613,8 +1214,8 @@ export function devirtualizeClosureCalls(
       entry: fn.entry,
       blocks,
     };
-    const result = debug === undefined ? twin : { ...twin, debug };
-    if (envInfo.deadReadBlocks.size > 0) {
+    let result = debug === undefined ? twinFn : { ...twinFn, debug };
+    if (envInfo.deadReadBlocks.size > 0 || foldedBranch) {
       const cleaned = compactReachableBlocks(
         result,
         result.blocks,
@@ -622,9 +1223,121 @@ export function devirtualizeClosureCalls(
       );
       if (cleaned === undefined) return undefined;
       visited += cleaned.visited;
-      return cleaned.fn;
+      result = cleaned.fn;
     }
+    if (recvSlot !== undefined)
+      result = foldRefReceiverBoxSlot(result, recvSlot);
     return result;
+  }
+  /** Three-block forwarding thunk replacing a large closure body whose
+   * non-object receiver path immediately traps once its `$direct$ref` twin
+   * carries the full body. */
+  function refThunk(fn: FunctionIR, target: number): FunctionIR {
+    const slots: ScalarType[] = [],
+      parameters: number[] = [],
+      bodyInstructions: Instruction[] = [],
+      args: number[] = [],
+      firstBlock = fn.blocks[fn.entry],
+      thunkSpan =
+        firstBlock === undefined
+          ? { start: 0, end: 0 }
+          : {
+              start: firstBlock.terminator.start,
+              end: firstBlock.terminator.end,
+            };
+    let nextId = 0;
+    for (const parameter of fn.parameters) {
+      if (parameter === undefined) throw "closure parameter invariant";
+      const type = fn.slots[parameter];
+      if (type === undefined) throw "closure parameter slot invariant";
+      const slot = slots.length;
+      slots.push(type);
+      parameters.push(slot);
+      const id = nextId++;
+      bodyInstructions.push({ kind: "load", id, slot, ...thunkSpan });
+      args.push(id);
+    }
+    if (fn.receiverSlot === undefined) throw "closure receiver slot invariant";
+    const receiverSlot = slots.length;
+    slots.push("general");
+    const entryLoad = nextId++,
+      isObj = nextId++;
+    const bodyRecvLoad = nextId++,
+      bodyRecvRef = nextId++;
+    bodyInstructions.push({
+      kind: "load",
+      id: bodyRecvLoad,
+      slot: receiverSlot,
+      ...thunkSpan,
+    });
+    bodyInstructions.push({
+      kind: "general-value",
+      id: bodyRecvRef,
+      value: bodyRecvLoad,
+      type: "reference",
+      ...thunkSpan,
+    });
+    args.push(bodyRecvRef);
+    if (fn.closureEnvironment !== undefined && analyzeClosureEnv(fn).needsEnv) {
+      const id = nextId++;
+      bodyInstructions.push({ kind: "closure-environment", id, ...thunkSpan });
+      args.push(id);
+    }
+    const result = fn.returnType === "void" ? undefined : nextId++;
+    bodyInstructions.push({
+      kind: "call",
+      id: result,
+      target,
+      arguments: args,
+      ...thunkSpan,
+    });
+    const b0: Block = {
+      id: 0,
+      instructions: [
+        { kind: "load", id: entryLoad, slot: receiverSlot, ...thunkSpan },
+        {
+          kind: "general-is",
+          id: isObj,
+          value: entryLoad,
+          type: "object",
+          ...thunkSpan,
+        },
+      ],
+      terminator: {
+        kind: "branch",
+        condition: isObj,
+        consequent: 1,
+        alternate: 2,
+        ...thunkSpan,
+      },
+    };
+    const b1: Block = {
+      id: 1,
+      instructions: bodyInstructions,
+      terminator: { kind: "return", value: result, ...thunkSpan },
+    };
+    const b2: Block = {
+      id: 2,
+      instructions: [],
+      terminator: { kind: "trap", ...thunkSpan },
+    };
+    return {
+      id: fn.id,
+      name: fn.name,
+      exported: fn.exported,
+      receiverSlot,
+      ...(fn.closureEnvironment === undefined
+        ? {}
+        : { closureEnvironment: fn.closureEnvironment }),
+      parameters,
+      ...(fn.declaredLength === undefined
+        ? {}
+        : { declaredLength: fn.declaredLength }),
+      slots,
+      returnType: fn.returnType,
+      entry: 0,
+      blocks: [b0, b1, b2],
+    };
   }
   /** One-block forwarding thunk replacing a large closure body once its
    * `$direct` twin carries the full body. Preserves the closure ABI, receiver
@@ -2452,10 +3165,17 @@ export function devirtualizeClosureCalls(
     let changed = false;
     const blocks: Block[] = [],
       known = new Map<number, KnownClosure>(),
-      fnNewEnv = new Map<number, number>();
+      fnNewEnv = new Map<number, number>(),
+      devirtBlocks = new Set<number>(),
+      blockRefIds = new Set<number>(),
+      wrappedRef = new Map<number, number>(),
+      slotWrappedRef = new Map<number, number>();
     for (let bIdx = 0; bIdx < fn.blocks.length; bIdx++) {
       const block = fn.blocks[bIdx];
       if (block === undefined) throw "closure block invariant";
+      if (blockRefIds.size > 0) blockRefIds.clear();
+      if (wrappedRef.size > 0) wrappedRef.clear();
+      if (slotWrappedRef.size > 0) slotWrappedRef.clear();
       const instRemaps = siteRemaps?.get(bIdx);
       let instructions: Instruction[] | undefined;
       for (let i = 0; i < block.instructions.length; i++) {
@@ -2463,21 +3183,31 @@ export function devirtualizeClosureCalls(
         if (op === undefined) throw "closure instruction invariant";
         if (visited >= budget) return undefined;
         visited++;
-        if (op.kind === "function-new" && eligible(op.target)) {
-          known.set(op.id, {
-            target: op.target,
-            environment: op.environment !== undefined,
-          });
-          if (op.environment !== undefined) fnNewEnv.set(op.id, op.environment);
+        if (op.kind === "function-new") {
+          blockRefIds.add(op.id);
+          if (eligible(op.target)) {
+            known.set(op.id, {
+              target: op.target,
+              environment: op.environment !== undefined,
+            });
+            if (op.environment !== undefined)
+              fnNewEnv.set(op.id, op.environment);
+          }
+        } else if (op.kind === "record-new" || op.kind === "error-new") {
+          blockRefIds.add(op.id);
         } else if (op.kind === "record-read") {
+          if (isReferenceField(op.record, op.field)) blockRefIds.add(op.id);
           const fieldKnown = fieldTarget(op.record, op.field);
           if (fieldKnown !== undefined) known.set(op.id, fieldKnown);
         } else if (op.kind === "call") {
           const callId = op.id;
           if (callId !== undefined) {
+            if (module.functions[op.target]?.returnType === "reference")
+              blockRefIds.add(callId);
             const retKnown = returnTargets.get(op.target);
             if (retKnown !== undefined) known.set(callId, retKnown);
           }
+          if (slotWrappedRef.size > 0) slotWrappedRef.clear();
           const nextTarget = instRemaps?.get(i);
           if (nextTarget !== undefined) {
             if (instructions === undefined)
@@ -2491,12 +3221,44 @@ export function devirtualizeClosureCalls(
           op.kind === "reference-wrap" ||
           op.kind === "reference-value"
         ) {
+          if (
+            op.kind === "reference-value" &&
+            (op.type === undefined || op.type === "reference")
+          )
+            blockRefIds.add(op.id);
           const wrapped = known.get(op.value);
           if (wrapped !== undefined) known.set(op.id, wrapped);
-        } else if (op.kind === "load" && isClosureSlot(fn.slots[op.slot])) {
-          const slotKnown = slotTargets.get(op.slot);
-          if (slotKnown !== undefined && !unknown.has(op.slot))
-            known.set(op.id, slotKnown);
+        } else if (op.kind === "general-value") {
+          if (op.type === "reference") blockRefIds.add(op.id);
+        } else if (op.kind === "general-wrap") {
+          if (blockRefIds.has(op.value)) wrappedRef.set(op.id, op.value);
+        } else if (op.kind === "load") {
+          const slotType = fn.slots[op.slot];
+          if (slotType === "reference") blockRefIds.add(op.id);
+          else if (slotType === "general") {
+            const refId = slotWrappedRef.get(op.slot);
+            if (refId !== undefined) wrappedRef.set(op.id, refId);
+          }
+          if (isClosureSlot(slotType)) {
+            const slotKnown = slotTargets.get(op.slot);
+            if (slotKnown !== undefined && !unknown.has(op.slot))
+              known.set(op.id, slotKnown);
+          }
+        } else if (op.kind === "store") {
+          if (fn.slots[op.slot] === "general") {
+            const refId = wrappedRef.get(op.value);
+            if (refId !== undefined) slotWrappedRef.set(op.slot, refId);
+            else slotWrappedRef.delete(op.slot);
+          }
+        } else if (op.kind === "call-indirect") {
+          if (
+            op.id !== undefined &&
+            module.functions[op.target]?.returnType === "reference"
+          )
+            blockRefIds.add(op.id);
+          if (slotWrappedRef.size > 0) slotWrappedRef.clear();
+        } else if (op.kind === "host-call" || instructionMayThrow(op)) {
+          if (slotWrappedRef.size > 0) slotWrappedRef.clear();
         }
         if (instructions !== undefined) instructions.push(op);
         if (op.kind !== "call-indirect" || op.scriptArguments !== undefined)
@@ -2602,7 +3364,20 @@ export function devirtualizeClosureCalls(
           }
         }
         if (paramMismatch) continue;
-        const callee = direct(closure.target);
+        // A method's twin takes the call's receiver as a parameter. When the
+        // receiver is a `general-wrap` of a proven `"reference"` and the target
+        // only inspects/unboxes its receiver as an object reference, call the
+        // `$direct$ref` twin with the raw reference directly.
+        const receiver = op.receiver;
+        const unwrappedReceiver =
+          receiver === undefined ? undefined : wrappedRef.get(receiver);
+        const useRefTwin =
+          unwrappedReceiver !== undefined &&
+          target.receiverSlot !== undefined &&
+          isRefTwinEligible(target);
+        const callee = useRefTwin
+          ? directRef(closure.target)
+          : direct(closure.target);
         if (callee === undefined) continue;
         if (instructions === undefined)
           instructions = block.instructions.slice(0, i);
@@ -2611,9 +3386,12 @@ export function devirtualizeClosureCalls(
         // order before this call; a shorter-arity direct target takes only its
         // matching prefix.
         const args = op.arguments.slice(0, target.parameters.length);
-        // A method's twin takes the call's receiver as a parameter.
-        const receiver = op.receiver;
-        if (receiver !== undefined) args.push(receiver);
+        if (receiver !== undefined)
+          args.push(
+            useRefTwin && unwrappedReceiver !== undefined
+              ? unwrappedReceiver
+              : receiver,
+          );
         const passEnvironment =
           closure.environment && analyzeClosureEnv(target).needsEnv;
         if (passEnvironment) {
@@ -2647,7 +3425,9 @@ export function devirtualizeClosureCalls(
           arguments: args,
           start: op.start,
           end: op.end,
+          ...(op.inline === undefined ? {} : { inline: op.inline }),
         });
+        devirtBlocks.add(block.id);
         rewritten++;
         changed = true;
         if (remarks !== undefined)
@@ -2660,12 +3440,55 @@ export function devirtualizeClosureCalls(
             message:
               "indirect call devirtualized to " +
               target.name +
+              (useRefTwin ? " (reference receiver)" : "") +
               (closure.environment ? " (environment passed explicitly)" : ""),
           });
       }
       blocks.push(
         instructions === undefined ? block : { ...block, instructions },
       );
+    }
+    let needsCompact = false;
+    // Tail-merge devirtualized hierarchy arms that call the same direct twin
+    // with identical arguments, receiver, result store, and continuation so the
+    // inliner sees one call site instead of one per class arm.
+    if (devirtBlocks.size >= 2) {
+      const byKey = new Map<string, number>();
+      const redirect = new Map<number, number>();
+      for (const blockId of devirtBlocks) {
+        const block = blocks[blockId];
+        if (block === undefined || block.id === fn.entry) continue;
+        const trimmed = trimDeadPureOps(block);
+        if (trimmed !== block) blocks[blockId] = trimmed;
+        const key = tailMergeCallBlockKey(trimmed);
+        if (key === undefined) continue;
+        const canonical = byKey.get(key);
+        if (canonical === undefined) byKey.set(key, blockId);
+        else redirect.set(blockId, canonical);
+      }
+      if (redirect.size > 0) {
+        for (let b = 0; b < blocks.length; b++) {
+          const block = blocks[b];
+          if (block === undefined) continue;
+          const nextTerm = redirectTerminator(block.terminator, redirect);
+          const ex = block.exception;
+          const nextExTarget =
+            ex === undefined ? undefined : redirect.get(ex.target);
+          if (nextTerm !== block.terminator || nextExTarget !== undefined) {
+            blocks[b] =
+              ex === undefined || nextExTarget === undefined
+                ? { ...block, terminator: nextTerm }
+                : {
+                    ...block,
+                    terminator: nextTerm,
+                    exception: { target: nextExTarget, slot: ex.slot },
+                  };
+          }
+        }
+        rewritten += redirect.size;
+        changed = true;
+        needsCompact = true;
+      }
     }
     if (closedRecords && (changed || checkDeadEnv)) {
       // Devirtualizing an environment-free closure call often leaves the
@@ -2750,17 +3573,24 @@ export function devirtualizeClosureCalls(
           }
         }
       }
-      if (deadEnvPruned) {
-        const cleaned = compactReachableBlocks(
-          fn,
-          blocks,
-          Math.max(0, budget - visited),
-        );
-        if (cleaned === undefined) return undefined;
-        visited += cleaned.visited;
-        functions.push(cleaned.fn);
-        continue;
-      }
+      if (deadEnvPruned) needsCompact = true;
+    }
+    if (needsCompact) {
+      const cleaned = compactReachableBlocks(
+        fn,
+        blocks,
+        Math.max(0, budget - visited),
+      );
+      if (cleaned === undefined) return undefined;
+      visited += cleaned.visited;
+      const debug =
+        cleaned.fn.debug === undefined
+          ? undefined
+          : retainDebugValues(cleaned.fn, cleaned.fn.blocks);
+      functions.push(
+        debug === undefined ? cleaned.fn : { ...cleaned.fn, debug },
+      );
+      continue;
     }
     functions.push(changed ? { ...fn, blocks } : fn);
   }
@@ -2773,24 +3603,36 @@ export function devirtualizeClosureCalls(
       rewritten,
       ...(skippedCount > 0 ? { skipped: skippedCount } : {}),
     };
-  // Build each twin from its closure's rewritten body, so calls inside the
-  // twin are devirtualized as well. Large closure bodies become one-block
-  // forwarding thunks to their twin so later passes and codegen do not
-  // duplicate them.
+  // Build all reserved twins from their closure's rewritten body first (before
+  // thunking any original body, in case both `$direct` and `$direct$ref` were
+  // reserved for the same target).
+  const thunkTargets = new Set<number>();
   for (let index = 0; index < reserved.length; index++) {
-    const target = reserved[index];
-    if (target === undefined) throw "closure twin invariant";
-    const body = functions[target];
+    const entry = reserved[index];
+    if (entry === undefined) throw "closure twin invariant";
+    const body = functions[entry.target];
     if (body === undefined) throw "closure body invariant";
     const id = workingFunctionCount + index;
-    const built = twin(body, id);
+    const built = twin(body, id, entry.refReceiver);
     if (built === undefined) return undefined;
     added.push(built);
     if (
       body.blocks.length >= thunkBlockThreshold &&
       body.scriptEntry === undefined
     )
-      functions[target] = thunk(body, id);
+      thunkTargets.add(entry.target);
+  }
+  for (const target of thunkTargets) {
+    const body = functions[target];
+    if (body === undefined) throw "closure body invariant";
+    const generalTwinId = twins[target];
+    if (generalTwinId !== undefined) {
+      functions[target] = thunk(body, generalTwinId);
+    } else {
+      const refTwinId = refTwins[target];
+      if (refTwinId !== undefined && canRefThunkOnNonObjectTrap(body))
+        functions[target] = refThunk(body, refTwinId);
+    }
   }
   for (const fn of added) {
     if (fn === undefined) throw "closure twin invariant";

@@ -558,15 +558,17 @@ export function inlineSmallFunctions(
     if (fn === undefined) continue;
     if (fn.scriptEntry === true) hasScriptEntries = true;
     const isForwardingThunk =
-      fn.blocks.length === 1 &&
+      fn.blocks.length <= 3 &&
       (fn.closureEnvironment !== undefined || fn.receiverSlot !== undefined);
     for (const block of fn.blocks) {
       if (block === undefined) continue;
       for (const op of block.instructions) {
         if (op !== undefined && op.kind === "call" && op.target !== fn.id) {
+          const targetName = module.functions[op.target]?.name;
           if (
             isForwardingThunk &&
-            module.functions[op.target]?.name === fn.name + "$direct"
+            (targetName === fn.name + "$direct" ||
+              targetName === fn.name + "$direct$ref")
           )
             continue;
           directCallers[op.target] = (directCallers[op.target] ?? 0) + 1;
@@ -951,10 +953,11 @@ export function inlineSmallFunctions(
             effectful[callee.id] === 1) ||
           callee.id === fn.id ||
           op.environment !== undefined ||
-          (fn.blocks.length === 1 &&
+          (fn.blocks.length <= 3 &&
             (fn.closureEnvironment !== undefined ||
               fn.receiverSlot !== undefined) &&
-            callee.name === fn.name + "$direct") ||
+            (callee.name === fn.name + "$direct" ||
+              callee.name === fn.name + "$direct$ref")) ||
           separated(fn, callee.id) ||
           (!isIntrinsic && cost > allowance) ||
           (shapeRecognized(fn) && effectful[callee.id] === 1) ||

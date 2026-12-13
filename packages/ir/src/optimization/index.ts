@@ -73,8 +73,15 @@ import {
   type ValueBinding,
 } from "../scalar/index.ts";
 import { scalarReplaceRecords } from "./records.ts";
-import { pruneUnallocatedRecords } from "./unallocated-records.ts";
-export { pruneUnallocatedRecords } from "./unallocated-records.ts";
+import {
+  pruneDeadRecordReads,
+  pruneUnallocatedRecords,
+  threadRecordGuardsInFunction,
+} from "./unallocated-records.ts";
+export {
+  pruneDeadRecordReads,
+  pruneUnallocatedRecords,
+} from "./unallocated-records.ts";
 import { scalarizeLoopRecords } from "./loop-records.ts";
 export { scalarizeLoopRecords } from "./loop-records.ts";
 import { dispatchStringChains } from "./string-dispatch.ts";
@@ -2410,7 +2417,11 @@ export function optimizeModuleVersion(
       return exhausted("prune-unallocated-records", pruneBudget);
     used += pruned.visited;
     if (completed("prune-unallocated-records", pruned, false)) return stop();
+    const postPruneChanges: number[] = [];
+    let threadedAfterPruneRewritten = 0,
+      postPruneDevirtRewritten = 0;
     if (pruned.rewritten > 0) {
+      mergeChangedFunctions(postPruneChanges, sweepChanges);
       // Pruning dead `record-has` branches leaves constant slot-carried
       // booleans (e.g. class method override guards): thread them now so
       // loop-carried record scalarization sees the dead slow paths gone.
@@ -2440,6 +2451,7 @@ export function optimizeModuleVersion(
       used += threadedAfterPrune.visited;
       if (completed("thread-branches", threadedAfterPrune, false))
         return stop();
+      threadedAfterPruneRewritten = threadedAfterPrune.rewritten;
       if (threadedAfterPrune.rewritten > 0) {
         const foldedAfterPrune = rewriteFunctions(
           version,
@@ -2495,10 +2507,9 @@ export function optimizeModuleVersion(
       }
       // Pruning dead own-override shadow branches can leave a method-callee
       // slot with a single inherited closure target. Re-run closed-world
-      // devirtualization, then inline and clean up any newly direct callers
-      // before SROA.
+      // devirtualization before dropping dead prototype/method reads and
+      // re-running inlining.
       const postPruneDevirtChanges: number[] = [];
-      let postPruneDevirtRewritten = 0;
       if (options.devirtualizeClosures === true) {
         const postPruneDevirtBudget = maxInstructions - used;
         const devirtAfterPrune = devirtualizeModuleVersion(
@@ -2528,193 +2539,303 @@ export function optimizeModuleVersion(
         postPruneDevirtRewritten = devirtAfterPrune.rewritten;
         if (devirtAfterPrune.rewritten > 0) {
           mergeChangedFunctions(sweepChanges, postPruneDevirtChanges);
-          const devirtTargets = changedFunctions(
-            postPruneDevirtChanges,
-            version.module.functions.length,
-          );
-          if (options.inlining !== "none") {
-            const inlineBudget = maxInstructions - used;
-            const inlineAfterPrune = rewriteModuleVersion(
-              version,
-              postPruneDevirtChanges,
-              (module: ModuleIR): ModuleRewrite | undefined => {
-                const result = inlineSmallFunctions(
-                  module,
-                  inlineBudget,
-                  guardedInlining,
-                  false,
-                  remarks,
-                  options.interruptible,
-                  devirtTargets,
-                );
-                return result === undefined
-                  ? undefined
-                  : {
-                      module: result.module,
-                      visited: result.visited,
-                      rewritten: result.inlined,
-                    };
-              },
-            );
-            if (inlineAfterPrune.exhausted)
-              return exhausted("inline-small-functions", inlineBudget);
-            used += inlineAfterPrune.visited;
-            if (completed("inline-small-functions", inlineAfterPrune, false))
-              return stop();
-            if (inlineAfterPrune.rewritten > 0)
-              mergeChangedFunctions(sweepChanges, postPruneDevirtChanges);
-          }
-          const postPruneCleanTargets = changedFunctions(
-            postPruneDevirtChanges,
-            version.module.functions.length,
-          );
-          for (let phase = 0; phase < 6; phase++) {
-            const pass: PassStatistics["pass"] =
-              phase === 0
-                ? "fold-constants"
-                : phase === 1
-                  ? "simplify-control-flow"
-                  : phase === 2
-                    ? "forward-local-loads"
-                    : phase === 3
-                      ? "propagate-slot-copies"
-                      : phase === 4
-                        ? "remove-unread-stores"
-                        : "remove-dead-scalars";
-            const copyLayoutsDevirt =
-              phase === 3 ? stableDescriptors(version.module) : false;
-            const cleaned = rewriteFunctions(
-              version,
-              maxInstructions - used,
-              postPruneCleanTargets,
-              sweepChanges,
-              phase === 0
-                ? foldConstantsRewrite
-                : phase === 1
-                  ? controlFlowRewrite
-                  : phase === 2
-                    ? (
-                        fn: FunctionIR,
-                        budget: number,
-                      ): FunctionRewrite | undefined =>
-                        forwardLoadsRewrite(fn, budget, undefined)
-                    : phase === 3
-                      ? (
-                          fn: FunctionIR,
-                          budget: number,
-                        ): FunctionRewrite | undefined => {
-                          const result = propagateSlotCopies(
-                            fn,
-                            budget,
-                            copyLayoutsDevirt,
-                          );
-                          return result === undefined
-                            ? undefined
-                            : {
-                                fn: result.fn,
-                                visited: result.visited,
-                                rewritten: result.rewritten,
-                                refused: result.refused,
-                              };
-                        }
-                      : phase === 4
-                        ? unreadStoresRewrite
-                        : deadScalarsRewrite,
-            );
-            if (cleaned.exhausted)
-              return exhausted(pass, maxInstructions - used);
-            used += cleaned.visited;
-            if (completed(pass, cleaned, phase === 3)) return stop();
-          }
+          mergeChangedFunctions(postPruneChanges, postPruneDevirtChanges);
         }
       }
-      if (threadedAfterPrune.rewritten > 0 || postPruneDevirtRewritten > 0) {
-        const sroaInputTargets =
-          postPruneDevirtRewritten > 0
-            ? changedFunctions(sweepChanges, version.module.functions.length)
-            : prunedFunctions;
-        // Pruning dead own-property-override branches often removes the only
-        // escaping uses of local class instances (`new C(...)` whose method
-        // dispatch fell back to a dead override call). Re-run scalar record
-        // replacement on the pruned functions so those instances scalarize.
-        const prunedRecordChanges: number[] = [];
-        const sroaAfterPrune = rewriteFunctions(
+    }
+    // Drop dead prototype-link and method-field reads whose results are unused
+    // once closed-record field facts prove the target layout (keeping the
+    // instance-descriptor guards that select each hierarchy arm).
+    const deadReadChanges: number[] = [];
+    const deadReadBudget = maxInstructions - used;
+    const deadReads = rewriteModuleVersion(
+      version,
+      deadReadChanges,
+      (module: ModuleIR): ModuleRewrite | undefined =>
+        pruneDeadRecordReads(
+          module,
+          deadReadBudget,
+          remarks,
+          options.openRecords,
+        ),
+    );
+    if (deadReads.exhausted)
+      return exhausted("prune-unallocated-records", deadReadBudget);
+    used += deadReads.visited;
+    if (completed("prune-unallocated-records", deadReads, false)) return stop();
+    if (deadReads.rewritten > 0) {
+      mergeChangedFunctions(sweepChanges, deadReadChanges);
+      mergeChangedFunctions(postPruneChanges, deadReadChanges);
+      const deadReadTargets = changedFunctions(
+        deadReadChanges,
+        version.module.functions.length,
+      );
+      for (let p = 0; p < 2; p++) {
+        const pass: PassStatistics["pass"] =
+          p === 0 ? "remove-unread-stores" : "remove-dead-scalars";
+        const cleaned = rewriteFunctions(
           version,
           maxInstructions - used,
-          sroaInputTargets,
-          prunedRecordChanges,
-          (fn: FunctionIR, budget: number): FunctionRewrite | undefined =>
-            recordReplacementRewrite(fn, version.module, budget, remarks),
+          deadReadTargets,
+          sweepChanges,
+          p === 0 ? unreadStoresRewrite : deadScalarsRewrite,
         );
-        if (sroaAfterPrune.exhausted)
-          return exhausted("scalar-replace-records", maxInstructions - used);
-        used += sroaAfterPrune.visited;
-        if (completed("scalar-replace-records", sroaAfterPrune, false))
-          return stop();
-        if (sroaAfterPrune.rewritten > 0) {
-          mergeChangedFunctions(sweepChanges, prunedRecordChanges);
-          const sroaTargets = changedFunctions(
-            prunedRecordChanges,
-            version.module.functions.length,
+        if (cleaned.exhausted) return exhausted(pass, maxInstructions - used);
+        used += cleaned.visited;
+        if (completed(pass, cleaned, false)) return stop();
+      }
+    }
+    // Re-run one inline round on the functions changed by pruning, post-prune
+    // devirtualization, or dead-read removal (plus direct callers of any
+    // shrunken callee) so newly compact direct twins inline cleanly.
+    const postPruneInlineChanges: number[] = [];
+    let postPruneInlineRewritten = 0;
+    if (
+      options.inlining !== "none" &&
+      (pruned.rewritten > 0 ||
+        postPruneDevirtRewritten > 0 ||
+        deadReads.rewritten > 0)
+    ) {
+      const fnCountNow = version.module.functions.length;
+      const inlineTargets = changedFunctions(postPruneChanges, fnCountNow);
+      for (const fn of version.module.functions) {
+        if (fn === undefined || inlineTargets[fn.id] === 1) continue;
+        let callsChanged = false;
+        for (const block of fn.blocks) {
+          if (block === undefined) continue;
+          for (const op of block.instructions) {
+            if (
+              op !== undefined &&
+              op.kind === "call" &&
+              postPruneChanges[op.target] === 1
+            ) {
+              callsChanged = true;
+              break;
+            }
+          }
+          if (callsChanged) break;
+        }
+        if (callsChanged) inlineTargets[fn.id] = 1;
+      }
+      const inlineBudget = maxInstructions - used;
+      const inlineAfterPrune = rewriteModuleVersion(
+        version,
+        postPruneInlineChanges,
+        (module: ModuleIR): ModuleRewrite | undefined => {
+          const result = inlineSmallFunctions(
+            module,
+            inlineBudget,
+            guardedInlining,
+            false,
+            remarks,
+            options.interruptible,
+            inlineTargets,
           );
-          for (let phase = 0; phase < 6; phase++) {
-            const pass: PassStatistics["pass"] =
-              phase === 0
-                ? "fold-constants"
-                : phase === 1
-                  ? "simplify-control-flow"
-                  : phase === 2
-                    ? "forward-local-loads"
-                    : phase === 3
-                      ? "propagate-slot-copies"
-                      : phase === 4
-                        ? "remove-unread-stores"
-                        : "remove-dead-scalars";
-            const copyLayoutsPruned =
-              phase === 3 ? stableDescriptors(version.module) : false;
-            const cleaned = rewriteFunctions(
-              version,
-              maxInstructions - used,
-              sroaTargets,
-              sweepChanges,
-              phase === 0
-                ? foldConstantsRewrite
-                : phase === 1
-                  ? controlFlowRewrite
-                  : phase === 2
+          return result === undefined
+            ? undefined
+            : {
+                module: result.module,
+                visited: result.visited,
+                rewritten: result.inlined,
+              };
+        },
+      );
+      if (inlineAfterPrune.exhausted)
+        return exhausted("inline-small-functions", inlineBudget);
+      used += inlineAfterPrune.visited;
+      if (completed("inline-small-functions", inlineAfterPrune, false))
+        return stop();
+      postPruneInlineRewritten = inlineAfterPrune.rewritten;
+      if (inlineAfterPrune.rewritten > 0) {
+        mergeChangedFunctions(sweepChanges, postPruneInlineChanges);
+        mergeChangedFunctions(postPruneChanges, postPruneInlineChanges);
+      }
+    }
+    if (postPruneDevirtRewritten > 0 || postPruneInlineRewritten > 0) {
+      const postPruneCleanTargets = changedFunctions(
+        postPruneChanges,
+        version.module.functions.length,
+      );
+      for (let phase = 0; phase < 6; phase++) {
+        const pass: PassStatistics["pass"] =
+          phase === 0
+            ? "fold-constants"
+            : phase === 1
+              ? "simplify-control-flow"
+              : phase === 2
+                ? "forward-local-loads"
+                : phase === 3
+                  ? "propagate-slot-copies"
+                  : phase === 4
+                    ? "remove-unread-stores"
+                    : "remove-dead-scalars";
+        const copyLayoutsDevirt =
+          phase === 3 ? stableDescriptors(version.module) : false;
+        const cleaned = rewriteFunctions(
+          version,
+          maxInstructions - used,
+          postPruneCleanTargets,
+          sweepChanges,
+          phase === 0
+            ? foldConstantsRewrite
+            : phase === 1
+              ? controlFlowRewrite
+              : phase === 2
+                ? (
+                    fn: FunctionIR,
+                    budget: number,
+                  ): FunctionRewrite | undefined =>
+                    forwardLoadsRewrite(fn, budget, undefined)
+                : phase === 3
+                  ? (
+                      fn: FunctionIR,
+                      budget: number,
+                    ): FunctionRewrite | undefined => {
+                      const result = propagateSlotCopies(
+                        fn,
+                        budget,
+                        copyLayoutsDevirt,
+                      );
+                      return result === undefined
+                        ? undefined
+                        : {
+                            fn: result.fn,
+                            visited: result.visited,
+                            rewritten: result.rewritten,
+                            refused: result.refused,
+                          };
+                    }
+                  : phase === 4
+                    ? unreadStoresRewrite
+                    : deadScalarsRewrite,
+        );
+        if (cleaned.exhausted) return exhausted(pass, maxInstructions - used);
+        used += cleaned.visited;
+        if (completed(pass, cleaned, phase === 3)) return stop();
+      }
+      const inlineRecords = version.module.records;
+      if (
+        postPruneInlineRewritten > 0 &&
+        inlineRecords !== undefined &&
+        inlineRecords.length > 0
+      ) {
+        const guardThreaded = rewriteFunctions(
+          version,
+          maxInstructions - used,
+          postPruneCleanTargets,
+          sweepChanges,
+          (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+            const result = threadRecordGuardsInFunction(
+              fn,
+              inlineRecords,
+              budget,
+            );
+            return result === undefined
+              ? undefined
+              : {
+                  fn: result.fn,
+                  visited: result.visited,
+                  rewritten: result.rewritten,
+                  refused: false,
+                };
+          },
+        );
+        if (guardThreaded.exhausted)
+          return exhausted("thread-branches", maxInstructions - used);
+        used += guardThreaded.visited;
+        if (completed("thread-branches", guardThreaded, false)) return stop();
+      }
+    }
+    if (
+      threadedAfterPruneRewritten > 0 ||
+      postPruneDevirtRewritten > 0 ||
+      deadReads.rewritten > 0 ||
+      postPruneInlineRewritten > 0
+    ) {
+      const sroaInputTargets = changedFunctions(
+        sweepChanges,
+        version.module.functions.length,
+      );
+      // Pruning dead own-property-override branches often removes the only
+      // escaping uses of local class instances (`new C(...)` whose method
+      // dispatch fell back to a dead override call). Re-run scalar record
+      // replacement on the pruned functions so those instances scalarize.
+      const prunedRecordChanges: number[] = [];
+      const sroaAfterPrune = rewriteFunctions(
+        version,
+        maxInstructions - used,
+        sroaInputTargets,
+        prunedRecordChanges,
+        (fn: FunctionIR, budget: number): FunctionRewrite | undefined =>
+          recordReplacementRewrite(fn, version.module, budget, remarks),
+      );
+      if (sroaAfterPrune.exhausted)
+        return exhausted("scalar-replace-records", maxInstructions - used);
+      used += sroaAfterPrune.visited;
+      if (completed("scalar-replace-records", sroaAfterPrune, false))
+        return stop();
+      if (sroaAfterPrune.rewritten > 0) {
+        mergeChangedFunctions(sweepChanges, prunedRecordChanges);
+        const sroaTargets = changedFunctions(
+          prunedRecordChanges,
+          version.module.functions.length,
+        );
+        for (let phase = 0; phase < 6; phase++) {
+          const pass: PassStatistics["pass"] =
+            phase === 0
+              ? "fold-constants"
+              : phase === 1
+                ? "simplify-control-flow"
+                : phase === 2
+                  ? "forward-local-loads"
+                  : phase === 3
+                    ? "propagate-slot-copies"
+                    : phase === 4
+                      ? "remove-unread-stores"
+                      : "remove-dead-scalars";
+          const copyLayoutsPruned =
+            phase === 3 ? stableDescriptors(version.module) : false;
+          const cleaned = rewriteFunctions(
+            version,
+            maxInstructions - used,
+            sroaTargets,
+            sweepChanges,
+            phase === 0
+              ? foldConstantsRewrite
+              : phase === 1
+                ? controlFlowRewrite
+                : phase === 2
+                  ? (
+                      fn: FunctionIR,
+                      budget: number,
+                    ): FunctionRewrite | undefined =>
+                      forwardLoadsRewrite(fn, budget, undefined)
+                  : phase === 3
                     ? (
                         fn: FunctionIR,
                         budget: number,
-                      ): FunctionRewrite | undefined =>
-                        forwardLoadsRewrite(fn, budget, undefined)
-                    : phase === 3
-                      ? (
-                          fn: FunctionIR,
-                          budget: number,
-                        ): FunctionRewrite | undefined => {
-                          const result = propagateSlotCopies(
-                            fn,
-                            budget,
-                            copyLayoutsPruned,
-                          );
-                          return result === undefined
-                            ? undefined
-                            : {
-                                fn: result.fn,
-                                visited: result.visited,
-                                rewritten: result.rewritten,
-                                refused: result.refused,
-                              };
-                        }
-                      : phase === 4
-                        ? unreadStoresRewrite
-                        : deadScalarsRewrite,
-            );
-            if (cleaned.exhausted)
-              return exhausted(pass, maxInstructions - used);
-            used += cleaned.visited;
-            if (completed(pass, cleaned, phase === 3)) return stop();
-          }
+                      ): FunctionRewrite | undefined => {
+                        const result = propagateSlotCopies(
+                          fn,
+                          budget,
+                          copyLayoutsPruned,
+                        );
+                        return result === undefined
+                          ? undefined
+                          : {
+                              fn: result.fn,
+                              visited: result.visited,
+                              rewritten: result.rewritten,
+                              refused: result.refused,
+                            };
+                      }
+                    : phase === 4
+                      ? unreadStoresRewrite
+                      : deadScalarsRewrite,
+          );
+          if (cleaned.exhausted) return exhausted(pass, maxInstructions - used);
+          used += cleaned.visited;
+          if (completed(pass, cleaned, phase === 3)) return stop();
         }
       }
     }
