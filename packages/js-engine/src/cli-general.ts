@@ -19,9 +19,7 @@ export function createCliGeneralLowering(
   const nativeScriptCalls =
     options.nativeScriptCalls ?? targetArch === "aarch64";
   const nodeEventLoop =
-    options.nodeEventLoop === true ||
-    options.nodeWorkers !== undefined ||
-    options.nodeCrypto === true;
+    options.nodeEventLoop === true || options.nodeWorkers !== undefined;
 
   let loweringOptions: GeneralLoweringOptions = {
     nativeScriptCalls,
@@ -62,14 +60,6 @@ export function createCliGeneralLowering(
       nodeVm: {
         module: "packages/js-engine/src/node-vm.ts",
         service: options.nodeVm.service,
-      },
-    };
-  if (options.nodeCrypto === true)
-    loweringOptions = {
-      ...loweringOptions,
-      nodeCrypto: {
-        module: "packages/native-runtime/src/node/crypto-public.ts",
-        jobs: "packages/native-runtime/src/node/crypto-host.ts",
       },
     };
   if (nodeEventLoop)

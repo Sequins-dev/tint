@@ -558,7 +558,6 @@ export function workspaceGeneralLowering(
     readonly stackBytes: number;
     readonly nodeHosted: boolean;
   },
-  nodeCrypto?: "esm",
   nodeVm = false,
   evalService = false,
 ): GeneralLowering | undefined {
@@ -572,7 +571,6 @@ export function workspaceGeneralLowering(
   if (
     !functionFallback &&
     workerImage === undefined &&
-    nodeCrypto === undefined &&
     !nodeVm &&
     !evalService &&
     cached !== undefined &&
@@ -624,14 +622,6 @@ export function workspaceGeneralLowering(
       timeZonePath,
     },
     random: "packages/native-runtime/src/intrinsics/random.ts",
-    ...(nodeCrypto === undefined
-      ? {}
-      : {
-          nodeCrypto: {
-            module: "packages/native-runtime/src/node/crypto-public.ts",
-            jobs: "packages/native-runtime/src/node/crypto-host.ts",
-          },
-        }),
     ...(nodeEventLoop
       ? {
           nodeEventLoop: {
@@ -667,7 +657,6 @@ export function workspaceGeneralLowering(
   if (
     !functionFallback &&
     workerImage === undefined &&
-    nodeCrypto === undefined &&
     !nodeVm &&
     !evalService
   ) {
@@ -786,7 +775,6 @@ function buildHostedFixture(
     readonly requireTyped?: boolean;
     readonly nodeEventLoop?: boolean;
     readonly nodeWorkers?: boolean;
-    readonly nodeCrypto?: "esm";
     readonly nodeVm?: boolean;
     readonly evalService?: boolean;
     readonly nodeWorkerLibrary?: boolean;
@@ -844,14 +832,11 @@ function buildHostedFixture(
         }
       : undefined;
   const needsNodeLoop =
-    options.nodeEventLoop === true ||
-    workerImage !== undefined ||
-    options.nodeCrypto !== undefined;
+    options.nodeEventLoop === true || workerImage !== undefined;
   const general = workspaceGeneralLowering(
     functionFallback,
     needsNodeLoop,
     workerImage,
-    options.nodeCrypto,
     options.nodeVm,
     options.evalService,
   );
@@ -1008,9 +993,7 @@ function buildHostedFixture(
           : { optimization: options.optimization }),
         ...(options.threaded !== undefined
           ? { threaded: options.threaded }
-          : options.nodeCrypto !== undefined
-            ? { threaded: true }
-            : {}),
+          : {}),
         nodeWorkerLibrary: options.nodeWorkerLibrary === true,
         threadExitPipe: options.threadExitPipe ?? false,
         allowDebugger: true,
@@ -1035,16 +1018,13 @@ function buildHostedFixture(
         rootCapacity: options.rootCapacity ?? 4096,
         ...(options.stackBytes !== undefined
           ? { stackBytes: options.stackBytes }
-          : options.nodeCrypto !== undefined
-            ? { stackBytes: nodeIsolateStackBytes }
-            : {}),
+          : {}),
         general: generalDisabled
           ? null
           : {
               functionFallback,
               nativeScriptCalls: nativeScriptCallsEnabled(),
               nodeEventLoop: needsNodeLoop,
-              ...(options.nodeCrypto === undefined ? {} : { nodeCrypto: true }),
               ...(options.nodeVm
                 ? { nodeVm: { service: programScriptServiceModule } }
                 : {}),
@@ -1343,29 +1323,28 @@ function buildHostedFixture(
     ...(original === undefined ? [] : [original]),
   ];
   let usesBlockingJobs =
-    options.nodeCrypto !== undefined ||
-    (eventLoop &&
-      options.threaded !== false &&
-      (allFixtureDependencies.includes(
-        "packages/native-runtime/src/node/crypto-streams.ts",
+    eventLoop &&
+    options.threaded !== false &&
+    (allFixtureDependencies.includes(
+      "packages/native-runtime/src/node/crypto-streams.ts",
+    ) ||
+      allFixtureDependencies.includes(
+        "packages/native-runtime/src/node/zlib-public.ts",
       ) ||
-        allFixtureDependencies.includes(
-          "packages/native-runtime/src/node/zlib-public.ts",
-        ) ||
-        allFixtureDependencies.includes(
-          "packages/native-runtime/src/node/web-fetch.ts",
-        ) ||
-        allFixtureDependencies.includes(
-          "packages/native-runtime/src/node/web-socket.ts",
-        ) ||
-        allFixtureDependencies.includes(
-          "packages/native-runtime/src/node/web-network.ts",
-        ) ||
-        (networkPrelude !== undefined && localAppModules.length > 0
-          ? localAppModules.some((mod) => networkPrelude.neededBy(mod))
-          : /\b(?:fetch|Headers|Request|Response|FormData|Blob|File|WebSocket|EventSource|MessageEvent|CloseEvent)\b/.test(
-              text,
-            ))));
+      allFixtureDependencies.includes(
+        "packages/native-runtime/src/node/web-fetch.ts",
+      ) ||
+      allFixtureDependencies.includes(
+        "packages/native-runtime/src/node/web-socket.ts",
+      ) ||
+      allFixtureDependencies.includes(
+        "packages/native-runtime/src/node/web-network.ts",
+      ) ||
+      (networkPrelude !== undefined && localAppModules.length > 0
+        ? localAppModules.some((mod) => networkPrelude.neededBy(mod))
+        : /\b(?:fetch|Headers|Request|Response|FormData|Blob|File|WebSocket|EventSource|MessageEvent|CloseEvent)\b/.test(
+            text,
+          )));
   if (!usesBlockingJobs && eventLoop && options.threaded !== false) {
     const appWorkspaceRoots = allFixtureDependencies.filter(
       (id) =>

@@ -63,8 +63,9 @@ test("OS, crypto, cloning and worker APIs run natively", () => {
         source,
         "m1p7-os-crypto-workers",
         [
+          ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
           ["node:os", osModule],
-          ["node:crypto", "node:crypto"],
+          ["node:crypto", "packages/native-runtime/src/node/crypto-streams.ts"],
           ["node:worker_threads", "node:worker_threads"],
         ],
         [],
@@ -72,7 +73,6 @@ test("OS, crypto, cloning and worker APIs run natively", () => {
         workerFixtureRuntimes,
         {
           ...workerFixtureOptions([]),
-          nodeCrypto: "esm",
           managedBytes: 134217728,
           allocationCapacity: 1048576,
         },

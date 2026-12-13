@@ -155,7 +155,12 @@ function parse(text: string): { name: string; ns: number; checksum: number }[] {
 if (process.argv[2] === "build") {
   const publicDriver = process.argv[3] === "public";
   const dependencies: [string, string][] = [["clock", clock]];
-  if (!publicDriver)
+  if (publicDriver)
+    dependencies.push(
+      ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
+      ["node:crypto", "packages/native-runtime/src/node/crypto-streams.ts"],
+    );
+  else
     dependencies.push([
       "node:crypto",
       "packages/native-runtime/src/node/crypto.ts",
@@ -227,9 +232,7 @@ function bufferLength(buffer:OrdinaryObject<ScriptPropertyKey,unknown>):number {
             : []),
         ],
     {
-      ...(publicDriver
-        ? { nodeCrypto: "esm" as const }
-        : { requireTyped: true }),
+      ...(publicDriver ? { nodeEventLoop: true } : { requireTyped: true }),
       managedBytes: publicDriver ? 268435456 : 67108864,
       allocationCapacity: publicDriver ? 4194304 : 1048576,
       hostBindings: publicDriver

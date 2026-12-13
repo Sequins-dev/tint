@@ -8,7 +8,6 @@ export interface CliGeneralOptions {
   readonly nativeScriptCalls?: boolean | undefined;
   readonly htmlDDAObjects?: boolean | undefined;
   readonly nodeEventLoop?: boolean | undefined;
-  readonly nodeCrypto?: boolean | undefined;
   readonly nodeVm?: { readonly service: string } | undefined;
   readonly nodeWorkers?:
     | {

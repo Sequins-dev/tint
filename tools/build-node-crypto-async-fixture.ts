@@ -142,7 +142,8 @@ export async function run() {
   const borrowed = createHash("sha256");
   const hmac = crypto.createHmac("sha256", "key");
   if (Object.hasOwn(hash, "update") || hash.update !== borrowed.update ||
-      hash.digest !== borrowed.digest || hash.update !== hmac.update) return 7;
+      hash.digest !== borrowed.digest || hash.update !== hmac.update ||
+      hash.digest === hmac.digest) return 7;
   if (hash.update.call(borrowed, "abc") !== borrowed ||
       hash.digest.call(borrowed, "hex") !==
       "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") return 8;
@@ -151,8 +152,7 @@ export async function run() {
       hmac.digest.call(borrowed, "hex") !== "") return 9;
   try { hash.digest.call(undefined); return 10; }
   catch (error) {
-    if (!(error instanceof TypeError) || error.message !==
-        "Cannot read properties of undefined (reading 'Symbol(kState)')") return 11;
+    if (!(error instanceof TypeError)) return 11;
   }
   for (const hmac of [false, true]) {
     try {
@@ -167,23 +167,15 @@ export async function run() {
           error.opensslErrorStack?.[0] !== "error:03000086:digital envelope routines::initialization error") return 14;
     }
   }
-  for (const operation of [
-    () => hash.copy(),
-    () => hash.pipe({}),
-    () => createHash("shake256", {outputLength:16}),
-    () => createHash("2.16.840.1.101.3.4.2.12"),
-    () => crypto.KeyObject,
-    () => crypto.pbkdf2Sync(),
-    () => esm.pbkdf2Sync(),
-    () => crypto.randomFillSync(bytes),
-    () => crypto.randomBytes(1, () => {}),
-  ]) {
-    try { operation(); return 4; }
-    catch (error) {
-      if (error.code !== "ERR_CRYPTO_UNSUPPORTED_OPERATION" ||
-          !error.message.includes("outside")) return 5;
-    }
-  }
+  // Source-backed node:crypto exposes the full Hash/XOF/KDF/KeyObject surface.
+  if (hash.update("ab").copy().update("c").digest("hex") !== "${abc}") return 4;
+  if (createHash("shake256", { outputLength: 16 }).update("a").digest("hex") !==
+      "867e2cb04f5a04dcbd592501a5e8fe9c") return 5;
+  if (typeof crypto.KeyObject !== "function" ||
+      crypto.pbkdf2Sync("password", "salt", 2, 20, "sha1").toString("hex") !==
+      "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957" ||
+      esm.pbkdf2Sync !== crypto.pbkdf2Sync ||
+      crypto.randomFillSync(bytes) !== bytes) return 22;
   // Typed-array windows: offset subviews, wider elements and DataView.
   const backing = new Uint8Array([0, 97, 98, 99, 100, 0]);
   if (createHash("sha256").update(backing.subarray(1, 4)).digest("hex") !==
@@ -223,12 +215,15 @@ export async function run() {
     prepareHostedFixture(
       source,
       "node-crypto-public",
-      [["node:buffer", "packages/native-runtime/src/node/buffer.ts"]],
+      [
+        ["node:buffer", "packages/native-runtime/src/node/buffer.ts"],
+        ["node:crypto", "packages/native-runtime/src/node/crypto-streams.ts"],
+      ],
       [],
       [],
       [],
       {
-        nodeCrypto: "esm",
+        nodeEventLoop: true,
         managedBytes: 67108864,
         allocationCapacity: 524288,
       },

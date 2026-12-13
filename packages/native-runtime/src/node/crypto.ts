@@ -61,10 +61,18 @@ export interface DigestLifetime {
   readonly xof: boolean;
   readonly outputLength: number;
   owner: unknown;
+  handleId: number;
 }
 
 let lifetimes: DigestLifetime[] = [];
 let sweepAt = 256;
+let onDigestDisposed: ((handleId: number) => void) | undefined = undefined;
+
+export function setDigestDisposedHandler(
+  handler: ((handleId: number) => void) | undefined,
+): void {
+  onDigestDisposed = handler;
+}
 // The newest digest and its owner stay strongly held until the next digest
 // opens. Most digests finish by then and never need a weak owner slot.
 let pendingLifetime: DigestLifetime | undefined = undefined;
@@ -142,12 +150,16 @@ export function closeDigestContexts(): void {
   if (pending !== undefined && pending.address !== 0) {
     disposeContext(pending.address, pending.hmac);
     pending.address = 0;
+    if (pending.handleId !== 0 && onDigestDisposed !== undefined)
+      onDigestDisposed(pending.handleId);
   }
   for (const lifetime of lifetimes) {
     if (lifetime === undefined) throw "digest lifetime invariant";
     if (lifetime.address === 0) continue;
     disposeContext(lifetime.address, lifetime.hmac);
     lifetime.address = 0;
+    if (lifetime.handleId !== 0 && onDigestDisposed !== undefined)
+      onDigestDisposed(lifetime.handleId);
   }
   lifetimes = [];
   sweepAt = 256;
@@ -175,12 +187,15 @@ function sweepDigests(): void {
   for (const lifetime of lifetimes) {
     if (lifetime === undefined) throw "digest lifetime invariant";
     if (lifetime.address === 0) continue;
-    if (weakSlotKey(lifetime.owner) === undefined)
+    if (weakSlotKey(lifetime.owner) === undefined) {
       disposeContext(lifetime.address, lifetime.hmac);
-    else live.push(lifetime);
+      lifetime.address = 0;
+      if (lifetime.handleId !== 0 && onDigestDisposed !== undefined)
+        onDigestDisposed(lifetime.handleId);
+    } else live.push(lifetime);
   }
   lifetimes = live;
-  sweepAt = Math.max(256, live.length * 2);
+  sweepAt = Math.min(Math.max(256, live.length * 2), live.length + 512);
 }
 
 export function createHash(algorithm: string): Hash {
@@ -671,6 +686,7 @@ export function openDigestWithOptions(
     xof,
     outputLength: resolvedLength,
     owner: undefined,
+    handleId: 0,
   };
 }
 
@@ -700,6 +716,7 @@ export function copyDigest(
     xof: source.xof,
     outputLength: source.xof ? (outputLength ?? source.outputLength) : -1,
     owner: undefined,
+    handleId: 0,
   };
 }
 
@@ -763,8 +780,9 @@ export function updateDigest(
 export function finishDigestAs(
   lifetime: DigestLifetime,
   encoding: string | undefined,
+  allowFinalized: boolean = false,
 ): string | Uint8Array {
-  if (!lifetime.hmac) activeContext(lifetime);
+  if (!lifetime.hmac && !allowFinalized) activeContext(lifetime);
   const target =
     lifetime.xof && lifetime.outputLength > encodedDigest.length
       ? new Uint8Array(lifetime.outputLength)

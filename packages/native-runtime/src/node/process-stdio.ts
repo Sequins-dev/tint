@@ -598,5 +598,24 @@ const processWithStdio = Object.assign(process, {
   abort,
   emitWarning,
 });
-setProcessWarningEmitter(emitWarning);
+setProcessWarningEmitter(
+  (
+    warning: string | Error,
+    typeOrOptions?: string | EmitWarningOptions,
+    code?: string,
+  ): void => {
+    const current: unknown = Reflect.get(processWithStdio, "emitWarning");
+    if (typeof current === "function") {
+      const args: unknown[] =
+        code !== undefined
+          ? [warning, typeOrOptions, code]
+          : typeOrOptions !== undefined
+            ? [warning, typeOrOptions]
+            : [warning];
+      Reflect.apply(current, processWithStdio, args);
+      return;
+    }
+    emitWarning(warning, typeOrOptions, code);
+  },
+);
 export { processWithStdio as default };

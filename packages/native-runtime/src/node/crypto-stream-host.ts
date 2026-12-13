@@ -175,6 +175,7 @@ import {
   randomBytes as nativeRandom,
   recycleDigest,
   resolveDigest,
+  setDigestDisposedHandler,
   trackDigest,
   updateDigest,
   type DigestLifetime,
@@ -422,9 +423,30 @@ function buildOpenSSLRealmError(
   code: string,
   library: string | undefined,
   reason: string | undefined,
+  includeInitErrorStack: boolean = false,
 ): RealmObject {
   const error = createRuntimeError(core.realm, "error");
   builtinProperty(error, "message", message, true, true, core.hooks);
+  if (includeInitErrorStack) {
+    const stackValues: unknown[] = [
+      "error:03000086:" +
+        (library ?? "digital envelope routines") +
+        "::initialization error",
+    ];
+    const stack = createArrayFromList(
+      stackValues,
+      0,
+      core.realm.arrayPrototype,
+      core.realm,
+      core.hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      error,
+      "opensslErrorStack",
+      stack,
+      core.hooks,
+    );
+  }
   if (library !== undefined)
     createDataProperty<ScriptPropertyKey, unknown>(
       error,
@@ -475,11 +497,24 @@ function throwOpenSSLError(
   );
 }
 
+function formatRealmStringSpecificType(value: string): string {
+  const truncated = value.length > 28 ? value.slice(0, 25) + "..." : value;
+  if (truncated.includes("'")) {
+    return "type string (" + JSON.stringify(truncated) + ")";
+  }
+  return "type string ('" + truncated + "')";
+}
+
 function describeReceivedValue(core: ProgramRealmCore, value: unknown): string {
   if (value === null) return "null";
   if (value === undefined) return "undefined";
-  if (typeof value === "string") return "type string ('" + value + "')";
-  if (typeof value === "number") return "type number (" + String(value) + ")";
+  if (typeof value === "string") return formatRealmStringSpecificType(value);
+  if (typeof value === "number")
+    return (
+      "type number (" +
+      (value === 0 && 1 / value < 0 ? "-0" : String(value)) +
+      ")"
+    );
   if (typeof value === "boolean")
     return value ? "type boolean (true)" : "type boolean (false)";
   if (typeof value === "bigint") return "type bigint (" + String(value) + "n)";
@@ -493,9 +528,7 @@ function describeReceivedValue(core: ProgramRealmCore, value: unknown): string {
         view,
         core.hooks,
       );
-      return typeof name === "string" && name.length > 0
-        ? "[function " + name + "]"
-        : "type function";
+      return "function " + String(name);
     }
     if (isArrayValue(value, core.realm)) return "an instance of Array";
     const slots = exoticSlots(view);
@@ -522,6 +555,8 @@ function describeReceivedValue(core: ProgramRealmCore, value: unknown): string {
       if (typeof ctorName === "string" && ctorName.length > 0)
         return "an instance of " + ctorName;
     }
+    if (view.prototype === null) return "[Object: null prototype]";
+    return "{}";
   }
   return "an instance of Object";
 }
@@ -552,7 +587,10 @@ function invokeRealmCallback(
   if (called.error !== "none") throw called.value;
 }
 
-function adaptCryptoFailure(error: unknown): never {
+function adaptCryptoFailure(
+  error: unknown,
+  isHashInit: boolean = false,
+): never {
   const last = consumeLastCryptoError();
   if (last !== undefined) {
     const code = last.code;
@@ -575,6 +613,7 @@ function adaptCryptoFailure(error: unknown): never {
         code,
         "digital envelope routines",
         "unsupported",
+        isHashInit,
       );
     if (code === "ERR_CRYPTO_HASH_FINALIZED")
       plainCodedError(message, "ERR_CRYPTO_HASH_FINALIZED");
@@ -891,11 +930,14 @@ export function timingSafeEqualHost(a: unknown, b: unknown): boolean {
   );
 }
 
-function requireAlgorithm(algorithm: unknown): string {
+function requireAlgorithm(
+  algorithm: unknown,
+  argName: string = "algorithm",
+): string {
   if (typeof algorithm !== "string")
     return invalidArgType(
       programRealmCore(),
-      "algorithm",
+      argName,
       "of type string",
       algorithm,
     );
@@ -939,16 +981,52 @@ export function oneShotHash(
   }
 }
 
+const streamDigests = new Map<number, DigestLifetime>();
+let nextStreamDigestId = 1;
+setDigestDisposedHandler((handleId: number): void => {
+  streamDigests.delete(handleId);
+});
+
+function registerDigestHandle(
+  lifetime: DigestLifetime,
+  owner: unknown,
+): number {
+  const id = nextStreamDigestId;
+  nextStreamDigestId = id + 1;
+  lifetime.handleId = id;
+  streamDigests.set(id, lifetime);
+  trackDigest(lifetime, owner);
+  return id;
+}
+
+function activeStreamDigest(id: number): DigestLifetime {
+  const state = streamDigests.get(id);
+  if (state === undefined)
+    plainCodedError("Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
+  return state;
+}
+
+function activeSignatureDigest(id: number, operation: string): DigestLifetime {
+  const state = streamDigests.get(id);
+  if (state === undefined || digestFinished(state))
+    plainCodedError(
+      "Invalid state for operation " + operation,
+      "ERR_CRYPTO_INVALID_STATE",
+    );
+  return state;
+}
+
 export function createStreamDigest(
   algorithm: unknown,
   key: unknown,
   keyEncoding: string | undefined,
   outputLength: number | undefined,
   owner: unknown,
-): DigestLifetime {
-  const name = requireAlgorithm(algorithm);
+  isHmac: boolean = false,
+): number {
+  const name = requireAlgorithm(algorithm, isHmac ? "hmac" : "algorithm");
   try {
-    if (key === undefined) {
+    if (!isHmac) {
       const result = openDigestWithOptions(
         name,
         undefined,
@@ -957,8 +1035,7 @@ export function createStreamDigest(
         true,
         outputLength,
       );
-      trackDigest(result, owner);
-      return result;
+      return registerDigestHandle(result, owner);
     }
     const slice = borrowByteSlice(key, keyEncoding, true, keyScratch, "key");
     const result = openDigestWithOptions(
@@ -969,36 +1046,37 @@ export function createStreamDigest(
       false,
       undefined,
     );
-    trackDigest(result, owner);
-    return result;
+    return registerDigestHandle(result, owner);
   } catch (error) {
-    adaptCryptoFailure(error);
+    adaptCryptoFailure(error, !isHmac);
   }
 }
 
-export function isStreamDigestXof(state: DigestLifetime): boolean {
-  return state.xof;
+export function isStreamDigestXof(id: number): boolean {
+  const state = streamDigests.get(id);
+  return state !== undefined && state.xof;
 }
 
 export function copyStreamDigest(
-  state: DigestLifetime,
+  id: number,
   outputLength: number | undefined,
   owner: unknown,
-): DigestLifetime {
+): number {
+  const state = activeStreamDigest(id);
   try {
     const copied = copyDigest(state, outputLength);
-    trackDigest(copied, owner);
-    return copied;
+    return registerDigestHandle(copied, owner);
   } catch (error) {
     adaptCryptoFailure(error);
   }
 }
 
 export function writeStreamDigest(
-  state: DigestLifetime,
+  id: number,
   data: unknown,
   encoding: string | undefined,
 ): void {
+  const state = activeStreamDigest(id);
   const input = borrowInput(data, false);
   try {
     updateDigest(state, input, encoding);
@@ -1008,24 +1086,38 @@ export function writeStreamDigest(
 }
 
 export function finishStreamDigest(
-  state: DigestLifetime,
+  id: number,
   encoding: string | undefined,
+  allowFinalized: boolean = false,
 ): unknown {
+  const state = streamDigests.get(id);
+  const outEnc = encoding === "buffer" ? undefined : encoding;
+  if (state === undefined) {
+    if (!allowFinalized)
+      plainCodedError("Digest already called", "ERR_CRYPTO_HASH_FINALIZED");
+    if (outEnc === "hex") return "";
+    const name = outEnc === undefined ? undefined : bufferEncoding(outEnc);
+    return name === undefined
+      ? adoptNodeBuffer(programRealmCore(), new Uint8Array(0))
+      : "";
+  }
   let result: string | Uint8Array;
   try {
-    result = finishDigestAs(
-      state,
-      encoding === "buffer" ? undefined : encoding,
-    );
+    result = finishDigestAs(state, outEnc, allowFinalized);
   } catch (error) {
     adaptCryptoFailure(error);
+  } finally {
+    streamDigests.delete(id);
   }
   return typeof result === "string"
     ? result
     : adoptNodeBuffer(programRealmCore(), result);
 }
 
-export function destroyStreamDigest(state: DigestLifetime): void {
+export function destroyStreamDigest(id: number): void {
+  const state = streamDigests.get(id);
+  if (state === undefined) return;
+  streamDigests.delete(id);
   freeDigest(state);
 }
 
@@ -1370,7 +1462,7 @@ function pem(value: unknown, privateKey: boolean): number {
 export function createSignatureState(
   algorithm: string,
   owner: unknown,
-): DigestLifetime {
+): number {
   try {
     const result = openDigestWithOptions(
       algorithm,
@@ -1380,23 +1472,18 @@ export function createSignatureState(
       false,
       undefined,
     );
-    trackDigest(result, owner);
-    return result;
+    return registerDigestHandle(result, owner);
   } catch (error) {
     adaptCryptoFailure(error);
   }
 }
 
 export function writeSignatureState(
-  state: DigestLifetime,
+  id: number,
   data: unknown,
   encoding: string | undefined,
 ): void {
-  if (digestFinished(state))
-    plainCodedError(
-      "Invalid state for operation update",
-      "ERR_CRYPTO_INVALID_STATE",
-    );
+  const state = activeSignatureDigest(id, "update");
   const input = borrowInput(data, false);
   try {
     updateDigest(state, input, encoding);
@@ -1406,15 +1493,11 @@ export function writeSignatureState(
 }
 
 export function finishSignState(
-  state: DigestLifetime,
+  id: number,
   keyValue: unknown,
   outputEncoding: string | undefined,
 ): unknown {
-  if (digestFinished(state))
-    plainCodedError(
-      "Invalid state for operation signature",
-      "ERR_CRYPTO_INVALID_STATE",
-    );
+  const state = activeSignatureDigest(id, "signature");
   let key = 0;
   try {
     key = pem(keyValue, true);
@@ -1431,21 +1514,18 @@ export function finishSignState(
     return formatBufferOutput(result, outputEncoding);
   } finally {
     if (key !== 0) EVP_PKEY_free(key);
+    streamDigests.delete(id);
     recycleDigest(state);
   }
 }
 
 export function finishVerifyState(
-  state: DigestLifetime,
+  id: number,
   keyValue: unknown,
   signatureValue: unknown,
   signatureEncoding: string | undefined,
 ): boolean {
-  if (digestFinished(state))
-    plainCodedError(
-      "Invalid state for operation signature",
-      "ERR_CRYPTO_INVALID_STATE",
-    );
+  const state = activeSignatureDigest(id, "signature");
   let key = 0;
   try {
     key = pem(keyValue, false);
@@ -1467,11 +1547,15 @@ export function finishVerifyState(
     return status === 1;
   } finally {
     if (key !== 0) EVP_PKEY_free(key);
+    streamDigests.delete(id);
     recycleDigest(state);
   }
 }
 
-export function destroySignatureState(state: DigestLifetime): void {
+export function destroySignatureState(id: number): void {
+  const state = streamDigests.get(id);
+  if (state === undefined) return;
+  streamDigests.delete(id);
   freeDigest(state);
 }
 
@@ -2528,7 +2612,7 @@ export function generateKeyPairAsyncHost(
 }
 
 export function finishSignStateEx(
-  state: DigestLifetime,
+  id: number,
   algorithm: string,
   pkeyState: PKeyLifetime | undefined,
   keyValue: unknown,
@@ -2538,11 +2622,7 @@ export function finishSignStateEx(
   dsaEncoding: string | undefined,
   outputEncoding: string | undefined,
 ): unknown {
-  if (digestFinished(state))
-    plainCodedError(
-      "Invalid state for operation signature",
-      "ERR_CRYPTO_INVALID_STATE",
-    );
+  const state = activeSignatureDigest(id, "signature");
   const ffi = systemOpenSSL();
   let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
     undefined;
@@ -2585,12 +2665,13 @@ export function finishSignStateEx(
     return formatBufferOutput(sig, outputEncoding);
   } finally {
     if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+    streamDigests.delete(id);
     recycleDigest(state);
   }
 }
 
 export function finishVerifyStateEx(
-  state: DigestLifetime,
+  id: number,
   algorithm: string,
   pkeyState: PKeyLifetime | undefined,
   keyValue: unknown,
@@ -2601,11 +2682,7 @@ export function finishVerifyStateEx(
   saltLength: number | undefined,
   dsaEncoding: string | undefined,
 ): boolean {
-  if (digestFinished(state))
-    plainCodedError(
-      "Invalid state for operation signature",
-      "ERR_CRYPTO_INVALID_STATE",
-    );
+  const state = activeSignatureDigest(id, "signature");
   const ffi = systemOpenSSL();
   let resolved: { readonly pkey: number; readonly owned: boolean } | undefined =
     undefined;
@@ -2658,6 +2735,7 @@ export function finishVerifyStateEx(
     return status === 1;
   } finally {
     if (resolved !== undefined && resolved.owned) EVP_PKEY_free(resolved.pkey);
+    streamDigests.delete(id);
     recycleDigest(state);
   }
 }
