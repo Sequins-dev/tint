@@ -5904,6 +5904,81 @@ export function cacheLoopProperties(
   visited = budgetState.visited;
   effectBudgetExhausted = budgetState.effectBudgetExhausted;
 
+  const loopColdInvalCounts = new Map<
+    NaturalLoop,
+    { readonly coldOps: number; readonly coldTerms: number }
+  >();
+  function getColdInvalCounts(
+    loop: NaturalLoop,
+    info: LoopInfo,
+  ): { readonly coldOps: number; readonly coldTerms: number } {
+    const cached = loopColdInvalCounts.get(loop);
+    if (cached !== undefined) return cached;
+    let coldOps = 0;
+    for (const op of info.invalidatingOps) {
+      const id = instructionResult(op);
+      const bid = id !== undefined ? blockOfDef.get(id) : undefined;
+      if (bid !== undefined) {
+        if (coldMissBlocks.has(bid)) coldOps++;
+      } else {
+        for (const bId of info.invalidatingBlocks) {
+          if (
+            coldMissBlocks.has(bId) &&
+            fn.blocks[bId]?.instructions.includes(op) === true
+          ) {
+            coldOps++;
+            break;
+          }
+        }
+      }
+    }
+    let coldTerms = 0;
+    for (const bId of info.invalidatingTerminators) {
+      if (coldMissBlocks.has(bId)) coldTerms++;
+    }
+    const counts = { coldOps, coldTerms };
+    loopColdInvalCounts.set(loop, counts);
+    return counts;
+  }
+
+  // Drop loop-cached properties whose non-cold invalidating sites would
+  // multiply eager refresh chains across hot blocks: dirty-flag `absentSlot`
+  // invalidation only applies on cold-miss blocks, so every non-cold
+  // invalidating instruction or terminator edge duplicates the full property
+  // refresh chain inline and executes it on every taken iteration.
+  const droppedPropLoops: NaturalLoop[] = [];
+  for (const [loop, pMap] of selectedProps) {
+    const info = loopInfo.get(loop);
+    if (info === undefined) continue;
+    const counts = getColdInvalCounts(loop, info);
+    const hotInvalOps = info.invalidatingOps.size - counts.coldOps;
+    const hotInvalTerms = info.invalidatingTerminators.size - counts.coldTerms;
+    const hotEagerEdges = hotInvalOps + 2 * hotInvalTerms;
+    if (hotEagerEdges <= 0) continue;
+    let nonChainProps = 0;
+    for (const [_k, cp] of pMap) {
+      if (cp.chainTemplate === undefined) nonChainProps++;
+    }
+    if (
+      hotEagerEdges * nonChainProps > 24 ||
+      (hotEagerEdges * pMap.size > 24 &&
+        findLoopEpochSource(selectedGlobals.get(loop)) === undefined)
+    ) {
+      droppedPropLoops.push(loop);
+    }
+  }
+  for (const loop of droppedPropLoops) {
+    selectedProps.delete(loop);
+    const info = loopInfo.get(loop);
+    if (
+      info !== undefined &&
+      info.invalidatingOps.size + info.invalidatingTerminators.size > 12
+    ) {
+      selectedGlobals.delete(loop);
+      dirtyLoopSlots.delete(loop);
+    }
+  }
+
   if (selectedGlobals.size === 0 && selectedProps.size === 0)
     return { fn, visited, rewritten: 0 };
 
@@ -5954,27 +6029,8 @@ export function cacheLoopProperties(
     const pCount = pMap?.size ?? 0;
     const invalSites =
       info.invalidatingOps.size + info.invalidatingTerminators.size;
-    let coldInvalSites = 0;
-    for (const op of info.invalidatingOps) {
-      const id = instructionResult(op);
-      const bid = id !== undefined ? blockOfDef.get(id) : undefined;
-      if (bid !== undefined) {
-        if (coldMissBlocks.has(bid)) coldInvalSites++;
-      } else {
-        for (const bId of info.invalidatingBlocks) {
-          if (
-            coldMissBlocks.has(bId) &&
-            fn.blocks[bId]?.instructions.includes(op) === true
-          ) {
-            coldInvalSites++;
-            break;
-          }
-        }
-      }
-    }
-    for (const bId of info.invalidatingTerminators) {
-      if (coldMissBlocks.has(bId)) coldInvalSites++;
-    }
+    const coldCounts = getColdInvalCounts(loop, info);
+    const coldInvalSites = coldCounts.coldOps + coldCounts.coldTerms;
     if (
       !dirtyLoopSlots.has(loop) &&
       ((gCount > 0 && invalSites > 12) ||

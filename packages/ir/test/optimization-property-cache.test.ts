@@ -4262,3 +4262,204 @@ test("cacheLoopProperties hoists loop-invariant callee-identity guard for hoiste
     assert.ok(guardBlock.terminator.alternate >= fn.blocks.length);
   }
 });
+
+test("cacheLoopProperties skips loops whose non-cold invalidation sites would multiply eager property refreshes", () => {
+  const invalidator: FunctionIR = {
+    id: 1,
+    name: "hotMutate",
+    exported: false,
+    parameters: [0],
+    slots: ["reference", "number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "constant", id: 1, value: 9, ...s },
+          { kind: "store", slot: 1, value: 1, ...s },
+        ],
+        terminator: {
+          kind: "record",
+          object: 0,
+          record: 2,
+          field: 0,
+          operation: "write",
+          slot: 1,
+          consequent: 1,
+          alternate: 1,
+          ...s,
+        },
+      },
+      {
+        id: 1,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+    ],
+  };
+
+  // Loop with 2 cached properties (siteA, siteB) and 13 conditional non-cold
+  // invalidating calls (`hotEagerEdges * nonChainProps = 13 * 2 = 26 > 24`),
+  // plus a global-cell read (`invalSites = 13 > 12`). Both property caching
+  // and dirty-loop global caching must be skipped to avoid duplicating eager
+  // refresh chains into hot blocks and mid-iteration global invalidations.
+  // Slots: 0=obj(gen), 1=siteA(ref), 2=siteB(ref), 3=epochRef(ref),
+  //        4=i(num), 5=flag(bool), 6=scope(ref), 7=cache(ref),
+  //        8=outA(gen), 9=outB(gen), 10=cellOut(opt-ref)
+  const blocks: FunctionIR["blocks"][number][] = [];
+  let nextId = 0;
+  const zero = nextId++;
+  blocks.push({
+    id: 0,
+    instructions: [
+      { kind: "constant", id: zero, value: 0, ...s },
+      { kind: "store", slot: 4, value: zero, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const hotCount = 13;
+  const latchId = 3 + hotCount * 2;
+  const exitId = latchId + 1;
+  const li = nextId++,
+    ten = nextId++,
+    cmp = nextId++;
+  blocks.push({
+    id: 1,
+    instructions: [
+      { kind: "load", id: li, slot: 4, ...s },
+      { kind: "constant", id: ten, value: 10, ...s },
+      { kind: "binary", id: cmp, operator: "<", left: li, right: ten, ...s },
+    ],
+    terminator: {
+      kind: "branch",
+      condition: cmp,
+      consequent: 2,
+      alternate: exitId,
+      ...s,
+    },
+  });
+  // Block 2: read obj.a, obj.b, and a global-cell before the 13 warm calls.
+  const lo1 = nextId++,
+    lsA = nextId++,
+    pA = nextId++,
+    lo2 = nextId++,
+    lsB = nextId++,
+    pB = nextId++,
+    lSc = nextId++,
+    lCa = nextId++,
+    gc = nextId++;
+  blocks.push({
+    id: 2,
+    instructions: [
+      { kind: "load", id: lo1, slot: 0, ...s },
+      { kind: "load", id: lsA, slot: 1, ...s },
+      {
+        kind: "property-load",
+        id: pA,
+        object: lo1,
+        site: lsA,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 8, value: pA, ...s },
+      { kind: "load", id: lo2, slot: 0, ...s },
+      { kind: "load", id: lsB, slot: 2, ...s },
+      {
+        kind: "property-load",
+        id: pB,
+        object: lo2,
+        site: lsB,
+        ...propLayout,
+        ...s,
+      },
+      { kind: "store", slot: 9, value: pB, ...s },
+      { kind: "load", id: lSc, slot: 6, ...s },
+      { kind: "load", id: lCa, slot: 7, ...s },
+      {
+        kind: "global-cell",
+        id: gc,
+        scope: lSc,
+        cache: lCa,
+        ...globalLayout,
+        ...s,
+      },
+      { kind: "store", slot: 10, value: gc, ...s },
+    ],
+    terminator: { kind: "jump", target: 3, ...s },
+  });
+  for (let k = 0; k < hotCount; k++) {
+    const testId = 3 + k * 2;
+    const callId = 4 + k * 2;
+    const nextTarget = k === hotCount - 1 ? latchId : 5 + k * 2;
+    const lf = nextId++;
+    blocks.push({
+      id: testId,
+      instructions: [{ kind: "load", id: lf, slot: 5, ...s }],
+      terminator: {
+        kind: "branch",
+        condition: lf,
+        consequent: callId,
+        alternate: nextTarget,
+        ...s,
+      },
+    });
+    const lep = nextId++;
+    blocks.push({
+      id: callId,
+      instructions: [
+        { kind: "load", id: lep, slot: 3, ...s },
+        { kind: "call", id: undefined, target: 1, arguments: [lep], ...s },
+      ],
+      terminator: { kind: "jump", target: nextTarget, ...s },
+    });
+  }
+  const lCur = nextId++,
+    one = nextId++,
+    inc = nextId++;
+  blocks.push({
+    id: latchId,
+    instructions: [
+      { kind: "load", id: lCur, slot: 4, ...s },
+      { kind: "constant", id: one, value: 1, ...s },
+      { kind: "binary", id: inc, operator: "+", left: lCur, right: one, ...s },
+      { kind: "store", slot: 4, value: inc, ...s },
+    ],
+    terminator: { kind: "jump", target: 1, ...s },
+  });
+  const retV = nextId++;
+  blocks.push({
+    id: exitId,
+    instructions: [{ kind: "load", id: retV, slot: 0, ...s }],
+    terminator: { kind: "return", value: retV, ...s },
+  });
+
+  const fn: FunctionIR = {
+    id: 0,
+    name: "hotEagerRefreshCap",
+    exported: true,
+    parameters: [0, 1, 2, 3, 5, 6, 7],
+    slots: [
+      "general",
+      "reference",
+      "reference",
+      "reference",
+      "number",
+      "boolean",
+      "reference",
+      "reference",
+      "general",
+      "general",
+      "optional-reference",
+    ],
+    returnType: "general",
+    entry: 0,
+    blocks,
+  };
+  const module: ModuleIR = { records, functions: [fn, invalidator] };
+  assert.ok(verify(module).ok, JSON.stringify(verify(module)));
+  const result = cacheLoopProperties(fn, module, 100000);
+  assert.ok(result !== undefined);
+  assert.equal(result.rewritten, 0);
+});
