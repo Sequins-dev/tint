@@ -346,6 +346,31 @@ function errorKind(name: string): string {
   }
 }
 
+function errorConstructorName(
+  object: ScriptObject,
+  realm: ErrorRealm,
+): string | undefined {
+  const typeProto = realm.prototypes.get("type");
+  const rangeProto = realm.prototypes.get("range");
+  const referenceProto = realm.prototypes.get("reference");
+  const syntaxProto = realm.prototypes.get("syntax");
+  const evalProto = realm.prototypes.get("eval");
+  const uriProto = realm.prototypes.get("uri");
+  const errorProto = realm.prototypes.get("error");
+  let proto = object.prototype;
+  while (proto !== undefined) {
+    if (proto === typeProto) return "TypeError";
+    if (proto === rangeProto) return "RangeError";
+    if (proto === referenceProto) return "ReferenceError";
+    if (proto === syntaxProto) return "SyntaxError";
+    if (proto === evalProto) return "EvalError";
+    if (proto === uriProto) return "URIError";
+    if (proto === errorProto) return "Error";
+    proto = proto.prototype;
+  }
+  return undefined;
+}
+
 /** A growable output window for the binary clone codec. Offsets are relative
  * to `bytes`; native hosts back it with an external view of a message packet,
  * whose start is eight-byte aligned. */
@@ -549,6 +574,8 @@ function serializeWorkerGraph(
   sink: WorkerCloneSink,
   start: number,
   attachments?: WorkerCloneAttachments,
+  includeErrorProperties: boolean = false,
+  filterErrorProperties: boolean = false,
 ): number {
   let objects: Map<number, number> | undefined = undefined;
   const useFastMark = !activeFastMark;
@@ -1258,37 +1285,168 @@ function serializeWorkerGraph(
       }
       if (existingExotic.internalErrorData) {
         tag(tagError);
-        const name = getProperty<ScriptPropertyKey, unknown>(
-          object,
-          "name",
-          object,
-          hooks,
-        );
-        string(typeof name === "string" ? name : "Error");
-        const message = getOwnProperty<ScriptPropertyKey, unknown>(
+        if (!includeErrorProperties) {
+          const name = getProperty<ScriptPropertyKey, unknown>(
+            object,
+            "name",
+            object,
+            hooks,
+          );
+          string(typeof name === "string" ? name : "Error");
+          const message = getOwnProperty<ScriptPropertyKey, unknown>(
+            object,
+            "message",
+          );
+          let text: string | undefined = undefined;
+          if (message !== undefined && !message.accessor) {
+            const coerced = stringValue(message.value, hooks, realm);
+            if (coerced.error !== "none")
+              throw createRuntimeError(realm, "type");
+            text = coerced.value;
+          }
+          const stack = existingExotic.internalErrorStack;
+          const cause = getOwnProperty<ScriptPropertyKey, unknown>(
+            object,
+            "cause",
+          );
+          const hasCause = cause !== undefined && !cause.accessor;
+          tag(
+            (text === undefined ? 0 : 1) +
+              (stack === undefined ? 0 : 2) +
+              (hasCause ? 4 : 0),
+          );
+          if (text !== undefined) string(text);
+          if (stack !== undefined) string(stack);
+          if (cause !== undefined && !cause.accessor) encode(cause.value);
+          return;
+        }
+        let ctorName = errorConstructorName(object, realm);
+        if (ctorName === undefined) {
+          const fallbackName = getProperty<ScriptPropertyKey, unknown>(
+            object,
+            "name",
+            object,
+            hooks,
+          );
+          ctorName = typeof fallbackName === "string" ? fallbackName : "Error";
+        }
+        string(ctorName);
+        const ownMessage = getOwnProperty<ScriptPropertyKey, unknown>(
           object,
           "message",
         );
         let text: string | undefined = undefined;
-        if (message !== undefined && !message.accessor) {
-          const coerced = stringValue(message.value, hooks, realm);
+        if (
+          ownMessage !== undefined &&
+          !ownMessage.accessor &&
+          !ownMessage.enumerable
+        ) {
+          const coerced = stringValue(ownMessage.value, hooks, realm);
           if (coerced.error !== "none") throw createRuntimeError(realm, "type");
           text = coerced.value;
         }
-        const stack = existingExotic.internalErrorStack;
-        const cause = getOwnProperty<ScriptPropertyKey, unknown>(
+        const ownStack = getOwnProperty<ScriptPropertyKey, unknown>(
+          object,
+          "stack",
+        );
+        const ownStackValue =
+          ownStack !== undefined && !ownStack.accessor
+            ? ownStack.value
+            : undefined;
+        const hasOwnStringStack = typeof ownStackValue === "string";
+        const stack =
+          typeof ownStackValue === "string"
+            ? ownStackValue
+            : existingExotic.internalErrorStack;
+        const ownCause = getOwnProperty<ScriptPropertyKey, unknown>(
           object,
           "cause",
         );
-        const hasCause = cause !== undefined && !cause.accessor;
+        let hasCause =
+          ownCause !== undefined && !ownCause.accessor && !ownCause.enumerable;
+        if (
+          hasCause &&
+          filterErrorProperties &&
+          ownCause !== undefined &&
+          ownCause.value !== object &&
+          !isCloneableErrorProperty(ownCause.value, realm)
+        )
+          hasCause = false;
+        const ownName = getOwnProperty<ScriptPropertyKey, unknown>(
+          object,
+          "name",
+        );
+        let customName: string | undefined = undefined;
+        if (ownName !== undefined && !ownName.accessor && !ownName.enumerable) {
+          const ownNameValue = ownName.value;
+          if (typeof ownNameValue === "string") customName = ownNameValue;
+        } else if (ownName === undefined) {
+          let inheritedName: unknown = undefined;
+          try {
+            inheritedName = getProperty<ScriptPropertyKey, unknown>(
+              object,
+              "name",
+              object,
+              hooks,
+            );
+          } catch (readError) {
+            if (typeof readError === "function" || !filterErrorProperties)
+              throw readError;
+          }
+          if (typeof inheritedName === "string" && inheritedName !== ctorName)
+            customName = inheritedName;
+        }
+        const keys = ownKeys<ScriptPropertyKey, unknown>(
+          object,
+          scriptPropertyKeyOrder,
+        );
+        const extraKeys: ScriptPropertyKey[] = [];
+        for (let index = 0; index < keys.length; index++) {
+          const propKey = keys[index];
+          if (typeof propKey !== "string") continue;
+          if (hasOwnStringStack && propKey === "stack") continue;
+          const desc = getOwnProperty<ScriptPropertyKey, unknown>(
+            object,
+            propKey,
+          );
+          if (desc === undefined || !desc.enumerable) continue;
+          if (filterErrorProperties) {
+            let propVal: unknown;
+            try {
+              propVal =
+                !desc.accessor && object.internalMethods?.get === undefined
+                  ? desc.value
+                  : getProperty<ScriptPropertyKey, unknown>(
+                      object,
+                      propKey,
+                      object,
+                      hooks,
+                    );
+            } catch (readError) {
+              if (typeof readError === "function") throw readError;
+              continue;
+            }
+            if (propVal !== object && !isCloneableErrorProperty(propVal, realm))
+              continue;
+          }
+          extraKeys.push(propKey);
+        }
         tag(
           (text === undefined ? 0 : 1) +
             (stack === undefined ? 0 : 2) +
-            (hasCause ? 4 : 0),
+            (hasCause ? 4 : 0) +
+            (customName === undefined ? 0 : 8) +
+            (extraKeys.length === 0 ? 0 : 16),
         );
         if (text !== undefined) string(text);
         if (stack !== undefined) string(stack);
-        if (cause !== undefined && !cause.accessor) encode(cause.value);
+        if (hasCause && ownCause !== undefined && !ownCause.accessor)
+          encode(ownCause.value);
+        if (customName !== undefined) string(customName);
+        if (extraKeys.length !== 0) {
+          properties(object, extraKeys);
+          tag(endObject);
+        }
         return;
       }
       const map = existingExotic.internalMapData;
@@ -2027,13 +2185,16 @@ function deserializeWorkerGraph(
     if (kind === tagError) {
       const error = remember(createRuntimeError(realm, errorKind(string())));
       const flags = next();
-      if (flags > 7) return invalid();
+      if (flags > 31) return invalid();
       if ((flags & 1) !== 0)
-        builtinProperty(error, "message", string(), true, false, hooks);
+        builtinProperty(error, "message", string(), true, true, hooks);
       ensureExoticSlots(error).internalErrorStack =
         (flags & 2) !== 0 ? string() : undefined;
       if ((flags & 4) !== 0)
-        builtinProperty(error, "cause", decode(), true, false, hooks);
+        builtinProperty(error, "cause", decode(), true, true, hooks);
+      if ((flags & 8) !== 0)
+        builtinProperty(error, "name", string(), true, true, hooks);
+      if ((flags & 16) !== 0) return properties(error, endObject);
       return error;
     }
     if (kind === tagDOMException) {
@@ -2507,4 +2668,113 @@ export function installStructuredClone(
     hooks,
   );
   builtinProperty(global, "structuredClone", clone, true, true, hooks);
+}
+
+function createBufferCloneSink(): WorkerCloneSink {
+  const float = new Float64Array(1);
+  const floatBytes = new Uint8Array(float.buffer);
+  const sink: WorkerCloneSink = {
+    bytes: new Uint8Array(128),
+    grow: (used, needed): void => {
+      const next = new Uint8Array(
+        Math.max(used + needed, sink.bytes.length * 2),
+      );
+      next.set(sink.bytes.subarray(0, used));
+      sink.bytes = next;
+    },
+    writeFloat64: (offset, value): void => {
+      float[0] = value;
+      sink.bytes.set(floatBytes, offset);
+    },
+    writeString: (offset, value): void => {
+      for (let index = 0; index < value.length; index++) {
+        const unit = value.charCodeAt(index);
+        sink.bytes[offset + index * 2] = unit & 255;
+        sink.bytes[offset + index * 2 + 1] = (unit >>> 8) & 255;
+      }
+    },
+  };
+  return sink;
+}
+
+function isCloneableErrorProperty(value: unknown, realm: ErrorRealm): boolean {
+  try {
+    const sink = createBufferCloneSink();
+    serializeWorkerGraph(value, realm, sink, 0, undefined, true, false);
+    return true;
+  } catch (error) {
+    if (typeof error === "function") throw error;
+    return false;
+  }
+}
+
+/** Serialize an uncaught worker error or rejection value into a self-contained
+ * byte buffer, preserving built-in Error subclasses, `name`, `message`, `stack`,
+ * `cause`, and own enumerable properties (Node `error_serdes` semantics).
+ * Returns `undefined` when the value cannot be serialized. */
+export function serializeWorkerError(
+  value: unknown,
+  realm: ErrorRealm,
+): Uint8Array | undefined {
+  try {
+    const sink = createBufferCloneSink();
+    const end = serializeWorkerGraph(
+      value,
+      realm,
+      sink,
+      0,
+      undefined,
+      true,
+      false,
+    );
+    return sink.bytes.slice(0, end);
+  } catch (firstError) {
+    if (typeof firstError === "function") throw firstError;
+    const obj = viewObjectValue(value, realm.objectPrototype);
+    if (obj !== undefined && exoticSlots(obj).internalErrorData) {
+      try {
+        const sink = createBufferCloneSink();
+        const end = serializeWorkerGraph(
+          value,
+          realm,
+          sink,
+          0,
+          undefined,
+          true,
+          true,
+        );
+        return sink.bytes.slice(0, end);
+      } catch (secondError) {
+        if (typeof secondError === "function") throw secondError;
+        return undefined;
+      }
+    }
+    return undefined;
+  }
+}
+
+/** Deserialize a buffer produced by `serializeWorkerError` into `realm`. */
+export function deserializeWorkerError(
+  bytes: Uint8Array,
+  realm: ErrorRealm,
+): unknown {
+  const float = new Float64Array(1);
+  const floatBytes = new Uint8Array(float.buffer);
+  const source: WorkerCloneSource = {
+    bytes,
+    readFloat64: (offset): number => {
+      floatBytes.set(bytes.subarray(offset, offset + 8));
+      return float[0] ?? 0;
+    },
+    readString: (offset, units): string => {
+      let text = "";
+      for (let index = 0; index < units; index++)
+        text += String.fromCharCode(
+          (bytes[offset + index * 2] ?? 0) +
+            256 * (bytes[offset + index * 2 + 1] ?? 0),
+        );
+      return text;
+    },
+  };
+  return deserializeWorkerValue(source, 0, bytes.length, realm);
 }

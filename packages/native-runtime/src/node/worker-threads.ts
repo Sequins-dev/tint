@@ -16,6 +16,7 @@ import {
   createRuntimeError,
   createWebCustomEvent,
   createWebMessageEvent,
+  deserializeWorkerError,
   ensureExoticSlots,
   exoticSlots,
   finishWebEventDispatch,
@@ -54,10 +55,12 @@ import {
   type NativeMessagePort,
   type NativeMessagePortGrant,
 } from "../worker-ports.ts";
-import type {
-  NativeWorkerLifecycle,
-  NativeWorkerThreadHost,
-  NativeWorkerTurnControl,
+import {
+  workerUnserializableErrorCode,
+  workerUnserializableErrorMessage,
+  type NativeWorkerLifecycle,
+  type NativeWorkerThreadHost,
+  type NativeWorkerTurnControl,
 } from "../worker-lifecycle.ts";
 import { workerThreadsChannelPublish } from "./scheduling.ts";
 import type { NativeSharedMemoryHost } from "../shared-memory-host.ts";
@@ -76,6 +79,7 @@ export interface WorkerResourceLimits {
 export interface NodeWorkerLaunch {
   readonly parentPort: NativeMessagePortGrant;
   onUnclaimedParentPort(grant: NativeMessagePortGrant): void;
+  onSerializedError?(bytes: Uint8Array): void;
   onError(message: string, code?: string): void;
   onExit(code: number): void;
 }
@@ -143,6 +147,8 @@ export interface NodeWorkerThreads {
     listener: (value: unknown) => void,
     once: boolean,
   ): boolean;
+  /** Notifies the parent that this worker isolate has entered JS evaluation. */
+  notifyOnline(): void;
   /** Reaps abandoned MessagePorts whose JS objects were collected since the
    * last checkpoint. O(1) when no GC cycle has occurred. */
   checkpoint(): void;
@@ -200,6 +206,7 @@ interface Endpoint {
   started: boolean;
   closed: boolean;
   referenced: boolean;
+  onlineEmitted: boolean;
 }
 interface WorkerState {
   readonly id: number;
@@ -296,6 +303,7 @@ export function createNodeWorkerThreads(
     started: false,
     closed: true,
     referenced: false,
+    onlineEmitted: false,
   };
   const exitedWorkerState: WorkerState = {
     id: 0,
@@ -880,6 +888,30 @@ export function createNodeWorkerThreads(
       if (cachedSingleArg === undefined) cachedSingleArg = args;
     }
   }
+  function emitZero(endpoint: Endpoint, event: string): void {
+    const all = endpoint.listeners;
+    let first: Listener | undefined;
+    let snapshot: Listener[] | undefined;
+    for (let index = 0; index < all.length; index++) {
+      const entry = all[index];
+      if (entry === undefined || !entry.active || entry.event !== event)
+        continue;
+      if (first === undefined) first = entry;
+      else {
+        if (snapshot === undefined) snapshot = [first];
+        snapshot.push(entry);
+      }
+    }
+    if (first === undefined) return;
+    if (snapshot === undefined) {
+      invokeListener(endpoint, first, emptyArgs);
+      return;
+    }
+    for (let index = 0; index < snapshot.length; index++) {
+      const listener = snapshot[index];
+      if (listener !== undefined) invokeListener(endpoint, listener, emptyArgs);
+    }
+  }
   function emitOne(endpoint: Endpoint, event: string, arg: unknown): void {
     const all = endpoint.listeners;
     let first: Listener | undefined;
@@ -1112,6 +1144,14 @@ export function createNodeWorkerThreads(
       endpoint.pinnedObject = endpointObject(endpoint);
     endpoint.watch = endpoint.port.watch((entry): void => {
       if (endpoint.isWorker) {
+        if (messages.isOnlineControl(entry)) {
+          endpoint.port.release(entry.packet);
+          if (!endpoint.onlineEmitted) {
+            endpoint.onlineEmitted = true;
+            emitZero(endpoint, "online");
+          }
+          return;
+        }
         let value: unknown;
         try {
           value = messages.receive(endpoint.port, entry);
@@ -1169,6 +1209,7 @@ export function createNodeWorkerThreads(
       started: false,
       closed: false,
       referenced: false,
+      onlineEmitted: false,
     };
     endpoint.targetState = initWebEventTarget(
       object,
@@ -1718,9 +1759,11 @@ export function createNodeWorkerThreads(
       started: true,
       closed: false,
       referenced: true,
+      onlineEmitted: false,
     };
     let status: number | undefined;
     let eof = false;
+    let serializedFailure: Uint8Array | undefined;
     let failure: string | undefined;
     let failureCode: string | undefined;
     function complete(): void {
@@ -1729,11 +1772,44 @@ export function createNodeWorkerThreads(
       if (worker === undefined || worker.exited) return;
       worker.exited = true;
       try {
-        if (failure !== undefined) {
-          const error = createRuntimeError(realm, "error");
-          builtinProperty(error, "message", failure, true, true, hooks);
+        if (serializedFailure !== undefined) {
+          let errorValue: unknown = undefined;
+          let decoded = false;
+          try {
+            errorValue = deserializeWorkerError(serializedFailure, realm);
+            decoded = true;
+          } catch (decodeError) {
+            if (
+              options.control?.heapExhausted() === true ||
+              typeof decodeError === "function"
+            )
+              throw decodeError;
+          }
+          if (decoded) {
+            emitOne(endpoint, "error", errorValue);
+          } else {
+            const error = createRuntimeError(
+              realm,
+              "error",
+              workerUnserializableErrorMessage,
+            );
+            createDataProperty<ScriptPropertyKey, unknown>(
+              error,
+              "code",
+              workerUnserializableErrorCode,
+              hooks,
+            );
+            emitOne(endpoint, "error", error);
+          }
+        } else if (failure !== undefined) {
+          const error = createRuntimeError(realm, "error", failure);
           if (failureCode !== undefined)
-            builtinProperty(error, "code", failureCode, true, true, hooks);
+            createDataProperty<ScriptPropertyKey, unknown>(
+              error,
+              "code",
+              failureCode,
+              hooks,
+            );
           emitOne(endpoint, "error", error);
         }
       } finally {
@@ -1763,6 +1839,9 @@ export function createNodeWorkerThreads(
       const lifecycle = plan.launch({
         parentPort: grant,
         onUnclaimedParentPort: (port): void => ports.discard(port),
+        onSerializedError: (bytes): void => {
+          serializedFailure = bytes;
+        },
         onError: (message, code): void => {
           failure = message;
           failureCode = code;
@@ -1902,6 +1981,12 @@ export function createNodeWorkerThreads(
     data = read(envelope, "data");
     resources = ensureObject(read(envelope, "limits"));
   }
+  let onlineSent = false;
+  function notifyOnline(): void {
+    if (onlineSent || parent === undefined || !parent.isOpen()) return;
+    onlineSent = true;
+    messages.sendOnline(parent);
+  }
   return {
     Worker,
     MessagePort,
@@ -1913,6 +1998,7 @@ export function createNodeWorkerThreads(
     parentPort: parent === undefined ? null : makePort(parent),
     workerData: data,
     resourceLimits: resources,
+    notifyOnline,
     post: (object, method, value, transfer): boolean => {
       const fn = viewObjectValue(method, realm.objectPrototype);
       if (fn === undefined) return false;

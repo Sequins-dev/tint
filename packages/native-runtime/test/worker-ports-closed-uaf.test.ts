@@ -1175,3 +1175,221 @@ test("MessagePort inherits NodeEventTarget -> EventTarget, delivers MessageEvent
   assert.equal(host.regions.size, 0);
   assert.equal(host.openFds.size, 0);
 });
+
+test("Worker emits online once before message, skips online on init failure, and delivers structured errors", () => {
+  const host = createFakeHost();
+  const { realm, hooks } = createRealmAndHooks();
+  o.installErrorIntrinsics(
+    o.createObject<objects.ScriptPropertyKey, unknown>(realm.objectPrototype),
+    realm,
+    hooks,
+  );
+  type LaunchCapture = {
+    parentPort: import("../src/worker-ports.ts").NativeMessagePortGrant;
+    onUnclaimedParentPort: (
+      grant: import("../src/worker-ports.ts").NativeMessagePortGrant,
+    ) => void;
+    onSerializedError?: (bytes: Uint8Array) => void;
+    onError: (message: string, code?: string) => void;
+    onExit: (code: number) => void;
+  };
+  let captured: LaunchCapture | undefined;
+  const parentModule = createNodeWorkerThreads({
+    realm,
+    control: undefined,
+    shared: undefined,
+    reactor: host.reactor,
+    memory: host.memory,
+    parking: host.parking,
+    threads: host.threads,
+    packets: host.packets,
+    threadId: 0,
+    prepare: (_filename, limits) => ({
+      resourceLimits: limits,
+      launch: (launch) => {
+        captured = launch;
+        return {
+          threadId: 7,
+          ref() {},
+          unref() {},
+          hasRef: () => false,
+          requestStop() {},
+        };
+      },
+    }),
+  });
+
+  function callMethod(
+    receiver: ObjectValue,
+    name: string,
+    args: readonly unknown[] = [],
+  ): unknown {
+    const fn = o.getProperty(receiver, name, receiver, hooks) as ObjectValue;
+    const res = o.callObject(fn, receiver, args, undefined);
+    assert.equal(res.error, "none");
+    return res.value;
+  }
+
+  try {
+    // 1. Worker that fails initialization never emits 'online'.
+    const initEvents: string[] = [];
+    const badWorker = o.constructObject(
+      parentModule.Worker,
+      ["bad.js"],
+      { value: parentModule.Worker, object: parentModule.Worker },
+      undefined,
+    ).value as ObjectValue;
+    callMethod(badWorker, "on", [
+      "online",
+      o.createCallableObject(realm.functionPrototype, () => {
+        initEvents.push("online");
+        return undefined;
+      }),
+    ]);
+    callMethod(badWorker, "on", [
+      "error",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        const err = args[0] as ObjectValue;
+        initEvents.push(
+          "error:" + String(o.getProperty(err, "message", err, hooks)),
+        );
+        return undefined;
+      }),
+    ]);
+    callMethod(badWorker, "on", [
+      "exit",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        initEvents.push("exit:" + String(args[0]));
+        return undefined;
+      }),
+    ]);
+    assert.ok(captured !== undefined);
+    captured.onUnclaimedParentPort(captured.parentPort);
+    captured.onError("worker isolate initialization failed");
+    captured.onExit(70);
+    host.drainTasks();
+    assert.deepEqual(initEvents, [
+      "error:worker isolate initialization failed",
+      "exit:70",
+    ]);
+
+    // 2. Worker that enters JS emits 'online' (0 args) before 'message', then structured 'error' and 'exit'.
+    const events: string[] = [];
+    const worker = o.constructObject(
+      parentModule.Worker,
+      ["ok.js"],
+      { value: parentModule.Worker, object: parentModule.Worker },
+      undefined,
+    ).value as ObjectValue;
+    callMethod(worker, "on", [
+      "online",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        events.push("online:" + String(args.length));
+        return undefined;
+      }),
+    ]);
+    callMethod(worker, "on", [
+      "message",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        events.push("message:" + String(args[0]));
+        return undefined;
+      }),
+    ]);
+    callMethod(worker, "on", [
+      "error",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        const err = args[0] as ObjectValue;
+        events.push(
+          "error:" +
+            String(err.prototype === realm.prototypes.get("type")) +
+            ":" +
+            String(o.getProperty(err, "message", err, hooks)) +
+            ":" +
+            String(o.getProperty(err, "code", err, hooks)) +
+            ":" +
+            String(o.getProperty(err, "extra", err, hooks)),
+        );
+        return undefined;
+      }),
+    ]);
+    callMethod(worker, "on", [
+      "exit",
+      o.createCallableObject(realm.functionPrototype, (_r, args) => {
+        events.push("exit:" + String(args[0]));
+        return undefined;
+      }),
+    ]);
+    const launch = captured!;
+    const child = createRealmAndHooks();
+    o.installErrorIntrinsics(
+      o.createObject<objects.ScriptPropertyKey, unknown>(
+        child.realm.objectPrototype,
+      ),
+      child.realm,
+      child.hooks,
+    );
+    const childModule = createNodeWorkerThreads({
+      realm: child.realm,
+      control: {
+        input: 0,
+        recordBase: 0,
+        stopRequested: () => false,
+        heapExhausted: () => false,
+        waiters: undefined,
+        engine: undefined,
+        stackBytes: 0,
+        heapBytes: 0,
+        parkWait: () => undefined,
+        interruptibleWaiting: (w) => w,
+        claimParentPort: (ports) => ports.adopt(launch.parentPort),
+        reportSerializedError: () => true,
+        reportUnserializableError: () => {},
+      },
+      shared: undefined,
+      reactor: host.reactor,
+      memory: host.memory,
+      parking: host.parking,
+      threads: host.threads,
+      packets: host.packets,
+      threadId: 7,
+      prepare: () => {
+        throw new Error("unexpected child worker");
+      },
+    });
+    try {
+      childModule.notifyOnline();
+      childModule.notifyOnline(); // second call must be a no-op
+      const parentPort = childModule.parentPort!;
+      const postFn = o.getProperty(
+        parentPort,
+        "postMessage",
+        parentPort,
+        child.hooks,
+      ) as ObjectValue;
+      assert.equal(
+        o.callObject(postFn, parentPort, ["hello"], undefined).error,
+        "none",
+      );
+      const err = o.createRuntimeError(child.realm, "type", "tt");
+      o.createDataProperty(err, "code", "E_CUSTOM", child.hooks);
+      o.createDataProperty(err, "extra", 5, child.hooks);
+      const encoded = o.serializeWorkerError(err, child.realm);
+      assert.ok(encoded !== undefined);
+      launch.onSerializedError?.(encoded);
+      launch.onExit(1);
+    } finally {
+      childModule.close();
+    }
+    host.drainTasks();
+    assert.deepEqual(events, [
+      "online:0",
+      "message:hello",
+      "error:true:tt:E_CUSTOM:5",
+      "exit:1",
+    ]);
+  } finally {
+    parentModule.close();
+  }
+  assert.equal(host.regions.size, 0);
+  assert.equal(host.openFds.size, 0);
+});

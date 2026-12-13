@@ -331,3 +331,23 @@ test("re-entrant send from a serialization getter keeps both packets independent
   assert.equal(o.getOwnProperty(receivedOuter, "nested")?.value, "outer-value");
   assert.equal(f.packets.size, 0);
 });
+
+test("worker messages online control packet is recognized and cleanly discarded", () => {
+  const f = fixture();
+  const sent: NativeAgentPacketEntry[] = [];
+  const port = f.target((entry, commit) => {
+    commit?.();
+    sent.push(entry);
+    return true;
+  });
+  f.messages.sendOnline(port);
+  f.messages.send(port, "hello", []);
+  assert.equal(sent.length, 2);
+  assert.equal(f.messages.isOnlineControl(sent[0]!), true);
+  assert.equal(f.messages.isOnlineControl(sent[1]!), false);
+  // Discarding a control packet is a safe no-op before releasing its packet.
+  f.messages.discard(sent[0]!);
+  port.release(sent[0]!.packet);
+  assert.equal(f.messages.receive(port, sent[1]!), "hello");
+  assert.equal(f.packets.size, 0);
+});
