@@ -3712,7 +3712,7 @@ export function ensurePrototypeChildShape<Key, Value>(
   const root: OrdinaryPropertyShape<Key, Value> = {
     keys: [],
     kinds: [],
-    hash: emptyPropertyShapeHash,
+    hash: (emptyPropertyShapeHash ^ Math.imul(propertySlots, 0x9e3779b1)) >>> 0,
     shared: true,
     firstSuccessor: undefined,
     nextSibling: undefined,
@@ -3721,6 +3721,7 @@ export function ensurePrototypeChildShape<Key, Value>(
     index: undefined,
     contractedShape: undefined,
     uncontractedShape: undefined,
+    inlineCapacity: propertySlots,
   };
   ensureRareSlots<Key, Value>(prototype).internalChildShape = root;
   return root;
