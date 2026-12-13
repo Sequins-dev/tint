@@ -120,6 +120,7 @@ const maxInlineCallTotalNodes = 4400;
 // without expanding general (non-scalar-replaced) call/construct inlining.
 const maxScalarInlineSitesPerFunction = 48;
 const maxScalarInlineNodesPreCheck = 10800;
+const maxScalarInlineCallNodesPerSite = 2800;
 const maxScalarInlineTotalNodes = 12000;
 
 export interface ScriptLoweringError extends Span {
@@ -1673,6 +1674,8 @@ interface ScalarObjectCandidateInfo {
   readonly keys: readonly string[];
   readonly ctor: ResolvedScalarCtor | undefined;
   readonly isVar: boolean;
+  readonly nestedCtors?:
+    readonly (ResolvedScalarCtor | undefined)[] | undefined;
 }
 interface ScalarObjectSlot {
   readonly keys: readonly string[];
@@ -1681,16 +1684,26 @@ interface ScalarObjectSlot {
   readonly materializedVar: string;
   readonly constructSite: Expression | undefined;
   readonly literalSite: Expression | undefined;
+  readonly ctorSlotIndex: number;
+  readonly nestedFieldSlots?:
+    readonly (ScalarObjectSink | undefined)[] | undefined;
 }
 interface PendingObjCand {
   readonly declEnd: number;
   readonly info: ScalarObjectCandidateInfo;
 }
 interface AllowedObjRef {
-  readonly kind: "read" | "write" | "method" | "arg";
+  readonly kind: "read" | "write" | "method" | "arg" | "assign";
   readonly prop: string;
   readonly callExpr: Expression | undefined;
   readonly argIndex: number;
+}
+function scalarKeysMatch(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 function unwrapObjGroupExpr(expr: Expression): Expression {
   let cur: Expression = expr;
@@ -1770,6 +1783,7 @@ function analyzeScalarObjectCandidates(
   bindingRecordContracts: ReadonlyMap<number, TypeNode>,
   inlineCandidatePlan: InlineCandidatePlan | undefined,
   scalarObjectCandidates: Map<number, ScalarObjectCandidateInfo>,
+  deadScalarCopyDecls: Set<number>,
 ): void {
   const varInitCounts = new Map<number, number>();
   for (const target of varInitializerTargets ?? []) {
@@ -1779,9 +1793,19 @@ function analyzeScalarObjectCandidates(
         (varInitCounts.get(target.binding) ?? 0) + 1,
       );
   }
+  const refCountByBinding = new Map<number, number>();
+  for (const ref of references) {
+    if (ref === undefined) continue;
+    const rb = ref.binding;
+    if (rb !== undefined) {
+      refCountByBinding.set(rb, (refCountByBinding.get(rb) ?? 0) + 1);
+    }
+  }
   const objCandidateDecls = new Map<number, PendingObjCand>();
   const multiDeclBindings = new Set<number>();
   const allowedObjRefs = new Map<number, AllowedObjRef>();
+  const standaloneAssignTargets = new Set<number>();
+  const deadCopySourceRefs = new Map<number, number>();
   const pendingObjStmts: Statement[] = [];
   const pendingObjExprs: Expression[] = [];
   for (const stmt of script.statements) {
@@ -1835,7 +1859,14 @@ function analyzeScalarObjectCandidates(
           break;
         case "assignment": {
           const t = expr.target;
-          if (
+          if (t.kind === "identifier" && standaloneAssignTargets.has(t.start)) {
+            allowedObjRefs.set(t.start, {
+              kind: "assign",
+              prop: "",
+              callExpr: expr.value,
+              argIndex: -1,
+            });
+          } else if (
             t.kind === "member" &&
             !t.optional &&
             !t.private &&
@@ -2004,9 +2035,17 @@ function analyzeScalarObjectCandidates(
           if (child !== undefined) pendingObjStmts.push(child);
         }
         break;
-      case "expression":
+      case "expression": {
+        const rawStmtExpr = unwrapObjGroupExpr(stmt.expression);
+        if (
+          rawStmtExpr.kind === "assignment" &&
+          rawStmtExpr.target.kind === "identifier"
+        ) {
+          standaloneAssignTargets.add(rawStmtExpr.target.start);
+        }
         pendingObjExprs.push(stmt.expression);
         break;
+      }
       case "variable":
         for (const decl of stmt.declarations) {
           if (decl === undefined) continue;
@@ -2025,34 +2064,42 @@ function analyzeScalarObjectCandidates(
                 !capturedBindings.has(binding) &&
                 (stmt.mode === "var"
                   ? (varInitCounts.get(binding) ?? 0) <= 1
-                  : !writtenSlots.has(binding))
+                  : stmt.mode === "let" || !writtenSlots.has(binding))
               ) {
-                const litKeys = extractStaticLiteralObjKeys(declInit);
-                if (litKeys !== undefined) {
-                  objCandidateDecls.set(binding, {
-                    declEnd: decl.end,
-                    info: {
-                      keys: litKeys,
-                      ctor: undefined,
-                      isVar: stmt.mode === "var",
-                    },
-                  });
-                } else if (inlineCandidatePlan !== undefined) {
-                  const resolvedCtor =
-                    resolveUniqueNewConstructor(
-                      inlineCandidatePlan,
-                      declInit,
-                    ) ??
-                    resolveScalarCallCtorTop(inlineCandidatePlan, declInit);
-                  if (resolvedCtor !== undefined) {
+                const rawInit = unwrapObjGroupExpr(declInit);
+                if (
+                  rawInit.kind === "identifier" &&
+                  (refCountByBinding.get(binding) ?? 0) === 0
+                ) {
+                  deadCopySourceRefs.set(rawInit.start, decl.start);
+                } else {
+                  const litKeys = extractStaticLiteralObjKeys(declInit);
+                  if (litKeys !== undefined) {
                     objCandidateDecls.set(binding, {
                       declEnd: decl.end,
                       info: {
-                        keys: resolvedCtor.keys,
-                        ctor: resolvedCtor,
+                        keys: litKeys,
+                        ctor: undefined,
                         isVar: stmt.mode === "var",
                       },
                     });
+                  } else if (inlineCandidatePlan !== undefined) {
+                    const resolvedCtor =
+                      resolveUniqueNewConstructor(
+                        inlineCandidatePlan,
+                        declInit,
+                      ) ??
+                      resolveScalarCallCtorTop(inlineCandidatePlan, declInit);
+                    if (resolvedCtor !== undefined) {
+                      objCandidateDecls.set(binding, {
+                        declEnd: decl.end,
+                        info: {
+                          keys: resolvedCtor.keys,
+                          ctor: resolvedCtor,
+                          isVar: stmt.mode === "var",
+                        },
+                      });
+                    }
                   }
                 }
               }
@@ -2137,7 +2184,13 @@ function analyzeScalarObjectCandidates(
     }
   }
   if (objCandidateDecls.size === 0) return;
-  const refCounts = new Map<number, number>();
+  const nonEscapeCounts = new Map<number, number>();
+  const scalarAssignCounts = new Map<number, number>();
+  const generalAssignCounts = new Map<number, number>();
+  const escapeCounts = new Map<number, number>();
+  const nonOwnWriteCounts = new Map<number, number>();
+  const touchedKeysByBinding = new Map<number, Set<string>>();
+  const deadCopiesByBinding = new Map<number, number[]>();
   const rejected = new Set<number>(multiDeclBindings);
   for (const reference of references) {
     if (reference === undefined) continue;
@@ -2146,23 +2199,83 @@ function analyzeScalarObjectCandidates(
     const cand = objCandidateDecls.get(refBinding);
     if (cand === undefined) continue;
     if (rejected.has(refBinding)) continue;
-    const allowed = allowedObjRefs.get(reference.node.start);
-    if (
-      reference.access !== "read" ||
-      reference.node.start <= cand.declEnd ||
-      allowed === undefined
-    ) {
+    if (reference.node.start <= cand.declEnd) {
       rejected.add(refBinding);
       continue;
     }
-    let ok = false;
-    const allowedCall = allowed.callExpr;
-    if (allowed.kind === "read" || allowed.kind === "write") {
-      ok = cand.info.keys.includes(allowed.prop);
+    const allowed = allowedObjRefs.get(reference.node.start);
+    const candCtor = cand.info.ctor;
+    if (reference.access === "write") {
+      const assignRhs =
+        allowed !== undefined && allowed.kind === "assign"
+          ? allowed.callExpr
+          : undefined;
+      if (assignRhs !== undefined) {
+        const rhsCtor =
+          candCtor !== undefined && inlineCandidatePlan !== undefined
+            ? (resolveUniqueNewConstructor(inlineCandidatePlan, assignRhs) ??
+              resolveScalarCallCtorTop(inlineCandidatePlan, assignRhs))
+            : undefined;
+        if (
+          rhsCtor !== undefined &&
+          candCtor !== undefined &&
+          rhsCtor.ctor.slotIndex === candCtor.ctor.slotIndex &&
+          scalarKeysMatch(rhsCtor.keys, cand.info.keys)
+        ) {
+          scalarAssignCounts.set(
+            refBinding,
+            (scalarAssignCounts.get(refBinding) ?? 0) + 1,
+          );
+        } else {
+          generalAssignCounts.set(
+            refBinding,
+            (generalAssignCounts.get(refBinding) ?? 0) + 1,
+          );
+        }
+      } else {
+        rejected.add(refBinding);
+      }
+      continue;
+    }
+    if (reference.access !== "read") {
+      rejected.add(refBinding);
+      continue;
+    }
+    const deadDeclStart = deadCopySourceRefs.get(reference.node.start);
+    if (deadDeclStart !== undefined) {
+      let list = deadCopiesByBinding.get(refBinding);
+      if (list === undefined) {
+        list = [];
+        deadCopiesByBinding.set(refBinding, list);
+      }
+      list.push(deadDeclStart);
+      continue;
+    }
+    let nonEscaping = false;
+    const allowedCall = allowed !== undefined ? allowed.callExpr : undefined;
+    if (
+      allowed !== undefined &&
+      (allowed.kind === "read" || allowed.kind === "write")
+    ) {
+      if (cand.info.keys.includes(allowed.prop)) {
+        nonEscaping = true;
+        let tk = touchedKeysByBinding.get(refBinding);
+        if (tk === undefined) {
+          tk = new Set<string>();
+          touchedKeysByBinding.set(refBinding, tk);
+        }
+        tk.add(allowed.prop);
+      } else if (allowed.kind === "write") {
+        nonOwnWriteCounts.set(
+          refBinding,
+          (nonOwnWriteCounts.get(refBinding) ?? 0) + 1,
+        );
+      }
     } else if (
+      allowed !== undefined &&
       allowed.kind === "method" &&
       inlineCandidatePlan !== undefined &&
-      cand.info.ctor !== undefined &&
+      candCtor !== undefined &&
       !cand.info.keys.includes(allowed.prop) &&
       allowedCall !== undefined &&
       allowedCall.kind === "call"
@@ -2176,19 +2289,20 @@ function analyzeScalarObjectCandidates(
           allowedCall.arguments.length,
         );
         if (list !== undefined && list.length > 0) {
-          ok = true;
+          nonEscaping = true;
           for (const sc of list) {
             if (
               sc === undefined ||
-              candidateEscapesReceiver(inlineCandidatePlan, sc, false)
+              candidateEscapesReceiver(inlineCandidatePlan, sc, true)
             ) {
-              ok = false;
+              nonEscaping = false;
               break;
             }
           }
         }
       }
     } else if (
+      allowed !== undefined &&
       allowed.kind === "arg" &&
       inlineCandidatePlan !== undefined &&
       allowedCall !== undefined &&
@@ -2208,27 +2322,81 @@ function analyzeScalarObjectCandidates(
             ? inlineCandidatePlan.byIdentifier.get(c.name)
             : undefined;
       if (list !== undefined && list.length > 0) {
-        ok = true;
+        nonEscaping = true;
         for (const sc of list) {
           if (
             sc === undefined ||
             candidateEscapesParam(inlineCandidatePlan, sc, allowed.argIndex)
           ) {
-            ok = false;
+            nonEscaping = false;
             break;
           }
         }
       }
     }
-    if (!ok) {
-      rejected.add(refBinding);
+    if (nonEscaping) {
+      nonEscapeCounts.set(
+        refBinding,
+        (nonEscapeCounts.get(refBinding) ?? 0) + 1,
+      );
     } else {
-      refCounts.set(refBinding, (refCounts.get(refBinding) ?? 0) + 1);
+      escapeCounts.set(refBinding, (escapeCounts.get(refBinding) ?? 0) + 1);
     }
   }
   for (const [binding, cand] of objCandidateDecls) {
-    if (!rejected.has(binding) && (refCounts.get(binding) ?? 0) > 0) {
-      scalarObjectCandidates.set(binding, cand.info);
+    if (rejected.has(binding)) continue;
+    const nonEsc = nonEscapeCounts.get(binding) ?? 0;
+    const sAssign = scalarAssignCounts.get(binding) ?? 0;
+    const gAssign = generalAssignCounts.get(binding) ?? 0;
+    const esc = escapeCounts.get(binding) ?? 0;
+    const nonOwnW = nonOwnWriteCounts.get(binding) ?? 0;
+    const profitable =
+      esc === 0
+        ? nonEsc > 0 || sAssign > 0
+        : sAssign > 0 || (gAssign > 0 && nonOwnW === 0);
+    if (!profitable) continue;
+    let nestedCtors: (ResolvedScalarCtor | undefined)[] | undefined = undefined;
+    const finalCandCtor = cand.info.ctor;
+    if (
+      finalCandCtor !== undefined &&
+      inlineCandidatePlan !== undefined &&
+      sAssign === 0 &&
+      nonEsc === 0
+    ) {
+      const touched = touchedKeysByBinding.get(binding);
+      const fields = finalCandCtor.ctor.fields;
+      for (let k = 0; k < fields.length; k++) {
+        const f = fields[k];
+        if (f === undefined || (touched !== undefined && touched.has(f.key)))
+          continue;
+        const rawVal = unwrapObjGroupExpr(f.value);
+        if (rawVal.kind !== "new") continue;
+        const subCtor = resolveUniqueNewConstructor(
+          inlineCandidatePlan,
+          rawVal,
+        );
+        if (
+          subCtor !== undefined &&
+          subCtor.ctor.slotIndex >= 0 &&
+          subCtor.keys.length >= 1 &&
+          subCtor.keys.length <= 6 &&
+          subCtor.ctor.spanStart !== finalCandCtor.ctor.spanStart
+        ) {
+          if (nestedCtors === undefined) {
+            nestedCtors = [];
+            for (let j = 0; j < fields.length; j++) nestedCtors.push(undefined);
+          }
+          nestedCtors[k] = subCtor;
+        }
+      }
+    }
+    scalarObjectCandidates.set(
+      binding,
+      nestedCtors !== undefined ? { ...cand.info, nestedCtors } : cand.info,
+    );
+    const deadList = deadCopiesByBinding.get(binding);
+    if (deadList !== undefined) {
+      for (const ds of deadList) deadScalarCopyDecls.add(ds);
     }
   }
 }
@@ -2633,6 +2801,7 @@ function lowerScriptEntry(
   const scalarArraySlots = new Map<number, readonly Expression[]>();
   const scalarObjectSlots = new Map<number, ScalarObjectSlot>();
   const scalarObjectCandidates = new Map<number, ScalarObjectCandidateInfo>();
+  const deadScalarCopyDecls = new Set<number>();
   const frameLexicals = new Set<number>();
   const sloppySelfBindings = new Set<number>();
 
@@ -3194,6 +3363,8 @@ function lowerScriptEntry(
   const activeInlineSpans = new Set<number>();
   let currentInlineCount: number = 0;
   let currentInlineNodes: number = 0;
+  let currentScalarInlineCount: number = 0;
+  let currentScalarInlineNodes: number = 0;
   let currentFunctionStart: number = -1;
 
   // Non-escaping fresh constructed objects (`new Ctor(...)` / inlined factory
@@ -3217,6 +3388,7 @@ function lowerScriptEntry(
       bindingRecordContracts,
       inlineCandidatePlan,
       scalarObjectCandidates,
+      deadScalarCopyDecls,
     );
   }
   // Fixed record fields work in AOT and managed entries. Each closure
@@ -4314,6 +4486,12 @@ function lowerScriptEntry(
     const local = localSlot(span);
     if (local !== undefined) {
       checkSlotInitialized(span);
+      const scalarBinding = localBindingReferences.get(span.start);
+      const so =
+        scalarBinding !== undefined
+          ? scalarObjectSlots.get(scalarBinding)
+          : undefined;
+      if (so !== undefined) emitMaterializeScalarObject(so, span);
       return temporary({ ...local, ...at(span) }, true);
     }
     const fixedBinding = fixedCellReferences.get(span.start);
@@ -4686,9 +4864,10 @@ function lowerScriptEntry(
     if (current === undefined) throw "SCRIPT_LEXICAL_SLOT_INVARIANT";
     // Earlier closures retain their checked cell. Later closures can copy
     // an initialized value when no source write can change it.
-    const finalized = writtenSlots.has(binding)
-      ? current
-      : temporary(current, true, false, undefined, "value");
+    const finalized =
+      writtenSlots.has(binding) || scalarObjectSlots.has(binding)
+        ? current
+        : temporary(current, true, false, undefined, "value");
     localSlots.set(binding, finalized);
     slotInitialization.delete(binding);
     return finalized;
@@ -6416,6 +6595,12 @@ function lowerScriptEntry(
     if (target.invalid) return id("undefined");
     if (target.local) {
       checkSlotInitialized(target);
+      const scalarBinding = localBindingReferences.get(target.start);
+      const so =
+        scalarBinding !== undefined
+          ? scalarObjectSlots.get(scalarBinding)
+          : undefined;
+      if (so !== undefined) emitMaterializeScalarObject(so, target);
       return { ...target.base, ...at(target) };
     }
     if (target.fixedBinding !== undefined) {
@@ -6642,7 +6827,9 @@ function lowerScriptEntry(
     if (target.local) {
       const value = temporary(assigned, true);
       checkSlotInitialized(target);
-      const binding = localBindingReferences.get(target.start);
+      const binding =
+        localBindingReferences.get(target.start) ??
+        variableDeclarationBindings.get(target.start);
       if (binding !== undefined && boundBindings[binding]?.kind === "const") {
         if (strict || !sloppySelfBindings.has(binding))
           check(
@@ -6650,7 +6837,20 @@ function lowerScriptEntry(
             target,
             "Assignment to constant variable.",
           );
-      } else storeSlot(target.base, bindingWriteValue(value, target), target);
+      } else {
+        storeSlot(target.base, bindingWriteValue(value, target), target);
+        const so =
+          binding !== undefined ? scalarObjectSlots.get(binding) : undefined;
+        if (so !== undefined) {
+          statements.push(
+            assignTo(
+              so.liveVar,
+              { ...at(target), kind: "boolean", value: false },
+              target,
+            ),
+          );
+        }
+      }
       return;
     }
     const fixedBinding = target.fixedBinding;
@@ -7347,6 +7547,32 @@ function lowerScriptEntry(
         : undefined;
     const lSite =
       info.ctor === undefined ? objectLiteralSite(info.keys, span) : undefined;
+    let nestedFieldSlots: (ScalarObjectSink | undefined)[] | undefined =
+      undefined;
+    const infoNested = info.nestedCtors;
+    if (infoNested !== undefined) {
+      nestedFieldSlots = [];
+      for (let k = 0; k < infoNested.length; k++) {
+        const nc = infoNested[k];
+        if (nc === undefined) {
+          nestedFieldSlots.push(undefined);
+          continue;
+        }
+        const nFields: string[] = [];
+        for (let nk = 0; nk < nc.keys.length; nk++) {
+          const nf = temporary(id("undefined", span), true, true);
+          if (nf.kind !== "identifier") throw "SCALAR_OBJECT_FIELD_INVARIANT";
+          nFields.push(nf.name);
+        }
+        const nSite = constructSite(nc.keys, span, nc.ctor.slotIndex);
+        nestedFieldSlots.push({
+          keys: nc.keys,
+          fieldVars: nFields,
+          constructSite: nSite,
+        });
+      }
+    }
+    const infoCtor = info.ctor;
     return {
       keys: info.keys,
       fieldVars,
@@ -7354,6 +7580,8 @@ function lowerScriptEntry(
       materializedVar,
       constructSite: cSite,
       literalSite: lSite,
+      ctorSlotIndex: infoCtor !== undefined ? infoCtor.ctor.slotIndex : -1,
+      nestedFieldSlots,
     };
   }
 
@@ -7376,10 +7604,29 @@ function lowerScriptEntry(
     const cSite = so.constructSite;
     const lSite = so.literalSite;
     const fieldVars = so.fieldVars;
+    const nestedSlots = so.nestedFieldSlots;
     const matStmts = nestedStatements(() => {
       if (cSite !== undefined) {
         const args: Expression[] = [cSite];
-        for (const fv of fieldVars) args.push(id(fv, span));
+        for (let k = 0; k < fieldVars.length; k++) {
+          const fv = fieldVars[k];
+          const ns = nestedSlots !== undefined ? nestedSlots[k] : undefined;
+          if (ns !== undefined) {
+            const nArgs: Expression[] = [ns.constructSite];
+            for (const nfv of ns.fieldVars) nArgs.push(id(nfv, span));
+            nArgs.push({ ...at(span), kind: "boolean", value: false });
+            const nInst = temporary(
+              runtimeCall(
+                `createConstructedObject${ns.fieldVars.length}`,
+                nArgs,
+                span,
+              ),
+            );
+            args.push(nInst);
+          } else if (fv !== undefined) {
+            args.push(id(fv, span));
+          }
+        }
         args.push({ ...at(span), kind: "boolean", value: false });
         const inst = temporary(
           runtimeCall(`createConstructedObject${fieldVars.length}`, args, span),
@@ -7466,6 +7713,7 @@ function lowerScriptEntry(
   function emitScalarNewIntoSlot(
     newNode: Expression,
     so: ScalarObjectSlot,
+    isReassign: boolean = false,
   ): boolean {
     const newExpr = newNode;
     const plan = inlineCandidatePlan;
@@ -7474,8 +7722,8 @@ function lowerScriptEntry(
       newExpr.kind !== "new" ||
       plan === undefined ||
       cSite === undefined ||
-      currentInlineCount >= maxScalarInlineSitesPerFunction ||
-      currentInlineNodes >= maxScalarInlineNodesPreCheck ||
+      currentScalarInlineCount >= maxScalarInlineSitesPerFunction ||
+      currentScalarInlineNodes >= maxScalarInlineNodesPreCheck ||
       newExpr.arguments.some((a) => a === undefined || a.kind === "spread")
     )
       return false;
@@ -7505,10 +7753,21 @@ function lowerScriptEntry(
     });
     const inlResName = "$inlNew" + serial++;
     const inlDoneName = "$inlNewDone" + serial++;
+    let sinkFieldVars: readonly string[] = so.fieldVars;
+    if (isReassign) {
+      const freshFields: string[] = [];
+      for (let k = 0; k < so.fieldVars.length; k++) {
+        const fTemp = temporary(id("undefined", newExpr), true, true);
+        if (fTemp.kind !== "identifier") throw "SCALAR_OBJECT_FIELD_INVARIANT";
+        freshFields.push(fTemp.name);
+      }
+      sinkFieldVars = freshFields;
+    }
     const sink: ScalarObjectSink = {
       keys: so.keys,
-      fieldVars: so.fieldVars,
+      fieldVars: sinkFieldVars,
       constructSite: cSite,
+      nestedFieldSinks: isReassign ? undefined : so.nestedFieldSlots,
     };
     const inlStmts = emitInlineConstructCandidates(
       plan,
@@ -7533,7 +7792,7 @@ function lowerScriptEntry(
       inlStmts === undefined ||
       inlStmts.length === 0 ||
       emittedNodes > maxInlineConstructNodesPerSite ||
-      currentInlineNodes + emittedNodes > maxScalarInlineTotalNodes
+      currentScalarInlineNodes + emittedNodes > maxScalarInlineTotalNodes
     ) {
       const slow = constructNative(target, newExpr.arguments, newExpr, actuals);
       statements.push(assignTo(so.materializedVar, slow, newExpr));
@@ -7546,8 +7805,8 @@ function lowerScriptEntry(
       );
       return true;
     }
-    currentInlineCount++;
-    currentInlineNodes += emittedNodes;
+    currentScalarInlineCount++;
+    currentScalarInlineNodes += emittedNodes;
     statements.push({
       ...at(newExpr),
       kind: "variable",
@@ -7578,15 +7837,29 @@ function lowerScriptEntry(
       kind: "block",
       statements: statements.splice(fallbackStart),
     };
-    statements.push({
-      ...at(newExpr),
-      kind: "if",
-      test: id(inlDoneName, newExpr),
-      consequent: assignTo(
+    const commitStmts: Statement[] = [];
+    if (isReassign) {
+      for (let k = 0; k < so.fieldVars.length; k++) {
+        const dst = so.fieldVars[k];
+        const src = sinkFieldVars[k];
+        if (dst !== undefined && src !== undefined)
+          commitStmts.push(assignTo(dst, id(src, newExpr), newExpr));
+      }
+    }
+    commitStmts.push(
+      assignTo(
         so.liveVar,
         { ...at(newExpr), kind: "boolean", value: true },
         newExpr,
       ),
+    );
+    const singleCommit = commitStmts.length === 1 ? commitStmts[0] : undefined;
+    statements.push({
+      ...at(newExpr),
+      kind: "if",
+      test: id(inlDoneName, newExpr),
+      consequent:
+        singleCommit !== undefined ? singleCommit : block(commitStmts, newExpr),
       alternate: fallbackBlock,
     });
     return true;
@@ -7644,6 +7917,7 @@ function lowerScriptEntry(
     target: Expression,
     candidates: readonly InlineCandidate[],
     targetSlot: ScalarObjectSlot | undefined,
+    isReassign: boolean = false,
   ): Expression | undefined {
     const callExpr = callNode;
     const targetExpr = target;
@@ -7652,8 +7926,8 @@ function lowerScriptEntry(
     if (
       callExpr.kind !== "call" ||
       plan === undefined ||
-      currentInlineCount >= maxScalarInlineSitesPerFunction ||
-      currentInlineNodes >= maxScalarInlineNodesPreCheck
+      currentScalarInlineCount >= maxScalarInlineSitesPerFunction ||
+      currentScalarInlineNodes >= maxScalarInlineNodesPreCheck
     )
       return undefined;
 
@@ -7669,14 +7943,18 @@ function lowerScriptEntry(
       let rawRecv: Expression = targetExpr.object;
       while (rawRecv.kind === "group") rawRecv = rawRecv.expression;
       const propName = targetExpr.property;
-      let recvEscapes = false;
+      let recvEscapesPure = false;
+      let recvEscapesMut = false;
       for (const sc of candidates) {
-        if (sc === undefined || candidateEscapesReceiver(plan, sc, false)) {
-          recvEscapes = true;
+        if (sc === undefined) {
+          recvEscapesPure = true;
+          recvEscapesMut = true;
           break;
         }
+        if (candidateEscapesReceiver(plan, sc, false)) recvEscapesPure = true;
+        if (candidateEscapesReceiver(plan, sc, true)) recvEscapesMut = true;
       }
-      if (!recvEscapes && rawRecv.kind === "identifier") {
+      if (!recvEscapesMut && rawRecv.kind === "identifier") {
         const rb = localBindingReferences.get(rawRecv.start);
         const so = rb !== undefined ? scalarObjectSlots.get(rb) : undefined;
         if (
@@ -7686,7 +7964,7 @@ function lowerScriptEntry(
         ) {
           recvScalarSlot = so;
         }
-      } else if (!recvEscapes) {
+      } else if (!recvEscapesPure) {
         recvScalarSlot = trySinkScalarExpr(rawRecv, plan, propName);
       }
 
@@ -7833,11 +8111,24 @@ function lowerScriptEntry(
     const inlDoneName = "$inlDone" + serial++;
     const outSlot = targetSlot;
     const outSite = outSlot !== undefined ? outSlot.constructSite : undefined;
+    let sinkFieldVars: readonly string[] | undefined =
+      outSlot !== undefined ? outSlot.fieldVars : undefined;
+    if (outSlot !== undefined && outSite !== undefined && isReassign) {
+      const freshFields: string[] = [];
+      for (let k = 0; k < outSlot.fieldVars.length; k++) {
+        const fTemp = temporary(id("undefined", callExpr), true, true);
+        if (fTemp.kind !== "identifier") throw "SCALAR_OBJECT_FIELD_INVARIANT";
+        freshFields.push(fTemp.name);
+      }
+      sinkFieldVars = freshFields;
+    }
     const sink: ScalarObjectSink | undefined =
-      outSlot !== undefined && outSite !== undefined
+      outSlot !== undefined &&
+      outSite !== undefined &&
+      sinkFieldVars !== undefined
         ? {
             keys: outSlot.keys,
-            fieldVars: outSlot.fieldVars,
+            fieldVars: sinkFieldVars,
             constructSite: outSite,
           }
         : undefined;
@@ -7877,19 +8168,29 @@ function lowerScriptEntry(
         : 0;
     const siteNodeLimit =
       candidates.length === 1
-        ? maxMonomorphicInlineCallNodesPerSite
+        ? maxScalarInlineCallNodesPerSite
         : maxInlineCallNodesPerSite;
+    function emitMaterializeOperandsOnce(): void {
+      const seen = new Set<string>();
+      const recv = recvScalarSlot;
+      if (recv !== undefined) {
+        seen.add(recv.liveVar);
+        emitMaterializeScalarObject(recv, callExpr);
+      }
+      for (const aSlot of argSlots) {
+        if (aSlot !== undefined && !seen.has(aSlot.liveVar)) {
+          seen.add(aSlot.liveVar);
+          emitMaterializeScalarObject(aSlot, callExpr);
+        }
+      }
+    }
     if (
       inlStmts === undefined ||
       inlStmts.length === 0 ||
       emittedNodes > siteNodeLimit ||
-      currentInlineNodes + emittedNodes > maxScalarInlineTotalNodes
+      currentScalarInlineNodes + emittedNodes > maxScalarInlineTotalNodes
     ) {
-      if (recvScalarSlot !== undefined)
-        emitMaterializeScalarObject(recvScalarSlot, callExpr);
-      for (const aSlot of argSlots) {
-        if (aSlot !== undefined) emitMaterializeScalarObject(aSlot, callExpr);
-      }
+      emitMaterializeOperandsOnce();
       const slowIntrinsic = invokeIntrinsic(
         targetExpr,
         calleeExpr,
@@ -7922,8 +8223,8 @@ function lowerScriptEntry(
       return slow;
     }
 
-    currentInlineCount++;
-    currentInlineNodes += emittedNodes;
+    currentScalarInlineCount++;
+    currentScalarInlineNodes += emittedNodes;
     if (outSlot === undefined) {
       statements.push({
         ...at(callExpr),
@@ -7957,11 +8258,7 @@ function lowerScriptEntry(
     for (const s of inlStmts) statements.push(s);
 
     const fallbackStart = statements.length;
-    if (recvScalarSlot !== undefined)
-      emitMaterializeScalarObject(recvScalarSlot, callExpr);
-    for (const aSlot of argSlots) {
-      if (aSlot !== undefined) emitMaterializeScalarObject(aSlot, callExpr);
-    }
+    emitMaterializeOperandsOnce();
     const slowIntrinsic = invokeIntrinsic(
       targetExpr,
       calleeExpr,
@@ -8003,15 +8300,32 @@ function lowerScriptEntry(
       statements: statements.splice(fallbackStart),
     };
     if (outSlot !== undefined) {
-      statements.push({
-        ...at(callExpr),
-        kind: "if",
-        test: id(inlDoneName, callExpr),
-        consequent: assignTo(
+      const commitStmts: Statement[] = [];
+      if (isReassign && sinkFieldVars !== undefined) {
+        for (let k = 0; k < outSlot.fieldVars.length; k++) {
+          const dst = outSlot.fieldVars[k];
+          const src = sinkFieldVars[k];
+          if (dst !== undefined && src !== undefined)
+            commitStmts.push(assignTo(dst, id(src, callExpr), callExpr));
+        }
+      }
+      commitStmts.push(
+        assignTo(
           outSlot.liveVar,
           { ...at(callExpr), kind: "boolean", value: true },
           callExpr,
         ),
+      );
+      const singleCommit =
+        commitStmts.length === 1 ? commitStmts[0] : undefined;
+      statements.push({
+        ...at(callExpr),
+        kind: "if",
+        test: id(inlDoneName, callExpr),
+        consequent:
+          singleCommit !== undefined
+            ? singleCommit
+            : block(commitStmts, callExpr),
         alternate: fallbackBlock,
       });
       return id(outSlot.materializedVar, callExpr);
@@ -12924,9 +13238,13 @@ function lowerScriptEntry(
     const outerTailEnds = tailEnds;
     const outerInlineCount = currentInlineCount;
     const outerInlineNodes = currentInlineNodes;
+    const outerScalarInlineCount = currentScalarInlineCount;
+    const outerScalarInlineNodes = currentScalarInlineNodes;
     const outerFunctionStart = currentFunctionStart;
     currentInlineCount = 0;
     currentInlineNodes = 0;
+    currentScalarInlineCount = 0;
+    currentScalarInlineNodes = 0;
     currentFunctionStart = span.start;
     const addedInlineSpan = !activeInlineSpans.has(span.start);
     if (addedInlineSpan) activeInlineSpans.add(span.start);
@@ -14562,8 +14880,10 @@ function lowerScriptEntry(
         emitGuardedObj(0, []);
       }
       const savedFallbackInlineCount = currentInlineCount;
+      const savedFallbackScalarInlineCount = currentScalarInlineCount;
       if (wholeBodyPlan !== undefined) {
         currentInlineCount = maxInlineSitesPerFunction;
+        currentScalarInlineCount = maxScalarInlineSitesPerFunction;
       }
       const initializedSlots: number[] = [];
       for (const child of bodyStatements) {
@@ -14573,6 +14893,7 @@ function lowerScriptEntry(
       }
       if (wholeBodyPlan !== undefined) {
         currentInlineCount = savedFallbackInlineCount;
+        currentScalarInlineCount = savedFallbackScalarInlineCount;
       }
       releaseLocalSlots(initializedSlots);
       releaseLocalSlots(lexicalSlots);
@@ -14735,6 +15056,8 @@ function lowerScriptEntry(
     tailEnds = outerTailEnds;
     currentInlineCount = outerInlineCount;
     currentInlineNodes = outerInlineNodes;
+    currentScalarInlineCount = outerScalarInlineCount;
+    currentScalarInlineNodes = outerScalarInlineNodes;
     currentFunctionStart = outerFunctionStart;
     if (addedInlineSpan) activeInlineSpans.delete(span.start);
     for (const tp of addedTypeParams) activeTypeParameters.delete(tp);
@@ -17049,8 +17372,8 @@ function lowerScriptEntry(
           !compactResults &&
           !checkMethodCalls &&
           !isTailCall(node) &&
-          currentInlineCount < maxScalarInlineSitesPerFunction &&
-          currentInlineNodes < maxScalarInlineNodesPreCheck &&
+          currentScalarInlineCount < maxScalarInlineSitesPerFunction &&
+          currentScalarInlineNodes < maxScalarInlineNodesPreCheck &&
           !node.arguments.some(
             (argument) => argument === undefined || argument.kind === "spread",
           )
@@ -20422,6 +20745,76 @@ function lowerScriptEntry(
     // No source-level debugging facility is enabled in this execution profile.
     if (node.kind === "empty" || node.kind === "debugger") return;
     if (node.kind === "expression") {
+      if (
+        functionDepth > 0 &&
+        withDepth === 0 &&
+        !functionHasDirectEval &&
+        inlineCandidatePlan !== undefined &&
+        nativeScriptCalls &&
+        !compactResults
+      ) {
+        const rawStmtExpr = unwrapObjGroupExpr(node.expression);
+        if (
+          rawStmtExpr.kind === "assignment" &&
+          rawStmtExpr.target.kind === "identifier"
+        ) {
+          const assignBinding = localBindingReferences.get(
+            rawStmtExpr.target.start,
+          );
+          const so =
+            assignBinding !== undefined
+              ? scalarObjectSlots.get(assignBinding)
+              : undefined;
+          if (
+            assignBinding !== undefined &&
+            so !== undefined &&
+            so.constructSite !== undefined &&
+            so.ctorSlotIndex >= 0 &&
+            boundBindings[assignBinding]?.kind !== "const" &&
+            !slotInitialization.has(assignBinding)
+          ) {
+            const rawRhs = unwrapObjGroupExpr(rawStmtExpr.value);
+            const rhsCtor = resolveScalarExprCtor(rawRhs);
+            if (
+              rhsCtor !== undefined &&
+              rhsCtor.ctor.slotIndex === so.ctorSlotIndex &&
+              scalarKeysMatch(rhsCtor.keys, so.keys)
+            ) {
+              if (rawRhs.kind === "new") {
+                if (emitScalarNewIntoSlot(rawRhs, so, true)) return;
+              } else if (
+                rawRhs.kind === "call" &&
+                !rawRhs.optional &&
+                !rawRhs.arguments.some(
+                  (a) => a === undefined || a.kind === "spread",
+                )
+              ) {
+                let cTarget: Expression = rawRhs.callee;
+                while (cTarget.kind === "group") cTarget = cTarget.expression;
+                const cList =
+                  cTarget.kind === "member" &&
+                  !cTarget.optional &&
+                  !cTarget.private
+                    ? selectMethodCandidates(
+                        inlineCandidatePlan,
+                        cTarget,
+                        currentFunctionStart,
+                        rawRhs.arguments.length,
+                      )
+                    : undefined;
+                if (
+                  cList !== undefined &&
+                  cList.length === 1 &&
+                  emitScalarInlineCall(rawRhs, cTarget, cList, so, true) !==
+                    undefined
+                ) {
+                  return;
+                }
+              }
+            }
+          }
+        }
+      }
       expression({
         ...at(node),
         kind: "assignment",
@@ -20450,6 +20843,25 @@ function lowerScriptEntry(
         }
         if (node.mode === "var") {
           if (initializer !== undefined) {
+            if (
+              withDepth === 0 &&
+              !functionHasDirectEval &&
+              deadScalarCopyDecls.has(declaration.start)
+            ) {
+              const rawInit = unwrapObjGroupExpr(initializer);
+              const srcBinding =
+                rawInit.kind === "identifier"
+                  ? localBindingReferences.get(rawInit.start)
+                  : undefined;
+              if (
+                srcBinding !== undefined &&
+                scalarObjectSlots.has(srcBinding)
+              ) {
+                if (slotInitialization.has(srcBinding))
+                  checkSlotInitialized(rawInit);
+                continue;
+              }
+            }
             const varBinding = localBindingDeclarations.get(declaration.start);
             const so =
               varBinding !== undefined &&
@@ -20541,6 +20953,38 @@ function lowerScriptEntry(
             );
           }
         } else {
+          if (
+            node.disposal === undefined &&
+            withDepth === 0 &&
+            !functionHasDirectEval &&
+            initializer !== undefined &&
+            deadScalarCopyDecls.has(declaration.start)
+          ) {
+            const rawInit = unwrapObjGroupExpr(initializer);
+            const srcBinding =
+              rawInit.kind === "identifier"
+                ? localBindingReferences.get(rawInit.start)
+                : undefined;
+            const deadBinding = localBindingDeclarations.get(declaration.start);
+            if (
+              srcBinding !== undefined &&
+              scalarObjectSlots.has(srcBinding) &&
+              deadBinding !== undefined &&
+              frameLexicals.has(deadBinding)
+            ) {
+              if (slotInitialization.has(srcBinding))
+                checkSlotInitialized(rawInit);
+              const initFlag = slotInitialization.get(deadBinding);
+              if (initFlag !== undefined)
+                expression({
+                  ...at(declaration),
+                  kind: "assignment",
+                  target: initFlag,
+                  value: { ...at(declaration), kind: "boolean", value: true },
+                });
+              continue;
+            }
+          }
           if (
             node.disposal === undefined &&
             withDepth === 0 &&

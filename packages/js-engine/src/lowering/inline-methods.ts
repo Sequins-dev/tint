@@ -109,6 +109,10 @@ export interface ScalarObjectSink {
   readonly keys: readonly string[];
   readonly fieldVars: readonly string[];
   readonly constructSite: Expression;
+  /** Optional nested scalar sinks for constructor fields initialized with
+   * `new SubCtor(...)` whose own property is never directly read while live. */
+  readonly nestedFieldSinks?:
+    readonly (ScalarObjectSink | undefined)[] | undefined;
 }
 
 export interface ResolvedScalarCtor {
@@ -4715,6 +4719,12 @@ function emitSingleCandidate(
   const stmts: Statement[] = [];
   const locals = new Map<string, string>();
   const scalarBindings = new Map<string, ScalarObjectBinding>();
+  let shadowReceiverCommit:
+    | {
+        readonly targetFields: readonly string[];
+        readonly shadowFields: readonly string[];
+      }
+    | undefined = undefined;
   const writtenProps =
     outerWrittenProps !== undefined
       ? cloneStringSet(outerWrittenProps)
@@ -4939,7 +4949,17 @@ function emitSingleCandidate(
   }
 
   function commitPendingStores(out: Statement[], span: Span): void {
-    if (!isRootTransaction || tx.pendingStores.length === 0) return;
+    if (!isRootTransaction) return;
+    const shadowCommit = shadowReceiverCommit;
+    if (shadowCommit !== undefined) {
+      for (let k: number = 0; k < shadowCommit.targetFields.length; k++) {
+        const tf = shadowCommit.targetFields[k];
+        const sf = shadowCommit.shadowFields[k];
+        if (tf !== undefined && sf !== undefined)
+          out.push(assignStmt(tf, ident(sf, span), span));
+      }
+    }
+    if (tx.pendingStores.length === 0) return;
     for (const store of tx.pendingStores) {
       const directObj = store.directObjVar;
       const directSlots = store.directSlotsVar;
@@ -5221,6 +5241,7 @@ function emitSingleCandidate(
 
   // Bind receiver and parameter scalar object views (guarding live flags once
   // up front so every property access inside the candidate body is branchless).
+  let effectiveReceiverScalar: ScalarObjectBinding | undefined = receiverScalar;
   if (receiverScalar !== undefined) {
     if (receiverScalar.liveVar !== undefined) {
       stmts.push(
@@ -5232,13 +5253,47 @@ function emitSingleCandidate(
         ),
       );
     }
-    scalarBindings.set("$this", receiverScalar);
+    if (
+      receiverScalar.localOwned !== true &&
+      cand.hasMutation &&
+      isRootTransaction
+    ) {
+      const shadowFields: string[] = [];
+      for (let k = 0; k < receiverScalar.fieldVars.length; k++) {
+        const srcField = receiverScalar.fieldVars[k];
+        if (srcField === undefined) continue;
+        const sw = ctx.freshName("$sw");
+        shadowFields.push(sw);
+        stmts.push(
+          letVar(
+            sw,
+            ident(srcField, callSpan),
+            callSpan,
+            namedType("unknown", callSpan),
+          ),
+        );
+      }
+      shadowReceiverCommit = {
+        targetFields: receiverScalar.fieldVars,
+        shadowFields,
+      };
+      effectiveReceiverScalar = {
+        keys: receiverScalar.keys,
+        fieldVars: shadowFields,
+        constructSite: receiverScalar.constructSite,
+        materializedVar: receiverScalar.materializedVar,
+        localOwned: true,
+      };
+    }
+    scalarBindings.set("$this", effectiveReceiverScalar ?? receiverScalar);
   }
   // Bind parameters to local mutable variables so parameter reassignment stays local.
   for (let i: number = 0; i < cand.parameters.length; i++) {
     const pName = cand.parameters[i];
     if (pName === undefined) continue;
     const argScalar = argScalars !== undefined ? argScalars[i] : undefined;
+    const shadowCommit = shadowReceiverCommit;
+    const effRecv = effectiveReceiverScalar;
     if (argScalar !== undefined) {
       if (argScalar.liveVar !== undefined) {
         stmts.push(
@@ -5250,7 +5305,16 @@ function emitSingleCandidate(
           ),
         );
       }
-      scalarBindings.set(pName, argScalar);
+      if (
+        shadowCommit !== undefined &&
+        effRecv !== undefined &&
+        argScalar.fieldVars.length === shadowCommit.targetFields.length &&
+        argScalar.fieldVars[0] === shadowCommit.targetFields[0]
+      ) {
+        scalarBindings.set(pName, effRecv);
+      } else {
+        scalarBindings.set(pName, argScalar);
+      }
       continue;
     }
     const varName = ctx.freshName("$ip");
@@ -9645,6 +9709,43 @@ function emitSingleCandidate(
         );
       }
       invalidateForwardedBase("local:" + decl.name);
+      // When followed immediately by `r = <call/new>; return r;` and `scalarOut`
+      // is active, emit the overwriting call/new directly into `scalarOut`!
+      if (outSink !== undefined && startIdx + 2 < blockStmts.length) {
+        const assignSt = blockStmts[startIdx + 1];
+        const retSt = blockStmts[startIdx + 2];
+        if (
+          assignSt !== undefined &&
+          assignSt.kind === "expression" &&
+          retSt !== undefined &&
+          retSt.kind === "return"
+        ) {
+          const retStExpr = retSt.expression;
+          if (retStExpr !== undefined) {
+            const assignE = unwrapGroup(assignSt.expression);
+            const retE = unwrapGroup(retStExpr);
+            if (
+              assignE.kind === "assignment" &&
+              retE.kind === "identifier" &&
+              retE.name === decl.name
+            ) {
+              const rawRhs = unwrapGroup(assignE.value);
+              let sunk = false;
+              if (rawRhs.kind === "new") {
+                sunk = emitNewIntoSink(out, rawRhs, outSink);
+              } else if (rawRhs.kind === "call") {
+                sunk = emitCallIntoSink(out, rawRhs, outSink);
+              }
+              if (sunk) {
+                commitPendingStores(out, retSt);
+                markDone(out, retSt);
+                out.push(breakTo(returnLabel, retSt));
+                return startIdx + 2;
+              }
+            }
+          }
+        }
+      }
       return startIdx;
     }
     if (keepLocalScalar) {
@@ -10155,8 +10256,25 @@ function emitSingleCandidate(
   if (constructSpec !== undefined) {
     emitStmt(stmts, cand.body, false);
     if (emitFailed) return undefined;
-    const fieldValues: Expression[] = [];
-    for (const field of constructSpec.fields) {
+    const outSink = scalarOut;
+    const nestedSinks =
+      outSink !== undefined ? outSink.nestedFieldSinks : undefined;
+    const fieldValues: (Expression | undefined)[] = [];
+    for (let k: number = 0; k < constructSpec.fields.length; k++) {
+      const field = constructSpec.fields[k];
+      if (field === undefined) return undefined;
+      const nSink = nestedSinks !== undefined ? nestedSinks[k] : undefined;
+      if (nSink !== undefined) {
+        const rawFieldVal = unwrapGroup(field.value);
+        if (
+          rawFieldVal.kind === "new" &&
+          emitNewIntoSink(stmts, rawFieldVal, nSink)
+        ) {
+          fieldValues.push(undefined);
+          continue;
+        }
+        return undefined;
+      }
       const v = emitExpr(stmts, field.value, false);
       if (v === undefined) return undefined;
       fieldValues.push(emitIntoTemp(stmts, v, field.value));
@@ -10170,7 +10288,6 @@ function emitSingleCandidate(
         }
       }
     }
-    const outSink = scalarOut;
     if (outSink !== undefined) {
       if (recheckEpoch) {
         stmts.push(
@@ -10208,7 +10325,10 @@ function emitSingleCandidate(
     const ctorHelper =
       "createConstructedObject" + String(constructSpec.fields.length);
     const ctorArgs: Expression[] = [constructSpec.siteExpr];
-    for (const fv of fieldValues) ctorArgs.push(fv);
+    for (const fv of fieldValues) {
+      if (fv === undefined) return undefined;
+      ctorArgs.push(fv);
+    }
     ctorArgs.push(bool(recheckEpoch, callSpan));
     const instName = ctx.freshName("$iin");
     stmts.push(
