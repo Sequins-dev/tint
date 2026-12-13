@@ -1292,6 +1292,7 @@ function prepareCollectionPass(
       "number-text:parseIntegerText",
       "number-text:parseFloatText",
       "list-sort:sortNumberListDefault",
+      "date-utc:dateUtc",
     ];
     for (const key of optionalHelperKeys) {
       if (key === undefined) throw "builtin helper key invariant";

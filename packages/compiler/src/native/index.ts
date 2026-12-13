@@ -229,6 +229,7 @@ import {
   lowerModuleEntries,
   insertDynamicObjectRuntime,
   usesDynamicObjectRuntime,
+  usesRealmGlobals,
   usesRealmInstanceof,
   type ModuleEntryOptions,
   type RecordOperation,
@@ -504,6 +505,7 @@ interface CompilationError {
   readonly preventsFallback?: boolean;
   readonly needsDynamicRealm?: boolean;
   readonly needsBindingRealm?: boolean;
+  readonly needsRealmGlobals?: boolean;
   readonly nativeProjections?: readonly string[];
   readonly needsBuiltins?: readonly string[] | undefined;
 }
@@ -1571,10 +1573,17 @@ function expandDynamicObjectRealm(
   | { readonly ok: false; readonly failure: CompilationFailure } {
   const projections = error.nativeProjections ?? [];
   const callableViews = projections.includes("projectUnaryNumber");
+  const realmGlobals = error.needsRealmGlobals === true;
   const runtime =
-    error.needsBindingRealm === true || projections.length !== 0
-      ? dynamicObjectRuntimeSource(error.needsBindingRealm, projections)
-      : (explicit ?? dynamicObjectRuntimeSource());
+    error.needsBindingRealm === true ||
+    projections.length !== 0 ||
+    explicit === undefined
+      ? dynamicObjectRuntimeSource(
+          error.needsBindingRealm,
+          projections,
+          realmGlobals,
+        )
+      : explicit;
   const module = runtime.module;
   const loader = request.moduleLoader;
   let expandedRequest = request;
@@ -1760,6 +1769,7 @@ function missingBuiltinRuntimes(
   let needStringBuiltins = false;
   let needCasing = false;
   let needNormalization = false;
+  let needDateUtc = false;
   checked.intrinsics.forEach((intrinsic, _expression) => {
     switch (intrinsic) {
       case "math-pow":
@@ -1832,6 +1842,9 @@ function missingBuiltinRuntimes(
       case "number-to-string-radix":
         needNumberFormat = true;
         break;
+      case "date-utc":
+        needDateUtc = true;
+        break;
     }
   });
   const missing: string[] = [];
@@ -1849,6 +1862,7 @@ function missingBuiltinRuntimes(
     !helpers.has("unicode-normalization:normalizeString")
   )
     missing.push("unicode-normalization");
+  if (needDateUtc && !helpers.has("date-utc:dateUtc")) missing.push("date-utc");
   return missing;
 }
 
@@ -3602,6 +3616,31 @@ function checkApplication(
       !nativeProjections.includes("jsonStringify")
     )
       nativeProjections.push("jsonStringify");
+    else if (
+      intrinsic === "regexp-literal" &&
+      !nativeProjections.includes("regexpLiteral")
+    )
+      nativeProjections.push("regexpLiteral");
+    else if (
+      intrinsic === "string-replace-regexp" &&
+      !nativeProjections.includes("stringReplaceRegExp")
+    )
+      nativeProjections.push("stringReplaceRegExp");
+    else if (
+      intrinsic === "string-replace-all-regexp" &&
+      !nativeProjections.includes("stringReplaceAllRegExp")
+    )
+      nativeProjections.push("stringReplaceAllRegExp");
+    else if (
+      intrinsic === "string-search-regexp" &&
+      !nativeProjections.includes("stringSearchRegExp")
+    )
+      nativeProjections.push("stringSearchRegExp");
+    else if (
+      intrinsic === "string-split-regexp" &&
+      !nativeProjections.includes("stringSplitRegExp")
+    )
+      nativeProjections.push("stringSplitRegExp");
   });
   // Retained runtime functions can dispatch through attached error views
   // without capturing the program instance's realm closures.
@@ -3612,6 +3651,11 @@ function checkApplication(
       !linkedProgram.retainedRuntimeModules.has(origin.module)
     );
   }
+  const realmGlobals = usesRealmGlobals(
+    checked.value,
+    mixed || dynamic,
+    canCaptureErrorRealm,
+  );
   const realmInstanceof = usesRealmInstanceof(
     checked.value,
     mixed || dynamic,
@@ -3621,10 +3665,12 @@ function checkApplication(
   const missingProjection = nativeProjections.some(
     (name) => name !== undefined && !helpers.has("dynamic-object:" + name),
   );
+  const missingRealmGlobals =
+    realmGlobals && !helpers.has("dynamic-object:realmGlobal");
   const needsDynamic =
     (!hasDynamicRuntime &&
       (dynamic || realmInstanceof || nativeProjections.length !== 0)) ||
-    (hasDynamicRuntime && missingProjection);
+    (hasDynamicRuntime && (missingProjection || missingRealmGlobals));
   if (needsDynamic || missingBuiltins.length !== 0)
     return {
       ok: false,
@@ -3636,6 +3682,7 @@ function checkApplication(
             : "UNSUPPORTED: dynamic-key objects require the program realm runtime"
           : "UNSUPPORTED: typed builtins require optional runtime modules",
         ...(needsDynamic ? { needsDynamicRealm: true } : {}),
+        ...(needsDynamic && realmGlobals ? { needsRealmGlobals: true } : {}),
         ...(needsDynamic && nativeProjections.length > 0
           ? { nativeProjections }
           : {}),

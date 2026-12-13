@@ -3126,4 +3126,90 @@ export function run() {
     : 1;
 }`,
   },
+  {
+    name: "date-static-methods",
+    typed: `export function run(): number {
+  const now = Date.now();
+  const utc = Date.UTC(2025, 0, 1, 0, 0, 0, 0);
+  const shortUtc = Date.UTC(2025);
+  const parsed = Date.parse("2025-01-01T00:00:00.000Z");
+  return Number.isInteger(now) &&
+    now > 1700000000000 &&
+    utc === 1735689600000 &&
+    shortUtc === utc &&
+    parsed === utc
+    ? 42
+    : 1;
+}`,
+    untyped: `export function run() {
+  const now = Date.now();
+  const utc = Date.UTC(2025, 0, 1, 0, 0, 0, 0);
+  const shortUtc = Date.UTC(2025);
+  const parsed = Date.parse("2025-01-01T00:00:00.000Z");
+  return Number.isInteger(now) &&
+    now > 1700000000000 &&
+    utc === 1735689600000 &&
+    shortUtc === utc &&
+    parsed === utc
+    ? 42
+    : 1;
+}`,
+  },
+  {
+    name: "regexp-literals",
+    typed: `export function run(): number {
+  const text = "hello plain world plain";
+  if (text.replace(/plain/g, "PLAIN") !== "hello PLAIN world PLAIN") return 1;
+  if ("aaab".replaceAll(/a/g, "x") !== "xxxb") return 2;
+  if ("hello world".search(/world/) !== 6) return 3;
+  const parts = "a, b,  c".split(/,\\s*/);
+  if (parts.length !== 3 || parts[1] !== "b") return 4;
+  for (let i = 0; i < 2; i++) {
+    const fresh = /a/g;
+    if (fresh.lastIndex !== 0 || !fresh.test("ab") || fresh.lastIndex !== 1) return 5;
+  }
+  const re = /ab/gi;
+  if (!re.test("ABcdAB") || re.lastIndex !== 2) return 6;
+  re.lastIndex = 4;
+  return re.test("ABcdAB") && re.lastIndex === 6 ? 42 : 7;
+}`,
+    untyped: `export function run() {
+  const text = "hello plain world plain";
+  if (text.replace(/plain/g, "PLAIN") !== "hello PLAIN world PLAIN") return 1;
+  if ("aaab".replaceAll(/a/g, "x") !== "xxxb") return 2;
+  if ("hello world".search(/world/) !== 6) return 3;
+  const parts = "a, b,  c".split(/,\\s*/);
+  if (parts.length !== 3 || parts[1] !== "b") return 4;
+  for (let i = 0; i < 2; i++) {
+    const fresh = /a/g;
+    if (fresh.lastIndex !== 0 || !fresh.test("ab") || fresh.lastIndex !== 1) return 5;
+  }
+  const re = /ab/gi;
+  if (!re.test("ABcdAB") || re.lastIndex !== 2) return 6;
+  re.lastIndex = 4;
+  return re.test("ABcdAB") && re.lastIndex === 6 ? 42 : 7;
+}`,
+  },
+  {
+    name: "json-checked-projection",
+    typed: `type Rec = { id: number; name: string };
+export function run(): number {
+  const text = '[{"id":10,"name":"ab"},{"id":30,"name":"c"}]';
+  const parsed: Rec[] = JSON.parse(text);
+  let total = 0;
+  for (const r of parsed) total += r.id + r.name.length;
+  let total2 = 0;
+  for (const r of JSON.parse(text) as Rec[]) total2 += r.id;
+  return total === 43 && total2 === 40 ? 42 : 1;
+}`,
+    untyped: `export function run() {
+  const text = '[{"id":10,"name":"ab"},{"id":30,"name":"c"}]';
+  const parsed = JSON.parse(text);
+  let total = 0;
+  for (const r of parsed) total += r.id + r.name.length;
+  let total2 = 0;
+  for (const r of JSON.parse(text)) total2 += r.id;
+  return total === 43 && total2 === 40 ? 42 : 1;
+}`,
+  },
 ];

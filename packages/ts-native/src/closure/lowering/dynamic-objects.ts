@@ -65,6 +65,16 @@ export interface DynamicObjectRuntime {
   readonly jsonParse?: number | undefined;
   /** JSON.stringify(value, replacer?, space?) returning string | undefined. */
   readonly jsonStringify?: number | undefined;
+  /** RegExp literal evaluation creating a fresh stateful realm RegExp. */
+  readonly regexpLiteral?: number | undefined;
+  /** String.prototype.replace with a RegExp search argument. */
+  readonly stringReplaceRegExp?: number | undefined;
+  /** String.prototype.replaceAll with a RegExp search argument. */
+  readonly stringReplaceAllRegExp?: number | undefined;
+  /** String.prototype.search with a RegExp argument. */
+  readonly stringSearchRegExp?: number | undefined;
+  /** String.prototype.split with a RegExp separator returning string[]. */
+  readonly stringSplitRegExp?: number | undefined;
   readonly bindingObject?: number;
   readonly bindingIterator?: number;
   readonly bindingNext?: number;
@@ -189,6 +199,18 @@ function isNativeRealmGuard(
       intrinsic === "error-property") &&
       canCaptureErrorRealm(site))
   );
+}
+
+export function usesRealmGlobals(
+  checked: CheckedClosures,
+  _realmGuards: boolean,
+  _canCaptureErrorRealm: (site: Span) => boolean,
+): boolean {
+  let used = false;
+  checked.intrinsics.forEach((intrinsic, _node) => {
+    if (intrinsic === "realm-global") used = true;
+  });
+  return used;
 }
 
 export function usesRealmInstanceof(
@@ -555,7 +577,12 @@ export function usesDynamicObjectRuntime(
     if (
       intrinsic === "bigint-from-string" ||
       intrinsic === "json-parse" ||
-      intrinsic === "json-stringify"
+      intrinsic === "json-stringify" ||
+      intrinsic === "regexp-literal" ||
+      intrinsic === "string-replace-regexp" ||
+      intrinsic === "string-replace-all-regexp" ||
+      intrinsic === "string-search-regexp" ||
+      intrinsic === "string-split-regexp"
     )
       realmBuiltin = true;
   });
@@ -808,7 +835,12 @@ export function insertDynamicObjectRuntime(
     stringUses: Span[] = [],
     bigIntStringUses: Span[] = [],
     jsonParseUses: Span[] = [],
-    jsonStringifyUses: Span[] = [];
+    jsonStringifyUses: Span[] = [],
+    regexpLiteralUses: Span[] = [],
+    stringReplaceRegExpUses: Span[] = [],
+    stringReplaceAllRegExpUses: Span[] = [],
+    stringSearchRegExpUses: Span[] = [],
+    stringSplitRegExpUses: Span[] = [];
   const callableViews: Span[] = [];
   const callbackViews: Span[] = [];
   const listViews: Span[] = [];
@@ -853,10 +885,22 @@ export function insertDynamicObjectRuntime(
     if (intrinsic === "bigint-from-string") bigIntStringUses.push(node);
     if (intrinsic === "json-parse") jsonParseUses.push(node);
     if (intrinsic === "json-stringify") jsonStringifyUses.push(node);
+    if (intrinsic === "regexp-literal") regexpLiteralUses.push(node);
+    if (intrinsic === "string-replace-regexp")
+      stringReplaceRegExpUses.push(node);
+    if (intrinsic === "string-replace-all-regexp")
+      stringReplaceAllRegExpUses.push(node);
+    if (intrinsic === "string-search-regexp") stringSearchRegExpUses.push(node);
+    if (intrinsic === "string-split-regexp") stringSplitRegExpUses.push(node);
     if (
       intrinsic === "bigint-from-string" ||
       intrinsic === "json-parse" ||
       intrinsic === "json-stringify" ||
+      intrinsic === "regexp-literal" ||
+      intrinsic === "string-replace-regexp" ||
+      intrinsic === "string-replace-all-regexp" ||
+      intrinsic === "string-search-regexp" ||
+      intrinsic === "string-split-regexp" ||
       intrinsic.startsWith("dynamic-object-") ||
       (realmInstanceof &&
         (intrinsic.startsWith("realm-library-") ||
@@ -987,6 +1031,11 @@ export function insertDynamicObjectRuntime(
     if (contains(bigIntStringUses)) alias("bigIntFromStringOrThrow");
     if (contains(jsonParseUses)) alias("jsonParse");
     if (contains(jsonStringifyUses)) alias("jsonStringify");
+    if (contains(regexpLiteralUses)) alias("regexpLiteral");
+    if (contains(stringReplaceRegExpUses)) alias("stringReplaceRegExp");
+    if (contains(stringReplaceAllRegExpUses)) alias("stringReplaceAllRegExp");
+    if (contains(stringSearchRegExpUses)) alias("stringSearchRegExp");
+    if (contains(stringSplitRegExpUses)) alias("stringSplitRegExp");
     if (contains(callableViews)) alias("projectUnaryNumber");
     if (contains(callbackViews)) alias("projectNativeCallback");
     if (contains(listViews)) alias("projectNumberList");
@@ -994,7 +1043,7 @@ export function insertDynamicObjectRuntime(
     if (realmInstanceof)
       for (const name of realmInstanceofHelpers) {
         if (name === undefined) throw "realm instanceof helper invariant";
-        alias(name);
+        if (helpers.has("dynamic-object:" + name)) alias(name);
       }
     else if (helpers.has("dynamic-object:invokeArrayMethod"))
       alias("invokeArrayMethod");

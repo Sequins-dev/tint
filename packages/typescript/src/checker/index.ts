@@ -150,6 +150,8 @@ export interface ExpressionInfo {
   /** A list iterated by for-of whose element type excludes undefined: a
    * hole throws a TypeError instead of binding undefined. */
   readonly holeCheck?: boolean | undefined;
+  /** Encoded element contract for a realmArray iterated by for-of. */
+  readonly realmArrayElementContract?: string | undefined;
   /** A fresh list packed after the leading arguments of a typed call. */
   readonly rest?: RestArguments | undefined;
   readonly listElement?: "number" | "string" | number | undefined;
@@ -169,6 +171,13 @@ export interface ExpressionInfo {
     | "bigint-from-string"
     | "json-parse"
     | "json-stringify"
+    | "date-now"
+    | "date-utc"
+    | "regexp-literal"
+    | "string-replace-regexp"
+    | "string-replace-all-regexp"
+    | "string-search-regexp"
+    | "string-split-regexp"
     | "list-read"
     | "list-write"
     | "map-new"

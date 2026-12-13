@@ -174,6 +174,13 @@ export type ClosureIntrinsic =
   | "bigint-from-string"
   | "json-parse"
   | "json-stringify"
+  | "date-now"
+  | "date-utc"
+  | "regexp-literal"
+  | "string-replace-regexp"
+  | "string-replace-all-regexp"
+  | "string-search-regexp"
+  | "string-split-regexp"
   | "number-is-integer"
   | "string-convert"
   | "number-is-safe-integer"
@@ -751,6 +758,8 @@ function checkClosureModuleLayout(
       case "bigint":
       case "null":
         return { ...span, kind: "named", name: node.kind };
+      case "regexp":
+        return { ...span, kind: "named", name: "RegExp" };
       case "object":
         if (node.properties.length === 0)
           return { ...span, kind: "object", properties: [] };
@@ -3913,15 +3922,15 @@ function checkClosureModuleLayout(
       const instance = libraryInstance(entry.name, node);
       if (types[instance]?.kind === "object") return instance;
     }
-    if (type.realmConstructor !== true) {
-      for (const member of entry.members) {
-        if (member === undefined) throw "realm library member invariant";
-        const fields = member.split("|");
-        if (fields[0] !== name) continue;
-        const result = fields[1];
-        if (result !== undefined && result !== "") return primitive(result);
-        break;
-      }
+    const members =
+      type.realmConstructor === true ? entry.statics : entry.members;
+    for (const member of members) {
+      if (member === undefined) throw "realm library member invariant";
+      const fields = member.split("|");
+      if (fields[0] !== name) continue;
+      const result = fields[1];
+      if (result !== undefined && result !== "") return primitive(result);
+      break;
     }
     return unsupported(
       node,
@@ -3944,44 +3953,43 @@ function checkClosureModuleLayout(
     if (type.kind !== "object") throw "realm library object invariant";
     const entry = realmLibraryConstructor(type.realmLibrary ?? "");
     if (entry === undefined) throw "realm library type invariant";
-    if (type.realmConstructor !== true) {
-      for (const member of entry.members) {
-        if (member === undefined) throw "realm library method invariant";
-        const fields = member.split("|");
-        if (fields[0] !== name) continue;
-        if (fields.length <= 2) break;
-        const actual: number[] = [];
-        for (const arg of args) {
-          if (arg === undefined) throw "realm method argument invariant";
-          actual.push(expression(arg, owner));
-        }
-        for (let i = 2; i < fields.length; i++) {
-          const signature = fields[i];
-          if (signature === undefined)
-            throw "realm library signature invariant";
-          const parts = signature.split(",");
-          if (parts.length !== args.length + 1) continue;
-          let matches = true;
-          for (let j = 0; j < args.length; j++) {
-            const value = actual[j],
-              expected = parts[j];
-            if (
-              value === undefined ||
-              expected === undefined ||
-              !system.assignable(value, primitive(expected))
-            )
-              matches = false;
-          }
-          const result = parts[parts.length - 1];
-          if (matches && result !== undefined) return primitive(result);
-        }
-        return fail(
-          node,
-          "TYPE_MISMATCH",
-          "No pinned library overload matches " + entry.name + "." + name,
-          true,
-        );
+    const members =
+      type.realmConstructor === true ? entry.statics : entry.members;
+    for (const member of members) {
+      if (member === undefined) throw "realm library method invariant";
+      const fields = member.split("|");
+      if (fields[0] !== name) continue;
+      if (fields.length <= 2) break;
+      const actual: number[] = [];
+      for (const arg of args) {
+        if (arg === undefined) throw "realm method argument invariant";
+        actual.push(expression(arg, owner));
       }
+      for (let i = 2; i < fields.length; i++) {
+        const signature = fields[i];
+        if (signature === undefined) throw "realm library signature invariant";
+        const parts = signature.split(",");
+        if (parts.length !== args.length + 1) continue;
+        let matches = true;
+        for (let j = 0; j < args.length; j++) {
+          const value = actual[j],
+            expected = parts[j];
+          if (
+            value === undefined ||
+            expected === undefined ||
+            !system.assignable(value, primitive(expected))
+          )
+            matches = false;
+        }
+        const result = parts[parts.length - 1];
+        if (matches && result !== undefined) return primitive(result);
+      }
+      return fail(
+        node,
+        "TYPE_MISMATCH",
+        "No pinned library overload matches " + entry.name + "." + name,
+        true,
+      );
     }
     return unsupported(
       node,
@@ -6437,6 +6445,37 @@ function checkClosureModuleLayout(
       (type?.kind === "object" && type.realmRecord === true)
     );
   }
+  function hasRealmAggregate(id: number): boolean {
+    if (realmAggregate(id)) return true;
+    const type = types[id];
+    return (
+      type?.kind === "union" &&
+      type.members.some(
+        (member: number | undefined) =>
+          member !== undefined && hasRealmAggregate(member),
+      )
+    );
+  }
+  function hasNativeRecord(id: number): boolean {
+    const type = types[id];
+    if (type?.kind === "object")
+      return type.stringIndex === undefined && type.realmRecord !== true;
+    return (
+      type?.kind === "union" &&
+      type.members.some(
+        (member: number | undefined) =>
+          member !== undefined && hasNativeRecord(member),
+      )
+    );
+  }
+  function isRegExpType(id: number): boolean {
+    const type = types[id];
+    return (
+      type?.kind === "object" &&
+      type.realmLibrary === "RegExp" &&
+      type.realmConstructor !== true
+    );
+  }
   function checkDynamicLiteral(
     node: Expression & { readonly kind: "object" },
     owner: number | undefined,
@@ -6726,6 +6765,10 @@ function checkClosureModuleLayout(
         case "bigint":
           result = bigint;
           break;
+        case "regexp":
+          intrinsics.set(node, "regexp-literal");
+          result = libraryInstance("RegExp", node);
+          break;
         case "identifier": {
           const b = references.get(node);
           if (b === undefined) {
@@ -6799,6 +6842,21 @@ function checkClosureModuleLayout(
             ) &&
             enrollableRealmContract(constraint, new Set<number>())
           ) {
+            if (
+              realmPlan === undefined &&
+              expected !== undefined &&
+              !hasRealmAggregate(expected) &&
+              aggregatePayload(
+                types,
+                expected,
+                options.realmImports !== undefined,
+              )
+            ) {
+              realmReads.set(node, true);
+              replayRealm = true;
+              result = constraint;
+              break;
+            }
             const enrolled = realmPayload(constraint, node);
             intrinsics.set(node, "dynamic-object-enroll");
             result = enrolled;
@@ -9251,6 +9309,43 @@ function checkClosureModuleLayout(
               }
               break;
             }
+            if (
+              receiver.kind === "identifier" &&
+              !references.has(receiver) &&
+              receiver.name === "Date" &&
+              (target.property === "now" || target.property === "UTC")
+            ) {
+              if (target.property === "now") {
+                if (node.arguments.length !== 0)
+                  fail(node, "ARITY", "Date.now takes no arguments");
+                intrinsics.set(node, "date-now");
+                result = number;
+                break;
+              }
+              if (node.arguments.length < 1 || node.arguments.length > 7)
+                fail(
+                  node,
+                  "ARITY",
+                  "Date.UTC requires one to seven numeric arguments",
+                );
+              for (let i = 0; i < node.arguments.length; i++) {
+                const arg = node.arguments[i];
+                if (arg === undefined || arg.kind === "spread")
+                  unsupported(
+                    node,
+                    "realm-library-member",
+                    "Date.UTC requires plain arguments",
+                  );
+                requireType(
+                  expression(arg, owner),
+                  i === 0 ? number : optionalNumber,
+                  arg,
+                );
+              }
+              intrinsics.set(node, "date-utc");
+              result = number;
+              break;
+            }
             // Check a receiver once, before the arguments; function-valued object properties remain ordinary calls.
             const obj =
               node.callee.kind === "member"
@@ -9648,13 +9743,14 @@ function checkClosureModuleLayout(
                 throw "replace arity invariant";
               const searchType = expression(searchArg, owner),
                 replacementType = expression(replacementArg, owner);
-              if (!system.assignable(searchType, string))
+              const regexpSearch = isRegExpType(searchType);
+              if (!regexpSearch && !system.assignable(searchType, string))
                 unsupported(
                   searchArg,
                   "realm-library-member",
                   "typed String.prototype." +
                     target.property +
-                    " requires a string search argument",
+                    " requires a string or RegExp search argument",
                 );
               if (!system.assignable(replacementType, string))
                 unsupported(
@@ -9666,11 +9762,34 @@ function checkClosureModuleLayout(
                 );
               intrinsics.set(
                 node,
-                target.property === "replace"
-                  ? "string-replace"
-                  : "string-replace-all",
+                regexpSearch
+                  ? target.property === "replace"
+                    ? "string-replace-regexp"
+                    : "string-replace-all-regexp"
+                  : target.property === "replace"
+                    ? "string-replace"
+                    : "string-replace-all",
               );
               result = string;
+              break;
+            }
+            if (
+              system.assignable(obj, string) &&
+              target.property === "search"
+            ) {
+              if (node.arguments.length !== 1)
+                fail(node, "ARITY", "search requires a RegExp argument");
+              const searchArg = node.arguments[0];
+              if (searchArg === undefined) throw "search arity invariant";
+              const searchType = expression(searchArg, owner);
+              if (!isRegExpType(searchType))
+                unsupported(
+                  searchArg,
+                  "realm-library-member",
+                  "typed String.prototype.search requires a RegExp argument",
+                );
+              intrinsics.set(node, "string-search-regexp");
+              result = number;
               break;
             }
             if (
@@ -9706,15 +9825,23 @@ function checkClosureModuleLayout(
                 );
               const separator = node.arguments[0],
                 limit = node.arguments[1];
-              if (separator !== undefined)
-                requireType(
-                  expression(separator, owner),
-                  unionSubset([string, undefinedType], separator),
-                  separator,
-                );
+              let regexpSeparator = false;
+              if (separator !== undefined) {
+                const separatorType = expression(separator, owner);
+                if (isRegExpType(separatorType)) regexpSeparator = true;
+                else
+                  requireType(
+                    separatorType,
+                    unionSubset([string, undefinedType], separator),
+                    separator,
+                  );
+              }
               if (limit !== undefined)
                 requireType(expression(limit, owner), optionalNumber, limit);
-              intrinsics.set(node, "string-split");
+              intrinsics.set(
+                node,
+                regexpSeparator ? "string-split-regexp" : "string-split",
+              );
               result = typeOf(stringListAnnotation);
               break;
             }
@@ -11352,7 +11479,19 @@ function checkClosureModuleLayout(
             if (
               receiverType?.kind === "object" &&
               receiverType.realmLibrary !== undefined
-            )
+            ) {
+              if (
+                receiverType.realmLibrary === "RegExp" &&
+                receiverType.realmConstructor !== true &&
+                target.kind === "member" &&
+                target.property === "lastIndex"
+              ) {
+                result = expression(node.value, owner, number);
+                requireType(result, number, node.value);
+                intrinsics.set(node, "dynamic-object-write");
+                invalidateCalls();
+                break;
+              }
               unsupported(
                 target,
                 "realm-aggregate-update",
@@ -11361,6 +11500,7 @@ function checkClosureModuleLayout(
                   " requires library mutability lowering",
                 true,
               );
+            }
             const keyType =
               target.kind === "index"
                 ? expression(target.index, owner)
@@ -12016,11 +12156,29 @@ function checkClosureModuleLayout(
         types[result]?.kind === "dynamic-result" &&
         !system.assignable(result, expected)
       ) {
-        if (dynamicObject(presentType(expected, true) ?? expected)) {
+        if (
+          dynamicObject(presentType(expected, true) ?? expected) ||
+          hasRealmAggregate(expected)
+        ) {
           dynamicEnrollments.set(node, expected);
           result = expected;
+        } else if (
+          realmPlan === undefined &&
+          aggregatePayload(
+            types,
+            expected,
+            options.realmImports !== undefined,
+          ) &&
+          enrollableRealmContract(expected, new Set<number>())
+        ) {
+          realmReads.set(node, true);
+          replayRealm = true;
+          result = expected;
         } else {
-          if (!downcastable(expected))
+          if (
+            !downcastable(expected) ||
+            (intrinsics.get(node) === "json-parse" && hasNativeRecord(expected))
+          )
             unsupported(
               node,
               "general-result-projection",
@@ -13124,10 +13282,13 @@ function checkClosureModuleLayout(
           }
           const set = types[iterable];
           const iterableSet = set?.kind === "set";
+          const iterableRealmArray =
+            set?.kind === "array" && set.realmArray === true;
           if (
             !isArray(iterable) &&
             !isList(iterable) &&
             !iterableSet &&
+            !iterableRealmArray &&
             !system.assignable(iterable, string)
           )
             fail(
@@ -13141,11 +13302,13 @@ function checkClosureModuleLayout(
           const element =
             iterableSet && set?.kind === "set"
               ? set.element
-              : isList(iterable)
-                ? listIterationElement(iterable, node.iterable)
-                : system.assignable(iterable, string)
-                  ? string
-                  : arrayElementType(iterable);
+              : iterableRealmArray && set?.kind === "array"
+                ? set.element
+                : isList(iterable)
+                  ? listIterationElement(iterable, node.iterable)
+                  : system.assignable(iterable, string)
+                    ? string
+                    : arrayElementType(iterable);
           if (
             loopBinding.kind === "object-binding" ||
             loopBinding.kind === "array-binding"

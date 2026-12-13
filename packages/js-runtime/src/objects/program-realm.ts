@@ -181,6 +181,18 @@ export function installProgramPromiseIntrinsics(core: ProgramRealmCore): void {
   core.installed.add("installPromiseIntrinsics");
 }
 
+export function installProgramErrorIntrinsics(core: ProgramRealmCore): void {
+  if (core.installed.has("installErrorIntrinsics")) return;
+  installErrorIntrinsics(core.object, core.realm, core.hooks);
+  core.installed.add("installErrorIntrinsics");
+}
+
+export function installProgramRegExpIntrinsics(core: ProgramRealmCore): void {
+  if (core.installed.has("installRegExpIntrinsics")) return;
+  installRegExpIntrinsics(core.object, core.realm, core.hooks);
+  core.installed.add("installRegExpIntrinsics");
+}
+
 /** Typed lookups and the generated host share installation state, including
  * when an application replaces or deletes an already-installed global. */
 export function installProgramConstructorGroup(
@@ -193,8 +205,8 @@ export function installProgramConstructorGroup(
     hooks = core.hooks;
   switch (group) {
     case "installErrorIntrinsics":
-      installErrorIntrinsics(object, realm, hooks);
-      break;
+      installProgramErrorIntrinsics(core);
+      return;
     case "installObjectIntrinsics":
       installProgramObjectIntrinsics(core);
       break;
@@ -249,8 +261,8 @@ export function installProgramConstructorGroup(
       installFinalizationRegistryIntrinsics(object, realm, hooks);
       break;
     case "installRegExpIntrinsics":
-      installRegExpIntrinsics(object, realm, hooks);
-      break;
+      installProgramRegExpIntrinsics(core);
+      return;
     case "installProxyIntrinsics":
       installProxyIntrinsics(object, realm, hooks);
       break;

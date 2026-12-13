@@ -695,6 +695,8 @@ export {
   installProgramTypedArrayIntrinsics,
   installProgramPromiseIntrinsics,
   installProgramArrayIntrinsics,
+  installProgramErrorIntrinsics,
+  installProgramRegExpIntrinsics,
   type ProgramRealmCore,
 } from "./program-realm.ts";
 export {

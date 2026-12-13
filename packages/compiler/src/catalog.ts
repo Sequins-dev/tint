@@ -3839,6 +3839,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/values/regexp.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/worker-backing.ts",
       packageId: "native-runtime",
     },

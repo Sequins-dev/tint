@@ -149,3 +149,38 @@ test("ISO week years handle boundaries, negative years and the calendar limits",
   for (const value of [NaN, Infinity, -Infinity, 0.5, 100000002, -100000002])
     assert.equal(calendar.isoWeekFromEpochDay(value), undefined);
 });
+
+test("dateUtc matches ECMAScript Date.UTC across normal, 2-digit, overflow, and invalid inputs", () => {
+  const cases: readonly (readonly [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ])[] = [
+    [1970, 0, 1, 0, 0, 0, 0],
+    [2025, 0, 1, 0, 0, 0, 0],
+    [2024, 1, 29, 12, 34, 56, 789],
+    [0, 0, 1, 0, 0, 0, 0],
+    [99, 11, 31, 23, 59, 59, 999],
+    [-1, 0, 1, 0, 0, 0, 0],
+    [2025, 14, 32, 25, 70, 80, 1500],
+    [2025, -3, 0, -2, -5, -10, -20],
+    [275760, 8, 13, 0, 0, 0, 0],
+    [275760, 8, 13, 0, 0, 0, 1],
+    [-271821, 3, 20, 0, 0, 0, 0],
+    [-271821, 3, 20, 0, 0, 0, -1],
+    [NaN, 0, 1, 0, 0, 0, 0],
+    [2025, Infinity, 1, 0, 0, 0, 0],
+  ];
+  for (const args of cases) {
+    const actual = calendar.dateUtc(...args);
+    const expected = Date.UTC(...args);
+    assert.ok(
+      Object.is(actual, expected),
+      `dateUtc(${args.join(", ")}) => ${actual}, expected ${expected}`,
+    );
+  }
+});

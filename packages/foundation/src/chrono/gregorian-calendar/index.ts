@@ -224,3 +224,47 @@ export function differenceGregorianDates(
     days: days === 0 ? 0 : days,
   };
 }
+
+/** ECMAScript Date.UTC numeric calculation (TimeClip(MakeDate(MakeDay, MakeTime))). */
+export function dateUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  second: number,
+  millisecond: number,
+): number {
+  if (
+    !Number.isFinite(year) ||
+    !Number.isFinite(month) ||
+    !Number.isFinite(day) ||
+    !Number.isFinite(hour) ||
+    !Number.isFinite(minute) ||
+    !Number.isFinite(second) ||
+    !Number.isFinite(millisecond)
+  )
+    return NaN;
+  const truncatedYear = Math.trunc(year);
+  const fullYear =
+    truncatedYear >= 0 && truncatedYear <= 99
+      ? 1900 + truncatedYear
+      : truncatedYear;
+  const wholeMonth = Math.trunc(month);
+  const balancedYear = fullYear + Math.floor(wholeMonth / 12);
+  const balancedMonth = ((wholeMonth % 12) + 12) % 12;
+  if (!Number.isSafeInteger(balancedYear)) return NaN;
+  let days = startOfYear(balancedYear);
+  for (let index = 0; index < balancedMonth; index++)
+    days += daysInGregorianMonth(balancedYear, index + 1);
+  days += Math.trunc(day) - 1;
+  const time =
+    Math.trunc(hour) * 3600000 +
+    Math.trunc(minute) * 60000 +
+    Math.trunc(second) * 1000 +
+    Math.trunc(millisecond);
+  const combined = days * 86400000 + time;
+  return !Number.isFinite(combined) || Math.abs(combined) > 8640000000000000
+    ? NaN
+    : Math.trunc(combined) + 0;
+}

@@ -1186,14 +1186,6 @@ function bindProgram(
           expr(node.value, s);
           break;
         case "regexp":
-          if (!javascript)
-            unsupported(
-              node,
-              s,
-              "regexp-literal",
-              "typed RegExp values are not implemented",
-            );
-          break;
         case "bigint":
         case "number":
         case "boolean":

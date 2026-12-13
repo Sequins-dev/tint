@@ -1,6 +1,6 @@
 import {
   installProgramArrayIntrinsics,
-  installProgramConstructorGroup,
+  installProgramErrorIntrinsics,
   installProgramObjectIntrinsics,
   parseJSON,
   programRealmCore,
@@ -18,7 +18,7 @@ function ensureJSONRealm(): ProgramRealmCore {
   const core = programRealmCore();
   installProgramObjectIntrinsics(core);
   installProgramArrayIntrinsics(core);
-  installProgramConstructorGroup(core, "installErrorIntrinsics");
+  installProgramErrorIntrinsics(core);
   jsonCore = core;
   return core;
 }

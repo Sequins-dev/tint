@@ -9,6 +9,7 @@ export interface RealmLibraryConstructor {
   readonly prototype: boolean;
   readonly construct: readonly string[];
   readonly call: readonly string[];
+  readonly statics: readonly string[];
   readonly members: readonly string[];
 }
 export const realmLibrary: readonly RealmLibraryConstructor[] = [
@@ -28,6 +29,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(errors: Iterable<any>, message?: string): AggregateError",
       "(errors: Iterable<any>, message?: string, options?: ErrorOptions): AggregateError",
     ],
+    statics: [],
     members: ["errors|", "name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -48,6 +50,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<T>(arrayLength: number): T[]",
       "<T>(...items: T[]): T[]",
     ],
+    statics: ["isArray|", "from|", "of|", "fromAsync|"],
     members: [
       "length|number",
       "toString||string",
@@ -104,6 +107,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(byteLength: number, options?: { maxByteLength?: number; }): ArrayBuffer",
     ],
     call: [],
+    statics: ["isView|"],
     members: [
       "byteLength|number",
       "slice|",
@@ -125,6 +129,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(): AsyncDisposableStack"],
     call: [],
+    statics: [],
     members: [
       "disposed|boolean",
       "disposeAsync|",
@@ -144,6 +149,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: [],
     call: ["(value: bigint | boolean | number | string): bigint"],
+    statics: ["asIntN||number,bigint,bigint", "asUintN||number,bigint,bigint"],
     members: ["toString|", "toLocaleString|", "valueOf||bigint"],
   },
   {
@@ -162,6 +168,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(array: ArrayLike<bigint> | ArrayBuffer): BigInt64Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -218,6 +225,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(array: ArrayLike<bigint> | ArrayBuffer): BigUint64Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -268,6 +276,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(value?: any): Boolean"],
     call: ["<T>(value?: T): boolean"],
+    statics: [],
     members: ["valueOf||boolean"],
   },
   {
@@ -282,6 +291,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<TArrayBuffer extends ArrayBufferLike & { BYTES_PER_ELEMENT?: never; }>(buffer: TArrayBuffer, byteOffset?: number, byteLength?: number): DataView<TArrayBuffer>",
     ],
     call: [],
+    statics: [],
     members: [
       "buffer|",
       "byteLength|number",
@@ -325,6 +335,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(value: number | string | Date): Date",
     ],
     call: ["(): string"],
+    statics: ["parse||string,number", "UTC|", "now||number"],
     members: [
       "toString||string",
       "toDateString||string",
@@ -382,6 +393,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(): DisposableStack"],
     call: [],
+    statics: [],
     members: [
       "disposed|boolean",
       "dispose||void",
@@ -407,6 +419,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -429,6 +442,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -447,6 +461,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(array: ArrayLike<number> | ArrayBuffer): Float16Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -505,6 +520,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Float32Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -563,6 +579,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Float64Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -613,6 +630,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(...args: string[]): Function"],
     call: ["(...args: string[]): Function"],
+    statics: [],
     members: [
       "apply|",
       "call|",
@@ -643,6 +661,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Int16Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -701,6 +720,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Int32Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -759,6 +779,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Int8Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -811,6 +832,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<T, TResult = undefined, TNext = unknown>(): Iterator<T, TResult, TNext>",
     ],
     call: [],
+    statics: ["from|"],
     members: [
       "next|",
       "map|",
@@ -843,6 +865,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<K, V>(iterable?: Iterable<readonly [K, V]> | null): Map<K, V>",
     ],
     call: [],
+    statics: ["groupBy|"],
     members: [
       "clear||void",
       "delete|",
@@ -868,6 +891,22 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(value?: any): Number"],
     call: ["(value?: any): number"],
+    statics: [
+      "MAX_VALUE|number",
+      "MIN_VALUE|number",
+      "NaN|number",
+      "NEGATIVE_INFINITY|number",
+      "POSITIVE_INFINITY|number",
+      "EPSILON|number",
+      "isFinite|",
+      "isInteger|",
+      "isNaN|",
+      "isSafeInteger|",
+      "MAX_SAFE_INTEGER|number",
+      "MIN_SAFE_INTEGER|number",
+      "parseFloat||string,number",
+      "parseInt|",
+    ],
     members: [
       "toString|",
       "toFixed|",
@@ -887,6 +926,31 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(value?: any): Object"],
     call: ["(): any", "(value: any): any"],
+    statics: [
+      "getPrototypeOf|",
+      "getOwnPropertyDescriptor|",
+      "getOwnPropertyNames|",
+      "create|",
+      "defineProperty|",
+      "defineProperties|",
+      "seal|",
+      "freeze|",
+      "preventExtensions|",
+      "isSealed|",
+      "isFrozen|",
+      "isExtensible|",
+      "keys|",
+      "assign|",
+      "getOwnPropertySymbols|",
+      "is|",
+      "setPrototypeOf|",
+      "values|",
+      "entries|",
+      "getOwnPropertyDescriptors|",
+      "fromEntries|",
+      "hasOwn|",
+      "groupBy|",
+    ],
     members: [
       "constructor|",
       "toString||string",
@@ -909,6 +973,16 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<T>(executor: (resolve: (value: T | PromiseLike<T>) => void, reject: (reason?: any) => void) => void): Promise<T>",
     ],
     call: [],
+    statics: [
+      "all|",
+      "race|",
+      "reject|",
+      "resolve|",
+      "allSettled|",
+      "any|",
+      "withResolvers|",
+      "try|",
+    ],
     members: ["then|", "catch|", "finally|"],
   },
   {
@@ -921,6 +995,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["<T extends object>(target: T, handler: ProxyHandler<T>): T"],
     call: [],
+    statics: ["revocable|"],
     members: [],
   },
   {
@@ -943,6 +1018,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -965,6 +1041,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -984,6 +1061,28 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(pattern: RegExp | string): RegExp",
       "(pattern: string, flags?: string): RegExp",
       "(pattern: RegExp | string, flags?: string): RegExp",
+    ],
+    statics: [
+      "$1|string",
+      "$2|string",
+      "$3|string",
+      "$4|string",
+      "$5|string",
+      "$6|string",
+      "$7|string",
+      "$8|string",
+      "$9|string",
+      "input|string",
+      "$_|string",
+      "lastMatch|string",
+      "$&|string",
+      "lastParen|string",
+      "$+|string",
+      "leftContext|string",
+      "$`|string",
+      "rightContext|string",
+      "$'|string",
+      "escape||string,string",
     ],
     members: [
       "exec|",
@@ -1015,6 +1114,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<T>(iterable?: Iterable<T> | null): Set<T>",
     ],
     call: [],
+    statics: [],
     members: [
       "add|",
       "clear||void",
@@ -1047,6 +1147,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(byteLength: number, options?: { maxByteLength?: number; }): SharedArrayBuffer",
     ],
     call: [],
+    statics: [],
     members: [
       "byteLength|number",
       "slice|",
@@ -1065,6 +1166,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: ["(value?: any): String"],
     call: ["(value?: any): string"],
+    statics: ["fromCharCode|", "fromCodePoint|", "raw|"],
     members: [
       "toString||string",
       "charAt||number,string",
@@ -1131,6 +1233,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(error: any, suppressed: any, message?: string): SuppressedError",
     ],
     call: ["(error: any, suppressed: any, message?: string): SuppressedError"],
+    statics: [],
     members: [
       "error|",
       "suppressed|",
@@ -1150,6 +1253,26 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
     prototype: true,
     construct: [],
     call: ["(description?: string | number): symbol"],
+    statics: [
+      "iterator|",
+      "for|",
+      "keyFor|",
+      "hasInstance|",
+      "isConcatSpreadable|",
+      "match|",
+      "replace|",
+      "search|",
+      "species|",
+      "split|",
+      "toPrimitive|",
+      "toStringTag|",
+      "unscopables|",
+      "asyncIterator|",
+      "matchAll|",
+      "metadata|",
+      "dispose|",
+      "asyncDispose|",
+    ],
     members: ["toString||string", "valueOf|", "description|"],
   },
   {
@@ -1172,6 +1295,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -1194,6 +1318,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -1214,6 +1339,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Uint16Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -1272,6 +1398,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Uint32Array<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -1330,6 +1457,13 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Uint8Array<ArrayBuffer>",
     ],
     call: [],
+    statics: [
+      "BYTES_PER_ELEMENT|number",
+      "of|",
+      "from|",
+      "fromBase64|",
+      "fromHex|",
+    ],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -1392,6 +1526,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(): Uint8ClampedArray<ArrayBuffer>",
     ],
     call: [],
+    statics: ["BYTES_PER_ELEMENT|number", "of|", "from|"],
     members: [
       "BYTES_PER_ELEMENT|number",
       "buffer|",
@@ -1452,6 +1587,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "(message?: string): Error",
       "(message?: string, options?: ErrorOptions): Error",
     ],
+    statics: ["isError|"],
     members: ["name|string", "message|string", "stack|", "cause|"],
   },
   {
@@ -1467,6 +1603,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<K extends WeakKey = WeakKey, V = any>(iterable?: Iterable<readonly [K, V]> | null): WeakMap<K, V>",
     ],
     call: [],
+    statics: [],
     members: [
       "delete|",
       "get|",
@@ -1489,6 +1626,7 @@ export const realmLibrary: readonly RealmLibraryConstructor[] = [
       "<T extends WeakKey = WeakKey>(iterable: Iterable<T>): WeakSet<T>",
     ],
     call: [],
+    statics: [],
     members: ["add|", "delete|", "has|"],
   },
 ];

@@ -293,8 +293,7 @@ test("typed iteration binds array defaults and rest in the loop scope", () => {
   }
 });
 
-test("typed RegExp values fail explicitly until native object lowering exists", () => {
+test("typed RegExp literals bind cleanly on the typed path", () => {
   const result = bind("const pattern=/identifier/g;");
-  assert.equal(result.ok, false);
-  if (!result.ok) assert.equal(result.error.code, "UNSUPPORTED");
+  assert.equal(result.ok, true);
 });
