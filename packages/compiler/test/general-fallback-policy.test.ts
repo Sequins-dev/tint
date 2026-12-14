@@ -203,7 +203,7 @@ test("validated sources preserve capability and owner through typed rejection", 
       "function",
     ],
     [
-      "while (false) {} export function run(): number { return 42; }",
+      "let uninit: number; export function run(): number { return 42; }",
       "link",
       "module-evaluation",
       "module",
@@ -384,9 +384,8 @@ test("validated source refuses fallback when a typed rejection sets preventsFall
   assert.equal(result.error.preventsFallback, true);
 });
 
-test("validated source falls back with unmodelled-type for symbol and library generic types", () => {
+test("validated source falls back with unmodelled-type for library generic types", () => {
   for (const text of [
-    "function tag(s: symbol): number { return 1; }\nexport function run(): number { return tag(Symbol('k')); }",
     "export function run(p: Promise<number>): number { return 1; }",
     "interface Box { a: number } export function run(b: Partial<Box>): number { return 1; }",
     "interface Box { a: number } export function run(b: Readonly<Box>): number { return 1; }",
@@ -399,6 +398,23 @@ test("validated source falls back with unmodelled-type for symbol and library ge
     assert.equal(result.ok, false);
     assert.equal(requests.length, 1, text);
     assert.equal(requests[0]?.trigger?.capability, "unmodelled-type", text);
+  }
+});
+
+test("top-level control flow compiles on the typed path without fallback", () => {
+  for (const text of [
+    "let acc = 0; for (let i = 0; i < 6; i++) { if (i > 0) acc += i; } while (false) {} export function run(): number { return acc + 27; }",
+    "let acc = 0; switch (acc) { case 0: acc = 42; break; default: acc = 1; } export function run(): number { return acc; }",
+    "let acc = 0; try { acc = 42; } catch { acc = 1; } export function run(): number { return acc; }",
+  ]) {
+    const { lowering, requests } = recordingLowering();
+    const compiled = compileArm64Program({
+      ...generatorProgram(lowering),
+      modules: [source("main", text)],
+      requireTyped: true,
+    });
+    assert.equal(compiled.ok, true, text + " => " + JSON.stringify(compiled));
+    assert.equal(requests.length, 0);
   }
 });
 

@@ -3641,8 +3641,8 @@ test("library narrowing keeps the non-instance constituent in the false branch",
 test("library constructor and member diagnostics identify the missing support", () => {
   for (const [source, message] of [
     [
-      "function f(x: unknown): boolean { return x instanceof FinalizationRegistry; }",
-      "Program realm does not install the library global FinalizationRegistry",
+      "function f(x: unknown): boolean { return x instanceof Temporal; }",
+      "Program realm does not install the library global Temporal",
     ],
     [
       "function f(x: unknown): boolean { return x instanceof MadeUpConstructor; }",
@@ -3660,6 +3660,32 @@ test("library constructor and member diagnostics identify the missing support", 
     assert.ok(source);
     const result = check(source);
     assert.equal(result.ok ? undefined : result.error.message, message);
+  }
+});
+
+test("WeakRef, FinalizationRegistry, symbol primitive, Symbol(), and symbol Records check cleanly", () => {
+  for (const source of [
+    "function f(x: unknown): boolean { return x instanceof WeakRef || x instanceof FinalizationRegistry; }",
+    "function f(k: string | symbol): string { return typeof k === 'symbol' ? 'sym' : k; }",
+    "function f(x: unknown): symbol | undefined { return typeof x === 'symbol' ? x : undefined; }",
+    "function f(): symbol { return Symbol('k'); }",
+    "function f(): symbol { return Symbol.for('tint.test'); }",
+    "function f(): symbol { return Symbol.dispose; }",
+    "type Sub = Record<symbol, () => void>; function f(s: Sub): object { return s; }",
+    "type MapLike = Record<string | symbol, number>; function f(m: MapLike): object { return m; }",
+  ]) {
+    const result = check(source);
+    assert.ok(result.ok, source + " => " + JSON.stringify(result));
+  }
+  // symbol rejects non-symbol primitives and object rejects symbol.
+  for (const bad of [
+    "function f(): symbol { return 42; }",
+    "function f(): symbol { return 'x'; }",
+    "function f(s: symbol): object { return s; }",
+    "function f(k: string | symbol): symbol { return k; }",
+  ]) {
+    const result = check(bad);
+    assert.equal(result.ok, false, bad);
   }
 });
 

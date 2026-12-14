@@ -183,8 +183,11 @@ export {
 } from "./symbols.ts";
 export {
   getPrivateObjectValue,
+  getPrivateObjectValueOrThrow,
   setPrivateObjectValue,
+  setPrivateObjectValueOrThrow,
   hasPrivateObjectValue,
+  hasPrivateObjectValueOrThrow,
 } from "./private-values.ts";
 export {
   createPrivateName,

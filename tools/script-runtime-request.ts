@@ -257,6 +257,9 @@ export function createScriptRuntimeRequest(
       "createGlobalConstantEpoch",
       "cachedGlobalChain",
       "absentGlobalChainValue",
+      "getPrivateObjectValueOrThrow",
+      "setPrivateObjectValueOrThrow",
+      "hasPrivateObjectValueOrThrow",
     ]) {
       if (!objects?.has(name)) missingFastPaths.add(name);
     }

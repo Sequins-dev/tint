@@ -1039,3 +1039,33 @@ test("typed export default links default functions, classes, expressions and re-
   );
   assert.equal(linkModules([dup], "dup", []).ok, false);
 });
+
+test("instance-evaluated modules link and check top-level control-flow statements", () => {
+  const mod = input(
+    "main",
+    `let total: number = 0;
+     if (total === 0) {
+       for (let i: number = 0; i < 4; i++) total += i;
+     }
+     let n: number = 0;
+     while (n < 2) {
+       n++;
+       total += 10;
+     }
+     switch (n) {
+       case 2:
+         total += 16;
+         break;
+       default:
+         total = 0;
+     }
+     export function run(): number {
+       return total;
+     }`,
+  );
+  assert.equal(linkModules([mod], "main", []).ok, false);
+  const linked = linkModules([mod], "main", [], { evaluation: "instance" });
+  assert.ok(linked.ok, JSON.stringify(linked));
+  const checked = checkClosureModule(linked.value.module);
+  assert.ok(checked.ok, JSON.stringify(checked));
+});

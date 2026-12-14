@@ -20,6 +20,7 @@ import {
   socketWrite,
   socketClose,
   socketError,
+  readTextFileSyncOrEmpty,
 } from "./net-host.ts";
 import {
   watch,
@@ -30,7 +31,6 @@ import {
   hangup,
   type Watch,
 } from "./net-readiness.ts";
-import { readFileSync } from "./fs-sync.ts";
 import { uvErrno } from "./os.ts";
 
 export const ADDRCONFIG: number = networkNumber("ADDRCONFIG");
@@ -327,8 +327,8 @@ export function findService(
 function systemServers(): string[] {
   const servers: string[] = [];
   try {
-    const data = readFileSync("/etc/resolv.conf", "utf8");
-    if (typeof data !== "string") return servers;
+    const data = readTextFileSyncOrEmpty("/etc/resolv.conf");
+    if (data.length === 0) return servers;
     for (const line of data.split("\n")) {
       const fields = line.trim().split(/\s+/);
       const address = fields[1];

@@ -181,6 +181,17 @@ export function prepareModuleInstance(
         body.push({ ...statement, exported: false });
         break;
       case "expression":
+      case "if":
+      case "for":
+      case "for-of":
+      case "for-in":
+      case "while":
+      case "do-while":
+      case "switch":
+      case "try":
+      case "block":
+      case "throw":
+      case "label":
       case "debugger":
       case "empty":
         body.push(statement);

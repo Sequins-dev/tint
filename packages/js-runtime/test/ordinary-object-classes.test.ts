@@ -609,3 +609,67 @@ test("createBaseClass publishes constructible script entry when scriptInvoke is 
   assert.equal(cls.internalRegisterCall.traceName, "FastBase");
   assert.equal(cls.internalRegisterCall.scriptInvoke, scriptInvoke);
 });
+
+test("private field slotHint fast path handles monomorphic and shifted layouts", () => {
+  const realm = objects.createErrorRealm(
+    objects.createObject<ScriptPropertyKey, unknown>(undefined),
+    hooks,
+  );
+  const isTypeError = (error: unknown) =>
+    (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
+    realm.prototypes.get("type");
+  const a = objects.createPrivateName("#a");
+  const b = objects.createPrivateName("#b");
+  const c = objects.createPrivateName("#c");
+  const numContract = objects.primitiveContractBit("number");
+  const fields: readonly objects.ClassField[] = [
+    { name: "", privateName: a, initialize: () => 10, contract: numContract },
+    { name: "", privateName: b, initialize: () => 20, contract: numContract },
+  ];
+
+  // Monomorphic instances hit O(1) slotHint.
+  const inst1 = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  const inst2 = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  objects.initializeClassFields(inst1, fields, realm, hooks);
+  objects.initializeClassFields(inst2, fields, realm, hooks);
+  assert.equal(a.slotHint, 0);
+  assert.equal(b.slotHint, 1);
+  const r1 = { value: inst1, object: inst1 };
+  const r2 = { value: inst2, object: inst2 };
+  assert.equal(objects.getPrivateElement(r1, a, hooks).value, 10);
+  assert.equal(objects.getPrivateElement(r2, b, hooks).value, 20);
+  assert.equal(objects.hasPrivateElement(inst1, b), true);
+  assert.equal(objects.hasPrivateElement(inst1, c), false);
+  assert.equal(objects.setPrivateElement(r2, b, 99, hooks), "none");
+  assert.equal(objects.getPrivateElement(r2, b, hooks).value, 99);
+  assert.equal(objects.setPrivateElement(r2, b, "bad", hooks), "type");
+  assert.equal(objects.getPrivateElement(r2, c, hooks).error, "type");
+
+  // Shifted layout (private name installed after another private field) falls
+  // back to linear scan when slotHint misses.
+  const shifted = objects.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  objects.initializeClassFields(
+    shifted,
+    [{ name: "", privateName: c, initialize: () => 1 }],
+    realm,
+    hooks,
+  );
+  objects.initializeClassFields(shifted, fields, realm, hooks);
+  const rShifted = { value: shifted, object: shifted };
+  assert.equal(objects.getPrivateElement(rShifted, a, hooks).value, 10);
+  assert.equal(objects.getPrivateElement(rShifted, b, hooks).value, 20);
+  assert.equal(objects.setPrivateElement(rShifted, a, 77, hooks), "none");
+  assert.equal(objects.getPrivateElement(rShifted, a, hooks).value, 77);
+
+  // Re-initializing the same private fields on an existing instance rejects duplicates.
+  assert.throws(
+    () => objects.initializeClassFields(inst1, fields, realm, hooks),
+    isTypeError,
+  );
+});

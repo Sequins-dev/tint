@@ -3252,9 +3252,11 @@ function checkClosureModuleLayout(
     if (type.kind === "never") return "n";
     if (type.kind === "realm-callable") return type.kind;
     if (type.kind === "dynamic-result")
-      return type.nonPrimitive === true
-        ? "dynamic-result:object"
-        : "dynamic-result";
+      return type.symbolPrimitive === true
+        ? "dynamic-result:symbol"
+        : type.nonPrimitive === true
+          ? "dynamic-result:object"
+          : "dynamic-result";
     if (type.kind === "array")
       return type.readonly || type.realmArray === true
         ? undefined
@@ -4133,6 +4135,13 @@ function checkClosureModuleLayout(
       if (fields[0] !== name) continue;
       const result = fields[1];
       if (result !== undefined && result !== "") return primitive(result);
+      if (
+        entry.name === "Symbol" &&
+        type.realmConstructor === true &&
+        name !== "for" &&
+        name !== "keyFor"
+      )
+        return symbolPrimitiveType(node);
       break;
     }
     return unsupported(
@@ -4156,6 +4165,30 @@ function checkClosureModuleLayout(
     if (type.kind !== "object") throw "realm library object invariant";
     const entry = realmLibraryConstructor(type.realmLibrary ?? "");
     if (entry === undefined) throw "realm library type invariant";
+    if (
+      entry.name === "Symbol" &&
+      type.realmConstructor === true &&
+      name === "for"
+    ) {
+      if (args.length !== 1)
+        return fail(
+          node,
+          "TYPE_MISMATCH",
+          "No pinned library overload matches Symbol.for",
+          true,
+        );
+      const first = args[0];
+      if (first === undefined) throw "realm library argument invariant";
+      const actual = expression(first, owner);
+      if (!system.assignable(actual, string))
+        return fail(
+          first,
+          "TYPE_MISMATCH",
+          "No pinned library overload matches Symbol.for",
+          true,
+        );
+      return symbolPrimitiveType(node);
+    }
     const members =
       type.realmConstructor === true ? entry.statics : entry.members;
     for (const member of members) {
@@ -4342,6 +4375,16 @@ function checkClosureModuleLayout(
           "invalid non-primitive object fact",
         );
   }
+  function symbolPrimitiveType(node: Span): number {
+    const known = internedType("dynamic-result:symbol");
+    return known >= 0
+      ? known
+      : appendType(
+          { kind: "dynamic-result", symbolPrimitive: true },
+          node,
+          "invalid symbol primitive fact",
+        );
+  }
   function generalFact(
     kind: "realm-callable" | "dynamic-result" | "void-value",
     node: Span,
@@ -4420,7 +4463,10 @@ function checkClosureModuleLayout(
       const type = types[id];
       if (type?.kind === "union") return type.members.every(collect);
       if (typeQuery) {
-        if (type?.kind === "unknown" || type?.kind === "dynamic-result") {
+        if (
+          type?.kind === "unknown" ||
+          (type?.kind === "dynamic-result" && type.symbolPrimitive !== true)
+        ) {
           if (!equal) selected.push(id);
           else if (literalValue === "function")
             selected.push(generalFact("realm-callable", comparison));
@@ -4428,6 +4474,8 @@ function checkClosureModuleLayout(
           else if (literalValue === "bigint") selected.push(bigint);
           else if (literalValue === "boolean") selected.push(boolean);
           else if (literalValue === "string") selected.push(string);
+          else if (literalValue === "symbol")
+            selected.push(symbolPrimitiveType(comparison));
           else if (literalValue === "undefined") selected.push(undefinedType);
           else if (literalValue === "object") {
             if (type.kind === "dynamic-result" && type.nonPrimitive === true)
@@ -4447,23 +4495,26 @@ function checkClosureModuleLayout(
         const tag =
           type?.kind === "literal"
             ? typeof type.value
-            : type?.kind === "null" ||
-                type?.kind === "array" ||
-                type?.kind === "set" ||
-                type?.kind === "map" ||
-                type?.kind === "ArrayBuffer" ||
-                type?.kind === "SharedArrayBuffer" ||
-                type?.kind === "DataView" ||
-                isNativeTypedArrayKind(type?.kind) ||
-                isErrorKind(type?.kind)
-              ? "object"
-              : type?.kind === "realm-callable"
-                ? "function"
-                : type?.kind;
+            : type?.kind === "dynamic-result" && type.symbolPrimitive === true
+              ? "symbol"
+              : type?.kind === "null" ||
+                  type?.kind === "array" ||
+                  type?.kind === "set" ||
+                  type?.kind === "map" ||
+                  type?.kind === "ArrayBuffer" ||
+                  type?.kind === "SharedArrayBuffer" ||
+                  type?.kind === "DataView" ||
+                  isNativeTypedArrayKind(type?.kind) ||
+                  isErrorKind(type?.kind)
+                ? "object"
+                : type?.kind === "realm-callable"
+                  ? "function"
+                  : type?.kind;
         if (
           tag !== "number" &&
           tag !== "boolean" &&
           tag !== "string" &&
+          tag !== "symbol" &&
           tag !== "bigint" &&
           tag !== "undefined" &&
           tag !== "object" &&
@@ -11194,7 +11245,12 @@ function checkClosureModuleLayout(
           if (
             signature?.kind === "object" &&
             signature.realmLibrary !== undefined
-          )
+          ) {
+            if (signature.realmLibrary === "Symbol") {
+              generalCall(node, owner);
+              result = symbolPrimitiveType(node);
+              break;
+            }
             unsupported(
               node,
               "realm-library-member",
@@ -11202,6 +11258,7 @@ function checkClosureModuleLayout(
                 signature.realmLibrary +
                 " requires library overload lowering",
             );
+          }
           if (isOpenRealmValue(signature)) {
             result = generalCall(node, owner);
             break;
@@ -13927,6 +13984,17 @@ function checkClosureModuleLayout(
         node.kind !== "type-alias" &&
         node.kind !== "class" &&
         node.kind !== "expression" &&
+        node.kind !== "if" &&
+        node.kind !== "for" &&
+        node.kind !== "for-of" &&
+        node.kind !== "for-in" &&
+        node.kind !== "while" &&
+        node.kind !== "do-while" &&
+        node.kind !== "switch" &&
+        node.kind !== "try" &&
+        node.kind !== "block" &&
+        node.kind !== "throw" &&
+        node.kind !== "label" &&
         node.kind !== "empty" &&
         node.kind !== "debugger"
       )

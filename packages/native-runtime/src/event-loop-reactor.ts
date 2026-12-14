@@ -133,6 +133,9 @@ export function createReactorEventLoop(
   let loopExitTime = -1;
   const reads = createKeyIndex<number, ReadWatch>((token): number => token);
   const pendingUpdates: ReadWatch[] = [];
+  const readyWatches: (ReadWatch | undefined)[] = [];
+  const readyMasks: number[] = [];
+  let readyHead = 0;
   let idleSources: ReactorIdleSource[] = [];
   // The sources armed for the current idle poll, reused across polls.
   const armed: ReactorIdleSource[] = [];
@@ -209,6 +212,22 @@ export function createReactorEventLoop(
       pendingUpdates.length = 0;
     }
   }
+  const dispatchReady = (): void => {
+    const idx = readyHead;
+    readyHead = idx + 1;
+    const watch = readyWatches[idx];
+    const mask = readyMasks[idx] ?? 0;
+    readyWatches[idx] = undefined;
+    if (readyHead >= readyWatches.length) {
+      readyWatches.length = 0;
+      readyMasks.length = 0;
+      readyHead = 0;
+    }
+    if (uvEventsWaiting > 0) uvEventsWaiting--;
+    if (watch === undefined || watch.closed || watch.desired === 0) return;
+    if ((mask & (watch.desired | 4 | 8 | 16)) === 0) return;
+    watch.callback(mask);
+  };
   const onToken = (token: number, mask: number): void => {
     readyCount++;
     uvEvents++;
@@ -219,12 +238,9 @@ export function createReactorEventLoop(
     const watch = reads.get(token);
     if (watch !== undefined) {
       uvEventsWaiting++;
-      innerLoop.enqueueIO((): void => {
-        if (uvEventsWaiting > 0) uvEventsWaiting--;
-        if (watch.closed || watch.desired === 0) return;
-        if ((mask & (watch.desired | 4 | 8 | 16)) === 0) return;
-        watch.callback(mask);
-      });
+      readyWatches.push(watch);
+      readyMasks.push(mask);
+      innerLoop.enqueueIO(dispatchReady);
     }
   };
   const v8StartTime = options.now();
@@ -470,6 +486,9 @@ export function createReactorEventLoop(
       reads.forEach(closeReadWatch);
       reads.clear();
       pendingUpdates.length = 0;
+      readyWatches.length = 0;
+      readyMasks.length = 0;
+      readyHead = 0;
       activeWatches = 0;
       descriptors.clear();
       processWatches.clear();

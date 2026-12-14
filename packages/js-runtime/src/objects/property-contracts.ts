@@ -167,7 +167,20 @@ export interface ObjectShapeContract {
     PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
   cachedInitContract?:
     PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
+  classFieldPrevContract?:
+    PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
+  classFieldNextContract?:
+    PropertyWriteContract<ScriptPropertyKey, unknown> | undefined;
+  classFieldRealm?: ErrorRealm | undefined;
 }
+type ClassFieldRule = {
+  readonly kind: "class-field";
+  readonly name: ScriptPropertyKey;
+  readonly allowed: number;
+  readonly valueRule?: number | undefined;
+  readonly optional?: boolean | undefined;
+  readonly readonly?: boolean | undefined;
+};
 export interface ClassMethodContract {
   readonly parameters: readonly number[];
   readonly rest: number;
@@ -3071,9 +3084,25 @@ function buildSingleSchemaContract(
   }
   const objectRule =
     rule?.kind === "object" && !initializing ? rule : undefined;
+  const classFieldRule =
+    rule?.kind === "class-field" && !initializing ? rule : undefined;
   return {
     schemas,
     beforeDefine: (key, descriptor, writesValue): void => {
+      if (classFieldRule !== undefined) {
+        if (key !== classFieldRule.name) return;
+        if (descriptor.accessor)
+          rejectDescriptorWrite(realm, key, descriptor, schema);
+        if (!writesValue) return;
+        validateClassFieldSetValue(
+          key,
+          descriptor.value,
+          schema,
+          classFieldRule,
+          realm,
+        );
+        return;
+      }
       const pending = acquirePending();
       try {
         if (
@@ -3092,143 +3121,160 @@ function buildSingleSchemaContract(
         releasePending(pending);
       }
     },
-    ...(objectRule !== undefined
+    ...(classFieldRule !== undefined
       ? {
           beforeSetValue: (key: ScriptPropertyKey, value: unknown): void => {
-            if (typeof key !== "string") return;
-            const field = fieldFor(objectRule, key);
-            if (objectRule.stringIndex < 0 && field === undefined) return;
-            if (objectRule.readonlyIndex || field?.readonly === true)
-              rejectReadonlyProperty(realm, key);
-            if (objectRule.stringIndex < 0 && field !== undefined) {
-              if (!field.required && value === undefined) return;
-              const frule = schema.types[field.value];
-              if (frule !== undefined) {
-                if (
-                  frule.kind === "number" ||
-                  frule.kind === "string" ||
-                  frule.kind === "boolean"
-                ) {
-                  if (typeof value !== frule.kind)
-                    rejectFieldWrite(realm, key, value, frule.kind);
-                  return;
-                }
-                if (frule.kind === "null") {
-                  if (value !== null)
-                    rejectFieldWrite(realm, key, value, "null");
-                  return;
-                }
-                if (frule.kind === "undefined") {
-                  if (value !== undefined)
-                    rejectFieldWrite(realm, key, value, "undefined");
-                  return;
-                }
-                if (frule.kind === "literal") {
-                  if (value !== frule.value)
-                    rejectFieldWrite(
-                      realm,
-                      key,
-                      value,
-                      describeLiteralValue(frule.value),
-                    );
-                  return;
-                }
-                if (frule.kind === "union") {
-                  const unionSchema = subSchema(schema, field.value);
-                  const mask = ensureUnionMetadata(unionSchema, frule.members);
-                  if (value === undefined) {
-                    if ((mask & 16) !== 0) return;
-                    if (unionSchema.unionPrimitiveOnly)
-                      rejectFieldWrite(
-                        realm,
-                        key,
-                        value,
-                        describeContractRule(schema, field.value),
-                      );
-                  } else if (
-                    typeof value === "number" ||
-                    typeof value === "string" ||
-                    typeof value === "boolean"
+            if (key !== classFieldRule.name) return;
+            validateClassFieldSetValue(
+              key,
+              value,
+              schema,
+              classFieldRule,
+              realm,
+            );
+          },
+        }
+      : objectRule !== undefined
+        ? {
+            beforeSetValue: (key: ScriptPropertyKey, value: unknown): void => {
+              if (typeof key !== "string") return;
+              const field = fieldFor(objectRule, key);
+              if (objectRule.stringIndex < 0 && field === undefined) return;
+              if (objectRule.readonlyIndex || field?.readonly === true)
+                rejectReadonlyProperty(realm, key);
+              if (objectRule.stringIndex < 0 && field !== undefined) {
+                if (!field.required && value === undefined) return;
+                const frule = schema.types[field.value];
+                if (frule !== undefined) {
+                  if (
+                    frule.kind === "number" ||
+                    frule.kind === "string" ||
+                    frule.kind === "boolean"
                   ) {
-                    if (
-                      (typeof value === "number" && (mask & 1) !== 0) ||
-                      (typeof value === "string" && (mask & 2) !== 0) ||
-                      (typeof value === "boolean" && (mask & 4) !== 0)
-                    )
-                      return;
-                    if (unionSchema.unionHasLiterals) {
-                      const members = frule.members;
-                      const types = unionSchema.types;
-                      for (let i = 0; i < members.length; i++) {
-                        const memberIndex = members[i];
-                        if (memberIndex === undefined) continue;
-                        const m = types[memberIndex];
-                        if (m?.kind === "literal" && m.value === value) return;
-                      }
-                    }
-                    if (unionSchema.unionPrimitiveOnly)
+                    if (typeof value !== frule.kind)
+                      rejectFieldWrite(realm, key, value, frule.kind);
+                    return;
+                  }
+                  if (frule.kind === "null") {
+                    if (value !== null)
+                      rejectFieldWrite(realm, key, value, "null");
+                    return;
+                  }
+                  if (frule.kind === "undefined") {
+                    if (value !== undefined)
+                      rejectFieldWrite(realm, key, value, "undefined");
+                    return;
+                  }
+                  if (frule.kind === "literal") {
+                    if (value !== frule.value)
                       rejectFieldWrite(
                         realm,
                         key,
                         value,
-                        describeContractRule(schema, field.value),
+                        describeLiteralValue(frule.value),
                       );
-                  } else if (value === null) {
-                    if ((mask & 8) !== 0) return;
-                    if (unionSchema.unionPrimitiveOnly)
-                      rejectFieldWrite(
-                        realm,
-                        key,
-                        value,
-                        describeContractRule(schema, field.value),
-                      );
-                  } else if (unionSchema.unionPrimitiveOnly) {
-                    rejectFieldWrite(
-                      realm,
-                      key,
-                      value,
-                      describeContractRule(schema, field.value),
+                    return;
+                  }
+                  if (frule.kind === "union") {
+                    const unionSchema = subSchema(schema, field.value);
+                    const mask = ensureUnionMetadata(
+                      unionSchema,
+                      frule.members,
                     );
+                    if (value === undefined) {
+                      if ((mask & 16) !== 0) return;
+                      if (unionSchema.unionPrimitiveOnly)
+                        rejectFieldWrite(
+                          realm,
+                          key,
+                          value,
+                          describeContractRule(schema, field.value),
+                        );
+                    } else if (
+                      typeof value === "number" ||
+                      typeof value === "string" ||
+                      typeof value === "boolean"
+                    ) {
+                      if (
+                        (typeof value === "number" && (mask & 1) !== 0) ||
+                        (typeof value === "string" && (mask & 2) !== 0) ||
+                        (typeof value === "boolean" && (mask & 4) !== 0)
+                      )
+                        return;
+                      if (unionSchema.unionHasLiterals) {
+                        const members = frule.members;
+                        const types = unionSchema.types;
+                        for (let i = 0; i < members.length; i++) {
+                          const memberIndex = members[i];
+                          if (memberIndex === undefined) continue;
+                          const m = types[memberIndex];
+                          if (m?.kind === "literal" && m.value === value)
+                            return;
+                        }
+                      }
+                      if (unionSchema.unionPrimitiveOnly)
+                        rejectFieldWrite(
+                          realm,
+                          key,
+                          value,
+                          describeContractRule(schema, field.value),
+                        );
+                    } else if (value === null) {
+                      if ((mask & 8) !== 0) return;
+                      if (unionSchema.unionPrimitiveOnly)
+                        rejectFieldWrite(
+                          realm,
+                          key,
+                          value,
+                          describeContractRule(schema, field.value),
+                        );
+                    } else if (unionSchema.unionPrimitiveOnly) {
+                      rejectFieldWrite(
+                        realm,
+                        key,
+                        value,
+                        describeContractRule(schema, field.value),
+                      );
+                    }
                   }
                 }
               }
-            }
-            const pending = acquirePending();
-            try {
-              if (
-                objectRule.stringIndex >= 0 &&
-                !validateValue(
-                  value,
-                  schema,
-                  objectRule.stringIndex,
-                  pending,
-                  realm,
+              const pending = acquirePending();
+              try {
+                if (
+                  objectRule.stringIndex >= 0 &&
+                  !validateValue(
+                    value,
+                    schema,
+                    objectRule.stringIndex,
+                    pending,
+                    realm,
+                  )
                 )
-              )
-                rejectFieldWrite(
-                  realm,
-                  key,
-                  value,
-                  describeContractRule(schema, objectRule.stringIndex),
-                );
-              if (
-                field !== undefined &&
-                (field.required || value !== undefined) &&
-                !validateValue(value, schema, field.value, pending, realm)
-              )
-                rejectFieldWrite(
-                  realm,
-                  key,
-                  value,
-                  describeContractRule(schema, field.value),
-                );
-              if (pending.objects.length > 0) commit(pending, realm);
-            } finally {
-              releasePending(pending);
-            }
-          },
-        }
-      : {}),
+                  rejectFieldWrite(
+                    realm,
+                    key,
+                    value,
+                    describeContractRule(schema, objectRule.stringIndex),
+                  );
+                if (
+                  field !== undefined &&
+                  (field.required || value !== undefined) &&
+                  !validateValue(value, schema, field.value, pending, realm)
+                )
+                  rejectFieldWrite(
+                    realm,
+                    key,
+                    value,
+                    describeContractRule(schema, field.value),
+                  );
+                if (pending.objects.length > 0) commit(pending, realm);
+              } finally {
+                releasePending(pending);
+              }
+            },
+          }
+        : {}),
     canDelete: (key): boolean => {
       if (rule?.kind === "class-method") return true;
       if (rule?.kind === "class-field")
@@ -3387,32 +3433,242 @@ function publishSingle(
   if (kind === "map" || kind === "set")
     installCollectionContract(object, [schema], realm);
 }
+function validateClassFieldSetValue(
+  key: ScriptPropertyKey,
+  value: unknown,
+  schema: ObjectShapeContract,
+  rule: ClassFieldRule,
+  realm: ErrorRealm,
+): void {
+  if (rule.readonly === true) rejectReadonlyProperty(realm, key);
+  if (
+    deferredClassFieldActive &&
+    key === deferredClassFieldKey &&
+    value === undefined
+  )
+    return;
+  if (rule.optional === true && value === undefined) return;
+  const valueRule = rule.valueRule;
+  if (valueRule === undefined) {
+    if (rule.allowed === 0) return;
+    if (!acceptsPrimitiveContract(value, rule.allowed))
+      rejectFieldWrite(
+        realm,
+        key,
+        value,
+        describeContractRule(schema, schema.root),
+      );
+    return;
+  }
+  const frule = schema.types[valueRule];
+  if (frule !== undefined) {
+    if (
+      frule.kind === "number" ||
+      frule.kind === "string" ||
+      frule.kind === "boolean"
+    ) {
+      if (typeof value !== frule.kind)
+        rejectFieldWrite(
+          realm,
+          key,
+          value,
+          describeContractRule(schema, schema.root),
+        );
+      return;
+    }
+    if (frule.kind === "null") {
+      if (value !== null)
+        rejectFieldWrite(
+          realm,
+          key,
+          value,
+          describeContractRule(schema, schema.root),
+        );
+      return;
+    }
+    if (frule.kind === "undefined") {
+      if (value !== undefined)
+        rejectFieldWrite(
+          realm,
+          key,
+          value,
+          describeContractRule(schema, schema.root),
+        );
+      return;
+    }
+    if (frule.kind === "union") {
+      const unionSchema = subSchema(schema, valueRule);
+      const mask = ensureUnionMetadata(unionSchema, frule.members);
+      if (value === undefined && (mask & 16) !== 0) return;
+      if (value === null && (mask & 8) !== 0) return;
+      if (
+        (typeof value === "number" && (mask & 1) !== 0) ||
+        (typeof value === "string" && (mask & 2) !== 0) ||
+        (typeof value === "boolean" && (mask & 4) !== 0)
+      )
+        return;
+    }
+  }
+  const pending = acquirePending();
+  try {
+    if (!validateValue(value, schema, valueRule, pending, realm))
+      rejectFieldWrite(
+        realm,
+        key,
+        value,
+        describeContractRule(schema, schema.root),
+      );
+    if (pending.objects.length > 0) commit(pending, realm);
+  } finally {
+    releasePending(pending);
+  }
+}
+function buildClassFieldBundleContract(
+  schemas: readonly ObjectShapeContract[],
+  realm: ErrorRealm,
+): PropertyWriteContract<ScriptPropertyKey, unknown> {
+  const byString = new Map<string, ObjectShapeContract[]>();
+  let symbolSchemas: ObjectShapeContract[] | undefined = undefined;
+  for (let i = 0; i < schemas.length; i++) {
+    const schema = schemas[i];
+    if (schema === undefined) continue;
+    const rule = schema.types[schema.root];
+    if (rule?.kind !== "class-field") continue;
+    const name = rule.name;
+    if (typeof name === "string") {
+      let bucket = byString.get(name);
+      if (bucket === undefined) {
+        bucket = [schema];
+        byString.set(name, bucket);
+      } else {
+        bucket.push(schema);
+      }
+    } else {
+      if (symbolSchemas === undefined) symbolSchemas = [schema];
+      else symbolSchemas.push(schema);
+    }
+  }
+  const activeSymbols = symbolSchemas;
+  function checkSetValue(key: ScriptPropertyKey, value: unknown): void {
+    if (typeof key === "string") {
+      const bucket = byString.get(key);
+      if (bucket === undefined) return;
+      for (let i = 0; i < bucket.length; i++) {
+        const entry = bucket[i];
+        if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+        const rule = entry.types[entry.root];
+        if (rule?.kind !== "class-field") continue;
+        validateClassFieldSetValue(key, value, entry, rule, realm);
+      }
+      return;
+    }
+    if (activeSymbols === undefined) return;
+    for (let i = 0; i < activeSymbols.length; i++) {
+      const entry = activeSymbols[i];
+      if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+      const rule = entry.types[entry.root];
+      if (rule?.kind !== "class-field" || rule.name !== key) continue;
+      validateClassFieldSetValue(key, value, entry, rule, realm);
+    }
+  }
+  return {
+    schemas,
+    beforeSetValue: checkSetValue,
+    beforeDefine: (key, descriptor, writesValue): void => {
+      if (typeof key === "string") {
+        const bucket = byString.get(key);
+        if (bucket === undefined) return;
+        if (descriptor.accessor) {
+          const first = bucket[0];
+          if (first === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+          rejectDescriptorWrite(realm, key, descriptor, first);
+        }
+        if (!writesValue) return;
+        for (let i = 0; i < bucket.length; i++) {
+          const entry = bucket[i];
+          if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+          const rule = entry.types[entry.root];
+          if (rule?.kind !== "class-field") continue;
+          validateClassFieldSetValue(key, descriptor.value, entry, rule, realm);
+        }
+        return;
+      }
+      if (activeSymbols === undefined) return;
+      for (let i = 0; i < activeSymbols.length; i++) {
+        const entry = activeSymbols[i];
+        if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+        const rule = entry.types[entry.root];
+        if (rule?.kind !== "class-field" || rule.name !== key) continue;
+        if (descriptor.accessor)
+          rejectDescriptorWrite(realm, key, descriptor, entry);
+        if (!writesValue) continue;
+        validateClassFieldSetValue(key, descriptor.value, entry, rule, realm);
+      }
+    },
+    canDelete: (key): boolean => {
+      if (typeof key === "string") {
+        const bucket = byString.get(key);
+        if (bucket === undefined) return true;
+        for (let i = 0; i < bucket.length; i++) {
+          const entry = bucket[i];
+          if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+          const rule = entry.types[entry.root];
+          if (
+            rule?.kind === "class-field" &&
+            (rule.optional !== true || rule.readonly === true)
+          )
+            return false;
+        }
+        return true;
+      }
+      if (activeSymbols === undefined) return true;
+      for (let i = 0; i < activeSymbols.length; i++) {
+        const entry = activeSymbols[i];
+        if (entry === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
+        const rule = entry.types[entry.root];
+        if (
+          rule?.kind === "class-field" &&
+          rule.name === key &&
+          (rule.optional !== true || rule.readonly === true)
+        )
+          return false;
+      }
+      return true;
+    },
+  };
+}
 function publish(
   object: ObjectRecord,
   schemas: readonly ObjectShapeContract[],
   realm: ErrorRealm,
   initializing: boolean,
-): void {
+): PropertyWriteContract<ScriptPropertyKey, unknown> | undefined {
   if (schemas.length === 1) {
     const only = schemas[0];
     if (only !== undefined) {
       publishSingle(object, only, realm, initializing);
-      return;
+      return singleSchemaContract(only, realm, initializing);
     }
   }
   let allowCallable = false;
+  let allClassContracts = !initializing;
   for (let i = 0; i < schemas.length; i++) {
     const schema = schemas[i];
     if (schema === undefined) continue;
     const kind = schema.types[schema.root]?.kind;
-    if (
-      kind === "class-field" ||
-      kind === "class-method" ||
-      kind === "object"
-    ) {
+    if (kind === "class-field" || kind === "class-method") {
       allowCallable = true;
-      break;
+    } else if (kind === "object") {
+      allowCallable = true;
+      allClassContracts = false;
+    } else {
+      allClassContracts = false;
     }
+  }
+  if (allClassContracts) {
+    const bundle = buildClassFieldBundleContract(schemas, realm);
+    attachPropertyContract<ScriptPropertyKey, unknown>(object, bundle, true);
+    return bundle;
   }
   attachPropertyContract<ScriptPropertyKey, unknown>(
     object,
@@ -3479,6 +3735,85 @@ function publish(
     allowCallable,
   );
   installCollectionContract(object, schemas, realm);
+  return undefined;
+}
+
+export function buildClassFieldSchema(
+  name: ScriptPropertyKey,
+  allowed: number,
+  valueSchema?: ObjectShapeContract,
+  optional?: boolean,
+  readonly?: boolean,
+): ObjectShapeContract {
+  if (valueSchema !== undefined) {
+    const types: PropertyValueRule[] = valueSchema.types.slice();
+    const fieldIndex = types.length;
+    types.push({
+      kind: "class-field",
+      name,
+      allowed: 0,
+      valueRule: valueSchema.root,
+      ...(optional === true ? { optional: true } : {}),
+      ...(readonly === true ? { readonly: true } : {}),
+    });
+    return { types, root: fieldIndex };
+  }
+  return {
+    types: [
+      {
+        kind: "class-field",
+        name,
+        allowed,
+        ...(optional === true ? { optional: true } : {}),
+        ...(readonly === true ? { readonly: true } : {}),
+      },
+    ],
+    root: 0,
+  };
+}
+
+export function attachCachedClassFieldSchema(
+  object: ObjectRecord,
+  schema: ObjectShapeContract,
+  realm: ErrorRealm,
+): void {
+  const rule = schema.types[schema.root];
+  if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object, true))
+    reject(
+      realm,
+      "Cannot attach contract to class field '" +
+        describeContractKey(rule?.kind === "class-field" ? rule.name : "") +
+        "'",
+    );
+  const rare = object.internalRareSlots;
+  const existing =
+    rare === undefined ? undefined : rare.internalPropertyContract;
+  if (existing === undefined) {
+    publishSingle(object, schema, realm, false);
+    return;
+  }
+  const cachedNext = schema.classFieldNextContract;
+  if (
+    schema.classFieldRealm === realm &&
+    schema.classFieldPrevContract === existing &&
+    cachedNext !== undefined
+  ) {
+    attachPropertyContract<ScriptPropertyKey, unknown>(
+      object,
+      cachedNext,
+      true,
+    );
+    return;
+  }
+  if (attached(object, schema)) return;
+  const schemas: ObjectShapeContract[] = existing.schemas.slice();
+  schemas.push(schema);
+  const nextContract = publish(object, schemas, realm, false);
+  if (nextContract !== undefined) {
+    schema.classFieldRealm = realm;
+    schema.classFieldPrevContract = existing;
+    schema.classFieldNextContract = nextContract;
+  }
 }
 
 /** A class field already owns its initialized descriptor. A declaration
@@ -3492,41 +3827,11 @@ export function attachClassFieldContract(
   optional?: boolean,
   readonly?: boolean,
 ): void {
-  if (!acceptsPropertyContract<ScriptPropertyKey, unknown>(object, true))
-    reject(
-      realm,
-      "Cannot attach contract to class field '" +
-        describeContractKey(name) +
-        "'",
-    );
-  let schema: ObjectShapeContract;
-  if (valueSchema !== undefined) {
-    const types: PropertyValueRule[] = valueSchema.types.slice();
-    const fieldIndex = types.length;
-    types.push({
-      kind: "class-field",
-      name,
-      allowed: 0,
-      valueRule: valueSchema.root,
-      ...(optional === true ? { optional: true } : {}),
-      ...(readonly === true ? { readonly: true } : {}),
-    });
-    schema = { types, root: fieldIndex };
-  } else {
-    schema = {
-      types: [
-        {
-          kind: "class-field",
-          name,
-          allowed,
-          ...(optional === true ? { optional: true } : {}),
-          ...(readonly === true ? { readonly: true } : {}),
-        },
-      ],
-      root: 0,
-    };
-  }
-  commitOne(object, schema, realm);
+  attachCachedClassFieldSchema(
+    object,
+    buildClassFieldSchema(name, allowed, valueSchema, optional, readonly),
+    realm,
+  );
 }
 
 export function attachClassMethodContract(

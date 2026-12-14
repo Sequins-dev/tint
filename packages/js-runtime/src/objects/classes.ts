@@ -14,6 +14,7 @@ import { propertyFunctionName } from "./symbols.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import {
   addPrivateField,
+  addPrivateFieldFresh,
   addPrivateMethod,
   addPrivateAccessor,
   type PrivateName,
@@ -43,7 +44,8 @@ import {
 } from "./values.ts";
 import {
   acceptsPropertyContractValue,
-  attachClassFieldContract,
+  attachCachedClassFieldSchema,
+  buildClassFieldSchema,
   defineDeferredClassFieldPlaceholder,
   projectPropertyContract,
   verifyClassFieldContracts,
@@ -54,9 +56,11 @@ import { constructorPrototype } from "./functions.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import { functionMetadata, builtinProperty } from "./intrinsics.ts";
 import {
-  getPrivateObjectValue,
-  setPrivateObjectValue,
+  getPrivateObjectValueOrThrow,
+  setPrivateObjectValueOrThrow,
 } from "./private-values.ts";
+
+const emptyFieldArgs: readonly unknown[] = [];
 
 /** Evaluated public field key and initializer, capturing its lexical environment.
  * Keys are prepared once during class definition; initializers run per instance. */
@@ -71,6 +75,9 @@ export interface ClassField {
   readonly readonly?: boolean;
   readonly deferred?: boolean;
   readonly contractOnly?: boolean;
+  cachedAccepts?: ((candidate: unknown) => boolean) | undefined;
+  cachedFieldSchema?: ObjectShapeContract | undefined;
+  cachedReadonlySchema?: ObjectShapeContract | undefined;
 }
 
 export type ClassPrivateMethod = PrivateMethod<unknown>;
@@ -115,17 +122,8 @@ export function prepareClassAutoAccessor(
     target,
     "get " + propertyFunctionName(name),
     0,
-    (receiver, args): unknown => {
-      const result = getPrivateObjectValue(
-        receiver,
-        storage,
-        hooks,
-        realm.objectPrototype,
-      );
-      if (result.error !== "none")
-        throw createRuntimeError(realm, result.error);
-      return result.value;
-    },
+    (receiver, _args): unknown =>
+      getPrivateObjectValueOrThrow(receiver, storage, hooks, realm),
     realm,
     hooks,
   );
@@ -134,14 +132,7 @@ export function prepareClassAutoAccessor(
     "set " + propertyFunctionName(name),
     1,
     (receiver, args): unknown => {
-      const error = setPrivateObjectValue(
-        receiver,
-        storage,
-        args[0],
-        hooks,
-        realm.objectPrototype,
-      );
-      if (error !== "none") throw createRuntimeError(realm, error);
+      setPrivateObjectValueOrThrow(receiver, storage, args[0], hooks, realm);
       return undefined;
     },
     realm,
@@ -213,26 +204,47 @@ export function initializeClassFields(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
+  const initialRare = receiver.internalRareSlots;
+  const initialElements =
+    initialRare === undefined ? undefined : initialRare.internalPrivateElements;
+  let expectedPrivateCount =
+    initialElements === undefined ? 0 : initialElements.length;
+  let privateFresh = expectedPrivateCount === 0;
   for (const field of fields) {
     if (field === undefined) throw "CLASS_FIELD_INVARIANT";
     const privateName = field.privateName;
     const contract = field.contract ?? 0;
     const schema = field.schema;
     if (field.contractOnly === true) {
-      if (privateName === undefined && (contract !== 0 || schema !== undefined))
-        attachClassFieldContract(
-          receiver,
-          field.name,
-          contract,
-          realm,
-          schema,
-          field.optional,
-        );
+      if (
+        privateName === undefined &&
+        (contract !== 0 || schema !== undefined)
+      ) {
+        let fieldSchema = field.cachedFieldSchema;
+        if (fieldSchema === undefined) {
+          fieldSchema = buildClassFieldSchema(
+            field.name,
+            contract,
+            schema,
+            field.optional,
+          );
+          field.cachedFieldSchema = fieldSchema;
+        }
+        attachCachedClassFieldSchema(receiver, fieldSchema, realm);
+      }
       continue;
     }
-    let value = field.initialize(receiver, []);
+    let value = field.initialize(receiver, emptyFieldArgs);
+    if (privateFresh) {
+      const rareNow = receiver.internalRareSlots;
+      const elemsNow =
+        rareNow === undefined ? undefined : rareNow.internalPrivateElements;
+      const countNow = elemsNow === undefined ? 0 : elemsNow.length;
+      if (countNow !== expectedPrivateCount) privateFresh = false;
+    }
     const decoration = field.decoration;
     if (decoration !== undefined) {
+      privateFresh = false;
       for (const initializer of decoration.initializers) {
         const result = callObjectValue(
           initializer,
@@ -254,30 +266,39 @@ export function initializeClassFields(
       else if (contract !== 0) checkPrimitiveContract(realm, value, contract);
     }
     if (privateName !== undefined) {
-      let accepts: ((candidate: unknown) => boolean) | undefined = undefined;
-      if (schema !== undefined) {
-        const activeSchema: ObjectShapeContract = schema;
-        const isOptional = field.optional === true;
-        accepts = (candidate: unknown): boolean =>
-          (isOptional && candidate === undefined) ||
-          acceptsPropertyContractValue(candidate, activeSchema, realm, true);
-      } else if (contract !== 0) {
-        accepts =
-          field.optional === true
-            ? (candidate: unknown): boolean =>
-                candidate === undefined ||
-                acceptsPrimitiveContract(candidate, contract)
-            : primitiveContractPredicate(contract);
+      let accepts = field.cachedAccepts;
+      if (accepts === undefined && (schema !== undefined || contract !== 0)) {
+        if (schema !== undefined) {
+          const activeSchema: ObjectShapeContract = schema;
+          const isOptional = field.optional === true;
+          accepts = (candidate: unknown): boolean =>
+            (isOptional && candidate === undefined) ||
+            acceptsPropertyContractValue(candidate, activeSchema, realm, true);
+        } else {
+          accepts =
+            field.optional === true
+              ? (candidate: unknown): boolean =>
+                  candidate === undefined ||
+                  acceptsPrimitiveContract(candidate, contract)
+              : primitiveContractPredicate(contract);
+        }
+        field.cachedAccepts = accepts;
       }
-      if (
-        addPrivateField<ScriptPropertyKey, unknown>(
-          receiver,
-          privateName,
-          value,
-          accepts,
-        ) !== "none"
-      )
-        throw createRuntimeError(realm, "type");
+      const addError = privateFresh
+        ? addPrivateFieldFresh<ScriptPropertyKey, unknown>(
+            receiver,
+            privateName,
+            value,
+            accepts,
+          )
+        : addPrivateField<ScriptPropertyKey, unknown>(
+            receiver,
+            privateName,
+            value,
+            accepts,
+          );
+      if (addError !== "none") throw createRuntimeError(realm, "type");
+      if (privateFresh) expectedPrivateCount++;
     } else if (
       field.deferred === true &&
       value === undefined &&
@@ -304,15 +325,19 @@ export function initializeClassFields(
       )
     )
       throw createRuntimeError(realm, "type");
-    if (privateName === undefined && (contract !== 0 || schema !== undefined))
-      attachClassFieldContract(
-        receiver,
-        field.name,
-        contract,
-        realm,
-        schema,
-        field.optional,
-      );
+    if (privateName === undefined && (contract !== 0 || schema !== undefined)) {
+      let fieldSchema = field.cachedFieldSchema;
+      if (fieldSchema === undefined) {
+        fieldSchema = buildClassFieldSchema(
+          field.name,
+          contract,
+          schema,
+          field.optional,
+        );
+        field.cachedFieldSchema = fieldSchema;
+      }
+      attachCachedClassFieldSchema(receiver, fieldSchema, realm);
+    }
     if (decoration !== undefined)
       runClassInitializers(decoration.extraInitializers, receiver, realm);
   }
@@ -326,15 +351,18 @@ export function freezeReadonlyClassFields(
   for (const field of fields) {
     if (field === undefined) throw "CLASS_FIELD_INVARIANT";
     if (field.readonly !== true || field.privateName !== undefined) continue;
-    attachClassFieldContract(
-      receiver,
-      field.name,
-      0,
-      realm,
-      undefined,
-      field.optional,
-      true,
-    );
+    let readonlySchema = field.cachedReadonlySchema;
+    if (readonlySchema === undefined) {
+      readonlySchema = buildClassFieldSchema(
+        field.name,
+        0,
+        undefined,
+        field.optional,
+        true,
+      );
+      field.cachedReadonlySchema = readonlySchema;
+    }
+    attachCachedClassFieldSchema(receiver, readonlySchema, realm);
   }
 }
 

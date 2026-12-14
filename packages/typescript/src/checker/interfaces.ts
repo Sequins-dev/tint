@@ -980,6 +980,11 @@ export function resolveInterfaceTypes(
         names.set(name, id);
         return id;
       }
+      if (name === "symbol") {
+        const id = add({ kind: "dynamic-result", symbolPrimitive: true }, node);
+        names.set(name, id);
+        return id;
+      }
       if (
         name === "ArrayBufferView" ||
         name === "WeakKey" ||
@@ -2440,6 +2445,39 @@ export function resolveInterfaceTypes(
         },
         node,
       );
+    }
+    if (
+      resolvedKey !== undefined &&
+      resolvedKey.kind === "dynamic-result" &&
+      resolvedKey.symbolPrimitive === true
+    ) {
+      return add({ kind: "dynamic-result", nonPrimitive: true }, node);
+    }
+    if (resolvedKey !== undefined && resolvedKey.kind === "union") {
+      let hasSymbolOrString = false;
+      let allPropertyKeys = true;
+      for (const memberId of resolvedKey.members) {
+        if (memberId === undefined) throw "Record key invariant";
+        const member = types[canonical(memberId)];
+        if (
+          member !== undefined &&
+          member.kind === "dynamic-result" &&
+          member.symbolPrimitive === true
+        ) {
+          hasSymbolOrString = true;
+        } else if (member !== undefined && member.kind === "string") {
+          hasSymbolOrString = true;
+        } else if (!(
+          member !== undefined &&
+          member.kind === "literal" &&
+          typeof member.value === "string"
+        )) {
+          allPropertyKeys = false;
+          break;
+        }
+      }
+      if (hasSymbolOrString && allPropertyKeys)
+        return add({ kind: "dynamic-result", nonPrimitive: true }, node);
     }
     const seen = new Set<string>();
     function collect(id: number): void {

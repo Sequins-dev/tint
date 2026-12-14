@@ -647,3 +647,44 @@ test("reactor tracks timing milestones and uvMetrics across loop execution", () 
   assert.ok(after.loopExit >= 125);
   runtime.close();
 });
+
+test("batched readiness events dispatch in order across multiple watches and turns", () => {
+  const tokens = new Map<number, number>();
+  const delivered: string[] = [];
+  let turn = 0;
+  const runtime = createReactorEventLoop({
+    createReactor: () => ({
+      control: 1,
+      register: (fd, token) => tokens.set(fd, token),
+      unregister: (fd) => tokens.delete(fd),
+      poll: (_timeout, publish) => {
+        turn++;
+        const t1 = tokens.get(10);
+        const t2 = tokens.get(11);
+        if (turn === 1) {
+          if (t1 !== undefined) publish(t1, 1);
+          if (t2 !== undefined) publish(t2, 2);
+          if (t1 !== undefined) publish(t1, 1);
+        } else {
+          if (t2 !== undefined) publish(t2, 2);
+        }
+      },
+      close: () => {},
+    }),
+    now: () => turn,
+    drainMicrotasks: () => {},
+    onWake: () => {},
+  });
+  let fd10Count = 0;
+  const w1 = runtime.watchFD(10, 1, (mask) => {
+    delivered.push("fd10:" + mask);
+    if (++fd10Count === 2) w1.close();
+  });
+  const w2 = runtime.watchFD(11, 2, (mask) => {
+    delivered.push("fd11:" + mask);
+    if (turn >= 2) w2.close();
+  });
+  runtime.loop.run("callback");
+  runtime.close();
+  assert.deepEqual(delivered, ["fd10:1", "fd11:2", "fd10:1", "fd11:2"]);
+});

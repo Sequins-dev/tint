@@ -89,8 +89,16 @@ import {
   TINT_EAI_SERVICE,
   TINT_EAI_MEMORY,
 } from "tint:c/posix-network";
-import { close } from "tint:c/libsystem";
-import { O_NONBLOCK, EIO, EINVAL } from "tint:c/posix-fs";
+import { close, unlink } from "tint:c/libsystem";
+import {
+  open,
+  read,
+  O_RDONLY,
+  O_CLOEXEC,
+  O_NONBLOCK,
+  EIO,
+  EINVAL,
+} from "tint:c/posix-fs";
 import {
   __error,
   __errno_location,
@@ -109,7 +117,11 @@ import {
 } from "tint:c/posix-process";
 import { allocate, address, release } from "tint:ffi";
 import { cStringAt, viewAt, bytesAt } from "tint:ffi/unsafe";
-import { encodeUTF8 } from "@tint/foundation/text/text-encoding";
+import {
+  createUTF8Decoder,
+  decodeUTF8,
+  encodeUTF8,
+} from "@tint/foundation/text/text-encoding";
 import { callObjectValue, programRealmCore } from "@tint/js-runtime/objects";
 import { adoptNodeBuffer } from "./buffer.ts";
 import { bytes } from "./fs-syscalls.ts";
@@ -802,5 +814,43 @@ export function datagramMembership(
     );
   } finally {
     release(memory);
+  }
+}
+
+function nullTerminatedPath(path: string): Uint8Array {
+  const encoded = encodeUTF8(path);
+  const out = new Uint8Array(encoded.length + 1);
+  out.set(encoded, 0);
+  return out;
+}
+
+export function socketUnlinkPath(path: string): void {
+  if (path.length === 0) return;
+  unlink(nullTerminatedPath(path));
+}
+
+export function readTextFileSyncOrEmpty(path: string): string {
+  const fd = open(nullTerminatedPath(path), O_RDONLY | O_CLOEXEC, 0);
+  if (fd < 0) return "";
+  try {
+    const chunk = new Uint8Array(4096);
+    const decoder = createUTF8Decoder();
+    let result = "";
+    while (true) {
+      let n = -EINTR;
+      while (n === -EINTR) n = read(fd, chunk, chunk.length);
+      if (n <= 0) break;
+      const part = decodeUTF8(
+        decoder,
+        n === chunk.length ? chunk : chunk.subarray(0, n),
+        true,
+      );
+      if (part !== undefined) result += part;
+    }
+    const tail = decodeUTF8(decoder, new Uint8Array(0), false);
+    if (tail !== undefined) result += tail;
+    return result;
+  } finally {
+    close(fd);
   }
 }

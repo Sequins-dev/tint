@@ -68,24 +68,24 @@ test("proposal import phases lower through Script, module, eval and Function ent
 });
 test("import-free lowering retains the caller-policy output contract", () => {
   const cases: [string, boolean, string][] = [
-    ["42;", false, "308f586552e1ec87"],
-    ["function f(){ return a?.b(c); }", false, "65e342c283ba736f"],
+    ["42;", false, "044f62ee34f55157"],
+    ["function f(){ return a?.b(c); }", false, "6d7e74b95432efe9"],
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "426037d267638ebc",
+      "d4422450393dcf78",
     ],
-    ["new (f())(1); x = y ?? z;", false, "57eb40c98ab3fbc3"],
-    ['eval("1");', false, "f6659e7393781f6d"],
-    ["{ using r = null; }", false, "a61d0b02c4c4c9bf"],
+    ["new (f())(1); x = y ?? z;", false, "a3d561565af00625"],
+    ['eval("1");', false, "879bcff80d0a251b"],
+    ["{ using r = null; }", false, "78d1a07d21383f8f"],
     [
       "export let a = 1; export function f(){ return a; }",
       true,
-      "4ef9fdb8c7117e8f",
+      "18d2361c4b605d26",
     ],
-    ['import {x} from "./x"; export default x;', true, "d2e50d696298aad8"],
-    ["export async function g(){ await 1; }", true, "62663cd4b1528f7a"],
-    ["export const o = {a(){ return this?.b; }};", true, "364aba817235f4df"],
+    ['import {x} from "./x"; export default x;', true, "1be2565ec5bbec74"],
+    ["export async function g(){ await 1; }", true, "5da3109af61179e3"],
+    ["export const o = {a(){ return this?.b; }};", true, "2d0f6f29e821aecf"],
   ];
   for (const [source, module, hash] of cases) {
     const result = module

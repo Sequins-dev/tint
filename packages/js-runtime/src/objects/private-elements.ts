@@ -6,9 +6,12 @@ import {
   type Receiver,
 } from "./operations.ts";
 
-/** Identity is allocated for each class evaluation; spelling is diagnostic only. */
+/** Identity is allocated for each class evaluation; spelling is diagnostic only.
+ * `slotHint` caches the observed index in an instance's private-element list so
+ * monomorphic class instances hit in O(1) without scanning. */
 export interface PrivateName {
   readonly description: string;
+  slotHint?: number;
 }
 export type PrivateMethod<Value> = {
   readonly name: PrivateName;
@@ -31,7 +34,7 @@ export type PrivateElement<Value> =
     };
 
 export function createPrivateName(description: string): PrivateName {
-  return { description };
+  return { description, slotHint: -1 };
 }
 
 /** Private elements are own internal state: neither prototypes nor properties participate. */
@@ -43,7 +46,13 @@ export function findPrivateElement<Key, Value>(
   const elements =
     rare === undefined ? undefined : rare.internalPrivateElements;
   if (elements === undefined) return undefined;
-  for (const element of elements) {
+  const hint = name.slotHint ?? -1;
+  if (hint >= 0 && hint < elements.length) {
+    const candidate = elements[hint];
+    if (candidate !== undefined && candidate.name === name) return candidate;
+  }
+  for (let i = 0; i < elements.length; i++) {
+    const element = elements[i];
     if (element === undefined) throw "PRIVATE_ELEMENT_INVARIANT";
     if (element.name === name) return element;
   }
@@ -61,14 +70,27 @@ function addPrivateElement<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   element: PrivateElement<Value>,
 ): "none" | "type" {
-  if (hasPrivateElement<Key, Value>(object, element.name)) return "type";
   const rare = ensureRareSlots<Key, Value>(object);
   let elements = rare.internalPrivateElements;
   if (elements === undefined) {
-    elements = [];
+    elements = [element];
     rare.internalPrivateElements = elements;
+    if ((element.name.slotHint ?? -1) < 0) element.name.slotHint = 0;
+    return "none";
   }
+  const name = element.name;
+  const hint = name.slotHint ?? -1;
+  if (hint >= 0 && hint < elements.length) {
+    const candidate = elements[hint];
+    if (candidate !== undefined && candidate.name === name) return "type";
+  }
+  for (let i = 0; i < elements.length; i++) {
+    const existing = elements[i];
+    if (existing !== undefined && existing.name === name) return "type";
+  }
+  const index = elements.length;
   elements.push(element);
+  if ((name.slotHint ?? -1) < 0) name.slotHint = index;
   return "none";
 }
 
@@ -90,6 +112,36 @@ export function addPrivateField<Key, Value>(
     value,
     acceptsValue,
   });
+}
+
+/** Fast O(1) variant used when the caller has proven `name` is not yet
+ * installed on `object` (freshly constructed instance with no intervening
+ * mutation to `internalPrivateElements`). */
+export function addPrivateFieldFresh<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+  name: PrivateName,
+  value: Value,
+  acceptsValue?: (value: Value) => boolean,
+): "none" | "type" {
+  if (!isExtensible<Key, Value>(object)) return "type";
+  const rare = ensureRareSlots<Key, Value>(object);
+  const element: PrivateElement<Value> = {
+    name,
+    kind: "field",
+    value,
+    acceptsValue,
+  };
+  let elements = rare.internalPrivateElements;
+  if (elements === undefined) {
+    elements = [element];
+    rare.internalPrivateElements = elements;
+    if ((name.slotHint ?? -1) < 0) name.slotHint = 0;
+    return "none";
+  }
+  const index = elements.length;
+  elements.push(element);
+  if ((name.slotHint ?? -1) < 0) name.slotHint = index;
+  return "none";
 }
 
 /** PrivateMethodOrAccessorAdd checks only duplicates; InitializeInstanceElements

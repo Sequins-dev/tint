@@ -13,6 +13,7 @@ import type { NativeReactor } from "@tint/native-runtime/event-loop";
 // sys/event.h: kevent64_s, EVFILT_*, EV_* and NOTE_EXIT.
 const EVENT_BYTES = 48;
 const BATCH = 16;
+const MAX_PENDING_CHANGES = 32;
 const USER = -10;
 const READ = -1;
 const WRITE = -2;
@@ -144,6 +145,8 @@ export function createReactor(): NativeReactor {
   const queue = kqueue();
   if (queue < 0) throw new Error("kqueue failed: " + String(queue));
   const changes = new Uint8Array(EVENT_BYTES * 2);
+  const pendingChanges = new Uint8Array(EVENT_BYTES * MAX_PENDING_CHANGES);
+  let pendingCount = 0;
   const events = new Uint8Array(EVENT_BYTES * BATCH);
   const time = new Uint8Array(16);
   try {
@@ -161,8 +164,15 @@ export function createReactor(): NativeReactor {
   function ensureOpen(): void {
     if (closed) throw new Error("kqueue is closed");
   }
+  function flushChanges(): void {
+    if (pendingCount === 0) return;
+    const count = pendingCount;
+    pendingCount = 0;
+    submitChanges(queue, pendingChanges, count, false);
+  }
   const register = (fd: number, token: number, mask: number): void => {
     ensureOpen();
+    flushChanges();
     if (token === 0) throw new RangeError("reactor token zero is reserved");
     if (mask === PROCESS_EXIT) {
       change(queue, changes, fd, PROC, ADD | ONESHOT, NOTE_EXIT, token, true);
@@ -203,6 +213,7 @@ export function createReactor(): NativeReactor {
   };
   const unregister = (fd: number, mask: number): void => {
     ensureOpen();
+    flushChanges();
     if (mask === PROCESS_EXIT) {
       change(queue, changes, fd, PROC, DELETE, 0, 0, true);
       return;
@@ -245,17 +256,15 @@ export function createReactor(): NativeReactor {
     }
     const added = next & ~previous;
     const removed = previous & ~next;
-    let count = 0;
+    if (pendingCount + 2 > MAX_PENDING_CHANGES) flushChanges();
     if ((added & 1) !== 0)
-      writeChange(changes, count++, fd, READ, ADD, 0, token);
+      writeChange(pendingChanges, pendingCount++, fd, READ, ADD, 0, token);
     else if ((removed & 1) !== 0)
-      writeChange(changes, count++, fd, READ, DELETE, 0, 0);
+      writeChange(pendingChanges, pendingCount++, fd, READ, DELETE, 0, 0);
     if ((added & 2) !== 0)
-      writeChange(changes, count++, fd, WRITE, ADD, 0, token);
+      writeChange(pendingChanges, pendingCount++, fd, WRITE, ADD, 0, token);
     else if ((removed & 2) !== 0)
-      writeChange(changes, count++, fd, WRITE, DELETE, 0, 0);
-    if (count === 0) return;
-    submitChanges(queue, changes, count, false);
+      writeChange(pendingChanges, pendingCount++, fd, WRITE, DELETE, 0, 0);
   };
   return {
     control: queue,
@@ -264,6 +273,7 @@ export function createReactor(): NativeReactor {
     update,
     poll: (timeout, publish): void => {
       ensureOpen();
+      flushChanges();
       let received = 0;
       if (timeout === Infinity)
         received = kevent64$wait(queue, 0, 0, events, BATCH, 0, 0);
@@ -309,6 +319,7 @@ export function createReactor(): NativeReactor {
     close: (): void => {
       if (closed) return;
       closed = true;
+      pendingCount = 0;
       close(queue);
     },
   };

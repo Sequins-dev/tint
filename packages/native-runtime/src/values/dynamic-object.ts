@@ -69,6 +69,13 @@ import {
 } from "@tint/js-runtime/objects";
 import { byteStorageData } from "@tint/js-runtime/bytes";
 import { detachNativeArray } from "../intrinsics/native-array-detach.ts";
+import {
+  clearWeakSlot,
+  createWeakSlot,
+  setWeakSlotValue,
+  weakSlotKey,
+  weakSlotValue,
+} from "../intrinsics/weak.ts";
 
 type ObjectRecord = OrdinaryObject<ScriptPropertyKey, unknown>;
 let cachedContracts: Map<string, ObjectShapeContract> | undefined = undefined;
@@ -529,7 +536,28 @@ export function invokeEnumeration(
 /** Evaluate a typed source's realm global as an ordinary property lookup. */
 export function realmGlobal(name: string, installer: string): unknown {
   const core = programRealmCore();
-  if (installer !== "") installProgramConstructorGroup(core, installer);
+  if (installer !== "") {
+    if (
+      (installer === "installWeakCollectionIntrinsics" ||
+        installer === "installWeakRefIntrinsics" ||
+        installer === "installFinalizationRegistryIntrinsics") &&
+      core.realm.agent.weakStorage === undefined
+    ) {
+      core.realm.agent.weakStorage = {
+        create: (key: unknown, value: unknown, ephemeron: boolean): unknown =>
+          createWeakSlot(key, value, ephemeron),
+        key: (cell: unknown): unknown => weakSlotKey(cell),
+        value: (cell: unknown): unknown => weakSlotValue(cell),
+        setValue: (cell: unknown, value: unknown): void => {
+          setWeakSlotValue(cell, value);
+        },
+        clear: (cell: unknown): void => {
+          clearWeakSlot(cell);
+        },
+      };
+    }
+    installProgramConstructorGroup(core, installer);
+  }
   if (!hasProperty<ScriptPropertyKey, unknown>(core.object, name))
     throw createRuntimeError(core.realm, "reference");
   return readObjectValueProperty(core.object, name, core.hooks, core.realm);
