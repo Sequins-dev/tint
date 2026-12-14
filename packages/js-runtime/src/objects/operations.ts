@@ -358,6 +358,10 @@ export interface ExoticObjectSlots {
   internalArrayBufferData: ByteStorage | undefined;
   internalSharedArrayBufferData: SharedBlockStorage | undefined;
   internalArrayBufferView: boolean;
+  /** Marked via `worker_threads.markAsUntransferable`. */
+  internalUntransferable: boolean;
+  /** Marked via `worker_threads.markAsUncloneable`. */
+  internalUncloneable: boolean;
   internalDataViewData: DataViewData | undefined;
   internalTypedArrayData: TypedArrayData | undefined;
   internalProxyData: ProxyState<ScriptPropertyKey, unknown> | undefined;
@@ -860,6 +864,8 @@ function createExoticSlots(): ExoticObjectSlots {
     internalArrayBufferData: undefined,
     internalSharedArrayBufferData: undefined,
     internalArrayBufferView: false,
+    internalUntransferable: false,
+    internalUncloneable: false,
     internalDataViewData: undefined,
     internalTypedArrayData: undefined,
     internalProxyData: undefined,

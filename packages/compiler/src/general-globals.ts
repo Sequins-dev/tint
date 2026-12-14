@@ -61,6 +61,12 @@ export const networkGlobals: readonly string[] = [
   "CloseEvent",
 ];
 
+export const channelGlobals: readonly string[] = [
+  "MessageChannel",
+  "MessagePort",
+  "BroadcastChannel",
+];
+
 function collectUniqueNames(
   lists: readonly (readonly string[])[],
 ): readonly string[] {
@@ -85,6 +91,7 @@ export const eventLoopGlobals: readonly string[] = collectUniqueNames([
   performanceGlobals,
   streamGlobals,
   networkGlobals,
+  channelGlobals,
 ]);
 
 export const eventLoopNodeBuiltins: readonly string[] = [

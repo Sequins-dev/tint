@@ -1,4 +1,5 @@
 import {
+  channelGlobals,
   consoleGlobals,
   networkGlobals,
   performanceGlobals,
@@ -158,6 +159,7 @@ export interface GeneralLoweringOptions {
     readonly performance?: string;
     readonly webStreams?: string;
     readonly webNetwork?: string;
+    readonly webChannels?: string;
   };
   readonly nodeWorkers?: GeneralNodeWorkers;
   /** Set false to disable auto-enabling the blocking helper pool for
@@ -210,18 +212,27 @@ export interface GeneralNodeWorkers {
   readonly nodeHosted?: boolean;
 }
 const workerExports: readonly string[] = [
-  "Worker",
+  "BroadcastChannel",
   "MessageChannel",
   "MessagePort",
   "SHARE_ENV",
-  "isMainThread",
+  "Worker",
+  "getEnvironmentData",
   "isInternalThread",
-  "receiveMessageOnPort",
+  "isMainThread",
+  "isMarkedAsUntransferable",
+  "locks",
+  "markAsUncloneable",
+  "markAsUntransferable",
+  "moveMessagePortToContext",
   "parentPort",
-  "workerData",
+  "postMessageToThread",
+  "receiveMessageOnPort",
+  "resourceLimits",
+  "setEnvironmentData",
   "threadId",
   "threadName",
-  "resourceLimits",
+  "workerData",
 ];
 const vmExports: readonly string[] = [
   "Script",
@@ -289,6 +300,8 @@ export function createGeneralLowering(
   const perfModule = eventLoop?.performance;
   const streamsModule = eventLoop?.webStreams;
   const networkModule = eventLoop?.webNetwork;
+  const channelsModule =
+    workers === undefined ? eventLoop?.webChannels : undefined;
   const globalPreludes: {
     readonly module: string;
     readonly neededBy: (source: SourceModule) => boolean;
@@ -323,6 +336,14 @@ export function createGeneralLowering(
       module: networkModule,
       neededBy: (source: SourceModule) =>
         usesScopedGlobals(source, networkGlobals),
+    });
+  }
+  if (channelsModule !== undefined) {
+    runtimeModules.push(channelsModule);
+    globalPreludes.push({
+      module: channelsModule,
+      neededBy: (source: SourceModule) =>
+        usesScopedGlobals(source, channelGlobals),
     });
   }
   const syntheticModules: string[] = [];
@@ -1174,6 +1195,11 @@ function lowerGeneralProgram(
   )
     selectedInstallers.push("installWebEventIntrinsics");
   if (
+    workers !== undefined &&
+    !selectedInstallers.includes("installMapIntrinsics")
+  )
+    selectedInstallers.push("installMapIntrinsics");
+  if (
     typedEntry !== undefined &&
     typedBindings !== undefined &&
     typedGraph !== undefined &&
@@ -1251,6 +1277,12 @@ function lowerGeneralProgram(
     networkModule === undefined
       ? -1
       : request.modules.findIndex((module) => module?.id === networkModule);
+  const channelsModule =
+    workers === undefined ? eventLoop?.webChannels : undefined;
+  const channelsIndex =
+    channelsModule === undefined
+      ? -1
+      : request.modules.findIndex((module) => module?.id === channelsModule);
   let networkTargets: NetworkPreludeTargets | undefined = undefined;
   if (networkIndex >= 0) {
     const findTarget = (id: string): number => {
@@ -1402,6 +1434,7 @@ function lowerGeneralProgram(
     networkTargets,
     eventsIndex,
     streamIndex,
+    channelsIndex,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -2322,6 +2355,7 @@ function generalHostSource(
   networkTargets?: NetworkPreludeTargets,
   eventsIndex: number = -1,
   streamIndex: number = -1,
+  channelsIndex: number = -1,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -2783,6 +2817,25 @@ import {nativeSharedMemoryHost,nativeWaiterParkingHost,type NativeSharedMemoryHo
  });
  workerHost=session;
  const workers=session.exports;
+ builtinProperty(object,"MessageChannel",workers.MessageChannel,true,true,hooks);
+ builtinProperty(object,"MessagePort",workers.MessagePort,true,true,hooks);
+ builtinProperty(object,"BroadcastChannel",workers.BroadcastChannel,true,true,hooks);
+ {const navObj=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(object,"navigator",object,hooks),object);if(navObj!==undefined)builtinProperty(navObj,"locks",workers.locks,true,true,hooks);}
+ workers.attachWorkerMessageEmitter((value:unknown,sourceThreadId:number):boolean=>{
+  let proc=processObject();
+  if(proc===undefined)proc=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(object,"process",object,hooks),object);
+  if(proc===undefined)return false;
+  const lcFn=getProperty<ScriptPropertyKey,unknown>(proc,"listenerCount",proc,hooks);
+  const lcArgs:unknown[]=["workerMessage"];
+  const lcRes=callObjectValue(lcFn,proc,lcArgs,object);
+  const lcVal=lcRes.value;
+  if(lcRes.error!=="none"||typeof lcVal!=="number"||lcVal<=0)return false;
+  const emitFn=getProperty<ScriptPropertyKey,unknown>(proc,"emit",proc,hooks);
+  const emitArgs:unknown[]=["workerMessage",value,sourceThreadId];
+  const emitRes=callObjectValue(emitFn,proc,emitArgs,object);
+  if(emitRes.error!=="none")throw emitRes.value;
+  return emitRes.value===true;
+ });
  activeWorkerStdio=(fd:number,text:string):boolean=>workers.writeStdio(fd,text);
  ${typedWorkerEntry ? 'initializeWorkerThreads(workers,realm);if(threadId===0){const status=typedStart();events.loop.run("callback");return failed?1:status;}' + typedGuestDispatch(typedGuests) : ""}`;
   const workerEventsSync =
@@ -3052,7 +3105,8 @@ export function $tintCallUnit(${signature}):number {
 `;
   const processHelpers =
     processIndex < 0
-      ? `function processListenerCount(_event:string):number{return 0;}
+      ? `function processObject():OrdinaryObject<ScriptPropertyKey,unknown>|undefined{return undefined;}
+ function processListenerCount(_event:string):number{return 0;}
  function emitProcess1(_event:string,_arg0:unknown):boolean{return false;}
  function emitProcess2(_event:string,_arg0:unknown,_arg1:unknown):boolean{return false;}
  function notifyExit(_code:number):void{}
@@ -3202,12 +3256,16 @@ export function $tintCallUnit(${signature}):number {
     consoleIndex >= 0 ||
     perfIndex >= 0 ||
     streamsIndex >= 0 ||
-    networkIndex >= 0;
+    networkIndex >= 0 ||
+    channelsIndex >= 0;
   const hasModuleEvaluator =
     hasLazyPreludes ||
     (workers !== undefined && (eventsIndex >= 0 || streamIndex >= 0));
   const hasNamedLazyPreludes =
-    perfIndex >= 0 || streamsIndex >= 0 || networkIndex >= 0;
+    perfIndex >= 0 ||
+    streamsIndex >= 0 ||
+    networkIndex >= 0 ||
+    channelsIndex >= 0;
   const lazyPreludeImports =
     (hasLazyPreludes ? ",defineOwnProperty,getOwnProperty" : "") +
     (networkTargets !== undefined ? ",registeredSymbol" : "");
@@ -3483,6 +3541,7 @@ ${edges}
  ${consoleIndex < 0 ? "" : `installLazyConsole(${consoleIndex});`}
  ${perfIndex < 0 ? "" : `${networkIndex >= 0 && networkTargets === undefined ? "const ensurePerfPrelude=" : ""}installLazyPrelude(${perfIndex},${quoteStringArray(performanceGlobals)});`}
  ${lazyGlobalPreludeSource(streamsIndex, streamGlobals)}
+ ${lazyGlobalPreludeSource(channelsIndex, channelGlobals)}
  ${
    networkTargets !== undefined
      ? [

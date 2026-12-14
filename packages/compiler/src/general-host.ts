@@ -77,14 +77,17 @@ export function runGeneralLowererCli(
         for (let i = 0; i < preludes.length; i++) {
           const item = preludes[i];
           if (item === undefined) continue;
-          const kind: "performance" | "network" | "streams" | "console" =
+          const kind:
+            "performance" | "network" | "streams" | "console" | "channels" =
             item.module.includes("perf-hooks")
               ? "performance"
               : item.module.includes("stream-web")
                 ? "streams"
                 : item.module.includes("node/console")
                   ? "console"
-                  : "network";
+                  : item.module.includes("web-channels")
+                    ? "channels"
+                    : "network";
           globalPreludes.push({ kind, module: item.module });
         }
       }

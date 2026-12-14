@@ -44,9 +44,11 @@ export let SHARE_ENV: SymbolValue | undefined = undefined;
 export let threadId: number = 0;
 export let threadName: string = "";
 export let isMainThread: boolean = true;
+export let isInternalThread: boolean = false;
 export let parentPort: MessagePort | null = null;
 export let workerData: unknown = null;
 export let resourceLimits: ResourceLimits | undefined = undefined;
+export let locks: ScriptObject | undefined = undefined;
 
 /** The typed import facade uses the same owning realm and endpoints as the
  * synthetic Node module. Install it before invoking the typed application. */
@@ -59,10 +61,12 @@ export function initializeWorkerThreads(
   threadId = bindings.threadId;
   threadName = bindings.threadName;
   isMainThread = bindings.isMainThread;
+  isInternalThread = bindings.isInternalThread;
   workerData = bindings.workerData;
   const parent = bindings.parentPort;
   parentPort = parent === null ? null : wrapPort(parent);
   resourceLimits = readLimits(bindings.resourceLimits, realm);
+  locks = bindings.locks;
 }
 function host(): TypedWorkerHost {
   const active = current;
@@ -291,4 +295,112 @@ export function constructWorker(
     true,
   );
   return worker;
+}
+
+function callBinding(fn: ScriptObject, args: readonly unknown[]): unknown {
+  const { realm } = host();
+  const res = callObjectValue(fn, undefined, args, realm.objectPrototype);
+  if (res.error !== "none") throw res.value;
+  return res.value;
+}
+
+export function setEnvironmentData(key: unknown, value?: unknown): void {
+  const { bindings } = host();
+  const args: unknown[] = value === undefined ? [key] : [key, value];
+  callBinding(bindings.setEnvironmentData, args);
+}
+
+export function getEnvironmentData(key: unknown): unknown {
+  const { bindings } = host();
+  return callBinding(bindings.getEnvironmentData, [key]);
+}
+
+export function markAsUntransferable(object: unknown): void {
+  const { bindings } = host();
+  callBinding(bindings.markAsUntransferable, [object]);
+}
+
+export function isMarkedAsUntransferable(object: unknown): boolean {
+  const { bindings } = host();
+  return callBinding(bindings.isMarkedAsUntransferable, [object]) === true;
+}
+
+export function markAsUncloneable(object: unknown): void {
+  const { bindings } = host();
+  callBinding(bindings.markAsUncloneable, [object]);
+}
+
+export function receiveMessageOnPort(port: MessagePort): unknown {
+  const { bindings } = host();
+  return callBinding(bindings.receiveMessageOnPort, [port.object]);
+}
+
+export function postMessageToThread(
+  targetThreadId: number,
+  value: unknown,
+  transfer?: readonly unknown[] | number,
+  timeout?: number,
+): unknown {
+  const { bindings, realm } = host();
+  const args: unknown[] = [targetThreadId, value];
+  if (typeof transfer === "number") {
+    args.push(transfer);
+  } else if (transfer !== undefined) {
+    args.push(transferList(transfer, realm));
+    if (timeout !== undefined) args.push(timeout);
+  } else if (timeout !== undefined) {
+    args.push(undefined);
+    args.push(timeout);
+  }
+  return callBinding(bindings.postMessageToThread, args);
+}
+
+export function moveMessagePortToContext(
+  port: MessagePort,
+  contextifiedSandbox: unknown,
+): unknown {
+  const { bindings } = host();
+  return callBinding(bindings.moveMessagePortToContext, [
+    port.object,
+    contextifiedSandbox,
+  ]);
+}
+
+export interface BroadcastChannel {
+  readonly object: ScriptObject;
+  readonly name: string;
+  postMessage(message: unknown): void;
+  close(): void;
+  ref(): BroadcastChannel;
+  unref(): BroadcastChannel;
+}
+
+export function BroadcastChannel(_name: string): never {
+  throw new TypeError(
+    "Class constructor BroadcastChannel cannot be invoked without new",
+  );
+}
+
+export function constructBroadcastChannel(name: string): BroadcastChannel {
+  const { bindings, realm } = host();
+  const object = make(bindings.BroadcastChannel, [name], realm);
+  const channel: BroadcastChannel = {
+    object,
+    name,
+    postMessage(message: unknown): void {
+      invoke(object, "postMessage", [message]);
+    },
+    close(): void {
+      invoke(object, "close", []);
+    },
+    ref(): BroadcastChannel {
+      invoke(object, "ref", []);
+      return channel;
+    },
+    unref(): BroadcastChannel {
+      invoke(object, "unref", []);
+      return channel;
+    },
+  };
+  return channel;
 }

@@ -40,6 +40,7 @@ import {
   createNativeSharedStrings,
   createSharedStringArena,
 } from "../shared-strings.ts";
+import { createWorkerCoordinationHub } from "../worker-coordination.ts";
 import {
   startNativeWorker,
   type NativeWorkerEngineGrant,
@@ -204,6 +205,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       sequence,
       shared: service.registry,
       strings: createSharedStringArena(memory),
+      coordination: createWorkerCoordinationHub(memory),
     };
   } else {
     const descriptor = control.engine;
@@ -334,6 +336,7 @@ export function startNodeWorkerHost(host: NodeWorkerHost): NodeWorkerSession {
       key: (cell: unknown): unknown => weakSlotKey(cell),
     },
     threadId: host.threadId,
+    coordination: engine.coordination,
     now: (): number => host.now(),
     hasEvalService: host.hasEvalService === true,
     prepare: (filename, requested, evalMode): NodeWorkerPlan | undefined => {

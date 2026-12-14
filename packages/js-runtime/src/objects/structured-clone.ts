@@ -1217,6 +1217,11 @@ function serializeWorkerGraph(
         tag(tagAttachment);
         return varint(grant);
       }
+      if (existingExotic.internalUncloneable)
+        return throwWorkerCloneError(
+          realm,
+          "Cannot clone object of unsupported type.",
+        );
       if (unsupportedObject(object))
         return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
       const webEvents = existingExotic.internalWebEvents;
@@ -2479,6 +2484,11 @@ export function installStructuredClone(
           }
           for (const value of transferValues) {
             const item = viewObjectValue(value, global);
+            if (item !== undefined && exoticSlots(item).internalUntransferable)
+              return throwWorkerCloneError(
+                realm,
+                "Cannot transfer object of unsupported type.",
+              );
             const storage =
               item === undefined
                 ? undefined
@@ -2544,6 +2554,11 @@ export function installStructuredClone(
           const slots = exoticSlots(object);
           const sharedStorage = slots.internalSharedArrayBufferData;
           if (sharedStorage !== undefined) {
+            if (slots.internalUncloneable)
+              return throwWorkerCloneError(
+                realm,
+                "Cannot clone object of unsupported type.",
+              );
             const buffer = createObject<ScriptPropertyKey, unknown>(
               realm.sharedArrayBufferPrototype,
             );
@@ -2566,6 +2581,11 @@ export function installStructuredClone(
             pendingTransfers.push({ grant, storage });
             return grant;
           }
+          if (slots.internalUncloneable)
+            return throwWorkerCloneError(
+              realm,
+              "Cannot clone object of unsupported type.",
+            );
           const copied = createByteStorage(
             data.length,
             storage.maxByteLength,

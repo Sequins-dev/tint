@@ -52,6 +52,8 @@ export {
   type IntrinsicFunctions,
 } from "./intrinsic-functions.ts";
 export {
+  createScriptMap,
+  deleteScriptMap,
   scriptMapGet,
   scriptMapGetFast,
   scriptMapHas,
@@ -60,6 +62,7 @@ export {
   scriptMapSetFast,
   scriptSetAdd,
   scriptSetAddFast,
+  type ScriptMap,
 } from "./collection-data.ts";
 export { scriptArrayPush } from "./array-append.ts";
 export { scriptArrayPushFast } from "./array-append.ts";

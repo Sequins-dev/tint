@@ -15,10 +15,13 @@ import {
   createDataProperty,
   createObject,
   createRuntimeError,
+  createScriptMap,
   createSymbolValue,
   createWebCustomEvent,
   createWebMessageEvent,
+  deleteScriptMap,
   deserializeWorkerError,
+  enqueueScriptJob,
   ensureExoticSlots,
   exoticSlots,
   finishWebEventDispatch,
@@ -34,6 +37,8 @@ import {
   ownKeys,
   registeredSymbol,
   removeWebEventTargetListener,
+  scriptMapGet,
+  scriptMapSet,
   scriptPropertyKeyOrder,
   setPrototype,
   stepScriptIterator,
@@ -44,6 +49,7 @@ import {
   type ErrorRealm,
   type ObjectCall,
   type OrdinaryObject,
+  type ScriptMap,
   type ScriptPromiseCapability,
   type ScriptPropertyKey,
   type SymbolValue,
@@ -74,9 +80,15 @@ import {
 } from "../worker-lifecycle.ts";
 import {
   installWorkerProcessState,
+  setWorkerMessageListenerObserver,
   workerEnvSnapshot,
   workerThreadsChannelPublish,
 } from "./scheduling.ts";
+import {
+  attachWorkerCoordination,
+  type SharedLockInfo,
+  type WorkerCoordination,
+} from "../worker-coordination.ts";
 import type { NativeSharedMemoryHost } from "../shared-memory-host.ts";
 import type { NativeWaiterParkingHost } from "../shared-waiters.ts";
 import type { NativePacketMemory } from "../packet-memory.ts";
@@ -130,6 +142,8 @@ export interface NodeWorkerThreadsOptions {
   /** Weak-slot capability for reclaiming abandoned MessagePorts and pruning
    * collected closed-port / exited-worker receiver entries. */
   readonly weak?: NodeWorkerWeakSlots;
+  /** Shared cross-isolate coordination hub base address (0 or undefined for isolated tests). */
+  readonly coordination?: number | undefined;
   /** Monotonic clock in milliseconds for worker performance/ELU calculations. */
   readonly now?: () => number;
   /** True when the image carries a runtime script evaluation service for eval: true. */
@@ -144,6 +158,7 @@ export interface NodeWorkerThreads {
   readonly Worker: ScriptObject;
   readonly MessageChannel: ScriptObject;
   readonly MessagePort: ScriptObject;
+  readonly BroadcastChannel: ScriptObject;
   readonly SHARE_ENV: SymbolValue;
   readonly threadId: number;
   readonly threadName: string;
@@ -153,6 +168,19 @@ export interface NodeWorkerThreads {
   readonly parentPort: ScriptObject | null;
   readonly workerData: unknown;
   readonly resourceLimits: ScriptObject;
+  readonly setEnvironmentData: ScriptObject;
+  readonly getEnvironmentData: ScriptObject;
+  readonly markAsUntransferable: ScriptObject;
+  readonly isMarkedAsUntransferable: ScriptObject;
+  readonly markAsUncloneable: ScriptObject;
+  readonly postMessageToThread: ScriptObject;
+  readonly moveMessagePortToContext: ScriptObject;
+  readonly locks: ScriptObject;
+  /** Register the host emitter that delivers `process.emit('workerMessage', value, source)`.
+   * Returns true if at least one listener ran; throws if a listener threw. */
+  attachWorkerMessageEmitter(
+    emitter: (value: unknown, sourceThreadId: number) => boolean,
+  ): void;
   /** Attach the realm's `node:events` EventEmitter constructor & prototype so
    * `Worker.prototype` inherits from `EventEmitter.prototype`. */
   attachEventEmitter(ctor: ScriptObject, prototype: ScriptObject): void;
@@ -251,6 +279,39 @@ interface Endpoint {
   closed: boolean;
   referenced: boolean;
   onlineEmitted: boolean;
+}
+interface BroadcastChannelState {
+  readonly id: number;
+  readonly name: string;
+  readonly object: ScriptObject;
+  readonly targetState: WebEventTargetState;
+  closed: boolean;
+  referenced: boolean;
+  refHandle: EventLoopHandle | undefined;
+  onmessage: ScriptObject | undefined;
+  onmessageEntry: WebEventListenerEntry | undefined;
+  onmessageerror: ScriptObject | undefined;
+  onmessageerrorEntry: WebEventListenerEntry | undefined;
+}
+interface PendingWorkerMessage {
+  readonly cap: ScriptPromiseCapability;
+  readonly loopRef: EventLoopHandle;
+  timeoutHandle: EventLoopHandle | undefined;
+}
+interface PendingLockRequest {
+  readonly reqId: number;
+  readonly name: string;
+  readonly mode: "exclusive" | "shared";
+  readonly callback: ScriptObject;
+  readonly cap: ScriptPromiseCapability;
+  readonly loopRef: EventLoopHandle;
+  abortCleanup: (() => void) | undefined;
+}
+interface LocalLockEntry {
+  readonly reqId: number;
+  readonly name: string;
+  readonly mode: "exclusive" | "shared";
+  state: "held" | "pending";
 }
 interface FallbackListenerEntry {
   readonly fn: ScriptObject;
@@ -725,6 +786,24 @@ export function createNodeWorkerThreads(
     const error = createRuntimeError(realm, kind, message);
     builtinProperty(error, "code", code, true, true, hooks);
     return error;
+  }
+  function makeDomException(message: string, name: string): ScriptObject {
+    const ctor = realm.constructors.get("dom-exception");
+    if (ctor !== undefined) {
+      const built = constructObject<ScriptPropertyKey, unknown>(
+        ctor,
+        [message, name],
+        { object: ctor, value: ctor },
+        undefined,
+      );
+      if (built.error === "none") {
+        const obj = viewObjectValue(built.value, realm.objectPrototype);
+        if (obj !== undefined) return obj;
+      }
+    }
+    const err = createRuntimeError(realm, "error", message);
+    builtinProperty(err, "name", name, true, true, hooks);
+    return err;
   }
   function invalidArgType(message: string): never {
     return typeErrorCoded("ERR_INVALID_ARG_TYPE", message);
@@ -2331,7 +2410,10 @@ export function createNodeWorkerThreads(
     nodeEventTargetPrototype,
     "getMaxListeners",
     0,
-    (receiver, _args): unknown => ensureEventTarget(receiver).maxListeners,
+    (receiver, _args): unknown => {
+      const limit = ensureEventTarget(receiver).maxListeners;
+      return limit >= 0 ? limit : 10;
+    },
   );
   const NodeEventTarget = createConstructorObject<ScriptPropertyKey, unknown>(
     realm.functionPrototype,
@@ -2500,6 +2582,1547 @@ export function createNodeWorkerThreads(
     },
   );
   header(MessageChannel, channelPrototype, "MessageChannel", 0);
+
+  // --- Environment Data (per-isolate Map, structured-cloned into Worker boot) ---
+  let environmentDataObject: ScriptObject | undefined = undefined;
+  let environmentDataMap: ScriptMap | undefined = undefined;
+  function ensureEnvironmentData(): ScriptMap {
+    if (environmentDataMap !== undefined) return environmentDataMap;
+    const map = createScriptMap();
+    const obj = createObject<ScriptPropertyKey, unknown>(realm.mapPrototype);
+    ensureExoticSlots(obj).internalMapData = map;
+    environmentDataObject = obj;
+    environmentDataMap = map;
+    return map;
+  }
+  const setEnvironmentData = builtinFunction(
+    realm.functionPrototype,
+    "setEnvironmentData",
+    2,
+    (_receiver, args): unknown => {
+      const key = args[0];
+      const value = args[1];
+      if (args.length < 2 || value === undefined) {
+        if (environmentDataMap !== undefined)
+          deleteScriptMap(environmentDataMap, key);
+      } else {
+        const map = ensureEnvironmentData();
+        scriptMapSet(map, key, value);
+      }
+      return undefined;
+    },
+    hooks,
+  );
+  const getEnvironmentData = builtinFunction(
+    realm.functionPrototype,
+    "getEnvironmentData",
+    1,
+    (_receiver, args): unknown => {
+      if (environmentDataMap === undefined) return undefined;
+      return scriptMapGet(environmentDataMap, args[0]);
+    },
+    hooks,
+  );
+
+  // --- markAsUntransferable / isMarkedAsUntransferable / markAsUncloneable ---
+  const markAsUntransferable = builtinFunction(
+    realm.functionPrototype,
+    "markAsUntransferable",
+    1,
+    (_receiver, args): unknown => {
+      const target = viewObjectValue(args[0], realm.objectPrototype);
+      if (target !== undefined)
+        ensureExoticSlots(target).internalUntransferable = true;
+      return undefined;
+    },
+    hooks,
+  );
+  const isMarkedAsUntransferable = builtinFunction(
+    realm.functionPrototype,
+    "isMarkedAsUntransferable",
+    1,
+    (_receiver, args): unknown => {
+      const target = viewObjectValue(args[0], realm.objectPrototype);
+      return target !== undefined && exoticSlots(target).internalUntransferable;
+    },
+    hooks,
+  );
+  const markAsUncloneable = builtinFunction(
+    realm.functionPrototype,
+    "markAsUncloneable",
+    1,
+    (_receiver, args): unknown => {
+      const target = viewObjectValue(args[0], realm.objectPrototype);
+      if (target !== undefined)
+        ensureExoticSlots(target).internalUncloneable = true;
+      return undefined;
+    },
+    hooks,
+  );
+
+  // --- Shared cross-isolate coordination (BroadcastChannel, postMessageToThread, locks) ---
+  const openBroadcastChannels = new Map<string, BroadcastChannelState[]>();
+  const broadcastChannelObjects = new Map<number, BroadcastChannelState>();
+  const pendingWorkerMessages = new Map<number, PendingWorkerMessage>();
+  const pendingLockRequests = new Map<number, PendingLockRequest>();
+  const heldLockCaps = new Map<number, ScriptPromiseCapability>();
+  const localLockEntries: LocalLockEntry[] = [];
+  let localLockSeq = 1;
+  let workerMessageEmitter:
+    ((value: unknown, sourceThreadId: number) => boolean) | undefined =
+    undefined;
+  let coordination: WorkerCoordination | undefined = undefined;
+
+  function dispatchBroadcastEvent(
+    state: BroadcastChannelState,
+    eventType: "message" | "messageerror",
+    data: unknown,
+  ): void {
+    if (state.closed) return;
+    const targetState = state.targetState;
+    const all = targetState.listeners;
+    let first: WebEventListenerEntry | undefined;
+    let snapshot: WebEventListenerEntry[] | undefined;
+    for (let i = 0; i < all.length; i++) {
+      const entry = all[i];
+      if (entry === undefined || entry.removed || entry.type !== eventType)
+        continue;
+      if (first === undefined) first = entry;
+      else {
+        if (snapshot === undefined) snapshot = [first];
+        snapshot.push(entry);
+      }
+    }
+    if (first === undefined) return;
+    const eventObject = createWebMessageEvent(
+      realm,
+      eventType,
+      data,
+      emptyTransfer,
+      state.object,
+    );
+    try {
+      if (snapshot === undefined) {
+        if (!first.removed) {
+          if (first.once) removeWebEventTargetListener(targetState, first);
+          invokeWebEntry(first, state.object, eventObject);
+        }
+        return;
+      }
+      for (let i = 0; i < snapshot.length; i++) {
+        const entry = snapshot[i];
+        if (entry === undefined || entry.removed) continue;
+        if (entry.once) removeWebEventTargetListener(targetState, entry);
+        invokeWebEntry(entry, state.object, eventObject);
+      }
+    } finally {
+      finishWebEventDispatch(eventObject);
+    }
+  }
+
+  function cloneViaLocalPort(value: unknown): unknown {
+    const pair = ports.create();
+    try {
+      messages.send(pair.first, value, emptyTransfer);
+      pair.first.close();
+      const entry = pair.second.take();
+      if (entry === undefined) return undefined;
+      return messages.receive(pair.second, entry);
+    } finally {
+      pair.first.close();
+      pair.second.close();
+    }
+  }
+
+  function handleIncomingBroadcast(
+    channelName: string,
+    grant: NativeMessagePortGrant,
+  ): void {
+    const adopted = ports.adopt(grant);
+    const list = openBroadcastChannels.get(channelName);
+    const targets: BroadcastChannelState[] = [];
+    if (list !== undefined) {
+      for (let i = 0; i < list.length; i++) {
+        const ch = list[i];
+        if (ch !== undefined && !ch.closed) targets.push(ch);
+      }
+    }
+    const entry = adopted.take();
+    if (entry === undefined || targets.length === 0) {
+      if (entry !== undefined) {
+        try {
+          messages.discard(entry);
+        } finally {
+          adopted.release(entry.packet);
+        }
+      }
+      adopted.close();
+      return;
+    }
+    let firstValue: unknown = undefined;
+    let decoded = false;
+    try {
+      firstValue = messages.receive(adopted, entry);
+      decoded = true;
+    } catch {
+      decoded = false;
+    } finally {
+      adopted.close();
+    }
+    if (!decoded) {
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i];
+        if (target !== undefined && !target.closed)
+          dispatchBroadcastEvent(target, "messageerror", null);
+      }
+      return;
+    }
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      if (target === undefined || target.closed) continue;
+      if (i === 0) {
+        dispatchBroadcastEvent(target, "message", firstValue);
+      } else {
+        let cloned: unknown = undefined;
+        let ok = false;
+        try {
+          cloned = cloneViaLocalPort(firstValue);
+          ok = true;
+        } catch {
+          ok = false;
+        }
+        if (ok) dispatchBroadcastEvent(target, "message", cloned);
+        else dispatchBroadcastEvent(target, "messageerror", null);
+      }
+    }
+  }
+
+  function handleIncomingWorkerMessage(
+    msgId: number,
+    sourceThreadId: number,
+    grant: NativeMessagePortGrant,
+  ): void {
+    const adopted = ports.adopt(grant);
+    const entry = adopted.take();
+    if (entry === undefined) {
+      adopted.close();
+      coordination?.sendWorkerMessageAck(sourceThreadId, msgId, "failed");
+      return;
+    }
+    let payload: unknown = undefined;
+    try {
+      payload = messages.receive(adopted, entry);
+    } catch {
+      adopted.close();
+      coordination?.sendWorkerMessageAck(sourceThreadId, msgId, "failed");
+      return;
+    }
+    adopted.close();
+    const emitter = workerMessageEmitter;
+    if (emitter === undefined) {
+      coordination?.sendWorkerMessageAck(sourceThreadId, msgId, "failed");
+      return;
+    }
+    let delivered = false;
+    try {
+      delivered = emitter(payload, sourceThreadId);
+    } catch (err) {
+      coordination?.sendWorkerMessageAck(sourceThreadId, msgId, "errored");
+      throw err;
+    }
+    coordination?.sendWorkerMessageAck(
+      sourceThreadId,
+      msgId,
+      delivered ? "ok" : "failed",
+    );
+  }
+
+  function handleWorkerMessageAck(
+    msgId: number,
+    status: "ok" | "failed" | "errored",
+  ): void {
+    const pending = pendingWorkerMessages.get(msgId);
+    if (pending === undefined) return;
+    pendingWorkerMessages.delete(msgId);
+    pending.loopRef.close();
+    const timer = pending.timeoutHandle;
+    if (timer !== undefined) {
+      pending.timeoutHandle = undefined;
+      timer.close();
+    }
+    if (status === "ok") {
+      pending.cap.resolve(undefined);
+    } else if (status === "errored") {
+      pending.cap.reject(
+        makeCodedError(
+          "error",
+          "ERR_WORKER_MESSAGING_ERRORED",
+          "The destination thread threw an error while processing the message",
+        ),
+      );
+    } else {
+      pending.cap.reject(
+        makeCodedError(
+          "error",
+          "ERR_WORKER_MESSAGING_FAILED",
+          "Cannot find the destination thread or listener",
+        ),
+      );
+    }
+  }
+
+  // --- Web Locks API helpers ---
+  const lockPrototype = createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  builtinProperty(
+    lockPrototype,
+    wellKnownSymbol(realm.symbolRegistry, "toStringTag"),
+    "Lock",
+    false,
+    true,
+    hooks,
+  );
+  const lockManagerPrototype = createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  builtinProperty(
+    lockManagerPrototype,
+    wellKnownSymbol(realm.symbolRegistry, "toStringTag"),
+    "LockManager",
+    false,
+    true,
+    hooks,
+  );
+  function createLockObject(
+    name: string,
+    mode: "exclusive" | "shared",
+  ): ScriptObject {
+    const obj = createObject<ScriptPropertyKey, unknown>(lockPrototype);
+    builtinProperty(obj, "name", name, false, true, hooks);
+    builtinProperty(obj, "mode", mode, false, true, hooks);
+    return obj;
+  }
+  function localAcquireLock(
+    name: string,
+    mode: "exclusive" | "shared",
+    ifAvailable: boolean,
+    steal: boolean,
+  ): {
+    readonly granted: boolean;
+    readonly reqId: number;
+    readonly stolenLocal: readonly number[];
+  } {
+    const stolenLocal: number[] = [];
+    if (steal) {
+      for (let i = localLockEntries.length - 1; i >= 0; i--) {
+        const item = localLockEntries[i];
+        if (item !== undefined && item.name === name && item.state === "held") {
+          stolenLocal.push(item.reqId);
+          localLockEntries.splice(i, 1);
+        }
+      }
+    }
+    let hasConflict = false;
+    let hasPending = false;
+    for (let i = 0; i < localLockEntries.length; i++) {
+      const item = localLockEntries[i];
+      if (item === undefined || item.name !== name) continue;
+      if (item.state === "pending") hasPending = true;
+      else if (mode === "exclusive" || item.mode === "exclusive")
+        hasConflict = true;
+    }
+    const grantNow = steal || (!hasConflict && !hasPending);
+    if (!grantNow && ifAvailable)
+      return { granted: false, reqId: 0, stolenLocal };
+    const reqId = localLockSeq++;
+    localLockEntries.push({
+      reqId,
+      name,
+      mode,
+      state: grantNow ? "held" : "pending",
+    });
+    return { granted: grantNow, reqId, stolenLocal };
+  }
+  function localReleaseLock(reqId: number): number[] {
+    let name: string | undefined = undefined;
+    for (let i = 0; i < localLockEntries.length; i++) {
+      const item = localLockEntries[i];
+      if (item !== undefined && item.reqId === reqId) {
+        name = item.name;
+        localLockEntries.splice(i, 1);
+        break;
+      }
+    }
+    const promoted: number[] = [];
+    if (name === undefined) return promoted;
+    let heldCount = 0;
+    let heldExclusive = false;
+    for (let i = 0; i < localLockEntries.length; i++) {
+      const item = localLockEntries[i];
+      if (item !== undefined && item.name === name && item.state === "held") {
+        heldCount++;
+        if (item.mode === "exclusive") heldExclusive = true;
+      }
+    }
+    for (let i = 0; i < localLockEntries.length; i++) {
+      const item = localLockEntries[i];
+      if (item === undefined || item.name !== name || item.state !== "pending")
+        continue;
+      if (item.mode === "exclusive") {
+        if (heldCount !== 0) break;
+        item.state = "held";
+        heldCount = 1;
+        heldExclusive = true;
+        promoted.push(item.reqId);
+        break;
+      } else {
+        if (heldExclusive) break;
+        item.state = "held";
+        heldCount++;
+        promoted.push(item.reqId);
+      }
+    }
+    return promoted;
+  }
+  function localQueryLocks(): {
+    readonly held: readonly SharedLockInfo[];
+    readonly pending: readonly SharedLockInfo[];
+  } {
+    const held: SharedLockInfo[] = [];
+    const pending: SharedLockInfo[] = [];
+    const clientId = "tint-" + String(options.threadId);
+    for (let i = 0; i < localLockEntries.length; i++) {
+      const item = localLockEntries[i];
+      if (item === undefined) continue;
+      const info: SharedLockInfo = {
+        name: item.name,
+        mode: item.mode,
+        clientId,
+      };
+      if (item.state === "held") held.push(info);
+      else pending.push(info);
+    }
+    return { held, pending };
+  }
+  function releaseLockAndDispatch(reqId: number): void {
+    const promoted =
+      coordination !== undefined
+        ? coordination.releaseLock(reqId)
+        : localReleaseLock(reqId);
+    for (let i = 0; i < promoted.length; i++) {
+      const nextId = promoted[i];
+      if (nextId !== undefined) handleLockGranted(nextId);
+    }
+  }
+  function settleCallbackResult(
+    result: unknown,
+    onDone: (ok: boolean, value: unknown) => void,
+  ): void {
+    const promiseCtor = realm.promiseConstructor;
+    const resolveFn =
+      promiseCtor === undefined
+        ? undefined
+        : viewObjectValue(read(promiseCtor, "resolve"), realm.objectPrototype);
+    let wrapped: unknown = result;
+    if (
+      promiseCtor !== undefined &&
+      resolveFn !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(resolveFn)
+    ) {
+      const resolved = callObjectValue(
+        resolveFn,
+        promiseCtor,
+        [result],
+        realm.objectPrototype,
+      );
+      if (resolved.error !== "none") {
+        onDone(false, resolved.value);
+        return;
+      }
+      wrapped = resolved.value;
+    }
+    const wrappedObj = viewObjectValue(wrapped, realm.objectPrototype);
+    const thenFn =
+      wrappedObj === undefined
+        ? undefined
+        : viewObjectValue(read(wrappedObj, "then"), realm.objectPrototype);
+    if (
+      wrappedObj !== undefined &&
+      thenFn !== undefined &&
+      isCallableObject<ScriptPropertyKey, unknown>(thenFn)
+    ) {
+      let settled = false;
+      const onFulfilled = createCallableObject<ScriptPropertyKey, unknown>(
+        realm.functionPrototype,
+        (_r, args): unknown => {
+          if (settled) return undefined;
+          settled = true;
+          onDone(true, args[0]);
+          return undefined;
+        },
+        realm.executionContext,
+      );
+      const onRejected = createCallableObject<ScriptPropertyKey, unknown>(
+        realm.functionPrototype,
+        (_r, args): unknown => {
+          if (settled) return undefined;
+          settled = true;
+          onDone(false, args[0]);
+          return undefined;
+        },
+        realm.executionContext,
+      );
+      const callThen = callObjectValue(
+        thenFn,
+        wrapped,
+        [onFulfilled, onRejected],
+        realm.objectPrototype,
+      );
+      if (callThen.error !== "none" && !settled) {
+        settled = true;
+        onDone(false, callThen.value);
+      }
+      return;
+    }
+    onDone(true, wrapped);
+  }
+  function handleLockStolen(reqId: number): void {
+    const cap = heldLockCaps.get(reqId);
+    if (cap === undefined) return;
+    heldLockCaps.delete(reqId);
+    cap.reject(makeDomException("The operation was aborted", "AbortError"));
+  }
+  function runGrantedLockCallback(
+    reqId: number,
+    name: string,
+    mode: "exclusive" | "shared",
+    callback: ScriptObject,
+    cap: ScriptPromiseCapability,
+  ): void {
+    heldLockCaps.set(reqId, cap);
+    const lockObj = createLockObject(name, mode);
+    const called = callObjectValue(
+      callback,
+      undefined,
+      [lockObj],
+      realm.objectPrototype,
+    );
+    if (called.error !== "none") {
+      const stillHeld = heldLockCaps.delete(reqId);
+      releaseLockAndDispatch(reqId);
+      if (stillHeld) cap.reject(called.value);
+      return;
+    }
+    settleCallbackResult(called.value, (ok, val): void => {
+      const stillHeld = heldLockCaps.delete(reqId);
+      releaseLockAndDispatch(reqId);
+      if (stillHeld) {
+        if (ok) cap.resolve(val);
+        else cap.reject(val);
+      }
+    });
+  }
+  function handleLockGranted(reqId: number): void {
+    const pending = pendingLockRequests.get(reqId);
+    if (pending === undefined) return;
+    pendingLockRequests.delete(reqId);
+    const cleanup = pending.abortCleanup;
+    if (cleanup !== undefined) {
+      pending.abortCleanup = undefined;
+      cleanup();
+    }
+    pending.loopRef.close();
+    enqueueScriptJob(
+      realm.agent,
+      (): void => {
+        runGrantedLockCallback(
+          pending.reqId,
+          pending.name,
+          pending.mode,
+          pending.callback,
+          pending.cap,
+        );
+      },
+      realm.executionContext,
+    );
+  }
+
+  const hubBase = options.coordination;
+  if (hubBase !== undefined && hubBase > 0) {
+    coordination = attachWorkerCoordination({
+      memory: options.memory,
+      parking: options.parking,
+      threads: options.threads,
+      reactor,
+      hubBase,
+      threadId: options.threadId,
+      isOwner: options.control === undefined,
+      onBroadcastMessage: handleIncomingBroadcast,
+      onWorkerMessage: handleIncomingWorkerMessage,
+      onWorkerMessageAck: handleWorkerMessageAck,
+      onLockGranted: handleLockGranted,
+      onLockStolen: handleLockStolen,
+      onDiscardPortGrant: (grant): void => ports.discard(grant),
+    });
+    setWorkerMessageListenerObserver((count: number): void => {
+      coordination?.setHasWorkerMessageListener(count > 0);
+    });
+  }
+
+  // --- BroadcastChannel ---
+  const broadcastChannelPrototype = createObject<ScriptPropertyKey, unknown>(
+    eventTargetPrototype,
+  );
+  function ensureBroadcastChannel(receiver: unknown): BroadcastChannelState {
+    const obj = viewObjectValue(receiver, realm.objectPrototype);
+    const id = obj === undefined ? 0 : exoticSlots(obj).internalIdentity;
+    const state = id === 0 ? undefined : broadcastChannelObjects.get(id);
+    if (state === undefined)
+      return invalidArgType('Value of "this" must be of type BroadcastChannel');
+    return state;
+  }
+  function closeBroadcastChannel(state: BroadcastChannelState): void {
+    if (state.closed) return;
+    state.closed = true;
+    const handle = state.refHandle;
+    if (handle !== undefined) {
+      state.refHandle = undefined;
+      handle.close();
+    }
+    state.referenced = false;
+    const list = openBroadcastChannels.get(state.name);
+    if (list !== undefined) {
+      const idx = list.indexOf(state);
+      if (idx >= 0) list.splice(idx, 1);
+      if (list.length === 0) openBroadcastChannels.delete(state.name);
+    }
+    coordination?.unsubscribeBroadcast(state.name);
+  }
+  const BroadcastChannel = createConstructorObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    (_receiver, _args): unknown =>
+      typeError(
+        "Class constructor BroadcastChannel cannot be invoked without new",
+      ),
+    (args, target): unknown => {
+      const name = args.length === 0 ? "undefined" : toScriptString(args[0]);
+      const parentProto =
+        viewObjectValue(
+          read(ensureObject(target), "prototype"),
+          realm.objectPrototype,
+        ) ?? broadcastChannelPrototype;
+      const obj = createObject<ScriptPropertyKey, unknown>(parentProto);
+      const id = realm.agent.nextObjectIdentity++;
+      ensureExoticSlots(obj).internalIdentity = id;
+      const targetState = initWebEventTarget(obj);
+      const state: BroadcastChannelState = {
+        id,
+        name,
+        object: obj,
+        targetState,
+        closed: false,
+        referenced: true,
+        refHandle: reactor.loop.retain(),
+        onmessage: undefined,
+        onmessageEntry: undefined,
+        onmessageerror: undefined,
+        onmessageerrorEntry: undefined,
+      };
+      broadcastChannelObjects.set(id, state);
+      let list = openBroadcastChannels.get(name);
+      if (list === undefined) {
+        list = [state];
+        openBroadcastChannels.set(name, list);
+      } else {
+        list.push(state);
+      }
+      coordination?.subscribeBroadcast(name);
+      return obj;
+    },
+  );
+  header(BroadcastChannel, broadcastChannelPrototype, "BroadcastChannel", 1);
+  getter(broadcastChannelPrototype, "name", (receiver, _args): unknown => {
+    return ensureBroadcastChannel(receiver).name;
+  });
+  function broadcastEventHandler(
+    name: "onmessage" | "onmessageerror",
+    eventType: "message" | "messageerror",
+  ): void {
+    builtinAccessor(
+      broadcastChannelPrototype,
+      name,
+      builtinFunction(
+        realm.functionPrototype,
+        "get " + name,
+        0,
+        (receiver, _args): unknown => {
+          const state = ensureBroadcastChannel(receiver);
+          return (
+            (name === "onmessage" ? state.onmessage : state.onmessageerror) ??
+            null
+          );
+        },
+        hooks,
+      ),
+      builtinFunction(
+        realm.functionPrototype,
+        "set " + name,
+        1,
+        (receiver, args): unknown => {
+          const state = ensureBroadcastChannel(receiver);
+          const previousEntry =
+            name === "onmessage"
+              ? state.onmessageEntry
+              : state.onmessageerrorEntry;
+          if (previousEntry !== undefined)
+            removeWebEventTargetListener(state.targetState, previousEntry);
+          if (name === "onmessage") {
+            state.onmessage = undefined;
+            state.onmessageEntry = undefined;
+          } else {
+            state.onmessageerror = undefined;
+            state.onmessageerrorEntry = undefined;
+          }
+          const candidate = viewObjectValue(args[0], realm.objectPrototype);
+          if (
+            candidate !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(candidate)
+          ) {
+            const entry = addWebEventTargetListener(
+              state.targetState,
+              eventType,
+              candidate,
+              false,
+              false,
+            );
+            if (name === "onmessage") {
+              state.onmessage = candidate;
+              state.onmessageEntry = entry;
+            } else {
+              state.onmessageerror = candidate;
+              state.onmessageerrorEntry = entry;
+            }
+          }
+          return undefined;
+        },
+        hooks,
+      ),
+      hooks,
+    );
+  }
+  broadcastEventHandler("onmessage", "message");
+  broadcastEventHandler("onmessageerror", "messageerror");
+  method(
+    broadcastChannelPrototype,
+    "postMessage",
+    1,
+    (receiver, args): unknown => {
+      const sender = ensureBroadcastChannel(receiver);
+      if (sender.closed)
+        throw makeDomException(
+          "BroadcastChannel is closed.",
+          "InvalidStateError",
+        );
+      const value = args[0];
+      const list = openBroadcastChannels.get(sender.name);
+      const localReceivers: BroadcastChannelState[] = [];
+      if (list !== undefined) {
+        for (let i = 0; i < list.length; i++) {
+          const ch = list[i];
+          if (ch !== undefined && ch !== sender && !ch.closed)
+            localReceivers.push(ch);
+        }
+      }
+      let validated = false;
+      if (localReceivers.length > 0) {
+        const clonedPairs: {
+          readonly receiver: BroadcastChannelState;
+          readonly port: NativeMessagePort;
+        }[] = [];
+        try {
+          for (let i = 0; i < localReceivers.length; i++) {
+            const target = localReceivers[i];
+            if (target === undefined) continue;
+            const pair = ports.create();
+            try {
+              messages.send(pair.first, value, emptyTransfer);
+              pair.first.close();
+              clonedPairs.push({ receiver: target, port: pair.second });
+              validated = true;
+            } catch (err) {
+              pair.first.close();
+              pair.second.close();
+              throw err;
+            }
+          }
+        } catch (err) {
+          for (let i = 0; i < clonedPairs.length; i++) {
+            const item = clonedPairs[i];
+            if (item !== undefined) item.port.close();
+          }
+          throw err;
+        }
+        for (let i = 0; i < clonedPairs.length; i++) {
+          const item = clonedPairs[i];
+          if (item === undefined) continue;
+          reactor.loop.enqueueIO((): void => {
+            const entry = item.port.take();
+            if (entry === undefined || item.receiver.closed) {
+              if (entry !== undefined) {
+                try {
+                  messages.discard(entry);
+                } finally {
+                  item.port.release(entry.packet);
+                }
+              }
+              item.port.close();
+              return;
+            }
+            let data: unknown = undefined;
+            let decoded = false;
+            try {
+              data = messages.receive(item.port, entry);
+              decoded = true;
+            } catch {
+              decoded = false;
+            } finally {
+              item.port.close();
+            }
+            if (decoded) dispatchBroadcastEvent(item.receiver, "message", data);
+            else dispatchBroadcastEvent(item.receiver, "messageerror", null);
+          });
+        }
+      }
+      if (coordination !== undefined) {
+        coordination.broadcastToRemoteIsolates(
+          sender.name,
+          (): NativeMessagePortGrant => {
+            const pair = ports.create();
+            try {
+              pair.second.inspect();
+              messages.send(pair.first, value, emptyTransfer);
+              pair.first.close();
+              validated = true;
+              return pair.second.transfer();
+            } catch (err) {
+              pair.first.close();
+              pair.second.close();
+              throw err;
+            }
+          },
+        );
+      }
+      if (!validated) {
+        // Even with zero receivers, HTML/Node spec requires structured-clone validation.
+        const probe = ports.create();
+        try {
+          messages.send(probe.first, value, emptyTransfer);
+        } finally {
+          probe.first.close();
+          probe.second.close();
+        }
+      }
+      return undefined;
+    },
+  );
+  method(broadcastChannelPrototype, "close", 0, (receiver, _args): unknown => {
+    closeBroadcastChannel(ensureBroadcastChannel(receiver));
+    return undefined;
+  });
+  method(broadcastChannelPrototype, "ref", 0, (receiver, _args): unknown => {
+    const state = ensureBroadcastChannel(receiver);
+    if (!state.closed && !state.referenced) {
+      state.referenced = true;
+      state.refHandle = reactor.loop.retain();
+    }
+    return receiver;
+  });
+  method(broadcastChannelPrototype, "unref", 0, (receiver, _args): unknown => {
+    const state = ensureBroadcastChannel(receiver);
+    if (state.referenced) {
+      state.referenced = false;
+      const handle = state.refHandle;
+      if (handle !== undefined) {
+        state.refHandle = undefined;
+        handle.close();
+      }
+    }
+    return receiver;
+  });
+
+  // --- postMessageToThread ---
+  const postMessageToThread = builtinFunction(
+    realm.functionPrototype,
+    "postMessageToThread",
+    4,
+    (_receiver, args): unknown => {
+      const promiseCtor = realm.promiseConstructor;
+      if (promiseCtor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+      const cap = newPromiseCapability(promiseCtor, realm, hooks);
+      try {
+        const targetId = args[0];
+        const value = args[1];
+        let rawTransfer: unknown = undefined;
+        let rawTimeout: unknown = undefined;
+        if (args.length === 3 && typeof args[2] === "number") {
+          rawTimeout = args[2];
+        } else {
+          rawTransfer = args[2];
+          rawTimeout = args[3];
+        }
+        if (targetId === options.threadId) {
+          cap.reject(
+            makeCodedError(
+              "error",
+              "ERR_WORKER_MESSAGING_SAME_THREAD",
+              "Cannot send a message to the same thread",
+            ),
+          );
+          return cap.promise;
+        }
+        if (rawTimeout !== undefined) {
+          if (typeof rawTimeout !== "number") {
+            cap.reject(
+              makeCodedError(
+                "type",
+                "ERR_INVALID_ARG_TYPE",
+                'The "timeout" argument must be of type number.',
+              ),
+            );
+            return cap.promise;
+          }
+          if (Number.isNaN(rawTimeout) || rawTimeout < 0) {
+            cap.reject(
+              makeCodedError(
+                "range",
+                "ERR_OUT_OF_RANGE",
+                'The value of "timeout" is out of range. It must be >= 0. Received ' +
+                  String(rawTimeout),
+              ),
+            );
+            return cap.promise;
+          }
+        }
+        const hub = coordination;
+        if (
+          typeof targetId !== "number" ||
+          !Number.isSafeInteger(targetId) ||
+          targetId < 0 ||
+          hub === undefined ||
+          !hub.canReceiveWorkerMessage(targetId)
+        ) {
+          cap.reject(
+            makeCodedError(
+              "error",
+              "ERR_WORKER_MESSAGING_FAILED",
+              "Cannot find the destination thread or listener",
+            ),
+          );
+          return cap.promise;
+        }
+        const list = transferList(rawTransfer, false);
+        const pair = ports.create();
+        let grant: NativeMessagePortGrant;
+        try {
+          pair.second.inspect();
+          messages.send(pair.first, value, list);
+          if (list.length !== 0) pruneTransferred(list);
+          pair.first.close();
+          grant = pair.second.transfer();
+        } catch (err) {
+          pair.first.close();
+          pair.second.close();
+          throw err;
+        }
+        const msgId = hub.nextSequence();
+        const loopRef = reactor.loop.retain();
+        let timeoutHandle: EventLoopHandle | undefined = undefined;
+        if (typeof rawTimeout === "number" && Number.isFinite(rawTimeout)) {
+          timeoutHandle = reactor.loop.scheduleDeadline((): void => {
+            const pending = pendingWorkerMessages.get(msgId);
+            if (pending === undefined) return;
+            pendingWorkerMessages.delete(msgId);
+            pending.timeoutHandle = undefined;
+            pending.loopRef.close();
+            pending.cap.reject(
+              makeCodedError(
+                "error",
+                "ERR_WORKER_MESSAGING_TIMEOUT",
+                "Sending a message to another thread timed out",
+              ),
+            );
+          }, nowMs() + rawTimeout);
+        }
+        const pendingRecord: PendingWorkerMessage = {
+          cap,
+          loopRef,
+          timeoutHandle,
+        };
+        pendingWorkerMessages.set(msgId, pendingRecord);
+        const sent = hub.sendWorkerMessage(
+          targetId,
+          msgId,
+          options.threadId,
+          grant,
+        );
+        if (!sent) {
+          pendingWorkerMessages.delete(msgId);
+          loopRef.close();
+          if (timeoutHandle !== undefined) timeoutHandle.close();
+          ports.discard(grant);
+          cap.reject(
+            makeCodedError(
+              "error",
+              "ERR_WORKER_MESSAGING_FAILED",
+              "Cannot find the destination thread or listener",
+            ),
+          );
+        }
+      } catch (err) {
+        cap.reject(err);
+      }
+      return cap.promise;
+    },
+    hooks,
+  );
+
+  // --- locks (Web Locks API: LockManager) ---
+  method(lockManagerPrototype, "request", 2, (_receiver, args): unknown => {
+    const promiseCtor = realm.promiseConstructor;
+    if (promiseCtor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+    const cap = newPromiseCapability(promiseCtor, realm, hooks);
+    try {
+      if (args.length < 2) {
+        cap.reject(
+          makeCodedError(
+            "type",
+            "ERR_MISSING_ARGS",
+            "locks.request requires at least 2 arguments",
+          ),
+        );
+        return cap.promise;
+      }
+      const name = toScriptString(args[0]);
+      const rawOptions = args.length >= 3 ? args[1] : undefined;
+      const rawCallback = args.length >= 3 ? args[2] : args[1];
+      const callback = viewObjectValue(rawCallback, realm.objectPrototype);
+      if (
+        callback === undefined ||
+        !isCallableObject<ScriptPropertyKey, unknown>(callback)
+      ) {
+        cap.reject(
+          makeCodedError(
+            "type",
+            "ERR_INVALID_ARG_TYPE",
+            'The "callback" argument must be of type function.',
+          ),
+        );
+        return cap.promise;
+      }
+      let mode: "exclusive" | "shared" = "exclusive";
+      let ifAvailable = false;
+      let steal = false;
+      let signalObj: ScriptObject | undefined = undefined;
+      if (rawOptions !== undefined && rawOptions !== null) {
+        const opts = viewObjectValue(rawOptions, realm.objectPrototype);
+        if (opts === undefined) {
+          cap.reject(
+            makeCodedError(
+              "type",
+              "ERR_INVALID_ARG_TYPE",
+              'The "options" argument must be of type object.',
+            ),
+          );
+          return cap.promise;
+        }
+        const rawMode = read(opts, "mode");
+        if (rawMode !== undefined) {
+          const modeStr = toScriptString(rawMode);
+          if (modeStr !== "exclusive" && modeStr !== "shared") {
+            cap.reject(
+              makeCodedError(
+                "type",
+                "ERR_INVALID_ARG_VALUE",
+                "mode value '" +
+                  modeStr +
+                  "' is not a valid enum value of type LockMode.",
+              ),
+            );
+            return cap.promise;
+          }
+          mode = modeStr;
+        }
+        ifAvailable = toBool(read(opts, "ifAvailable"));
+        steal = toBool(read(opts, "steal"));
+        const rawSignal = read(opts, "signal");
+        if (rawSignal !== undefined) {
+          const sig = viewObjectValue(rawSignal, realm.objectPrototype);
+          if (sig === undefined || getWebEventTargetState(sig) === undefined) {
+            cap.reject(
+              makeCodedError(
+                "type",
+                "ERR_INVALID_ARG_TYPE",
+                'The "options.signal" property must be an instance of AbortSignal.',
+              ),
+            );
+            return cap.promise;
+          }
+          signalObj = sig;
+        }
+      }
+      if (name.startsWith("-")) {
+        cap.reject(
+          makeDomException(
+            "Lock name may not start with hyphen",
+            "NotSupportedError",
+          ),
+        );
+        return cap.promise;
+      }
+      if (steal && ifAvailable) {
+        cap.reject(
+          makeDomException(
+            "ifAvailable and steal are mutually exclusive",
+            "NotSupportedError",
+          ),
+        );
+        return cap.promise;
+      }
+      if (steal && mode !== "exclusive") {
+        cap.reject(
+          makeDomException(
+            'mode: "shared" and steal are mutually exclusive',
+            "NotSupportedError",
+          ),
+        );
+        return cap.promise;
+      }
+      if (signalObj !== undefined && (steal || ifAvailable)) {
+        cap.reject(
+          makeDomException(
+            "signal cannot be used with steal or ifAvailable",
+            "NotSupportedError",
+          ),
+        );
+        return cap.promise;
+      }
+      if (signalObj !== undefined && read(signalObj, "aborted") === true) {
+        const reason = read(signalObj, "reason");
+        cap.reject(
+          reason !== undefined
+            ? reason
+            : makeDomException("The operation was aborted", "AbortError"),
+        );
+        return cap.promise;
+      }
+      const acquired =
+        coordination !== undefined
+          ? coordination.acquireLock(name, mode, ifAvailable, steal)
+          : localAcquireLock(name, mode, ifAvailable, steal);
+      const stolenLocal = acquired.stolenLocal;
+      for (let i = 0; i < stolenLocal.length; i++) {
+        const stolenId = stolenLocal[i];
+        if (stolenId !== undefined) handleLockStolen(stolenId);
+      }
+      if (acquired.granted) {
+        enqueueScriptJob(
+          realm.agent,
+          (): void => {
+            runGrantedLockCallback(acquired.reqId, name, mode, callback, cap);
+          },
+          realm.executionContext,
+        );
+        return cap.promise;
+      }
+      if (ifAvailable) {
+        enqueueScriptJob(
+          realm.agent,
+          (): void => {
+            const called = callObjectValue(
+              callback,
+              undefined,
+              [null],
+              realm.objectPrototype,
+            );
+            if (called.error !== "none") {
+              cap.reject(called.value);
+              return;
+            }
+            settleCallbackResult(called.value, (ok, val): void => {
+              if (ok) cap.resolve(val);
+              else cap.reject(val);
+            });
+          },
+          realm.executionContext,
+        );
+        return cap.promise;
+      }
+      const reqId = acquired.reqId;
+      const loopRef = reactor.loop.retain();
+      let abortCleanup: (() => void) | undefined = undefined;
+      if (signalObj !== undefined) {
+        const sigTarget = signalObj;
+        const sigState = getWebEventTargetState(sigTarget);
+        if (sigState !== undefined) {
+          const onAbortFn = createCallableObject<ScriptPropertyKey, unknown>(
+            realm.functionPrototype,
+            (_r, _a): unknown => {
+              const pending = pendingLockRequests.get(reqId);
+              if (pending === undefined) return undefined;
+              pendingLockRequests.delete(reqId);
+              pending.abortCleanup = undefined;
+              pending.loopRef.close();
+              releaseLockAndDispatch(reqId);
+              const reason = read(sigTarget, "reason");
+              pending.cap.reject(
+                reason !== undefined
+                  ? reason
+                  : makeDomException("The operation was aborted", "AbortError"),
+              );
+              return undefined;
+            },
+            realm.executionContext,
+          );
+          const entry = addWebEventTargetListener(
+            sigState,
+            "abort",
+            onAbortFn,
+            true,
+            false,
+          );
+          abortCleanup = (): void => {
+            removeWebEventTargetListener(sigState, entry);
+          };
+        }
+      }
+      pendingLockRequests.set(reqId, {
+        reqId,
+        name,
+        mode,
+        callback,
+        cap,
+        loopRef,
+        abortCleanup,
+      });
+    } catch (err) {
+      cap.reject(err);
+    }
+    return cap.promise;
+  });
+  method(lockManagerPrototype, "query", 0, (_receiver, _args): unknown => {
+    const promiseCtor = realm.promiseConstructor;
+    if (promiseCtor === undefined) throw "NODE_WORKER_PROMISE_CONSTRUCTOR";
+    const cap = newPromiseCapability(promiseCtor, realm, hooks);
+    try {
+      const snapshot =
+        coordination !== undefined
+          ? coordination.queryLocks()
+          : localQueryLocks();
+      const heldValues: unknown[] = [];
+      for (let i = 0; i < snapshot.held.length; i++) {
+        const item = snapshot.held[i];
+        if (item === undefined) continue;
+        const infoObj = createObject<ScriptPropertyKey, unknown>(
+          realm.objectPrototype,
+        );
+        property(infoObj, "name", item.name);
+        property(infoObj, "mode", item.mode);
+        property(infoObj, "clientId", item.clientId);
+        heldValues.push(infoObj);
+      }
+      const pendingValues: unknown[] = [];
+      for (let i = 0; i < snapshot.pending.length; i++) {
+        const item = snapshot.pending[i];
+        if (item === undefined) continue;
+        const infoObj = createObject<ScriptPropertyKey, unknown>(
+          realm.objectPrototype,
+        );
+        property(infoObj, "name", item.name);
+        property(infoObj, "mode", item.mode);
+        property(infoObj, "clientId", item.clientId);
+        pendingValues.push(infoObj);
+      }
+      const result = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      property(
+        result,
+        "held",
+        createArrayFromList(heldValues, 0, realm.arrayPrototype, realm, hooks),
+      );
+      property(
+        result,
+        "pending",
+        createArrayFromList(
+          pendingValues,
+          0,
+          realm.arrayPrototype,
+          realm,
+          hooks,
+        ),
+      );
+      cap.resolve(result);
+    } catch (err) {
+      cap.reject(err);
+    }
+    return cap.promise;
+  });
+  const locks = createObject<ScriptPropertyKey, unknown>(lockManagerPrototype);
+
+  // --- moveMessagePortToContext ---
+  const moveMessagePortToContext = builtinFunction(
+    realm.functionPrototype,
+    "moveMessagePortToContext",
+    2,
+    (_receiver, args): unknown => {
+      const endpoint = ensurePort(args[0]);
+      const sandboxObj = viewObjectValue(args[1], realm.objectPrototype);
+      const lookupContextRealm = realm.vmContextRealm;
+      const targetRealm =
+        sandboxObj === undefined || lookupContextRealm === undefined
+          ? undefined
+          : lookupContextRealm(sandboxObj);
+      if (targetRealm === undefined)
+        return invalidArgType("Invalid context argument");
+      const targetHooks = targetRealm.objectHooks;
+      const ctxPortProto = createObject<ScriptPropertyKey, unknown>(
+        targetRealm.objectPrototype,
+      );
+      let movedPort: ScriptObject;
+      if (endpoint.closed || !endpoint.port.isOpen()) {
+        movedPort = createObject<ScriptPropertyKey, unknown>(ctxPortProto);
+        builtinProperty(
+          movedPort,
+          "postMessage",
+          builtinFunction(
+            targetRealm.functionPrototype,
+            "postMessage",
+            2,
+            (_r, _a): unknown => undefined,
+            targetHooks,
+          ),
+          true,
+          true,
+          targetHooks,
+        );
+        builtinProperty(
+          movedPort,
+          "start",
+          builtinFunction(
+            targetRealm.functionPrototype,
+            "start",
+            0,
+            (_r, _a): unknown => undefined,
+            targetHooks,
+          ),
+          true,
+          true,
+          targetHooks,
+        );
+        builtinProperty(
+          movedPort,
+          "close",
+          builtinFunction(
+            targetRealm.functionPrototype,
+            "close",
+            0,
+            (_r, _a): unknown => undefined,
+            targetHooks,
+          ),
+          true,
+          true,
+          targetHooks,
+        );
+        builtinProperty(
+          movedPort,
+          "ref",
+          builtinFunction(
+            targetRealm.functionPrototype,
+            "ref",
+            0,
+            (r, _a): unknown => r,
+            targetHooks,
+          ),
+          true,
+          true,
+          targetHooks,
+        );
+        builtinProperty(
+          movedPort,
+          "unref",
+          builtinFunction(
+            targetRealm.functionPrototype,
+            "unref",
+            0,
+            (r, _a): unknown => r,
+            targetHooks,
+          ),
+          true,
+          true,
+          targetHooks,
+        );
+        return movedPort;
+      }
+      const grant = endpoint.port.transfer();
+      closePort(endpoint, false);
+      const adopted = ports.adopt(grant);
+      const adoptedPort = makePort(adopted);
+      const adoptedEndpoint = lookupPortObject(adoptedPort);
+      setPrototype<ScriptPropertyKey, unknown>(adoptedPort, ctxPortProto);
+      builtinProperty(
+        ctxPortProto,
+        "postMessage",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "postMessage",
+          2,
+          (_r, callArgs): unknown => {
+            if (adoptedEndpoint === undefined) return undefined;
+            const list = transferList(callArgs[1], true);
+            messages.send(adoptedEndpoint.port, callArgs[0], list);
+            if (list.length !== 0) pruneTransferred(list);
+            return undefined;
+          },
+          targetHooks,
+        ),
+        true,
+        true,
+        targetHooks,
+      );
+      builtinProperty(
+        ctxPortProto,
+        "start",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "start",
+          0,
+          (_r, _a): unknown => {
+            if (
+              adoptedEndpoint !== undefined &&
+              !adoptedEndpoint.closed &&
+              adoptedEndpoint.port.isOpen()
+            ) {
+              adoptedEndpoint.started = true;
+              syncPortWatch(adoptedEndpoint);
+            }
+            return undefined;
+          },
+          targetHooks,
+        ),
+        true,
+        true,
+        targetHooks,
+      );
+      builtinProperty(
+        ctxPortProto,
+        "close",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "close",
+          0,
+          (_r, _a): unknown => {
+            if (adoptedEndpoint !== undefined && !adoptedEndpoint.closed)
+              closePort(adoptedEndpoint, true);
+            return undefined;
+          },
+          targetHooks,
+        ),
+        true,
+        true,
+        targetHooks,
+      );
+      builtinProperty(
+        ctxPortProto,
+        "ref",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "ref",
+          0,
+          (r, _a): unknown => {
+            if (adoptedEndpoint !== undefined && !adoptedEndpoint.closed) {
+              adoptedEndpoint.referenced = true;
+              syncPortWatch(adoptedEndpoint);
+            }
+            return r;
+          },
+          targetHooks,
+        ),
+        true,
+        true,
+        targetHooks,
+      );
+      builtinProperty(
+        ctxPortProto,
+        "unref",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "unref",
+          0,
+          (r, _a): unknown => {
+            if (adoptedEndpoint !== undefined && !adoptedEndpoint.closed) {
+              adoptedEndpoint.referenced = false;
+              syncPortWatch(adoptedEndpoint);
+            }
+            return r;
+          },
+          targetHooks,
+        ),
+        true,
+        true,
+        targetHooks,
+      );
+      builtinAccessor(
+        ctxPortProto,
+        "onmessage",
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "get onmessage",
+          0,
+          (_r, _a): unknown => adoptedEndpoint?.onmessage ?? null,
+          targetHooks,
+        ),
+        builtinFunction(
+          targetRealm.functionPrototype,
+          "set onmessage",
+          1,
+          (_r, setArgs): unknown => {
+            if (adoptedEndpoint === undefined) return undefined;
+            const state = adoptedEndpoint.targetState;
+            const prev = adoptedEndpoint.onmessageEntry;
+            if (prev !== undefined && state !== undefined)
+              removeWebEventTargetListener(state, prev);
+            adoptedEndpoint.onmessage = undefined;
+            adoptedEndpoint.onmessageEntry = undefined;
+            const fn = viewObjectValue(setArgs[0], targetRealm.objectPrototype);
+            if (
+              fn !== undefined &&
+              isCallableObject<ScriptPropertyKey, unknown>(fn) &&
+              state !== undefined &&
+              !adoptedEndpoint.closed
+            ) {
+              adoptedEndpoint.onmessage = fn;
+              adoptedEndpoint.onmessageEntry = addWebEventTargetListener(
+                state,
+                "message",
+                fn,
+                false,
+                false,
+              );
+              adoptedEndpoint.started = true;
+              adoptedEndpoint.referenced = true;
+              syncPortWatch(adoptedEndpoint);
+            }
+            return undefined;
+          },
+          targetHooks,
+        ),
+        targetHooks,
+      );
+      return adoptedPort;
+    },
+    hooks,
+  );
 
   function toBool(value: unknown): boolean {
     if (
@@ -3236,6 +4859,13 @@ export function createNodeWorkerThreads(
     }
     property(boot, "envMode", envMode);
     if (envCopyObject !== undefined) property(boot, "env", envCopyObject);
+    if (
+      environmentDataObject !== undefined &&
+      environmentDataMap !== undefined &&
+      environmentDataMap.size > 0
+    ) {
+      property(boot, "environmentData", environmentDataObject);
+    }
     property(boot, "stdout", captureStdout);
     property(boot, "stderr", captureStderr);
     property(boot, "stdin", captureStdin);
@@ -3921,6 +5551,15 @@ export function createNodeWorkerThreads(
     const childEnvMode =
       typeof envModeVal === "string" ? envModeVal : "inherit";
     const childEnvObject = read(envelope, "env");
+    const rawEnvData = read(envelope, "environmentData");
+    const envDataObj = viewObjectValue(rawEnvData, realm.objectPrototype);
+    if (envDataObj !== undefined) {
+      const envDataSlots = exoticSlots(envDataObj).internalMapData;
+      if (envDataSlots !== undefined) {
+        environmentDataObject = envDataObj;
+        environmentDataMap = envDataSlots;
+      }
+    }
     const rawChildArgv = read(envelope, "argv");
     const rawChildFilename = read(envelope, "filename");
     const childArgvItems: string[] = [];
@@ -4094,6 +5733,11 @@ export function createNodeWorkerThreads(
     if (mark !== undefined) mark();
     messages.sendOnline(parent);
   }
+  function attachWorkerMessageEmitter(
+    emitter: (value: unknown, sourceThreadId: number) => boolean,
+  ): void {
+    workerMessageEmitter = emitter;
+  }
   function attachEventEmitter(
     ctor: ScriptObject,
     prototype: ScriptObject,
@@ -4136,6 +5780,7 @@ export function createNodeWorkerThreads(
     Worker,
     MessagePort,
     MessageChannel,
+    BroadcastChannel,
     SHARE_ENV: shareEnvSymbol,
     threadId: options.threadId,
     threadName: currentThreadName,
@@ -4145,6 +5790,15 @@ export function createNodeWorkerThreads(
     parentPort: parent === undefined ? null : makePort(parent),
     workerData: data,
     resourceLimits: resources,
+    setEnvironmentData,
+    getEnvironmentData,
+    markAsUntransferable,
+    isMarkedAsUntransferable,
+    markAsUncloneable,
+    postMessageToThread,
+    moveMessagePortToContext,
+    locks,
+    attachWorkerMessageEmitter,
     attachEventEmitter,
     attachEventEmitterProvider,
     attachStreamProvider,
@@ -4253,6 +5907,38 @@ export function createNodeWorkerThreads(
     },
     close: (): void => {
       try {
+        setWorkerMessageListenerObserver(undefined);
+        const bcToClose: BroadcastChannelState[] = [];
+        for (const [, ch] of broadcastChannelObjects) {
+          if (ch !== undefined && !ch.closed) bcToClose.push(ch);
+        }
+        for (let i = 0; i < bcToClose.length; i++) {
+          const ch = bcToClose[i];
+          if (ch !== undefined) closeBroadcastChannel(ch);
+        }
+        broadcastChannelObjects.clear();
+        openBroadcastChannels.clear();
+        for (const [, pending] of pendingWorkerMessages) {
+          if (pending !== undefined) {
+            pending.loopRef.close();
+            pending.timeoutHandle?.close();
+          }
+        }
+        pendingWorkerMessages.clear();
+        for (const [, pending] of pendingLockRequests) {
+          if (pending !== undefined) {
+            pending.abortCleanup?.();
+            pending.loopRef.close();
+          }
+        }
+        pendingLockRequests.clear();
+        heldLockCaps.clear();
+        localLockEntries.length = 0;
+        const coord = coordination;
+        if (coord !== undefined) {
+          coordination = undefined;
+          coord.close();
+        }
         const watchHandle = childStdioWatch;
         if (watchHandle !== undefined) {
           watchHandle.close();

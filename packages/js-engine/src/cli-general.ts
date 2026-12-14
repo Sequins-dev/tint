@@ -74,6 +74,7 @@ export function createCliGeneralLowering(
         performance: "packages/native-runtime/src/node/perf-hooks.ts",
         webStreams: "packages/native-runtime/src/node/stream-web.ts",
         webNetwork: "packages/native-runtime/src/node/web-network.ts",
+        webChannels: "packages/native-runtime/src/node/web-channels.ts",
         reactor: "packages/platform/src/" + targetOS + "/reactor.ts",
       },
     };

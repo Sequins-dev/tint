@@ -146,6 +146,8 @@ export interface NativeWorkerEngineGrant {
   readonly shared: NativeSharedBlockRegistry;
   /** The shared string arena's control page (shared-strings.ts), or 0. */
   readonly strings: number;
+  /** Process-wide coordination hub page (worker-coordination.ts), or 0. */
+  readonly coordination?: number;
 }
 
 export const workerOutOfMemoryCode = "ERR_WORKER_OUT_OF_MEMORY";
@@ -209,6 +211,7 @@ const HEAP_USED_BYTES = 288;
 const CPU_USER_US = 296;
 const CPU_SYSTEM_US = 304;
 const ONLINE_FLAG = 312;
+const COORDINATION = 320;
 const MAX_ERROR_PAYLOAD_BYTES = 64 * 1024 * 1024;
 const FAILURE_OUT_OF_MEMORY = nativeWorkerFailureOutOfMemory;
 const FAILURE_UNCAUGHT = 2;
@@ -439,6 +442,7 @@ export function startNativeWorker(
       writeNumber(memory, record, BLOCK_BYTES, engine.shared.byteLength);
       writeNumber(memory, record, BLOCK_ENGINE, engine.shared.engineId);
       writeNumber(memory, record, STRINGS, engine.strings);
+      writeNumber(memory, record, COORDINATION, engine.coordination ?? 0);
     }
     const port = request.parentPort;
     if (port !== undefined) {
@@ -613,6 +617,7 @@ export function runNativeWorker(
             engineId: readNumber(memory, record, BLOCK_ENGINE, scratch),
           },
           strings: readNumber(memory, record, STRINGS, scratch),
+          coordination: readNumber(memory, record, COORDINATION, scratch),
         };
   const control: NativeWorkerTurnControl = {
     input: readNumber(memory, record, CONTROL_INPUT, scratch),
