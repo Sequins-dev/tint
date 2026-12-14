@@ -23,6 +23,13 @@ import { installProgramErrorIntrinsics } from "./errors.ts";
 import { installProgramArrayBufferIntrinsics } from "./array-buffer.ts";
 import { installProgramTypedArrayIntrinsics } from "./typed-array-intrinsics.ts";
 import { installProgramObjectIntrinsics } from "./object-intrinsics.ts";
+import { installGlobalProperties } from "./global-properties.ts";
+import { installReflectIntrinsics } from "./reflect-intrinsics.ts";
+import { installURIIntrinsics } from "./uri-intrinsics.ts";
+import { installURLIntrinsics } from "./url-intrinsics.ts";
+import { installWebEventIntrinsics } from "./web-events.ts";
+import { installStructuredClone } from "./structured-clone.ts";
+import { installTextEncodingIntrinsics } from "./text-encoding-intrinsics.ts";
 import type { ProgramRealmCore } from "./program-realm-core.ts";
 
 export {
@@ -73,11 +80,50 @@ export function installProgramConstructorGroup(
   core: ProgramRealmCore,
   group: string,
 ): void {
-  if (core.installed.has(group)) return;
+  if (group === "" || core.installed.has(group)) return;
   const object = core.object,
     realm = core.realm,
     hooks = core.hooks;
   switch (group) {
+    case "installGlobalProperties":
+      installGlobalProperties(object, object, hooks);
+      break;
+    case "installReflectIntrinsics":
+      installProgramObjectIntrinsics(core);
+      installReflectIntrinsics(object, realm, hooks);
+      break;
+    case "installURIIntrinsics":
+      installProgramErrorIntrinsics(core);
+      installURIIntrinsics(object, realm, hooks);
+      break;
+    case "installURLIntrinsics":
+      installProgramObjectIntrinsics(core);
+      installProgramErrorIntrinsics(core);
+      installProgramArrayIntrinsics(core);
+      installURLIntrinsics(object, realm, hooks);
+      break;
+    case "installWebEventIntrinsics":
+      installProgramObjectIntrinsics(core);
+      installProgramErrorIntrinsics(core);
+      installProgramArrayIntrinsics(core);
+      installWebEventIntrinsics(object, realm, hooks);
+      break;
+    case "installStructuredClone":
+      installProgramObjectIntrinsics(core);
+      installProgramErrorIntrinsics(core);
+      installProgramArrayIntrinsics(core);
+      installProgramArrayBufferIntrinsics(core);
+      installProgramTypedArrayIntrinsics(core);
+      installProgramConstructorGroup(core, "installWebEventIntrinsics");
+      installProgramConstructorGroup(core, "installMapIntrinsics");
+      installProgramConstructorGroup(core, "installSetIntrinsics");
+      installProgramRegExpIntrinsics(core);
+      installStructuredClone(object, realm, hooks);
+      break;
+    case "installTextEncodingIntrinsics":
+      installProgramTypedArrayIntrinsics(core);
+      installTextEncodingIntrinsics(object, realm, hooks);
+      break;
     case "installErrorIntrinsics":
       installProgramErrorIntrinsics(core);
       return;
@@ -162,4 +208,116 @@ export function installProgramConstructorGroup(
       throw "unknown program realm installer";
   }
   core.installed.add(group);
+}
+
+/** On-demand global property installation when typed code reads
+ * `globalThis.<name>` before referencing `<name>` directly. Respects user
+ * deletions because `core.installed` records completed groups. */
+export function ensureProgramGlobal(
+  core: ProgramRealmCore,
+  name: string,
+): void {
+  let group = "";
+  switch (name) {
+    case "globalThis":
+    case "Infinity":
+    case "NaN":
+    case "undefined":
+      group = "installGlobalProperties";
+      break;
+    case "Reflect":
+      group = "installReflectIntrinsics";
+      break;
+    case "isNaN":
+    case "isFinite":
+    case "encodeURI":
+    case "decodeURI":
+    case "encodeURIComponent":
+    case "decodeURIComponent":
+    case "escape":
+    case "unescape":
+      group = "installURIIntrinsics";
+      break;
+    case "URL":
+    case "URLSearchParams":
+      group = "installURLIntrinsics";
+      break;
+    case "Event":
+    case "CustomEvent":
+    case "MessageEvent":
+    case "EventTarget":
+    case "DOMException":
+    case "AbortController":
+    case "AbortSignal":
+      group = "installWebEventIntrinsics";
+      break;
+    case "structuredClone":
+      group = "installStructuredClone";
+      break;
+    case "TextEncoder":
+    case "TextDecoder":
+      group = "installTextEncodingIntrinsics";
+      break;
+    case "Object":
+      group = "installObjectIntrinsics";
+      break;
+    case "Array":
+      group = "installArrayIntrinsics";
+      break;
+    case "Function":
+      group = "installFunctionIntrinsics";
+      break;
+    case "Boolean":
+    case "Number":
+    case "String":
+      group = "installPrimitiveIntrinsics";
+      break;
+    case "Symbol":
+      group = "installSymbolIntrinsics";
+      break;
+    case "Map":
+      group = "installMapIntrinsics";
+      break;
+    case "Set":
+      group = "installSetIntrinsics";
+      break;
+    case "WeakMap":
+    case "WeakSet":
+      group = "installWeakCollectionIntrinsics";
+      break;
+    case "WeakRef":
+      group = "installWeakRefIntrinsics";
+      break;
+    case "FinalizationRegistry":
+      group = "installFinalizationRegistryIntrinsics";
+      break;
+    case "RegExp":
+      group = "installRegExpIntrinsics";
+      break;
+    case "Proxy":
+      group = "installProxyIntrinsics";
+      break;
+    case "Promise":
+      group = "installPromiseIntrinsics";
+      break;
+    case "ArrayBuffer":
+      group = "installArrayBufferIntrinsics";
+      break;
+    case "DataView":
+      group = "installDataViewIntrinsics";
+      break;
+    case "Error":
+    case "TypeError":
+    case "RangeError":
+    case "ReferenceError":
+    case "SyntaxError":
+    case "URIError":
+    case "EvalError":
+    case "AggregateError":
+      group = "installErrorIntrinsics";
+      break;
+    default:
+      return;
+  }
+  installProgramConstructorGroup(core, group);
 }

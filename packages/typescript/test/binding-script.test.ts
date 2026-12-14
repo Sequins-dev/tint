@@ -404,7 +404,9 @@ test("named expressions isolate their immutable self binding from parameters and
   );
   const typed = binding.bindModule(parsed.value);
   assert.equal(typed.ok, false);
-  if (!typed.ok) assert.equal(typed.error.code, "UNSUPPORTED");
+  // Named function expressions bind their immutable self name in typed mode
+  // too, so the trailing outer `self;` fails as an unknown name.
+  if (!typed.ok) assert.equal(typed.error.code, "UNKNOWN_NAME");
 });
 test("for-in lexical heads reject duplicate names and body var conflicts", () => {
   for (const text of [

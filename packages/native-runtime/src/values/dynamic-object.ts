@@ -31,6 +31,7 @@ import {
   finishObjectPropertyContract,
   installProgramObjectIntrinsics,
   installProgramConstructorGroup,
+  ensureProgramGlobal,
   installProgramErrorIntrinsics,
   installProgramTypedArrayIntrinsics,
   instanceOfValue,
@@ -282,6 +283,8 @@ function dataSlotOf(
 
 export function read(base: unknown, key: unknown): unknown {
   const core = programRealmCore();
+  if (typeof key === "string" && base === core.object)
+    ensureProgramGlobal(core, key);
   const ctorObj = cachedObjectCtorObj;
   if (
     typeof key === "string" &&
@@ -526,7 +529,7 @@ export function invokeEnumeration(
 /** Evaluate a typed source's realm global as an ordinary property lookup. */
 export function realmGlobal(name: string, installer: string): unknown {
   const core = programRealmCore();
-  installProgramConstructorGroup(core, installer);
+  if (installer !== "") installProgramConstructorGroup(core, installer);
   if (!hasProperty<ScriptPropertyKey, unknown>(core.object, name))
     throw createRuntimeError(core.realm, "reference");
   return readObjectValueProperty(core.object, name, core.hooks, core.realm);

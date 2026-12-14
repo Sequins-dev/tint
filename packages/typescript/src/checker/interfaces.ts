@@ -28,6 +28,10 @@ import {
   realmLibrary,
   type RealmLibraryConstructor,
 } from "../binding/realm-library.ts";
+import {
+  openRealmGlobal,
+  openRealmGlobals,
+} from "../binding/open-realm-globals.ts";
 import type { CViewRegistry } from "./c-views.ts";
 import {
   createTypeSystem,
@@ -46,6 +50,10 @@ export function withRealmGlobals(globals: readonly string[]): string[] {
   const result = globals.slice();
   for (const entry of realmLibrary) {
     if (entry === undefined) throw "realm library constructor invariant";
+    if (!result.includes(entry.name)) result.push(entry.name);
+  }
+  for (const entry of openRealmGlobals) {
+    if (entry === undefined) throw "open realm global invariant";
     if (!result.includes(entry.name)) result.push(entry.name);
   }
   return result;
@@ -960,6 +968,24 @@ export function resolveInterfaceTypes(
         );
         names.set(name, id);
         return id;
+      }
+      const open = openRealmGlobal(name);
+      if (open !== undefined && open.typeName === true) {
+        const id = add({ kind: "dynamic-result" }, node);
+        names.set(name, id);
+        return id;
+      }
+      if (name === "object") {
+        const id = add({ kind: "dynamic-result", nonPrimitive: true }, node);
+        names.set(name, id);
+        return id;
+      }
+      if (
+        name === "ArrayBufferView" ||
+        name === "WeakKey" ||
+        name === "PropertyDescriptor"
+      ) {
+        return add({ kind: "dynamic-result" }, node);
       }
     }
     if (name === "ArrayBufferLike" && !declarations.has(name)) {
@@ -2704,6 +2730,21 @@ export function resolveInterfaceTypes(
       return a.value === b.value ? left : add({ kind: "never" }, node);
     if (a?.kind === "literal" && b?.kind === typeof a.value) return left;
     if (b?.kind === "literal" && a?.kind === typeof b.value) return right;
+    if (a?.kind === "dynamic-result" || b?.kind === "dynamic-result")
+      return add({ kind: "dynamic-result" }, node);
+    if (
+      ((a?.kind === "Error" ||
+        a?.kind === "TypeError" ||
+        a?.kind === "RangeError" ||
+        a?.kind === "function") &&
+        b?.kind === "object") ||
+      ((b?.kind === "Error" ||
+        b?.kind === "TypeError" ||
+        b?.kind === "RangeError" ||
+        b?.kind === "function") &&
+        a?.kind === "object")
+    )
+      return add({ kind: "dynamic-result" }, node);
     if (a?.kind !== "object" || b?.kind !== "object")
       unsupportedContract(
         node,

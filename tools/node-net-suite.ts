@@ -6,6 +6,7 @@
 // process under LLDB. Across test files sharing `TINT_FIXTURE_CACHE_DIRECTORY`
 // (and co-located on the same CI shard), the networking image compiles once
 // and is reused from the cache.
+import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
@@ -4086,11 +4087,13 @@ function buildNetSuiteImage(
   cases: typeof netCases,
 ): string {
   const dispatcher = generalRunDispatcher(cases);
+  const runtime = "packages/native-runtime/src/node/";
   return sharedFixtureImage(
     suiteName,
     [dispatcher, ...cases.map((entry) => entry.text)],
-    () =>
-      prepareHostedFixture(
+    () => {
+      let general: readonly string[] | undefined;
+      const built = prepareHostedFixture(
         dispatcher,
         suiteName,
         [
@@ -4112,8 +4115,27 @@ function buildNetSuiteImage(
           // 256 MiB / 2 MiB allocation capacity.
           managedBytes: 268435456,
           allocationCapacity: 2097152,
+          onGeneralFallback(modules) {
+            general = modules;
+          },
         },
-      ),
+      );
+      if (general !== undefined) {
+        assert.ok(
+          !general.includes(runtime + "buffer.ts"),
+          "node:buffer must remain typed",
+        );
+        assert.ok(
+          !general.includes(runtime + "path-cwd.ts"),
+          "path-cwd must remain typed",
+        );
+        assert.ok(
+          !general.includes(runtime + "process-host.ts"),
+          "process-host must remain typed",
+        );
+      }
+      return built;
+    },
   );
 }
 

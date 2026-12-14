@@ -39,9 +39,8 @@ test("specialization substitutes local, nested function, constructor and generic
   const checked = checkClosureModule(r.value.module);
   assert.ok(checked.ok, JSON.stringify(checked));
 });
-test("specialization rejects escapes, missing arguments, arity errors and expanding recursion", () => {
+test("specialization rejects escapes, uninferable arguments, arity errors and expanding recursion", () => {
   for (const body of [
-    "return id(1);",
     "const other=id;return 1;",
     "return id<number,string>(1);",
   ]) {
@@ -50,6 +49,15 @@ test("specialization rejects escapes, missing arguments, arity errors and expand
     );
     assert.ok(!r.ok, body);
   }
+  const uninferable = prepare(
+    "function empty<T>():T|undefined{return undefined;}function run():number{return empty()===undefined?1:0;}",
+  );
+  assert.ok(!uninferable.ok);
+  const inferred = prepare(
+    "function id<T>(v:T):T{return v;}function run():number{return id(1);}",
+  );
+  assert.ok(inferred.ok);
+  assert.ok(checkClosureModule(inferred.value.module).ok);
   const r = prepare(
     "function grow<T>():number{return grow<T[]>();}function run():number{return grow<number>();}",
     5,
@@ -237,15 +245,28 @@ test("local specialization output assigns fresh hashes after generated declarati
   assert.ok(checked.ok, JSON.stringify(checked));
 });
 
-test("specialization rejects unchecked function constraints and defaults", () => {
-  for (const parameter of ["T extends string", "T = number"]) {
-    const result = prepare(
-      `function id<${parameter}>(value: T): T { return value; }
-       function run(): number { return id<number>(1); }`,
-    );
-    assert.equal(result.ok, false, parameter);
-    assert.match(result.error.message, /require checked specialization/);
-  }
+test("specialization enforces function constraints and resolves type parameter defaults", () => {
+  const violated = prepare(
+    `function id<T extends string>(value: T): T { return value; }
+     function run(): number { return id<number>(1); }`,
+  );
+  assert.equal(violated.ok, true);
+  if (violated.ok)
+    assert.equal(checkClosureModule(violated.value.module).ok, false);
+  const satisfied = prepare(
+    `function id<T extends string>(value: T): T { return value; }
+     function run(): string { return id("ok"); }`,
+  );
+  assert.equal(satisfied.ok, true);
+  if (satisfied.ok)
+    assert.equal(checkClosureModule(satisfied.value.module).ok, true);
+  const defaulted = prepare(
+    `function id<T = number>(value: T): T { return value; }
+     function run(): number { return id<number>(1); }`,
+  );
+  assert.equal(defaulted.ok, true);
+  if (defaulted.ok)
+    assert.equal(checkClosureModule(defaulted.value.module).ok, true);
 });
 
 test("a generic callable argument cannot reuse a non-generic specialization", () => {

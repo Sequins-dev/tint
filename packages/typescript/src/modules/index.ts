@@ -188,6 +188,7 @@ export function appendSourceModules(
     return combined;
   }
   const loadWithRoot = loader.loadWithRoot;
+  const loadLoaderWithRoot = loader.loadLoaderWithRoot;
   return {
     ids,
     load: (selected?: readonly string[]): readonly SourceModule[] =>
@@ -199,6 +200,20 @@ export function appendSourceModules(
             const result = loadWithRoot(root);
             if (result === undefined || !result.ok) return result;
             return { ok: true, value: append(result.value) };
+          },
+        }),
+    ...(loadLoaderWithRoot === undefined
+      ? {}
+      : {
+          loadLoaderWithRoot: (
+            root: string,
+          ): LoadSourceGraphLoaderResult | undefined => {
+            const result = loadLoaderWithRoot(root);
+            if (result === undefined || !result.ok) return result;
+            return {
+              ok: true,
+              value: appendSourceModules(result.value, generated),
+            };
           },
         }),
   };

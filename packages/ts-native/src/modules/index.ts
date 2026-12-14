@@ -133,6 +133,7 @@ interface ModuleState {
   readonly names: Map<number, string>;
   readonly exports: LinkedExport[];
   readonly enums: ConstantEnumReads | undefined;
+  readonly defaultName: string | undefined;
 }
 
 interface ConstantEnumReads {
@@ -720,6 +721,7 @@ export function linkModules(
         if (binding.scope === 0 && binding.kind !== "import")
           valueNames.set(binding.name, name);
       }
+      let defaultName: string | undefined;
       for (const statement of source.module.statements) {
         if (statement === undefined) throw "missing statement";
         if (statement.kind === "interface" || statement.kind === "type-alias")
@@ -727,6 +729,12 @@ export function linkModules(
             statement.name,
             "@" + String(i) + ":type:" + statement.name,
           );
+        else if (statement.kind === "export-default") {
+          const name = "@" + String(i) + ":default";
+          defaultName = name;
+          valueNames.set("default", name);
+          sourceNames?.set(name, "default");
+        }
       }
       const enums = constantEnumReads(
         source.module,
@@ -808,6 +816,32 @@ export function linkModules(
                 "module evaluation is required for this initializer",
               );
           }
+        } else if (statement.kind === "export-default") {
+          const value = statement.value;
+          if (statement.declaration && value.kind === "class-expression") {
+            if (options?.evaluation !== "instance")
+              unsupportedEvaluation(
+                source,
+                statement,
+                "module evaluation is required for class definitions",
+              );
+          } else if (
+            !(statement.declaration && value.kind === "function-expression") &&
+            options?.evaluation !== "instance" &&
+            value.kind !== "number" &&
+            value.kind !== "boolean" &&
+            value.kind !== "string" &&
+            !(
+              value.kind === "array" &&
+              value.elements.every(isPureNumericInitializer)
+            )
+          ) {
+            unsupportedEvaluation(
+              source,
+              statement,
+              "module evaluation is required for this initializer",
+            );
+          }
         } else if (
           !(
             options?.evaluation === "instance" &&
@@ -846,6 +880,7 @@ export function linkModules(
         names,
         exports,
         enums,
+        defaultName,
       });
     }
     const evaluated = new Set<string>(),
@@ -882,7 +917,13 @@ export function linkModules(
       if (
         options?.evaluation === "instance" &&
         !evaluated.has(source.id) &&
-        source.module.statements.some((node) => node.kind === "class")
+        source.module.statements.some(
+          (node) =>
+            node.kind === "class" ||
+            (node.kind === "export-default" &&
+              node.declaration &&
+              node.value.kind === "class-expression"),
+        )
       )
         fail(
           source.id,
@@ -1664,6 +1705,9 @@ export function linkModules(
                   return mark<Expression>(
                     {
                       ...node,
+                      ...(node.name === undefined
+                        ? {}
+                        : { name: renamed(node) }),
                       ...generics(node, noParameters),
                       parameters,
                       returnType,
@@ -1893,11 +1937,97 @@ export function linkModules(
         enter(node);
         try {
           switch (node.kind) {
-            case "export-default":
+            case "export-default": {
+              const value = node.value;
+              if (node.declaration && value.kind === "function-expression") {
+                const name =
+                  value.name !== undefined ? renamed(value) : state.defaultName;
+                if (name === undefined) throw "default function name invariant";
+                const previous = noParameters;
+                noParameters = parameterSet(value.typeParameters);
+                for (const item of previous) noParameters.add(item);
+                try {
+                  if (value.body.kind !== "block")
+                    throw "default function body invariant";
+                  return mark<Statement>(
+                    {
+                      kind: "function",
+                      name,
+                      exported: false,
+                      ...(value.async === undefined
+                        ? {}
+                        : { async: value.async }),
+                      ...(value.generator === undefined
+                        ? {}
+                        : { generator: value.generator }),
+                      ...(value.strict === undefined
+                        ? {}
+                        : { strict: value.strict }),
+                      ...generics(value, noParameters),
+                      parameters: value.parameters.map((p) =>
+                        parameter(p, noParameters, true),
+                      ),
+                      returnType:
+                        value.returnType === undefined
+                          ? undefined
+                          : type(value.returnType, noParameters),
+                      ...(value.receiver === undefined
+                        ? {}
+                        : { receiver: type(value.receiver, noParameters) }),
+                      body: block(value.body),
+                      start: node.start,
+                      end: node.end,
+                    },
+                    node,
+                  );
+                } finally {
+                  noParameters = previous;
+                }
+              }
+              if (node.declaration && value.kind === "class-expression") {
+                const name =
+                  value.definition.name !== undefined
+                    ? renamed(node)
+                    : state.defaultName;
+                if (name === undefined) throw "default class name invariant";
+                return mark<Statement>(
+                  {
+                    kind: "class",
+                    name,
+                    exported: false,
+                    definition: classDefinition(value.definition),
+                    start: node.start,
+                    end: node.end,
+                  },
+                  node,
+                );
+              }
+              const name = state.defaultName;
+              if (name === undefined) throw "default export name invariant";
               return mark<Statement>(
-                { ...node, value: expression(node.value) },
+                {
+                  kind: "variable",
+                  mode: "const",
+                  exported: false,
+                  declarations: [
+                    mark<Binding>(
+                      {
+                        kind: "binding",
+                        name,
+                        type: undefined,
+                        initializer: expression(value),
+                        start: value.start,
+                        end: value.end,
+                      },
+                      value,
+                    ),
+                  ],
+                  start: node.start,
+                  end: node.end,
+                },
                 node,
               );
+            }
             case "class":
               return mark<Statement>(
                 {

@@ -304,6 +304,10 @@ export function boundaryExport(
   let found: Statement | undefined;
   for (const statement of module.module.statements) {
     if (statement === undefined) continue;
+    if (exported === "default" && statement.kind === "export-default") {
+      found = statement;
+      continue;
+    }
     if (
       (statement.kind === "function" || statement.kind === "variable") &&
       declares(statement, local)
@@ -311,6 +315,69 @@ export function boundaryExport(
       found = statement;
   }
   if (found === undefined) return undefined;
+  if (found.kind === "export-default") {
+    const value = found.value;
+    if (found.declaration && value.kind === "function-expression") {
+      if (value.async === true || value.generator === true) return undefined;
+      if (typeParameterCount(value.typeParameters) !== 0) return undefined;
+      const result = primitiveClasses(value.returnType);
+      const resultRecord =
+        result === 0 ? records?.resolve(module, value.returnType) : undefined;
+      if (result === 0 && resultRecord === undefined) return undefined;
+      const parameters: number[] = [],
+        parameterRecords: (BoundaryRecordUse | undefined)[] = [];
+      let recordUse = resultRecord !== undefined;
+      for (const parameter of value.parameters) {
+        if (parameter === undefined) throw "boundary parameter invariant";
+        const classes = parameterClasses(parameter);
+        let use: BoundaryRecordUse | undefined;
+        if (
+          classes === 0 &&
+          records !== undefined &&
+          parameter.kind !== "pattern-parameter" &&
+          parameter.rest !== true
+        ) {
+          const resolved = records.resolve(module, parameter.type);
+          use =
+            resolved === undefined
+              ? undefined
+              : {
+                  ...resolved,
+                  optional:
+                    resolved.optional ||
+                    parameter.optional === true ||
+                    parameter.initializer !== undefined,
+                };
+        }
+        if (classes === 0 && use === undefined) return undefined;
+        if (use !== undefined) recordUse = true;
+        parameters.push(classes);
+        parameterRecords.push(use);
+      }
+      return recordUse
+        ? {
+            kind: "function",
+            name: "default",
+            local: value.name ?? "default",
+            parameters,
+            records: { parameters: parameterRecords, result: resultRecord },
+          }
+        : {
+            kind: "function",
+            name: "default",
+            local: value.name ?? "default",
+            parameters,
+          };
+    }
+    if (
+      !found.declaration &&
+      (value.kind === "number" ||
+        value.kind === "string" ||
+        value.kind === "boolean")
+    )
+      return { kind: "constant", name: "default", local: "default" };
+    return undefined;
+  }
   if (found.kind === "function") {
     if (found.async === true || found.generator === true) return undefined;
     if (typeParameterCount(found.typeParameters) !== 0) return undefined;
@@ -516,6 +583,16 @@ export function closeGeneralPartition(
           break;
         }
         continue;
+      }
+      if (statement.kind === "export-default") {
+        if (
+          (statement.declaration &&
+            statement.value.kind === "function-expression") ||
+          (!statement.declaration && isPureLiteralExpression(statement.value))
+        )
+          continue;
+        observable = true;
+        break;
       }
       if (statement.kind === "variable") {
         for (const declaration of statement.declarations) {

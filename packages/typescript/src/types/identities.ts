@@ -88,6 +88,8 @@ function fingerprint(type: Type): number {
       const view = type.view;
       return view === undefined ? hash : mix(hash, hashString(view));
     }
+    case "dynamic-result":
+      return type.nonPrimitive === true ? mix(hash, 1) : hash;
     default:
       return hash;
   }
@@ -178,6 +180,11 @@ function same(left: Type, right: Type): boolean {
       return true;
     case "Uint8Array":
       return right.kind === "Uint8Array" && left.view === right.view;
+    case "dynamic-result":
+      return (
+        right.kind === "dynamic-result" &&
+        (left.nonPrimitive === true) === (right.nonPrimitive === true)
+      );
     default:
       return true;
   }

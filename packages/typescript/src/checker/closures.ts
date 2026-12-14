@@ -76,6 +76,7 @@ import {
   installedNonConstructorGlobals,
   realmLibraryConstructor,
 } from "../binding/realm-library.ts";
+import { openRealmGlobal } from "../binding/open-realm-globals.ts";
 import {
   classAccessorSlot,
   realmArrayInstance,
@@ -160,6 +161,7 @@ export type ClosureIntrinsic =
   | "indexed-reduce-right"
   | "list-splice"
   | "list-slice"
+  | "list-concat"
   | "list-index-of"
   | "list-includes"
   | "list-pop"
@@ -447,6 +449,8 @@ export interface CheckedClosures {
   /** The registry those views come from (shapes by key). */
   readonly cViews?: CViewRegistry | undefined;
   readonly realmImports?: ReadonlyMap<string, "callable" | "value"> | undefined;
+  readonly realmBufferSpans?:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
   readonly bindings: BoundModule;
   readonly types: readonly Type[];
   /** The checker's own relation system, kept in lockstep with exactly
@@ -563,6 +567,10 @@ export interface ClosureCheckOptions {
   /** C binding records usable as views (c-views.ts). */
   readonly cViews?: CViewRegistry | undefined;
   readonly realmImports?: ReadonlyMap<string, "callable" | "value"> | undefined;
+  /** Source spans (e.g. `nodeFfiRealmModules` ranges) where `new ArrayBuffer(...)`
+   * constructs a realm ArrayBuffer instead of a native ArrayBuffer. */
+  readonly realmBufferSpans?:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
 }
 export function checkClosureModule(
   module: Module,
@@ -665,6 +673,7 @@ function checkClosureModuleLayout(
   );
   const declared = createKeyIndex<Span, TypeNode>(syntaxHash),
     signatures = createKeyIndex<Span, TypeNode>(syntaxHash),
+    inferredNamedFunctions = createKeyIndex<Span, boolean>(syntaxHash),
     literals = createKeyIndex<Expression, TypeNode>(syntaxHash);
   let error: ClosureDiagnostic | undefined,
     depth = 0;
@@ -894,7 +903,10 @@ function checkClosureModuleLayout(
     const signatureParameters = contextualParameters ?? params;
     if (result !== undefined) annotations.push(result);
     let signatureResult = result;
-    if (result === undefined && !named && params.some((p) => p.rest)) {
+    if (
+      result === undefined &&
+      signatureParameters.every((p) => p !== undefined && p.type !== undefined)
+    ) {
       const provisional: TypeNode = {
         kind: "named",
         name: "void",
@@ -903,6 +915,7 @@ function checkClosureModuleLayout(
         nodeHash: syntheticNodeHash(),
       };
       signatureResult = provisional;
+      if (named) inferredNamedFunctions.set(node, true);
     }
     if (
       signatureParameters.every(
@@ -1813,6 +1826,7 @@ function checkClosureModuleLayout(
       type: number;
       property?: string;
       checkedRead?: boolean;
+      nonNull?: boolean;
     }[] = [],
     narrowKeys = createStringIndex<number>();
   // Interned tokens outlive branch snapshots. This index limits queries and
@@ -1849,7 +1863,11 @@ function checkClosureModuleLayout(
       for (const token of tokens) {
         if (token === undefined || !facts.has(token)) continue;
         const fact = narrowed[token - graph.bindings.length];
-        if (fact !== undefined && fact.property === undefined) {
+        if (
+          fact !== undefined &&
+          fact.property === undefined &&
+          fact.nonNull !== true
+        ) {
           type = fact.type;
           if (++matches > 1) break;
         }
@@ -1862,7 +1880,8 @@ function checkClosureModuleLayout(
         if (
           fact !== undefined &&
           fact.binding === binding &&
-          fact.property === undefined
+          fact.property === undefined &&
+          fact.nonNull !== true
         ) {
           type = fact.type;
           break;
@@ -1870,11 +1889,22 @@ function checkClosureModuleLayout(
       }
     return facts.has(binding) ? (presentType(type) ?? type) : type;
   }
+  function isKnownNonNull(binding: number, facts: Set<number>): boolean {
+    const tokens = narrowingTokens.get(binding);
+    if (tokens === undefined) return false;
+    for (const token of tokens) {
+      if (token === undefined || !facts.has(token)) continue;
+      const fact = narrowed[token - graph.bindings.length];
+      if (fact !== undefined && fact.nonNull === true) return true;
+    }
+    return false;
+  }
   function narrowToken(
     binding: number,
     type: number,
     property?: string,
     checkedRead?: boolean,
+    nonNull?: boolean,
   ): number {
     const key =
         String(binding) +
@@ -1882,7 +1912,9 @@ function checkClosureModuleLayout(
         String(type) +
         ":" +
         (property === undefined
-          ? "object"
+          ? nonNull === true
+            ? "non-null"
+            : "object"
           : (checkedRead === true ? "checked-field:" : "field:") + property),
       known = narrowKeys.get(key);
     if (known !== undefined) return known;
@@ -1896,6 +1928,7 @@ function checkClosureModuleLayout(
       type,
       ...(property === undefined ? {} : { property }),
       ...(checkedRead === true ? { checkedRead } : {}),
+      ...(nonNull === true ? { nonNull } : {}),
     });
     return token;
   }
@@ -2368,6 +2401,80 @@ function checkClosureModuleLayout(
     const inner = declarations.get(contract.definition);
     if (inner !== undefined && bindingTypes[inner.id] === undefined)
       bindingTypes[inner.id] = contract.constructor;
+  }
+  // Pre-infer unannotated module-level `const` aliases of hoisted functions
+  // and namespace-style object literals of known bindings (e.g. `const m = { f, g }`),
+  // so hoisted functions declared earlier in the module can reference them.
+  const preInferStatements: Statement[] = [];
+  for (const node of module.statements) {
+    if (node === undefined) continue;
+    if (node.kind === "variable" && node.mode === "const")
+      preInferStatements.push(node);
+    else if (node.kind === "function") {
+      const body = node.body;
+      if (body.kind === "block")
+        for (const s of body.statements)
+          if (s !== undefined && s.kind === "variable" && s.mode === "const")
+            preInferStatements.push(s);
+    }
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    for (const stmt of preInferStatements) {
+      if (stmt === undefined || stmt.kind !== "variable") continue;
+      for (const decl of stmt.declarations) {
+        if (
+          decl === undefined ||
+          decl.kind === "object-binding" ||
+          decl.kind === "array-binding" ||
+          decl.type !== undefined ||
+          decl.initializer === undefined
+        )
+          continue;
+        const b = declarations.get(decl);
+        const init = decl.initializer;
+        if (
+          b === undefined ||
+          bindingTypes[b.id] !== undefined ||
+          init === undefined
+        )
+          continue;
+        if (init.kind === "identifier") {
+          const ref = references.get(init);
+          const refType = ref === undefined ? undefined : bindingTypes[ref.id];
+          if (refType !== undefined && types[refType]?.kind === "function")
+            bindingTypes[b.id] = refType;
+        } else if (init.kind === "object") {
+          const props: Property[] = [];
+          let ok = true;
+          for (const prop of init.properties) {
+            if (
+              prop === undefined ||
+              prop.kind === "spread" ||
+              prop.accessor !== undefined ||
+              prop.keyExpression !== undefined ||
+              prop.value.kind !== "identifier"
+            ) {
+              ok = false;
+              break;
+            }
+            const ref = references.get(prop.value);
+            const refType =
+              ref === undefined ? undefined : bindingTypes[ref.id];
+            if (refType === undefined || types[refType]?.kind !== "function") {
+              ok = false;
+              break;
+            }
+            props.push({ name: prop.name, type: refType, readonly: false });
+          }
+          if (ok && props.length > 0)
+            bindingTypes[b.id] = appendType(
+              { kind: "object", properties: props },
+              init,
+              "invalid inferred object literal type",
+            );
+        }
+      }
+    }
   }
   const assignedVars = new Set<number>();
   for (const node of varAssignments) {
@@ -2976,6 +3083,28 @@ function checkClosureModuleLayout(
       node = node.expression;
     return node;
   }
+  function isArrayIsArrayCall(node: Expression): boolean {
+    if (
+      node.kind !== "call" ||
+      node.optional ||
+      node.arguments.length !== 1 ||
+      node.arguments[0]?.kind === "spread"
+    )
+      return false;
+    const callee = ungroup(node.callee);
+    if (
+      callee.kind !== "member" ||
+      callee.optional ||
+      callee.property !== "isArray"
+    )
+      return false;
+    const target = ungroup(callee.object);
+    return (
+      target.kind === "identifier" &&
+      target.name === "Array" &&
+      !references.has(target)
+    );
+  }
   function pure(node: Expression): boolean {
     switch (node.kind) {
       case "identifier":
@@ -3001,7 +3130,8 @@ function checkClosureModuleLayout(
         return (
           (intrinsics.get(node) === "number-is-integer" ||
             intrinsics.get(node) === "number-is-finite" ||
-            intrinsics.get(node) === "number-is-safe-integer") &&
+            intrinsics.get(node) === "number-is-safe-integer" ||
+            isArrayIsArrayCall(node)) &&
           node.arguments.every(pure)
         );
       default:
@@ -3120,8 +3250,11 @@ function checkClosureModuleLayout(
         ? "f" + type.result + "(" + type.parameters.join(",") + ")"
         : undefined;
     if (type.kind === "never") return "n";
-    if (type.kind === "realm-callable" || type.kind === "dynamic-result")
-      return type.kind;
+    if (type.kind === "realm-callable") return type.kind;
+    if (type.kind === "dynamic-result")
+      return type.nonPrimitive === true
+        ? "dynamic-result:object"
+        : "dynamic-result";
     if (type.kind === "array")
       return type.readonly || type.realmArray === true
         ? undefined
@@ -3373,6 +3506,25 @@ function checkClosureModuleLayout(
       } else if ((type?.kind === "null") === equal) selected.push(id);
     }
     const current = narrowedType(binding.id, declared, base);
+    if (types[current]?.kind === "unknown") {
+      if (equal) {
+        const result = new Set(base);
+        const existingTokens = narrowingTokens.get(binding.id);
+        if (existingTokens !== undefined)
+          for (const token of existingTokens) {
+            if (token === undefined || !result.has(token)) continue;
+            const fact = narrowed[token - graph.bindings.length];
+            if (fact !== undefined && fact.property === undefined)
+              result.delete(token);
+          }
+        result.add(narrowToken(binding.id, primitive("null")));
+        return result;
+      }
+      if (isKnownNonNull(binding.id, base)) return base;
+      const result = new Set(base);
+      result.add(narrowToken(binding.id, current, undefined, undefined, true));
+      return result;
+    }
     collect(current);
     if (selected.length === 0) return undefined;
     const targetType = unionSubset(selected, node);
@@ -3877,6 +4029,57 @@ function checkClosureModuleLayout(
     result.add(narrowToken(binding.id, refined, property));
     return result;
   }
+  function refineArrayIsArray(
+    node: Expression,
+    truth: boolean,
+    base: Set<number>,
+  ): Set<number> | undefined {
+    if (node.kind !== "call") return undefined;
+    const argument = node.arguments[0];
+    if (!isArrayIsArrayCall(node)) return undefined;
+    if (argument === undefined || argument.kind === "spread") return undefined;
+    const target = stablePath(argument);
+    const binding = target?.binding,
+      property = target?.property;
+    const declared = expressions.get(argument);
+    if (binding === undefined || declared === undefined) return undefined;
+    const selected: number[] = [];
+    function collect(id: number): void {
+      const type = types[id];
+      if (type?.kind === "union") {
+        for (const member of type.members) {
+          if (member === undefined) throw "array guard member invariant";
+          collect(member);
+        }
+        return;
+      }
+      if (type?.kind === "array" && type.realmArray === true) {
+        if (truth) selected.push(id);
+        return;
+      }
+      if (type?.kind === "unknown" || type?.kind === "dynamic-result") {
+        selected.push(truth ? realmArray(unknownType(node), node) : id);
+        return;
+      }
+      if (!truth) selected.push(id);
+    }
+    collect(declared);
+    if (selected.length === 0) return undefined;
+    const refined = unionSubset(selected, node);
+    if (refined === declared) return undefined;
+    const result = new Set(base);
+    const existingTokens = narrowingTokens.get(binding.id);
+    if (existingTokens !== undefined)
+      for (const token of existingTokens) {
+        if (token === undefined || !result.has(token)) continue;
+        const fact = narrowed[token - graph.bindings.length];
+        if (fact !== undefined && fact.property === property)
+          result.delete(token);
+      }
+    if (property !== undefined) instancePropertyNarrowing = true;
+    result.add(narrowToken(binding.id, refined, property));
+    return result;
+  }
   const globalConstructors = createStringIndex<number>();
   const libraryInstances = createStringIndex<number>();
   function libraryInstance(name: string, node: Span): number {
@@ -4016,10 +4219,7 @@ function checkClosureModuleLayout(
     return id;
   }
   function isOpenRealmValue(type: Type | undefined): boolean {
-    return (
-      options.realmImports !== undefined &&
-      (type?.kind === "dynamic-result" || type?.kind === "realm-callable")
-    );
+    return type?.kind === "dynamic-result" || type?.kind === "realm-callable";
   }
   function instanceofCandidate(
     ctor: number,
@@ -4132,6 +4332,16 @@ function checkClosureModuleLayout(
       isErrorKind(type?.kind)
     );
   }
+  function nonPrimitiveObject(node: Span): number {
+    const known = internedType("dynamic-result:object");
+    return known >= 0
+      ? known
+      : appendType(
+          { kind: "dynamic-result", nonPrimitive: true },
+          node,
+          "invalid non-primitive object fact",
+        );
+  }
   function generalFact(
     kind: "realm-callable" | "dynamic-result" | "void-value",
     node: Span,
@@ -4166,11 +4376,15 @@ function checkClosureModuleLayout(
         : compared;
     let receiver = target;
     let property: string | undefined;
+    let optionalReceiver = false;
+    const equal = truth === (node.operator === "===");
     if (target.kind !== "identifier") {
       if (!typeQuery || literalValue !== "function") return undefined;
-      if (target.kind === "member" && !target.optional) {
+      if (target.kind === "member") {
+        if (target.optional && !equal) return undefined;
         receiver = ungroup(target.object);
         property = target.property;
+        optionalReceiver = target.optional === true;
       } else if (target.kind === "index" && !target.optional) {
         receiver = ungroup(target.object);
         property = checkedPropertyName(
@@ -4182,9 +4396,15 @@ function checkClosureModuleLayout(
     }
     const binding = references.get(receiver);
     if (binding === undefined) return undefined;
-    const declared = bindingTypes[binding.id];
+    const bindingId = binding.id;
+    const declared = bindingTypes[bindingId];
     if (declared === undefined) return undefined;
-    let input = narrowedType(binding.id, declared, base);
+    const receiverType = narrowedType(binding.id, declared, base);
+    const presentReceiver = optionalReceiver
+      ? presentType(receiverType, true)
+      : receiverType;
+    if (presentReceiver === undefined) return undefined;
+    let input = presentReceiver;
     if (property !== undefined) {
       const read = system.property(input, property);
       if (!read.ok) return undefined;
@@ -4193,7 +4413,7 @@ function checkClosureModuleLayout(
     const selected: number[] = [],
       seen = new Set<number>();
     const comparison = node;
-    const equal = truth === (node.operator === "===");
+    const isBareBinding = property === undefined;
     function collect(id: number): boolean {
       if (seen.has(id)) return true;
       seen.add(id);
@@ -4209,7 +4429,19 @@ function checkClosureModuleLayout(
           else if (literalValue === "boolean") selected.push(boolean);
           else if (literalValue === "string") selected.push(string);
           else if (literalValue === "undefined") selected.push(undefinedType);
-          else return false;
+          else if (literalValue === "object") {
+            if (type.kind === "dynamic-result" && type.nonPrimitive === true)
+              selected.push(id);
+            else if (isBareBinding && isKnownNonNull(bindingId, base))
+              selected.push(nonPrimitiveObject(comparison));
+            else
+              selected.push(
+                unionSubset(
+                  [nonPrimitiveObject(comparison), primitive("null")],
+                  comparison,
+                ),
+              );
+          } else return false;
           return true;
         }
         const tag =
@@ -4268,16 +4500,28 @@ function checkClosureModuleLayout(
     if (!collect(input) || selected.length === 0) return undefined;
     const propertyKey = property === undefined ? undefined : factKey(property);
     const refined = unionSubset(selected, node);
-    if (refined === input) return base;
+    if (
+      refined === input &&
+      (!optionalReceiver || presentReceiver === receiverType)
+    )
+      return base;
     const result = new Set(base);
     const existingTokens = narrowingTokens.get(binding.id);
     if (existingTokens !== undefined)
       for (const token of existingTokens) {
         if (token === undefined || !result.has(token)) continue;
         const fact = narrowed[token - graph.bindings.length];
-        if (fact !== undefined && fact.property === propertyKey)
+        if (
+          fact !== undefined &&
+          (fact.property === propertyKey ||
+            (optionalReceiver &&
+              presentReceiver !== receiverType &&
+              fact.property === undefined))
+        )
           result.delete(token);
       }
+    if (optionalReceiver && presentReceiver !== receiverType)
+      result.add(narrowToken(binding.id, presentReceiver, undefined));
     result.add(narrowToken(binding.id, refined, propertyKey));
     return result;
   }
@@ -4833,6 +5077,8 @@ function checkClosureModuleLayout(
     }
     const instance = refineInstanceof(node, truth, base);
     if (instance !== undefined) return instance;
+    const arrayGuard = refineArrayIsArray(node, truth, base);
+    if (arrayGuard !== undefined) return arrayGuard;
     const brand = refinePrivateIn(node, truth, base);
     if (brand !== undefined) return brand;
     const nullable = refineNullBinding(node, truth, base);
@@ -5912,7 +6158,7 @@ function checkClosureModuleLayout(
         "optional-call",
         "general calls through optional chains require reference lowering",
       );
-    const unknown = primitive("unknown");
+    const unknown = unknownType(node);
     const list = arrayOf(unknown, node);
     callArguments(
       node,
@@ -5924,22 +6170,17 @@ function checkClosureModuleLayout(
         rest: true,
       },
       0,
-      options.realmImports !== undefined,
+      true,
     );
-    if (options.realmImports !== undefined) {
-      for (const argument of node.arguments) {
-        const value = argument.kind === "spread" ? argument.value : argument;
-        const type = expressions.get(value);
-        if (type === undefined) throw "general call argument invariant";
-        const kind = types[type]?.kind;
-        if (kind !== "dynamic-result" && kind !== "realm-callable")
-          checkDynamicPayload(
-            type,
-            value,
-            unknown,
-            options.realmImports !== undefined,
-          );
-      }
+    for (const argument of node.arguments) {
+      const value = argument.kind === "spread" ? argument.value : argument;
+      const type = expressions.get(value);
+      if (type === undefined) throw "general call argument invariant";
+      const kind = types[type]?.kind;
+      if (kind === "dynamic-result" || kind === "realm-callable") continue;
+      if (options.realmImports !== undefined || kind === "function")
+        checkDynamicPayload(type, value, unknown, true);
+      else generalOperand(value);
     }
     intrinsics.set(
       node,
@@ -5947,6 +6188,19 @@ function checkClosureModuleLayout(
     );
     invalidateCalls();
     return generalFact("dynamic-result", node);
+  }
+  function inRealmBufferSpan(node: Span): boolean {
+    const spans = options.realmBufferSpans;
+    if (spans === undefined) return false;
+    for (const range of spans) {
+      if (
+        range !== undefined &&
+        node.start >= range.start &&
+        node.end <= range.end
+      )
+        return true;
+    }
+    return false;
   }
   function realmConstruction(
     node: Expression & { readonly kind: "new" },
@@ -6787,6 +7041,17 @@ function checkClosureModuleLayout(
               result = constructor;
               break;
             }
+            const open = openRealmGlobal(node.name);
+            if (open !== undefined) {
+              intrinsics.set(node, "realm-global");
+              result = generalFact(
+                open.kind === "callable" && open.typeName !== true
+                  ? "realm-callable"
+                  : "dynamic-result",
+                node,
+              );
+              break;
+            }
             if (installedNonConstructorGlobals.includes(node.name))
               unsupported(node, "realm-library-global", "unsupported global");
             return fail(node, "UNSUPPORTED", "unsupported global");
@@ -7458,8 +7723,12 @@ function checkClosureModuleLayout(
         case "function-expression":
         case "arrow": {
           const own = signatures.get(node);
+          const contextual =
+            expected !== undefined && types[expected]?.kind === "unknown"
+              ? undefined
+              : expected;
           result = choose(
-            expected ?? (own === undefined ? undefined : typeOf(own)),
+            contextual ?? (own === undefined ? undefined : typeOf(own)),
             "function",
             node,
           );
@@ -7479,6 +7748,17 @@ function checkClosureModuleLayout(
           const signature = types[result];
           if (signature?.kind !== "function")
             throw "callback signature invariant";
+          const selfBinding =
+            node.kind === "function-expression" && node.name !== undefined
+              ? declarations.get(node)
+              : undefined;
+          if (selfBinding !== undefined)
+            cell(
+              selfBinding,
+              { kind: "initialize", value: result },
+              node,
+              owner,
+            );
           const infer =
             node.returnType === undefined && signature.result === voidType;
           const returned = checkFunction(
@@ -7493,12 +7773,15 @@ function checkClosureModuleLayout(
             node.kind === "arrow" ? node.noLegacyArguments : undefined,
             true,
           );
-          if (signature.result === voidType && returned !== voidType)
+          if (signature.result === voidType && returned !== voidType) {
             result = appendType(
               { ...signature, result: returned },
               node,
               "invalid callback result signature",
             );
+            if (selfBinding !== undefined)
+              bindingTypes[selfBinding.id] = result;
+          }
           break;
         }
         case "member": {
@@ -7660,6 +7943,37 @@ function checkClosureModuleLayout(
                 "Optional realm library property access requires optional chain lowering",
                 true,
               );
+            const entry = realmLibraryConstructor(library.realmLibrary);
+            const pinned =
+              entry !== undefined &&
+              ((library.realmConstructor === true &&
+                node.property === "prototype" &&
+                entry.prototype) ||
+                (library.realmConstructor === true
+                  ? entry.statics
+                  : entry.members
+                ).some((member) => {
+                  if (member === undefined) return false;
+                  const fields = member.split("|");
+                  return (
+                    fields[0] === node.property &&
+                    fields[1] !== undefined &&
+                    fields[1] !== ""
+                  );
+                }));
+            if (pinned) {
+              intrinsics.set(node, "realm-library-read");
+              result = libraryRead(library, node.property, node);
+              break;
+            }
+            if (
+              library.realmConstructor === true &&
+              node.property !== "prototype"
+            ) {
+              intrinsics.set(node, "dynamic-object-read");
+              result = generalFact("dynamic-result", node);
+              break;
+            }
             intrinsics.set(node, "realm-library-read");
             result = libraryRead(library, node.property, node);
             break;
@@ -7970,9 +8284,21 @@ function checkClosureModuleLayout(
             target.kind === "identifier" &&
             !references.has(target)
           ) {
-            if (target.name === "ArrayBuffer" || target.name === "DataView") {
+            if (target.name === "ArrayBuffer" && inRealmBufferSpan(node)) {
               result = realmConstruction(node, target, owner);
               break;
+            }
+            if (target.name === "DataView") {
+              const first = node.arguments[0];
+              const realmOwner =
+                first !== undefined &&
+                first.kind !== "spread" &&
+                ungroup(first).kind !== "array" &&
+                types[expression(first, owner)]?.kind === "dynamic-result";
+              if (realmOwner) {
+                result = realmConstruction(node, target, owner);
+                break;
+              }
             }
             const typed = contracts.names.get(target.name);
             if (typed !== undefined && nativeByteView(types[typed])) {
@@ -7994,12 +8320,10 @@ function checkClosureModuleLayout(
             isErrorKind(target.name) &&
             !references.has(target)
           ) {
-            if (node.arguments.length > 1)
-              unsupported(
-                node,
-                "realm-library-construction",
-                "Error options (cause) require the realm Error constructor",
-              );
+            if (node.arguments.length > 1) {
+              result = realmConstruction(node, target, owner);
+              break;
+            }
             for (const argument of node.arguments) {
               if (argument === undefined) throw "error argument invariant";
               const messageType = unionSubset([string, undefinedType], node);
@@ -8234,21 +8558,23 @@ function checkClosureModuleLayout(
             references.has(target) ||
             !isNativeTypedArrayKind(target.name)
           ) {
+            const callee = expression(node.callee, owner);
+            const contract = types[callee];
+            if (
+              contract?.kind === "dynamic-result" ||
+              (contract?.kind === "object" &&
+                contract.realmLibrary !== undefined &&
+                contract.realmConstructor === true)
+            ) {
+              result = generalCall(node, owner);
+              break;
+            }
             if (node.typeArguments.length !== 0)
               fail(
                 node,
                 "UNSUPPORTED",
                 "generic construction requires specialization",
               );
-            const callee = expression(node.callee, owner);
-            const contract = types[callee];
-            if (
-              options.realmImports !== undefined &&
-              contract?.kind === "dynamic-result"
-            ) {
-              result = generalCall(node, owner);
-              break;
-            }
             if (
               contract?.kind === "object" &&
               contract.realmLibrary !== undefined
@@ -8606,8 +8932,11 @@ function checkClosureModuleLayout(
               const source = types[sourceType];
               const index =
                 source?.kind === "object" ? source.stringIndex : undefined;
+              const openSource =
+                source?.kind === "unknown" || isOpenRealmValue(source);
               if (
                 index === undefined &&
+                !openSource &&
                 !(target.property === "keys" && realmAggregate(sourceType))
               ) {
                 if (
@@ -8624,8 +8953,11 @@ function checkClosureModuleLayout(
                   );
               }
               let element = string;
-              if (index !== undefined && target.property !== "keys")
-                element = readDynamicPayload(index.type, node);
+              if (target.property !== "keys")
+                element =
+                  index !== undefined
+                    ? readDynamicPayload(index.type, node)
+                    : generalFact("dynamic-result", node);
               if (target.property === "entries") {
                 const pair: number[] = [string, element];
                 element = realmArray(unionSubset(pair, node), node, pair);
@@ -8739,11 +9071,31 @@ function checkClosureModuleLayout(
               ) {
                 stringIntrinsic = "list-to-string";
               } else {
-                // An unknown value (a caught value, a general result) is
+                // An unknown value (a caught value, a general result, or a
+                // mixed primitive union like boolean | bigint | number) is
                 // converted by the program realm: ToString, or a Symbol's
                 // description.
-                const kind = types[input]?.kind;
-                if (kind !== "unknown" && kind !== "dynamic-result")
+                function isRealmStringable(id: number): boolean {
+                  const t = types[id];
+                  if (t === undefined) return false;
+                  if (t.kind === "union")
+                    return t.members.every(
+                      (m) => m !== undefined && isRealmStringable(m),
+                    );
+                  return (
+                    t.kind === "number" ||
+                    t.kind === "string" ||
+                    t.kind === "boolean" ||
+                    t.kind === "bigint" ||
+                    t.kind === "null" ||
+                    t.kind === "undefined" ||
+                    t.kind === "literal" ||
+                    t.kind === "unknown" ||
+                    t.kind === "dynamic-result" ||
+                    t.kind === "realm-callable"
+                  );
+                }
+                if (!isRealmStringable(input))
                   fail(
                     argument,
                     "UNSUPPORTED",
@@ -9370,6 +9722,23 @@ function checkClosureModuleLayout(
                   "Optional realm library method calls require optional chain lowering",
                   true,
                 );
+              const entry = realmLibraryConstructor(map.realmLibrary);
+              const pinned =
+                entry !== undefined &&
+                (map.realmConstructor === true
+                  ? entry.statics
+                  : entry.members
+                ).some((member) => {
+                  if (member === undefined) return false;
+                  const fields = member.split("|");
+                  return fields[0] === target.property && fields.length > 2;
+                });
+              if (!pinned && map.realmConstructor === true) {
+                intrinsics.set(target, "dynamic-object-read");
+                expressions.set(target, generalFact("dynamic-result", target));
+                result = generalCall(node, owner);
+                break;
+              }
               result = libraryCall(
                 map,
                 target.property,
@@ -10326,6 +10695,23 @@ function checkClosureModuleLayout(
               intrinsics.set(node, "list-slice");
               break;
             }
+            if (isList(obj) && target.property === "concat") {
+              const element = listElement(obj, target.object);
+              const listType = arrayOf(element, node);
+              const argExpected = unionSubset([listType, element], node);
+              for (const argument of node.arguments) {
+                if (argument === undefined) throw "concat argument invariant";
+                const argType = expression(argument, owner, argExpected);
+                if (
+                  !system.assignable(argType, listType) &&
+                  !system.assignable(argType, element)
+                )
+                  requireType(argType, argExpected, argument);
+              }
+              result = listType;
+              intrinsics.set(node, "list-concat");
+              break;
+            }
             if ((isList(obj) || isArray(obj)) && target.property === "join") {
               const optionalString = unionSubset([string, undefinedType], node);
               if (isList(obj)) {
@@ -10351,6 +10737,17 @@ function checkClosureModuleLayout(
                 );
               intrinsics.set(node, isList(obj) ? "list-join" : "array-join");
               result = string;
+              break;
+            }
+            if (
+              isArray(obj) &&
+              target.property === "toString" &&
+              node.arguments.length >= 1 &&
+              options.realmImports !== undefined
+            ) {
+              intrinsics.set(target, "dynamic-object-read");
+              expressions.set(target, generalFact("dynamic-result", target));
+              result = generalCall(node, owner);
               break;
             }
             if (
@@ -10805,11 +11202,7 @@ function checkClosureModuleLayout(
                 signature.realmLibrary +
                 " requires library overload lowering",
             );
-          if (
-            signature?.kind === "realm-callable" ||
-            (options.realmImports !== undefined &&
-              signature?.kind === "dynamic-result")
-          ) {
+          if (isOpenRealmValue(signature)) {
             result = generalCall(node, owner);
             break;
           }
@@ -11835,7 +12228,13 @@ function checkClosureModuleLayout(
                 refine(node.left, !truth, before),
                 node,
               );
-              result = join(left, right, node, expected);
+              const truthyLeft =
+                !truth &&
+                (system.assignable(undefinedType, left) ||
+                  system.assignable(nullType, left))
+                  ? (presentType(left, true) ?? left)
+                  : left;
+              result = join(truthyLeft, right, node, expected);
             }
             break;
           }
@@ -11946,8 +12345,20 @@ function checkClosureModuleLayout(
               ">=",
             ].includes(node.operator)
           ) {
-            requireType(left, number, node.left);
-            requireType(right, number, node.right);
+            let leftVal = left,
+              rightVal = right;
+            if (types[leftVal]?.kind === "dynamic-result") {
+              downcasts.set(node.left, number);
+              expressions.set(node.left, number);
+              leftVal = number;
+            }
+            if (types[rightVal]?.kind === "dynamic-result") {
+              downcasts.set(node.right, number);
+              expressions.set(node.right, number);
+              rightVal = number;
+            }
+            requireType(leftVal, number, node.left);
+            requireType(rightVal, number, node.right);
             if (node.operator === "**") intrinsics.set(node, "math-pow");
             result = ["<", ">", "<=", ">="].includes(node.operator)
               ? boolean
@@ -12504,8 +12915,7 @@ function checkClosureModuleLayout(
       type: number,
     ): void {
       const general =
-        (options.realmImports !== undefined &&
-          types[type]?.kind === "dynamic-result") ||
+        isOpenRealmValue(types[type]) ||
         (unchecked && types[type]?.kind === "unknown");
       if (
         !general &&
@@ -12884,7 +13294,31 @@ function checkClosureModuleLayout(
           const b = binding(node);
           const type = bindingTypes[b.id] ?? typeOf(signature);
           cell(b, { kind: "initialize", value: type }, node, owner);
-          checkFunction(node, node.parameters, node.returnType, body, type);
+          const infer = inferredNamedFunctions.has(node);
+          const returned = checkFunction(
+            node,
+            node.parameters,
+            node.returnType,
+            body,
+            type,
+            infer,
+          );
+          if (infer && returned !== voidType) {
+            const sig = types[type];
+            if (sig?.kind === "function") {
+              const updated = appendType(
+                { ...sig, result: returned },
+                node,
+                "invalid inferred function signature",
+              );
+              bindingTypes[b.id] = updated;
+              const fnId = functions.get(node);
+              const checkedBody =
+                fnId === undefined ? undefined : bodies.get(fnId);
+              if (fnId !== undefined && checkedBody !== undefined)
+                bodies.set(fnId, { ...checkedBody, result: returned });
+            }
+          }
           return 1;
         }
         case "try": {
@@ -13571,6 +14005,7 @@ function checkClosureModuleLayout(
       cViewUses,
       cViews,
       realmImports: options.realmImports,
+      realmBufferSpans: options.realmBufferSpans,
       bodies,
     },
   };

@@ -989,3 +989,53 @@ test("module instances initialize an explicitly typed let without an initializer
   if (statement?.kind === "variable")
     assert.equal(statement.declarations[0]?.initializer?.kind, "unary");
 });
+
+test("typed export default links default functions, classes, expressions and re-exports", () => {
+  const fnDep = input(
+    "fn-dep",
+    "export default function add(a: number, b: number): number { return a + b; }",
+  );
+  const classDep = input(
+    "class-dep",
+    "export default class Box { readonly value: number; constructor(v: number) { this.value = v; } }",
+  );
+  const exprDep = input(
+    "expr-dep",
+    "const answer: number = 40; export default answer;",
+  );
+  const reexportDep = input(
+    "reexport-dep",
+    'export { default } from "fn-dep";',
+    [["fn-dep", "fn-dep"]],
+  );
+  const main = input(
+    "main",
+    `import add from "reexport-dep";
+     import Box from "class-dep";
+     import answer from "expr-dep";
+     export function run(): number {
+       const b = new Box(2);
+       return add(answer, b.value);
+     }`,
+    [
+      ["reexport-dep", "reexport-dep"],
+      ["class-dep", "class-dep"],
+      ["expr-dep", "expr-dep"],
+    ],
+  );
+  const linked = linkModules(
+    [main, reexportDep, fnDep, classDep, exprDep],
+    "main",
+    [],
+    { evaluation: "instance" },
+  );
+  assert.ok(linked.ok, JSON.stringify(linked));
+  const checked = checkClosureModule(linked.value.module);
+  assert.ok(checked.ok, JSON.stringify(checked));
+
+  const dup = input(
+    "dup",
+    "export default function a(): number { return 1; } export default 2;",
+  );
+  assert.equal(linkModules([dup], "dup", []).ok, false);
+});

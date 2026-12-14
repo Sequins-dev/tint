@@ -415,6 +415,7 @@ export {
   callRegisterObjectValue,
   callWideRegisterObjectValue,
   callGeneralValue,
+  constructGeneralValue,
   getObjectValueProperty,
   readObjectValueProperty,
   readDynamicObjectProperty,
@@ -768,6 +769,7 @@ export { installProgramPromiseIntrinsics } from "./promise-intrinsics.ts";
 export {
   ecmascriptConstructorGroups,
   installProgramConstructorGroup,
+  ensureProgramGlobal,
 } from "./program-realm.ts";
 export {
   acceptsPropertyContractValue,

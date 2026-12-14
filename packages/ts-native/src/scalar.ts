@@ -1453,9 +1453,24 @@ export function lowerFunction(
       else throw "optional boolean conversion invariant";
       return wrapped;
     }
-    if (type === "boolean" && sourceType === "optional-boolean") {
+    if (
+      (type === "boolean" && sourceType === "optional-boolean") ||
+      (type === "string" && sourceType === "optional-string") ||
+      (type === "reference" && sourceType === "optional-reference")
+    ) {
       const unwrapped = nextValue++;
-      emitUnwrap(unwrapped, id, "boolean", node);
+      emitUnwrap(unwrapped, id, type, node);
+      return unwrapped;
+    }
+    if (type === "number" && sourceType === "optional-number") {
+      const unwrapped = nextValue++;
+      emit({
+        kind: "optional-value",
+        id: unwrapped,
+        value: id,
+        start: node.start,
+        end: node.end,
+      });
       return unwrapped;
     }
     if (
@@ -1482,7 +1497,8 @@ export function lowerFunction(
                       : sourceType === "optional-reference"
                         ? primitives.fromOptionalBox
                         : undefined;
-        if (target === undefined) throw "primitive boxing contract invariant";
+        if (target === undefined)
+          throw "primitive boxing contract invariant: " + String(sourceType);
         const reference = primitiveCall(target, absent ? [] : [id], node);
         const wrapped = nextValue++;
         emit({
@@ -3034,6 +3050,14 @@ export function lowerFunction(
       return operator === "==="
         ? equal
         : unarySlot("!", equal, "boolean", node);
+    }
+    if (
+      (slots[left] === "primitive" && referenceSlot(slots[right])) ||
+      (slots[right] === "primitive" && referenceSlot(slots[left]))
+    ) {
+      if (operator !== "===" && operator !== "!==")
+        throw "primitive comparison contract invariant";
+      return booleanSlot(operator === "!==", node);
     }
     if (slots[left] === "primitive" || slots[right] === "primitive") {
       if (
@@ -11633,7 +11657,16 @@ export function lowerFunction(
       case "arrow": {
         const target = info(node).functionTarget;
         if (target === undefined) throw "function target invariant";
-        return functionValue(target, node);
+        const selfLocal = info(node).local;
+        if (selfLocal !== undefined) allocateCells(node);
+        const closure = functionValue(target, node);
+        if (selfLocal !== undefined)
+          writeLocal(
+            selfLocal,
+            coerce(load(closure, node), slots[selfLocal], node),
+            node,
+          );
+        return closure;
       }
       case "satisfies": {
         const downcast = info(node).downcast;
@@ -12471,9 +12504,12 @@ export function lowerFunction(
         }
         let left = value(node.left);
         if (node.operator === "&&" || node.operator === "||") {
-          const result = temporary(scalarType(node));
-          store(result, load(left, node.left), node);
+          const resultType = scalarType(node);
+          const result = temporary(resultType);
+          const sameLeft = slots[left] === resultType;
+          if (sameLeft) store(result, load(left, node.left), node);
           const test = truth(left, node.left),
+            keepLeft = sameLeft ? undefined : block(),
             right = block(),
             merge = block();
           const operation = shortCircuit(
@@ -12481,11 +12517,26 @@ export function lowerFunction(
             left,
             right.id,
           );
-          if (operation.evaluateRightWhen) choose(test, right, merge, node);
-          else choose(test, merge, right, node);
+          const leftTarget = keepLeft ?? merge;
+          if (operation.evaluateRightWhen)
+            choose(test, right, leftTarget, node);
+          else choose(test, leftTarget, right, node);
+          if (keepLeft !== undefined) {
+            current = keepLeft;
+            store(
+              result,
+              coerce(load(left, node.left), resultType, node.left),
+              node,
+            );
+            jump(merge.id, node);
+          }
           current = right;
           const r = value(node.right);
-          store(result, load(r, node.right), node);
+          store(
+            result,
+            coerce(load(r, node.right), resultType, node.right),
+            node,
+          );
           jump(merge.id, node);
           current = merge;
           return result;
@@ -14862,6 +14913,49 @@ export function lowerFunction(
             store(index, load(binarySlot("+", index, one, node), node), node);
             jump(head.id, node);
             current = done;
+            return result;
+          }
+          if (builtin === "list-concat") {
+            const receiver = value(target.object),
+              args = node.arguments.map(value),
+              runtime = listRuntime(target.object),
+              output = listRuntime(node),
+              zero = numberSlot(0, node),
+              one = numberSlot(1, node);
+            const result = listValue(output, "create", [zero], node);
+            const appendList = (src: number, srcRuntime: ListRuntime): void => {
+              const len = listValue(srcRuntime, "length", [src], node),
+                idx = numberSlot(0, node),
+                head = block(),
+                visit = block(),
+                done = block();
+              jump(head.id, node);
+              current = head;
+              choose(
+                load(binarySlot("<", idx, len, node), node),
+                visit,
+                done,
+                node,
+              );
+              current = visit;
+              const item = listValue(srcRuntime, "read", [src, idx], node);
+              listCall(output, "push", [result, item], node);
+              store(idx, load(binarySlot("+", idx, one, node), node), node);
+              jump(head.id, node);
+              current = done;
+            };
+            appendList(receiver, runtime);
+            for (let i = 0; i < node.arguments.length; i++) {
+              const argNode = node.arguments[i],
+                argSlot = args[i];
+              if (argNode === undefined || argSlot === undefined) continue;
+              const argElement = info(argNode).listElement;
+              if (argElement !== undefined) {
+                appendList(argSlot, listRuntimeForElement(argElement));
+              } else {
+                listCall(output, "push", [result, argSlot], node);
+              }
+            }
             return result;
           }
           if (builtin === "list-shift" || builtin === "list-unshift") {

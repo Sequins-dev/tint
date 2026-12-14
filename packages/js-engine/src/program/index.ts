@@ -1,10 +1,11 @@
 import {
   channelGlobals,
   consoleGlobals,
+  eventLoopGlobals,
+  eventLoopNodeBuiltinForDependency,
   networkGlobals,
   performanceGlobals,
   streamGlobals,
-  usesPreludeGlobals,
   usesScopedGlobals,
 } from "@tint/compiler/general-globals";
 import {
@@ -319,7 +320,7 @@ export function createGeneralLowering(
     globalPreludes.push({
       module: perfModule,
       neededBy: (source: SourceModule) =>
-        usesPreludeGlobals(source, performanceGlobals),
+        usesScopedGlobals(source, performanceGlobals),
     });
   }
   if (streamsModule !== undefined) {
@@ -400,6 +401,7 @@ export function createGeneralLowering(
     "objectTypeof",
     "generalValueTypeof",
     "callGeneralValue",
+    "constructGeneralValue",
     "realmErrorOperation",
   );
   const loweringRuntimes: RuntimeSource[] = [
@@ -438,7 +440,32 @@ export function createGeneralLowering(
       ): GeneralProgram =>
         lowerGeneralProgram(request, options, true, typedGuests),
     };
+  if (options.nodeEventLoop !== undefined)
+    lowering = {
+      ...lowering,
+      prepareTypedEventLoop: (request: GeneralProgramRequest): GeneralProgram =>
+        lowerGeneralProgram(request, options, false, false, true),
+    };
   return lowering;
+}
+
+function isVoidStartFunction(source: SourceModule, name: string): boolean {
+  for (const statement of source.module.statements) {
+    if (
+      statement !== undefined &&
+      statement.kind === "function" &&
+      statement.exported &&
+      statement.name === name
+    ) {
+      const returnType = statement.returnType;
+      return (
+        returnType !== undefined &&
+        returnType.kind === "named" &&
+        returnType.name === "void"
+      );
+    }
+  }
+  return false;
 }
 
 /** A typed Worker entry (docs/design-worker-runtime.md): the host calls `start`
@@ -455,6 +482,7 @@ function lowerGeneralProgram(
   options: GeneralLoweringOptions,
   typedWorkerEntry: boolean = false,
   typedGuests: boolean = false,
+  typedEventLoopEntry: boolean = false,
 ): GeneralProgram {
   const runtime = options.runtime;
   const workers = options.nodeWorkers;
@@ -490,10 +518,12 @@ function lowerGeneralProgram(
     }
     return seen;
   }
-  const typedGraph = typedWorkerEntry
-    ? applicationGraph([original.entry])
-    : undefined;
+  const typedGraph =
+    typedWorkerEntry || typedEventLoopEntry
+      ? applicationGraph([original.entry])
+      : undefined;
   if (
+    typedWorkerEntry &&
     typedGraph !== undefined &&
     !typedGraph.has(nodeBuiltins.workers.specifier)
   )
@@ -523,7 +553,42 @@ function lowerGeneralProgram(
     return dependents;
   }
   const typedWorkerModules =
-    typedGraph === undefined ? new Set<string>() : workerDependents(typedGraph);
+    !typedWorkerEntry || typedGraph === undefined
+      ? new Set<string>()
+      : workerDependents(typedGraph);
+  const typedEventLoopModules: string[] = [];
+  if (typedEventLoopEntry && typedGraph !== undefined) {
+    const importers = new Map<string, string[]>();
+    const deferred = new Set<string>();
+    const pending: string[] = [];
+    for (const id of typedGraph) {
+      const source = available.get(id);
+      if (source === undefined) continue;
+      let touchesEventLoop =
+        usesScopedGlobals(source, eventLoopGlobals) ||
+        (options.nodeEventLoop?.console !== undefined &&
+          usesScopedGlobals(source, consoleGlobals));
+      for (const [specifier, dependency] of source.dependencies) {
+        if (
+          eventLoopNodeBuiltinForDependency(specifier, dependency) !== undefined
+        )
+          touchesEventLoop = true;
+        const found = importers.get(dependency);
+        if (found === undefined) importers.set(dependency, [source.id]);
+        else found.push(source.id);
+      }
+      if (touchesEventLoop) pending.push(source.id);
+    }
+    if (!pending.includes(original.entry)) pending.push(original.entry);
+    for (let index = 0; index < pending.length; index++) {
+      const id = pending[index];
+      if (id === undefined || deferred.has(id)) continue;
+      deferred.add(id);
+      for (const importer of importers.get(id) ?? [])
+        if (importer !== undefined) pending.push(importer);
+    }
+    for (const id of deferred) typedEventLoopModules.push(id);
+  }
   const typedGuestPlans: TypedGuestPlan[] = [];
   const typedGuestModules: string[] = [];
   if (typedGuests) {
@@ -730,15 +795,30 @@ function lowerGeneralProgram(
   if (mixed !== undefined) generated.push(mixed.typed);
   if (companions !== undefined) generated.push(companions.typed);
   const installers = createGeneralIntrinsicPlan();
-  const typedEntry = typedWorkerEntry
-    ? available.get(original.entry)
-    : undefined;
+  const typedEntry =
+    typedWorkerEntry || typedEventLoopEntry
+      ? available.get(original.entry)
+      : undefined;
   const typedBindings = typedWorkerEntry ? workers?.typedBindings : undefined;
   if (
     typedWorkerEntry &&
     (typedEntry === undefined || typedBindings === undefined)
   )
     return { ok: false, error: "missing typed Worker entry or module binding" };
+  if (
+    typedEventLoopEntry &&
+    (typedEntry === undefined ||
+      options.nodeEventLoop === undefined ||
+      original.start === undefined)
+  )
+    return { ok: false, error: "missing typed event-loop entry" };
+  if (typedEventLoopEntry && typedGraph !== undefined) {
+    for (const id of typedGraph) {
+      const source = available.get(id);
+      if (source !== undefined)
+        installers.addModule(eraseTypeSyntax(source.module));
+    }
+  }
   const checkMethodCalls = request.modules.some(
     (module) =>
       module !== undefined &&
@@ -1185,7 +1265,7 @@ function lowerGeneralProgram(
   }
   const selectedInstallers = installers.installers().slice();
   if (
-    workers !== undefined &&
+    (workers !== undefined || typedEventLoopEntry) &&
     !selectedInstallers.includes("installPromiseIntrinsics")
   )
     selectedInstallers.push("installPromiseIntrinsics");
@@ -1194,6 +1274,24 @@ function lowerGeneralProgram(
     !selectedInstallers.includes("installWebEventIntrinsics")
   )
     selectedInstallers.push("installWebEventIntrinsics");
+  const typedStartVoid =
+    typedEventLoopEntry &&
+    typedEntry !== undefined &&
+    requestStart !== undefined
+      ? isVoidStartFunction(typedEntry, requestStart)
+      : false;
+  if (
+    typedEventLoopEntry &&
+    typedEntry !== undefined &&
+    requestStart !== undefined
+  ) {
+    imports +=
+      "import {" +
+      requestStart +
+      " as typedStart} from " +
+      quoteString(typedEntry.id) +
+      ";\n";
+  }
   if (
     workers !== undefined &&
     !selectedInstallers.includes("installMapIntrinsics")
@@ -1435,6 +1533,8 @@ function lowerGeneralProgram(
     eventsIndex,
     streamIndex,
     channelsIndex,
+    typedEventLoopEntry,
+    typedStartVoid,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1811,6 +1911,23 @@ function lowerGeneralProgram(
             module: typedBindings,
             name: "Worker",
             factory: "constructWorker",
+          },
+        ],
+      };
+    }
+    if (
+      typedEventLoopEntry &&
+      typedEntry !== undefined &&
+      requestStart !== undefined &&
+      typedEventLoopModules.length > 0
+    ) {
+      value = {
+        ...value,
+        workerEvaluation: [
+          {
+            entry: typedEntry.id,
+            start: requestStart,
+            modules: typedEventLoopModules,
           },
         ],
       };
@@ -2356,6 +2473,8 @@ function generalHostSource(
   eventsIndex: number = -1,
   streamIndex: number = -1,
   channelsIndex: number = -1,
+  typedEventLoopEntry: boolean = false,
+  typedStartVoid: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -3567,7 +3686,18 @@ ${edges}
          perfIndex < 0 ? undefined : "ensurePerfPrelude",
        )
  }
- ${workers === undefined ? "" : "if(threadId!==0&&control?.stopRequested()!==true)workerHost?.notifyOnline();"}
+ ${
+   typedEventLoopEntry
+     ? `let status=0;
+ try{${typedStartVoid ? "typedStart();" : "status=typedStart();"}}catch(error){if(isFatalEngineAbort(error))throw error;if(isUnsupportedExecutionAbort(error)||realm.unsupported)return reportUnsupported();if(!handleUncaught(error,"uncaughtException")){notifyExit(fatalStatus);return fatalStatus;}}
+ if(realm.unsupported)return reportUnsupported();
+ if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}
+ if(realm.unsupported)return reportUnsupported();
+ if(failed){notifyExit(fatalStatus);return fatalStatus;}
+ if(!drainBeforeExit()){if(realm.unsupported)return reportUnsupported();notifyExit(fatalStatus);return fatalStatus;}
+ notifyExit(status);
+ return status;`
+     : `${workers === undefined ? "" : "if(threadId!==0&&control?.stopRequested()!==true)workerHost?.notifyOnline();"}
  ${
    workers === undefined
      ? ""
@@ -3599,7 +3729,8 @@ ${edges}
  if(realm.unsupported)return reportUnsupported();
  if(failed){notifyExit(fatalStatus);return fatalStatus;}
  ${workers === undefined ? "" : 'if(threadId!==0){if(!runLoop("callback")){notifyExit(fatalStatus);return fatalStatus;}return failed?fatalStatus:0;}'}
- ${invoke}
+ ${invoke}`
+ }
  ${eventCleanup}
 }
 `;

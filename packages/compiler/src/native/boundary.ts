@@ -274,5 +274,10 @@ export interface GeneralLowering {
     request: GeneralProgramRequest,
     typedGuests: boolean,
   ) => GeneralProgram;
+  /** Wrap a typed entry with the Node event-loop host and any needed lazy
+   * Web-global preludes while keeping application modules on the typed path. */
+  readonly prepareTypedEventLoop?: (
+    request: GeneralProgramRequest,
+  ) => GeneralProgram;
   readonly lower: (request: GeneralProgramRequest) => GeneralProgram;
 }

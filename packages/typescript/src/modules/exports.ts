@@ -135,6 +135,93 @@ export function describeModuleExportDeclaration(
           });
       }
     }
+  } else if (statement.kind === "export-default") {
+    if (
+      state.exports.some(
+        (item) =>
+          item !== undefined &&
+          item.name === "default" &&
+          item.namespace === "value",
+      )
+    )
+      fail(state.source.id, statement, "duplicate export: default");
+    const value = statement.value;
+    if (statement.declaration && value.kind === "function-expression") {
+      const identity =
+        value.name !== undefined
+          ? state.values.get(value.name)
+          : names.values.get("default");
+      if (identity === undefined)
+        fail(
+          state.source.id,
+          statement,
+          "missing module default value identity",
+        );
+      state.exports.push({
+        module: state.source.id,
+        name: "default",
+        namespace: "value",
+        identity,
+      });
+    } else if (statement.declaration && value.kind === "class-expression") {
+      const className = value.definition.name;
+      const identity =
+        className !== undefined
+          ? state.values.get(className)
+          : names.values.get("default");
+      if (identity === undefined)
+        fail(
+          state.source.id,
+          statement,
+          "missing module default class identity",
+        );
+      if (className !== undefined) {
+        if (state.types.has(className))
+          fail(
+            state.source.id,
+            statement,
+            "duplicate module type: " + className,
+          );
+        state.types.set(className, identity);
+      }
+      state.exports.push({
+        module: state.source.id,
+        name: "default",
+        namespace: "value",
+        identity,
+      });
+      state.exports.push({
+        module: state.source.id,
+        name: "default",
+        namespace: "type",
+        identity,
+      });
+    } else {
+      const identity = names.values.get("default");
+      if (identity === undefined)
+        fail(
+          state.source.id,
+          statement,
+          "missing module default value identity",
+        );
+      state.exports.push({
+        module: state.source.id,
+        name: "default",
+        namespace: "value",
+        identity,
+      });
+      if (value.kind === "identifier") {
+        const typeIdentity =
+          state.types.get(value.name) ?? names.types.get(value.name);
+        if (typeIdentity !== undefined)
+          state.exports.push({
+            module: state.source.id,
+            name: "default",
+            namespace: "type",
+            identity: typeIdentity,
+          });
+      }
+    }
   }
 }
 /** Describe bound declarations using explicit caller identities; no native preparation. */
