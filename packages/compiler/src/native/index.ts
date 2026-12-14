@@ -1743,18 +1743,22 @@ function expandDynamicObjectRealm(
         weakBindings.push(operation);
     }
   }
+  const hasGeneralViews = runtimes.some(
+    (source) => source?.namespace === "general-object-views",
+  );
   const existingObjectsIndex = runtimes.findIndex(
     (source) => source?.module === objects,
   );
   if (existingObjectsIndex < 0)
     runtimes.push({
       module: objects,
-      namespace: needGeneralViews
-        ? "general-object-views"
-        : "dynamic-object-views",
+      namespace:
+        needGeneralViews && !hasGeneralViews
+          ? "general-object-views"
+          : "dynamic-object-views",
       retainedExports: retained,
     });
-  else if (needGeneralViews) {
+  else if (needGeneralViews && !hasGeneralViews) {
     const existing = runtimes[existingObjectsIndex];
     if (existing !== undefined) {
       const merged = existing.retainedExports?.slice() ?? [];
