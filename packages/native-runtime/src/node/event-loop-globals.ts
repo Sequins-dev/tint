@@ -22,6 +22,7 @@ import {
   getProperty,
   isArrayValue,
   isCallableObject,
+  markWebEventTrusted,
   newPromiseCapability,
   numberValue,
   registeredSymbol,
@@ -45,6 +46,7 @@ import type {
 } from "../event-loop.ts";
 import type { ReactorEventLoop } from "../event-loop-reactor.ts";
 import {
+  installNodeEventTrusted,
   installNodeScheduling,
   installNodeTimingScheduling,
   processWarningDispatch,
@@ -1941,6 +1943,13 @@ export function installNodeEventLoopGlobals(
       throw new TypeError("FATAL_ASYNC_HOOK_ERROR");
     }),
   });
+  installNodeEventTrusted(
+    callable((_receiver, args): unknown => {
+      const target = viewObjectValue(args[0], global);
+      if (target !== undefined) markWebEventTrusted(target);
+      return args[0];
+    }),
+  );
   let timeOriginWall = -1;
   if (reactor !== undefined) {
     const wallClock = realm.wallClockMilliseconds;

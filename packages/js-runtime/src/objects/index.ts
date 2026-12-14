@@ -823,6 +823,7 @@ export {
   createWebCustomEvent,
   createWebMessageEvent,
   finishWebEventDispatch,
+  markWebEventTrusted,
   getWebEventTargetState,
   initWebEventTarget,
   installWebEventIntrinsics,

@@ -283,6 +283,8 @@ function unsupportedObject(object: ScriptObject): boolean {
   return (
     exotic.internalPromiseData !== undefined ||
     exotic.internalProxyData !== undefined ||
+    exotic.internalURL !== undefined ||
+    exotic.internalURLParameters !== undefined ||
     exotic.internalWeakData !== undefined ||
     exotic.internalGeneratorData !== undefined ||
     exotic.internalAsyncGeneratorData !== undefined ||

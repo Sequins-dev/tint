@@ -1,0 +1,156 @@
+{
+  "spec": "ECMA-429 (WinterTC Minimum Common Web Platform API)",
+  "repoUrl": "https://github.com/web-platform-tests/wpt.git",
+  "commit": "c154e12b61df783fb65da501f1b414c4a35db3bb",
+  "defaultCheckoutDir": ".tint-bootstrap/wpt",
+  "sparsePaths": [
+    "/resources/testharness.js",
+    "/resources/WebIDLParser.js",
+    "/resources/idlharness.js",
+    "/common",
+    "/url",
+    "/urlpattern",
+    "/encoding",
+    "/html/webappapis/atob",
+    "/html/webappapis/timers",
+    "/html/webappapis/microtask-queuing",
+    "/html/webappapis/structured-clone",
+    "/dom/abort",
+    "/dom/events",
+    "/streams",
+    "/compression",
+    "/console",
+    "/FileAPI",
+    "/fetch/api",
+    "/fetch/data-urls/resources",
+    "/WebCryptoAPI",
+    "/hr-time",
+    "/user-timing",
+    "/performance-timeline",
+    "/websockets",
+    "/eventsource",
+    "/webmessaging",
+    "/webidl/ecmascript-binding/es-exceptions"
+  ],
+  "slices": {
+    "atob": {
+      "dir": "html/webappapis/atob",
+      "apis": ["atob", "btoa"],
+      "nodeEventLoop": false
+    },
+    "url": {
+      "dir": "url",
+      "apis": ["URL", "URLSearchParams"],
+      "nodeEventLoop": true
+    },
+    "urlpattern": {
+      "dir": "urlpattern",
+      "apis": ["URLPattern"],
+      "nodeEventLoop": false
+    },
+    "encoding": {
+      "dir": "encoding",
+      "apis": [
+        "TextEncoder",
+        "TextDecoder",
+        "TextEncoderStream",
+        "TextDecoderStream"
+      ],
+      "nodeEventLoop": true
+    },
+    "abort": {
+      "dir": "dom/abort",
+      "apis": ["AbortController", "AbortSignal"],
+      "nodeEventLoop": true
+    },
+    "events": {
+      "dir": "dom/events",
+      "apis": ["Event", "EventTarget", "CustomEvent"],
+      "nodeEventLoop": false
+    },
+    "es-exceptions": {
+      "dir": "webidl/ecmascript-binding/es-exceptions",
+      "apis": ["DOMException"],
+      "nodeEventLoop": false
+    },
+    "timers": {
+      "dir": "html/webappapis/timers",
+      "apis": ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+      "nodeEventLoop": true
+    },
+    "microtask": {
+      "dir": "html/webappapis/microtask-queuing",
+      "apis": ["queueMicrotask"],
+      "nodeEventLoop": true
+    },
+    "structured-clone": {
+      "dir": "html/webappapis/structured-clone",
+      "apis": ["structuredClone"],
+      "nodeEventLoop": true
+    },
+    "console": {
+      "dir": "console",
+      "apis": ["console"],
+      "nodeEventLoop": true
+    },
+    "hr-time": {
+      "dir": "hr-time",
+      "apis": ["performance", "Performance"],
+      "nodeEventLoop": true
+    },
+    "streams": {
+      "dir": "streams",
+      "apis": ["ReadableStream", "WritableStream", "TransformStream"],
+      "nodeEventLoop": true
+    },
+    "compression": {
+      "dir": "compression",
+      "apis": ["CompressionStream", "DecompressionStream"],
+      "nodeEventLoop": true
+    },
+    "fileapi": {
+      "dir": "FileAPI",
+      "apis": ["Blob", "File"],
+      "nodeEventLoop": true
+    },
+    "fetch": {
+      "dir": "fetch/api",
+      "apis": ["fetch", "Headers", "Request", "Response", "FormData"],
+      "nodeEventLoop": true
+    },
+    "webcrypto": {
+      "dir": "WebCryptoAPI",
+      "apis": ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"],
+      "nodeEventLoop": true
+    },
+    "webmessaging": {
+      "dir": "webmessaging",
+      "apis": ["MessageChannel", "MessagePort", "MessageEvent"],
+      "nodeEventLoop": true
+    }
+  },
+  "extraSlices": {
+    "user-timing": {
+      "dir": "user-timing",
+      "apis": ["PerformanceMark", "PerformanceMeasure"],
+      "nodeEventLoop": true
+    },
+    "performance-timeline": {
+      "dir": "performance-timeline",
+      "apis": ["PerformanceEntry", "PerformanceObserver"],
+      "nodeEventLoop": true
+    },
+    "websockets": {
+      "dir": "websockets",
+      "apis": ["WebSocket", "CloseEvent"],
+      "nodeEventLoop": true,
+      "localServer": true
+    },
+    "eventsource": {
+      "dir": "eventsource",
+      "apis": ["EventSource"],
+      "nodeEventLoop": true,
+      "localServer": true
+    }
+  }
+}

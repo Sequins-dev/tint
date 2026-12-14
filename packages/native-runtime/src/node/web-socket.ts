@@ -9,6 +9,7 @@ import {
   CloseEvent,
   ErrorEvent,
   EventHandler,
+  markTrusted,
   MessageEvent,
 } from "./web-network-events.ts";
 
@@ -207,7 +208,7 @@ export class WebSocket extends EventTarget {
   #sendChain: Promise<void> = Promise.resolve();
   #pendingAsyncSends = 0;
   #closingTimer: TintTimerHandle | null = null;
-  constructor(input: string | URL, protocols: string | readonly string[] = []) {
+  constructor(input: string | URL, protocols: unknown = []) {
     super();
     let url: URL;
     try {
@@ -222,13 +223,50 @@ export class WebSocket extends EventTarget {
       url.href.includes("#")
     )
       throw new DOMException("Invalid WebSocket URL", "SyntaxError");
-    const names =
-      typeof protocols === "string"
-        ? [protocols]
-        : Array.from(protocols, String);
+    let rawProtocols: unknown = protocols;
+    if (
+      typeof protocols === "object" &&
+      protocols !== null &&
+      !(Symbol.iterator in protocols)
+    ) {
+      const candidate = Reflect.get(protocols, "protocols");
+      rawProtocols = candidate === undefined ? [] : candidate;
+    }
+    const names: string[] = [];
+    if (typeof rawProtocols === "string") {
+      names.push(rawProtocols);
+    } else if (Array.isArray(rawProtocols)) {
+      for (let i = 0; i < rawProtocols.length; i++) {
+        names.push(String(rawProtocols[i]));
+      }
+    } else if (
+      typeof rawProtocols === "object" &&
+      rawProtocols !== null &&
+      Symbol.iterator in rawProtocols
+    ) {
+      const getIter = Reflect.get(rawProtocols, Symbol.iterator);
+      if (typeof getIter === "function") {
+        const iterator: unknown = getIter.call(rawProtocols);
+        if (typeof iterator === "object" && iterator !== null) {
+          const next = Reflect.get(iterator, "next");
+          if (typeof next === "function") {
+            for (;;) {
+              const step: unknown = next.call(iterator);
+              if (
+                typeof step !== "object" ||
+                step === null ||
+                Boolean(Reflect.get(step, "done"))
+              )
+                break;
+              names.push(String(Reflect.get(step, "value")));
+            }
+          }
+        }
+      }
+    }
     if (
       names.some((name) => !protocolToken.test(name)) ||
-      new Set(names).size !== names.length
+      new Set(names.map((name) => name.toLowerCase())).size !== names.length
     )
       throw new DOMException("Invalid WebSocket protocols", "SyntaxError");
     this.url = url.href;
@@ -321,7 +359,7 @@ export class WebSocket extends EventTarget {
         else this.#fail();
       });
       this.#state = this.OPEN;
-      this.dispatchEvent(new Event("open"));
+      this.dispatchEvent(markTrusted(new Event("open")));
       if (head.byteLength !== 0) this.#receive(head);
       if (this.#socket !== null) socket.resume();
     });
@@ -514,17 +552,21 @@ export class WebSocket extends EventTarget {
     this.#closeReceived = false;
     this.#clearState();
     this.dispatchEvent(
-      new ErrorEvent("error", {
-        message: message ?? "WebSocket error",
-        error: cause ?? null,
-      }),
+      markTrusted(
+        new ErrorEvent("error", {
+          message: message ?? "WebSocket error",
+          error: cause ?? null,
+        }),
+      ),
     );
     this.dispatchEvent(
-      new CloseEvent("close", {
-        code: 1006,
-        reason: "",
-        wasClean: false,
-      }),
+      markTrusted(
+        new CloseEvent("close", {
+          code: 1006,
+          reason: "",
+          wasClean: false,
+        }),
+      ),
     );
   }
   #closed(): void {
@@ -537,11 +579,13 @@ export class WebSocket extends EventTarget {
     this.#socket = null;
     this.#clearState();
     this.dispatchEvent(
-      new CloseEvent("close", {
-        code: this.#code,
-        reason: this.#reason,
-        wasClean: this.#closeSent && this.#closeReceived,
-      }),
+      markTrusted(
+        new CloseEvent("close", {
+          code: this.#code,
+          reason: this.#reason,
+          wasClean: this.#closeSent && this.#closeReceived,
+        }),
+      ),
     );
   }
   #fillHeaderScratch(count: number): Uint8Array {
@@ -816,7 +860,9 @@ export class WebSocket extends EventTarget {
                 : head.subarray(payloadStart, payloadEnd),
             ]);
           }
-          this.dispatchEvent(new MessageEvent("message", { data, origin }));
+          this.dispatchEvent(
+            markTrusted(new MessageEvent("message", { data, origin })),
+          );
           continue;
         }
         this.#chunkHead = chunkHead;
@@ -895,7 +941,9 @@ export class WebSocket extends EventTarget {
               ? payload.buffer
               : copyArrayBuffer(payload);
       this.dispatchEvent(
-        new MessageEvent("message", { data, origin: this.#origin }),
+        markTrusted(
+          new MessageEvent("message", { data, origin: this.#origin }),
+        ),
       );
       return;
     }
@@ -918,7 +966,7 @@ export class WebSocket extends EventTarget {
             ? bytes.buffer
             : copyArrayBuffer(bytes);
     this.dispatchEvent(
-      new MessageEvent("message", { data, origin: this.#origin }),
+      markTrusted(new MessageEvent("message", { data, origin: this.#origin })),
     );
   }
 }

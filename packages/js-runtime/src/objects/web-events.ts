@@ -20,8 +20,17 @@ import {
 } from "./iteration.ts";
 import { enqueueScriptJob } from "./jobs.ts";
 import {
+  configurableField,
+  enumerableField,
+  getField,
+  setField,
+  valueField,
+  writableField,
+} from "../descriptors/index.ts";
+import {
   createConstructorObject,
   createObject,
+  defineOwnProperty,
   ensureExoticSlots,
   exoticSlots,
   getProperty,
@@ -82,7 +91,7 @@ interface EventState {
   readonly detail: unknown;
   readonly custom: boolean;
   readonly timeStamp: number;
-  readonly trusted: boolean;
+  trusted: boolean;
   target: RealmObject | null;
   currentTarget: RealmObject | null;
   dispatching: boolean;
@@ -356,6 +365,11 @@ export function finishWebEventDispatch(eventObject: RealmObject): void {
   state.passive = false;
 }
 
+export function markWebEventTrusted(eventObject: RealmObject): void {
+  const state = exoticSlots(eventObject).internalWebEvents?.event;
+  if (state !== undefined) state.trusted = true;
+}
+
 export function installWebEventIntrinsics(
   global: RealmObject,
   realm: ErrorRealm,
@@ -516,17 +530,64 @@ export function installWebEventIntrinsics(
   );
   realm.constructors.set("dom-exception", domConstructor);
   realm.prototypes.set("dom-exception", exceptionPrototype);
-  getter(
+  function enumerableGetter(
+    prototype: RealmObject,
+    name: string,
+    get: ObjectCall<unknown>,
+  ): void {
+    defineOwnProperty<ScriptPropertyKey, unknown>(
+      prototype,
+      name,
+      {
+        fields: getField | setField | enumerableField | configurableField,
+        value: undefined,
+        writable: false,
+        get: builtinFunction(
+          realm.functionPrototype,
+          "get " + name,
+          0,
+          get,
+          hooks,
+        ),
+        set: undefined,
+        enumerable: true,
+        configurable: true,
+      },
+      hooks,
+    );
+  }
+  function webIdlConstant(
+    target: RealmObject,
+    key: string,
+    value: number,
+  ): void {
+    defineOwnProperty<ScriptPropertyKey, unknown>(
+      target,
+      key,
+      {
+        fields:
+          valueField | writableField | enumerableField | configurableField,
+        value,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+        get: undefined,
+        set: undefined,
+      },
+      hooks,
+    );
+  }
+  enumerableGetter(
     exceptionPrototype,
     "name",
     (receiver, _args): unknown => exception(receiver).name,
   );
-  getter(
+  enumerableGetter(
     exceptionPrototype,
     "message",
     (receiver, _args): unknown => exception(receiver).message,
   );
-  getter(exceptionPrototype, "code", (receiver, _args): unknown => {
+  enumerableGetter(exceptionPrototype, "code", (receiver, _args): unknown => {
     const name = exception(receiver).name;
     if (
       name === "DOMStringSizeError" ||
@@ -539,9 +600,111 @@ export function installWebEventIntrinsics(
   for (let index = 0; index < exceptionConstants.length; index++) {
     const key = exceptionConstants[index];
     if (key === undefined) continue;
-    builtinProperty(domConstructor, key, index + 1, false, false, hooks);
-    builtinProperty(exceptionPrototype, key, index + 1, false, false, hooks);
+    webIdlConstant(domConstructor, key, index + 1);
+    webIdlConstant(exceptionPrototype, key, index + 1);
   }
+
+  // WHATWG HTML forgiving-base64 `btoa` / `atob` globals (WinterTC ECMA-429).
+  const base64Alphabet =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function base64DecodeChar(code: number): number {
+    if (code >= 65 && code <= 90) return code - 65;
+    if (code >= 97 && code <= 122) return code - 71;
+    if (code >= 48 && code <= 57) return code + 4;
+    if (code === 43) return 62;
+    if (code === 47) return 63;
+    return -1;
+  }
+  method(global, "btoa", "btoa", 1, (_receiver, args): unknown => {
+    if (args.length === 0) return typeError();
+    const input = text(args[0]);
+    const len = input.length;
+    for (let i = 0; i < len; i++) {
+      if (input.charCodeAt(i) > 0xff) {
+        throw domException(
+          "The string to be encoded contains characters outside of the Latin1 range.",
+          "InvalidCharacterError",
+        );
+      }
+    }
+    let out = "";
+    let i = 0;
+    for (; i + 2 < len; i += 3) {
+      const triple =
+        (input.charCodeAt(i) << 16) |
+        (input.charCodeAt(i + 1) << 8) |
+        input.charCodeAt(i + 2);
+      out +=
+        base64Alphabet.charAt((triple >>> 18) & 63) +
+        base64Alphabet.charAt((triple >>> 12) & 63) +
+        base64Alphabet.charAt((triple >>> 6) & 63) +
+        base64Alphabet.charAt(triple & 63);
+    }
+    const rem = len - i;
+    if (rem === 1) {
+      const b0 = input.charCodeAt(i);
+      out +=
+        base64Alphabet.charAt(b0 >>> 2) +
+        base64Alphabet.charAt((b0 & 3) << 4) +
+        "==";
+    } else if (rem === 2) {
+      const b0 = input.charCodeAt(i);
+      const b1 = input.charCodeAt(i + 1);
+      out +=
+        base64Alphabet.charAt(b0 >>> 2) +
+        base64Alphabet.charAt(((b0 & 3) << 4) | (b1 >>> 4)) +
+        base64Alphabet.charAt((b1 & 15) << 2) +
+        "=";
+    }
+    return out;
+  });
+  method(global, "atob", "atob", 1, (_receiver, args): unknown => {
+    if (args.length === 0) return typeError();
+    const raw = text(args[0]);
+    let cleaned = "";
+    for (let i = 0; i < raw.length; i++) {
+      const code = raw.charCodeAt(i);
+      if (
+        code === 0x09 ||
+        code === 0x0a ||
+        code === 0x0c ||
+        code === 0x0d ||
+        code === 0x20
+      )
+        continue;
+      cleaned += raw.charAt(i);
+    }
+    let len = cleaned.length;
+    if (len % 4 === 0) {
+      if (len > 0 && cleaned.charCodeAt(len - 1) === 61) len--;
+      if (len > 0 && cleaned.charCodeAt(len - 1) === 61) len--;
+    }
+    if (len % 4 === 1) {
+      throw domException(
+        "The string to be decoded is not correctly encoded.",
+        "InvalidCharacterError",
+      );
+    }
+    let out = "";
+    let buffer = 0;
+    let bits = 0;
+    for (let i = 0; i < len; i++) {
+      const val = base64DecodeChar(cleaned.charCodeAt(i));
+      if (val < 0) {
+        throw domException(
+          "The string to be decoded is not correctly encoded.",
+          "InvalidCharacterError",
+        );
+      }
+      buffer = (buffer << 6) | val;
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        out += String.fromCharCode((buffer >>> bits) & 0xff);
+      }
+    }
+    return out;
+  });
 
   const eventPrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
@@ -581,6 +744,29 @@ export function installWebEventIntrinsics(
       canceled: false,
     };
   }
+  const isTrustedGetter = builtinFunction(
+    realm.functionPrototype,
+    "get isTrusted",
+    0,
+    (r, _a): unknown => event(r).trusted,
+    hooks,
+  );
+  function defineIsTrustedOwn(object: RealmObject): void {
+    defineOwnProperty<ScriptPropertyKey, unknown>(
+      object,
+      "isTrusted",
+      {
+        fields: getField | setField | enumerableField | configurableField,
+        value: undefined,
+        writable: false,
+        get: isTrustedGetter,
+        set: undefined,
+        enumerable: true,
+        configurable: false,
+      },
+      hooks,
+    );
+  }
   const eventConstructor = constructor(
     "Event",
     1,
@@ -593,6 +779,7 @@ export function installWebEventIntrinsics(
         false,
         false,
       );
+      defineIsTrustedOwn(object);
     },
   );
   realm.constructors.set("event", eventConstructor);
@@ -609,6 +796,7 @@ export function installWebEventIntrinsics(
         true,
         false,
       );
+      defineIsTrustedOwn(object);
     },
   );
   realm.constructors.set("custom-event", customEventConstructor);
@@ -662,6 +850,7 @@ export function installWebEventIntrinsics(
         source: rawSource === undefined ? null : rawSource,
         ports: portsArray,
       };
+      defineIsTrustedOwn(object);
     },
   );
   realm.constructors.set("message-event", messageEventConstructor);
@@ -718,7 +907,6 @@ export function installWebEventIntrinsics(
     "defaultPrevented",
     (r, _a): unknown => event(r).canceled,
   );
-  getter(eventPrototype, "isTrusted", (r, _a): unknown => event(r).trusted);
   getter(eventPrototype, "timeStamp", (r, _a): unknown => event(r).timeStamp);
   getter(eventPrototype, "eventPhase", (r, _a): unknown =>
     event(r).dispatching ? 2 : 0,
@@ -1320,6 +1508,7 @@ export function installWebEventIntrinsics(
     unlinkFromSources(object, state);
     const abortEvent = createObject<ScriptPropertyKey, unknown>(eventPrototype);
     eventSlots(abortEvent).event = eventRecord("abort", undefined, false, true);
+    defineIsTrustedOwn(abortEvent);
     dispatch(object, abortEvent);
   }
   function abort(

@@ -1,0 +1,1390 @@
+{
+  "spec": "WPT Extra Supported Slices (Non-WinterTC)",
+  "group": "extra",
+  "wptCommit": "c154e12b61df783fb65da501f1b414c4a35db3bb",
+  "generatedAt": "2026-12-14T15:06:27.254Z",
+  "slices": [
+    {
+      "slice": "user-timing",
+      "dir": "user-timing",
+      "apis": [
+        "PerformanceMark",
+        "PerformanceMeasure"
+      ],
+      "totalDiscovered": 21,
+      "runnable": 20,
+      "skipped": 1,
+      "filesPassed": 20,
+      "filesFailed": 0,
+      "subtestsPassed": 81,
+      "subtestsFailed": 0,
+      "buildMs": 387323,
+      "outcomes": [
+        {
+          "file": "user-timing/idlharness.any.js",
+          "slice": "user-timing",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/buffered-flag.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/case-sensitivity.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_all_marks.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_all_measures.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_non_existent_mark.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_non_existent_measure.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_one_mark.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/clear_one_measure.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/entry_type.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/mark-entry-constructor.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/mark-errors.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 10,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/mark-l3.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/mark-measure-return-objects.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/mark.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 22,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/measure_syntax_err.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/measure-l3.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/measure-with-dict.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/structured-serialize-detail.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 9,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/supported-usertiming-types.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "user-timing/user_timing_exists.any.js",
+          "slice": "user-timing",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "performance-timeline",
+      "dir": "performance-timeline",
+      "apis": [
+        "PerformanceEntry",
+        "PerformanceObserver"
+      ],
+      "totalDiscovered": 21,
+      "runnable": 18,
+      "skipped": 3,
+      "filesPassed": 18,
+      "filesFailed": 0,
+      "subtestsPassed": 36,
+      "subtestsFailed": 0,
+      "buildMs": 387323,
+      "outcomes": [
+        {
+          "file": "performance-timeline/case-sensitivity.any.js",
+          "slice": "performance-timeline",
+          "status": "skipped",
+          "skipReason": "requires-browser-resource-timing",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/droppedentriescount.any.js",
+          "slice": "performance-timeline",
+          "status": "skipped",
+          "skipReason": "requires-wpt-http-server",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/idlharness.any.js",
+          "slice": "performance-timeline",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/buffered-flag-after-timeout.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/buffered-flag-observer.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/buffered-flag-with-entryTypes-observer.tentative.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/multiple-buffered-flag-observers.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/observer-buffered-false.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/performanceentry-tojson.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-callback-mutate.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-disconnect-removes-observed-types.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-disconnect.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-entries-sort.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-getentries.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-mark-measure.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-observe-repeated-type.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-observe-type.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-observe.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/po-takeRecords.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/supportedEntryTypes.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "performance-timeline/webtiming-resolution.any.js",
+          "slice": "performance-timeline",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "websockets",
+      "dir": "websockets",
+      "apis": [
+        "WebSocket",
+        "CloseEvent"
+      ],
+      "totalDiscovered": 80,
+      "runnable": 65,
+      "skipped": 15,
+      "filesPassed": 65,
+      "filesFailed": 0,
+      "subtestsPassed": 87,
+      "subtestsFailed": 0,
+      "buildMs": 387323,
+      "outcomes": [
+        {
+          "file": "websockets/bufferedAmount-unchanged-by-sync-xhr.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-browser-worker-api",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/constructor/target-address-space.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-browser-private-network-access",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-blocked-port.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-browser-pac-proxy",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-on-worker-shutdown.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-browser-worker-api",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/idlharness.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/mixed-content.https.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "requires-browser-https-context",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/abort.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/backpressure-receive.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/backpressure-send.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/close.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/constructor.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/read.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/remote-close.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/websocket-error.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/stream/tentative/write.any.js",
+          "slice": "websockets",
+          "status": "skipped",
+          "skipReason": "unimplemented-tentative-subspec:WebSocketStream",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/basic-auth.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/binaryType-wrong-value.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-1000-reason.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-1000-verify-code.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-1000.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-1005-verify-code.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-1005.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-2999-reason.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-3000-reason.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-3000-verify-code.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-4999-reason.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-delayed.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/close-invalid.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-onlyReason.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-readyState-Closed.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-readyState-Closing.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-Reason-124Bytes.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-reason-unpaired-surrogates.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-server-initiated-close.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Close-undefined.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/constructor/option-bag.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/constructor/third-param-ignored.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/constructor.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-asciiSep-protocol-string.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-extensions-empty.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-http-urls.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-invalid-urls.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 8,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-non-absolute-url.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-nonAscii-protocol-string.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-protocol-with-space.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-protocols-repeated-case-insensitive.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-protocols-repeated.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-url-with-space.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-array-protocols.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-binaryType-blob.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-protocol-empty.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-protocol-setCorrectly.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-protocol-string.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url-protocol.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Create-valid-url.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/eventhandlers.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/interfaces/WebSocket/close/close-connecting-async.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/referrer.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-0byte-data.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-65K-data.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-before-open.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-65K-arraybuffer.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybuffer.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-float16.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-float32.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-float64.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-int16-offset.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-int32.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-int8.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-uint16-offset-length.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-uint32-offset.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-uint8-offset-length.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-arraybufferview-uint8-offset.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-binary-blob.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-data.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/send-many-64K-messages-with-backpressure.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-null.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-paired-surrogates.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-unicode-data.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "websockets/Send-unpaired-surrogates.any.js",
+          "slice": "websockets",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "eventsource",
+      "dir": "eventsource",
+      "apis": [
+        "EventSource"
+      ],
+      "totalDiscovered": 38,
+      "runnable": 38,
+      "skipped": 0,
+      "filesPassed": 36,
+      "filesFailed": 2,
+      "subtestsPassed": 41,
+      "subtestsFailed": 2,
+      "buildMs": 387323,
+      "outcomes": [
+        {
+          "file": "eventsource/dedicated-worker/eventsource-constructor-no-new.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/event-data.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-constructor-empty-url.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-constructor-url-bogus.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-cross-origin-redirect-origin.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-eventtarget.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-onmessage-trusted.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-onmessage.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-onopen.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-prototype.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/eventsource-url.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-bom-2.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-bom-split.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-bom-utf-16.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-bom.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-comments.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-data-before-final-empty-line.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-data.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-event-empty.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-event.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-id-2.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-id-redirect.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-id.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-parsing.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-retry-bogus-2.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-retry-bogus.any.js",
+          "slice": "eventsource",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "EventSource: \"retry\" field (bogus)",
+              "status": 1,
+              "message": "assert_true: expected true got false"
+            }
+          ]
+        },
+        {
+          "file": "eventsource/format-field-retry-empty.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-field-retry.any.js",
+          "slice": "eventsource",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "EventSource: \"retry\" field",
+              "status": 1,
+              "message": "assert_true: expected true got false"
+            }
+          ]
+        },
+        {
+          "file": "eventsource/format-field-unknown.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-leading-space.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-mime-bogus.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-mime-trailing-semicolon.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-mime-valid-bogus.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-newlines.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-null-character.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/format-utf-8.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/request-accept.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "eventsource/request-cache-control.any.js",
+          "slice": "eventsource",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    }
+  ]
+}

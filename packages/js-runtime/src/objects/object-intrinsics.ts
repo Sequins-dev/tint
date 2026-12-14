@@ -11,6 +11,7 @@ import {
   createConstructorObject,
   createDataProperty,
   defineOwnProperty,
+  exoticSlots,
   getOwnProperty,
   getProperty,
   ordinaryHasOwnProperty,
@@ -20,6 +21,7 @@ import {
   setPrototype,
   setProperty,
   storedValue,
+  objectFlagContractView,
   objectFlagDictionary,
   propertyAccessor,
   propertyEnumerable,
@@ -363,6 +365,38 @@ export function objectOwnPropertyList(
   const object = toObjectValue(value, realm, hooks);
   const items: unknown[] = [];
   const rare = object.internalRareSlots;
+  const exotic = exoticSlots(object);
+  if (
+    symbols &&
+    !enumerableOnly &&
+    kind === "key" &&
+    (object.internalFlags & objectFlagContractView) === 0 &&
+    (object.internalMethods === undefined ||
+      object.internalArrayElements !== undefined ||
+      exotic.internalTypedArrayData !== undefined) &&
+    exotic.internalProxyData === undefined &&
+    rare?.internalDataAliases === undefined &&
+    rare?.internalContractedElements === undefined
+  ) {
+    if ((object.internalFlags & objectFlagDictionary) === 0) {
+      const shape = object.internalShape;
+      if (shape !== undefined) {
+        const shapeKeys = shape.keys;
+        for (let i = 0; i < shapeKeys.length; i++) {
+          const key = shapeKeys[i];
+          if (typeof key !== "string") items.push(key);
+        }
+      }
+    } else {
+      const props = rare?.properties;
+      if (props !== undefined) {
+        for (const [key] of props) {
+          if (typeof key !== "string") items.push(key);
+        }
+      }
+    }
+    return createArrayFromList(items, 0, realm.arrayPrototype, realm, hooks);
+  }
   if (
     !symbols &&
     object.internalMethods === undefined &&

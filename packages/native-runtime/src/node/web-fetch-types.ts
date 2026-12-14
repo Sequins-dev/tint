@@ -1178,7 +1178,9 @@ export class Body {
       );
     if (parsed.essence === "application/x-www-form-urlencoded") {
       const form = new FormData();
-      const params = new URLSearchParams(new TextDecoder().decode(data));
+      const params = new URLSearchParams(
+        new TextDecoder("utf-8", { ignoreBOM: true }).decode(data),
+      );
       for (const [key, value] of params) form.append(key, value);
       return form;
     }

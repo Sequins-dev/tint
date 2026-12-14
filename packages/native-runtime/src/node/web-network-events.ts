@@ -1,3 +1,11 @@
+import { schedulingFunction } from "./scheduling.ts";
+
+export function markTrusted(event: Event): Event {
+  const fn = schedulingFunction("markEventTrusted");
+  if (typeof fn === "function") fn(event);
+  return event;
+}
+
 export interface WebEventInit {
   bubbles?: boolean;
   cancelable?: boolean;

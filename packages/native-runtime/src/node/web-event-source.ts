@@ -1,5 +1,20 @@
 import { fetch } from "./web-fetch.ts";
-import { EventHandler, MessageEvent } from "./web-network-events.ts";
+import {
+  EventHandler,
+  markTrusted,
+  MessageEvent,
+} from "./web-network-events.ts";
+
+const sseUtf8Encoder = new TextEncoder();
+
+function encodeLastEventIdHeader(value: string): string {
+  const bytes = sseUtf8Encoder.encode(value);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    out += String.fromCharCode(bytes[i] ?? 0);
+  }
+  return out;
+}
 
 type Handler<T extends Event> = ((event: T) => unknown) | null;
 interface EventSourceInit {
@@ -75,7 +90,7 @@ export class EventSource extends EventTarget {
   #reconnect(): void {
     if (this.#state === this.CLOSED) return;
     this.#state = this.CONNECTING;
-    this.dispatchEvent(new Event("error"));
+    this.dispatchEvent(markTrusted(new Event("error")));
     if (this.#state === this.CONNECTING)
       this.#retry = setTimeout(() => {
         this.#retry = null;
@@ -87,7 +102,9 @@ export class EventSource extends EventTarget {
       accept: "text/event-stream",
       "cache-control": "no-cache",
     };
-    if (this.#lastId !== "") headers["last-event-id"] = this.#lastId;
+    if (this.#lastId !== "") {
+      headers["last-event-id"] = encodeLastEventIdHeader(this.#lastId);
+    }
     try {
       const response = await fetch(this.url, {
         headers,
@@ -107,11 +124,11 @@ export class EventSource extends EventTarget {
         body === null
       ) {
         this.close();
-        this.dispatchEvent(new Event("error"));
+        this.dispatchEvent(markTrusted(new Event("error")));
         return;
       }
       this.#state = this.OPEN;
-      this.dispatchEvent(new Event("open"));
+      this.dispatchEvent(markTrusted(new Event("open")));
       if (this.#abort.signal.aborted) return;
       const origin = new URL(response.url).origin;
       const decoder = new TextDecoder();
@@ -204,11 +221,13 @@ export class EventSource extends EventTarget {
           state.dataFirst = "";
           state.eventType = "";
           this.dispatchEvent(
-            new MessageEvent(eventName, {
-              data: payload,
-              origin: state.origin,
-              lastEventId: state.id,
-            }),
+            markTrusted(
+              new MessageEvent(eventName, {
+                data: payload,
+                origin: state.origin,
+                lastEventId: state.id,
+              }),
+            ),
           );
           if (this.#state === 2) return;
         } else {

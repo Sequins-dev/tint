@@ -37,6 +37,7 @@ let workerStdioInStartHost: unknown = undefined;
 let workerMessageListenerCountHost = 0;
 let workerMessageListenerObserver: ((count: number) => void) | undefined =
   undefined;
+let markEventTrustedHost: unknown = undefined;
 
 export function installNodeScheduling(functions: NodeScheduling): void {
   scheduling = functions;
@@ -57,6 +58,11 @@ export function installNodeScheduling(functions: NodeScheduling): void {
   workerStdioInStartHost = undefined;
   workerMessageListenerCountHost = 0;
   workerMessageListenerObserver = undefined;
+  markEventTrustedHost = undefined;
+}
+
+export function installNodeEventTrusted(markTrustedFn: unknown): void {
+  markEventTrustedHost = markTrustedFn;
 }
 
 export function installWorkerProcessState(
@@ -211,6 +217,8 @@ export function schedulingFunction(name: string): unknown {
       return current.setAsyncHooks;
     case "fatalAsyncHookError":
       return current.fatalAsyncHookError;
+    case "markEventTrusted":
+      return markEventTrustedHost;
     case "timingMetric":
       return timingMetricHost;
     case "startUnrefInterval":

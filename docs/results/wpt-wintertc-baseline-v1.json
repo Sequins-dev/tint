@@ -1,0 +1,1926 @@
+{
+  "spec": "ECMA-429 (WinterTC Minimum Common Web Platform API)",
+  "wptCommit": "c154e12b61df783fb65da501f1b414c4a35db3bb",
+  "generatedAt": "2026-12-13T22:22:31.445Z",
+  "slices": [
+    {
+      "slice": "atob",
+      "dir": "html/webappapis/atob",
+      "apis": [
+        "atob",
+        "btoa"
+      ],
+      "totalDiscovered": 1,
+      "runnable": 1,
+      "skipped": 0,
+      "filesPassed": 0,
+      "filesFailed": 1,
+      "subtestsPassed": 1,
+      "subtestsFailed": 379,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "html/webappapis/atob/base64.any.js",
+          "slice": "atob",
+          "status": "fail",
+          "passedSubtests": 1,
+          "failedSubtests": 379,
+          "failures": [
+            {
+              "name": "btoa(\"עברית\") must raise INVALID_CHARACTER_ERR",
+              "status": 1,
+              "message": "assert_throws_dom: Code unit 0 has value 1506, which is greater than 255 function \"function () { [native code] }\" threw object \"ReferenceError: btoa is not defined\" that is not a DOMException InvalidCharacterError: property \"code\" is equal to undefined, expected 5"
+            },
+            {
+              "name": "btoa(\"\") == \"\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"ab\") == \"YWI=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"abc\") == \"YWJj\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"abcd\") == \"YWJjZA==\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"abcde\") == \"YWJjZGU=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"ÿÿÀ\") == \"///A\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"\\0a\") == \"AGE=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(\"a\\0b\") == \"YQBi\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(undefined) == \"dW5kZWZpbmVk\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(null) == \"bnVsbA==\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(7) == \"Nw==\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(12) == \"MTI=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(1.5) == \"MS41\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(true) == \"dHJ1ZQ==\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(false) == \"ZmFsc2U=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(NaN) == \"TmFO\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(Infinity) == \"SW5maW5pdHk=\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(-Infinity) == \"LUluZmluaXR5\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            },
+            {
+              "name": "btoa(0) == \"MA==\"",
+              "status": 1,
+              "message": "btoa is not defined"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slice": "abort",
+      "dir": "dom/abort",
+      "apis": [
+        "AbortController",
+        "AbortSignal"
+      ],
+      "totalDiscovered": 4,
+      "runnable": 4,
+      "skipped": 0,
+      "filesPassed": 4,
+      "filesFailed": 0,
+      "subtestsPassed": 35,
+      "subtestsFailed": 0,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "dom/abort/abort-signal-any.any.js",
+          "slice": "abort",
+          "status": "pass",
+          "passedSubtests": 14,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/abort/AbortSignal.any.js",
+          "slice": "abort",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/abort/event.any.js",
+          "slice": "abort",
+          "status": "pass",
+          "passedSubtests": 16,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/abort/timeout.any.js",
+          "slice": "abort",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "events",
+      "dir": "dom/events",
+      "apis": [
+        "Event",
+        "EventTarget",
+        "CustomEvent"
+      ],
+      "totalDiscovered": 9,
+      "runnable": 9,
+      "skipped": 0,
+      "filesPassed": 7,
+      "filesFailed": 2,
+      "subtestsPassed": 39,
+      "subtestsFailed": 2,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "dom/events/AddEventListenerOptions-once.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/AddEventListenerOptions-passive.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/AddEventListenerOptions-signal.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 11,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/Event-constructors.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 14,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/Event-isTrusted.any.js",
+          "slice": "events",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "dom/events/Event-isTrusted.any.js",
+              "status": 1,
+              "message": "assert_not_equals: got disallowed value undefined"
+            }
+          ]
+        },
+        {
+          "file": "dom/events/EventTarget-add-remove-listener.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/EventTarget-addEventListener.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/EventTarget-constructible.any.js",
+          "slice": "events",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "dom/events/EventTarget-removeEventListener.any.js",
+          "slice": "events",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "removing a null event listener should succeed",
+              "status": 1,
+              "message": "undefined is not a function"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slice": "es-exceptions",
+      "dir": "webidl/ecmascript-binding/es-exceptions",
+      "apis": [
+        "DOMException"
+      ],
+      "totalDiscovered": 6,
+      "runnable": 6,
+      "skipped": 0,
+      "filesPassed": 3,
+      "filesFailed": 3,
+      "subtestsPassed": 70,
+      "subtestsFailed": 54,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-constants.any.js",
+          "slice": "es-exceptions",
+          "status": "fail",
+          "passedSubtests": 1,
+          "failedSubtests": 50,
+          "failures": [
+            {
+              "name": "Constant INDEX_SIZE_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant INDEX_SIZE_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant DOMSTRING_SIZE_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant DOMSTRING_SIZE_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant HIERARCHY_REQUEST_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant HIERARCHY_REQUEST_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant WRONG_DOCUMENT_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant WRONG_DOCUMENT_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant INVALID_CHARACTER_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant INVALID_CHARACTER_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NO_DATA_ALLOWED_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NO_DATA_ALLOWED_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NO_MODIFICATION_ALLOWED_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NO_MODIFICATION_ALLOWED_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NOT_FOUND_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NOT_FOUND_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NOT_SUPPORTED_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant NOT_SUPPORTED_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant INUSE_ATTRIBUTE_ERR on DOMException constructor object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            },
+            {
+              "name": "Constant INUSE_ATTRIBUTE_ERR on DOMException prototype object",
+              "status": 1,
+              "message": "assert_true: enumerable expected true got false"
+            }
+          ]
+        },
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-constructor-and-prototype.any.js",
+          "slice": "es-exceptions",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-constructor-behavior.any.js",
+          "slice": "es-exceptions",
+          "status": "pass",
+          "passedSubtests": 46,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-custom-bindings.any.js",
+          "slice": "es-exceptions",
+          "status": "fail",
+          "passedSubtests": 12,
+          "failedSubtests": 3,
+          "failures": [
+            {
+              "name": "message property descriptor",
+              "status": 1,
+              "message": "assert_true: property descriptor enumerable expected true got false"
+            },
+            {
+              "name": "name property descriptor",
+              "status": 1,
+              "message": "assert_true: property descriptor enumerable expected true got false"
+            },
+            {
+              "name": "code property descriptor",
+              "status": 1,
+              "message": "assert_true: property descriptor enumerable expected true got false"
+            }
+          ]
+        },
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-is-error.any.js",
+          "slice": "es-exceptions",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "webidl/ecmascript-binding/es-exceptions/DOMException-stack-accessor.any.js",
+          "slice": "es-exceptions",
+          "status": "fail",
+          "passedSubtests": 7,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "Error.prototype.stack setter ignores Error.prototype itself",
+              "status": 1,
+              "message": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slice": "microtask",
+      "dir": "html/webappapis/microtask-queuing",
+      "apis": [
+        "queueMicrotask"
+      ],
+      "totalDiscovered": 2,
+      "runnable": 2,
+      "skipped": 0,
+      "filesPassed": 1,
+      "filesFailed": 1,
+      "subtestsPassed": 5,
+      "subtestsFailed": 1,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "html/webappapis/microtask-queuing/queue-microtask-exceptions.any.js",
+          "slice": "microtask",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "It rethrows exceptions",
+              "status": 1,
+              "message": "undefined is not a function"
+            }
+          ]
+        },
+        {
+          "file": "html/webappapis/microtask-queuing/queue-microtask.any.js",
+          "slice": "microtask",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "timers",
+      "dir": "html/webappapis/timers",
+      "apis": [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval"
+      ],
+      "totalDiscovered": 10,
+      "runnable": 10,
+      "skipped": 0,
+      "filesPassed": 8,
+      "filesFailed": 2,
+      "subtestsPassed": 11,
+      "subtestsFailed": 1,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "html/webappapis/timers/clearinterval-from-callback.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/cleartimeout-clearinterval.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/evil-spec-example.any.js",
+          "slice": "timers",
+          "status": "harness-error",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": [],
+          "error": "The \"callback\" argument must be of type function. Received an instance of Object"
+        },
+        {
+          "file": "html/webappapis/timers/missing-timeout-setinterval.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/negative-setinterval.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/negative-settimeout.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/setinterval-settimeout-clamping.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/type-long-setinterval.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/type-long-settimeout.any.js",
+          "slice": "timers",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "html/webappapis/timers/zero-settimeout.any.js",
+          "slice": "timers",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "A 0ms timeout should not be clamped to 1ms",
+              "status": 1,
+              "message": "assert_array_equals: expected property 0 to be \"0ms\" but got \"1ms\" (expected array [\"0ms\", \"1ms\", \"2ms\"] got [\"1ms\", \"0ms\", \"2ms\"])"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "slice": "console",
+      "dir": "console",
+      "apis": [
+        "console"
+      ],
+      "totalDiscovered": 7,
+      "runnable": 6,
+      "skipped": 1,
+      "filesPassed": 3,
+      "filesFailed": 3,
+      "subtestsPassed": 16,
+      "subtestsFailed": 6,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "console/idlharness.any.js",
+          "slice": "console",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "console/console-is-a-namespace.any.js",
+          "slice": "console",
+          "status": "fail",
+          "passedSubtests": 2,
+          "failedSubtests": 2,
+          "failures": [
+            {
+              "name": "console has the right property descriptors",
+              "status": 1,
+              "message": "assert_equals: must not be enumerable expected false but got true"
+            },
+            {
+              "name": "The prototype chain must be correct",
+              "status": 1,
+              "message": "assert_equals: The [[Prototype]] must have no properties expected 0 but got 12"
+            }
+          ]
+        },
+        {
+          "file": "console/console-label-conversion.any.js",
+          "slice": "console",
+          "status": "pass",
+          "passedSubtests": 10,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "console/console-log-large-array.any.js",
+          "slice": "console",
+          "status": "crash",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": [],
+          "error": "exited 134: TimeoutNegativeWarning: -100 is a negative number.\nTimeout duration was set to 1.\nTimeoutOverflowWarning: 4294967296 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.\nTimeoutOverflowWarning: 4294967296 does not fit into a 32-bit signed integer.\nTimeout duration was set to 1.\n"
+        },
+        {
+          "file": "console/console-log-symbol.any.js",
+          "slice": "console",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "console/console-namespace-object-class-string.any.js",
+          "slice": "console",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 4,
+          "failures": [
+            {
+              "name": "@@toStringTag exists on the namespace object with the appropriate descriptor",
+              "status": 1,
+              "message": "assert_own_property: expected property symbol \"Symbol(Symbol.toStringTag)\" missing"
+            },
+            {
+              "name": "Object.prototype.toString applied to the namespace object",
+              "status": 1,
+              "message": "assert_equals: expected \"[object console]\" but got \"[object Object]\""
+            },
+            {
+              "name": "Object.prototype.toString applied after modifying the namespace object's @@toStringTag",
+              "status": 1,
+              "message": "assert_own_property: Precondition: @@toStringTag on the namespace object expected property symbol \"Symbol(Symbol.toStringTag)\" missing"
+            },
+            {
+              "name": "Object.prototype.toString applied after deleting @@toStringTag",
+              "status": 1,
+              "message": "assert_own_property: Precondition: @@toStringTag on the namespace object expected property symbol \"Symbol(Symbol.toStringTag)\" missing"
+            }
+          ]
+        },
+        {
+          "file": "console/console-tests-historical.any.js",
+          "slice": "console",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "hr-time",
+      "dir": "hr-time",
+      "apis": [
+        "performance",
+        "Performance"
+      ],
+      "totalDiscovered": 3,
+      "runnable": 2,
+      "skipped": 1,
+      "filesPassed": 2,
+      "filesFailed": 0,
+      "subtestsPassed": 7,
+      "subtestsFailed": 0,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "hr-time/idlharness.any.js",
+          "slice": "hr-time",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "hr-time/basic.any.js",
+          "slice": "hr-time",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "hr-time/monotonic-clock.any.js",
+          "slice": "hr-time",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "url",
+      "dir": "url",
+      "apis": [
+        "URL",
+        "URLSearchParams"
+      ],
+      "totalDiscovered": 25,
+      "runnable": 22,
+      "skipped": 3,
+      "filesPassed": 19,
+      "filesFailed": 3,
+      "subtestsPassed": 2297,
+      "subtestsFailed": 7,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "url/idlharness.any.js",
+          "slice": "url",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/IdnaTestV2-removed.any.js",
+          "slice": "url",
+          "status": "skipped",
+          "skipReason": "non-worker-global:window",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/IdnaTestV2.any.js",
+          "slice": "url",
+          "status": "skipped",
+          "skipReason": "non-worker-global:window",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/historical.any.js",
+          "slice": "url",
+          "status": "fail",
+          "passedSubtests": 5,
+          "failedSubtests": 2,
+          "failures": [
+            {
+              "name": "URL: no structured serialize/deserialize support",
+              "status": 1,
+              "message": "assert_throws_dom: function \"function () { [native code] }\" did not throw"
+            },
+            {
+              "name": "URLSearchParams: no structured serialize/deserialize support",
+              "status": 1,
+              "message": "assert_throws_dom: function \"function () { [native code] }\" did not throw"
+            }
+          ]
+        },
+        {
+          "file": "url/url-constructor.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 991,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-origin.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 472,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-searchparams.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-setters-lone-surrogates.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-setters-stripping.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 320,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-setters.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 285,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-statics-canparse.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 8,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-statics-parse.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 8,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/url-tojson.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlencoded-parser.any.js",
+          "slice": "url",
+          "status": "fail",
+          "passedSubtests": 103,
+          "failedSubtests": 2,
+          "failures": [
+            {
+              "name": "request.formData() with input: ﻿test=﻿",
+              "status": 1,
+              "message": "assert_array_equals: expected property 0 to be \"﻿test\" but got \"test\" (expected array [\"﻿test\", \"﻿\"] got [\"test\", \"﻿\"])"
+            },
+            {
+              "name": "response.formData() with input: ﻿test=﻿",
+              "status": 1,
+              "message": "assert_array_equals: expected property 0 to be \"﻿test\" but got \"test\" (expected array [\"﻿test\", \"﻿\"] got [\"test\", \"﻿\"])"
+            }
+          ]
+        },
+        {
+          "file": "url/urlsearchparams-append.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-constructor.any.js",
+          "slice": "url",
+          "status": "fail",
+          "passedSubtests": 29,
+          "failedSubtests": 3,
+          "failures": [
+            {
+              "name": "URLSearchParams constructor, DOMException as argument",
+              "status": 1,
+              "message": "assert_equals: expected \"INDEX_SIZE_ERR=1&DOMSTRING_SIZE_ERR=2&HIERARCHY_REQUEST_ERR=3&WRONG_DOCUMENT_ERR=4&INVALID_CHARACTER_ERR=5&NO_DATA_ALLOWED_ERR=6&NO_MODIFICATION_ALLOWED_ERR=7&NOT_FOUND_ERR=8&NOT_SUPPORTED_ERR=9&INUSE_ATTRIBUTE_ERR=10&INVALID_STATE_ERR=11&SYNTAX_ERR=12&INVALID_MODIFICATION_ERR=13&NAMESPACE_ERR=14&INVALID_ACCESS_ERR=15&VALIDATION_ERR=16&TYPE_MISMATCH_ERR=17&SECURITY_ERR=18&NETWORK_ERR=19&ABORT_ERR=20&URL_MISMATCH_ERR=21&QUOTA_EXCEEDED_ERR=22&TIMEOUT_ERR=23&INVALID_NODE_TYPE_ERR=24&DATA_CLONE_ERR=25\" but got \"\""
+            },
+            {
+              "name": "Construct with 2 unpaired surrogates (no trailing)",
+              "status": 1,
+              "message": "assert_array_equals: expected property 1 to be \"3\" but got \"1\" (expected array [\"\\ufffdx\", \"3\"] got [\"\\ufffdx\", \"1\"])"
+            },
+            {
+              "name": "Construct with 3 unpaired surrogates (no leading)",
+              "status": 1,
+              "message": "assert_array_equals: expected property 1 to be \"3\" but got \"1\" (expected array [\"x\\ufffd\", \"3\"] got [\"x\\ufffd\", \"1\"])"
+            }
+          ]
+        },
+        {
+          "file": "url/urlsearchparams-delete.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 8,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-foreach.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 8,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-get.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-getall.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-has.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-set.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-size.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-sort.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 17,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "url/urlsearchparams-stringifier.any.js",
+          "slice": "url",
+          "status": "pass",
+          "passedSubtests": 15,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "encoding",
+      "dir": "encoding",
+      "apis": [
+        "TextEncoder",
+        "TextDecoder",
+        "TextEncoderStream",
+        "TextDecoderStream"
+      ],
+      "totalDiscovered": 38,
+      "runnable": 34,
+      "skipped": 4,
+      "filesPassed": 27,
+      "filesFailed": 7,
+      "subtestsPassed": 11556,
+      "subtestsFailed": 88,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "encoding/idlharness.any.js",
+          "slice": "encoding",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/single-byte-decoder.any.js",
+          "slice": "encoding",
+          "status": "skipped",
+          "skipReason": "non-worker-global:window",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-mistakes.any.js",
+          "slice": "encoding",
+          "status": "skipped",
+          "skipReason": "requires-wpt-http-server",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/unsupported-encodings.any.js",
+          "slice": "encoding",
+          "status": "skipped",
+          "skipReason": "requires-browser-worker-api",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/api-basics.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/api-invalid-label.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 3421,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/api-replacement-encodings.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/api-surrogates-utf8.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/encodeInto-tail-unmodified.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/encodeInto.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 56,
+          "failedSubtests": 55,
+          "failures": [
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 0, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 4, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 0, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 4, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 0, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with Hi and destination length 0, offset 4, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 0, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 4, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 0, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 4, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 0, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with A and destination length 10, offset 4, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 0, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 4, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 0, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 4, filler 128",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 0, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆 and destination length 4, offset 4, filler random",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆A and destination length 3, offset 0, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "encodeInto() into SharedArrayBuffer with 𝌆A and destination length 3, offset 4, filler 0",
+              "status": 1,
+              "message": "Value is not a constructor"
+            }
+          ]
+        },
+        {
+          "file": "encoding/iso-2022-jp-decoder.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 38,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/legacy-mb-schinese/gb18030/gb18030-decoder.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 275,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/legacy-mb-schinese/gbk/gbk-decoder.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 82,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/replacement-encodings.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 12,
+          "failures": [
+            {
+              "name": "csiso2022kr - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "csiso2022kr - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "hz-gb-2312 - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "hz-gb-2312 - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-cn - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-cn - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-cn-ext - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-cn-ext - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-kr - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "iso-2022-kr - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "replacement - non-empty input decodes to one replacement character.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            },
+            {
+              "name": "replacement - empty input decodes to empty output.",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: XMLHttpRequest is not defined\""
+            }
+          ]
+        },
+        {
+          "file": "encoding/streams/backpressure.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-attributes.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 28,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-bad-chunks.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 5,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-ignore-bom.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 12,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-incomplete-input.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-non-utf8.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 13,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-split-character.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 11,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/decode-utf8.any.js",
+          "slice": "encoding",
+          "status": "harness-error",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": [],
+          "error": "Value is not a constructor"
+        },
+        {
+          "file": "encoding/streams/encode-bad-chunks.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 6,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/encode-utf8.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 26,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/streams/readable-writable-properties.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-arguments.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 3,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "TextDecoder decode() with array buffer detached during arg conversion",
+              "status": 1,
+              "message": "assert_equals: Decoding should return an empty string with underlying array buffer detached during options conversion expected \"\" but got \"****************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************************\""
+            }
+          ]
+        },
+        {
+          "file": "encoding/textdecoder-byte-order-marks.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-copy.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 1,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "Modify buffer after passing it in (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            }
+          ]
+        },
+        {
+          "file": "encoding/textdecoder-eof.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 2,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-fatal-single-byte.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 7168,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-fatal-streaming.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 5,
+          "failedSubtests": 3,
+          "failures": [
+            {
+              "name": "Fatal flag, streaming error resets BOM handling: utf-8",
+              "status": 1,
+              "message": "assert_equals: expected \"A\" but got \"﻿A\""
+            },
+            {
+              "name": "Fatal flag, streaming error resets BOM handling: utf-16le",
+              "status": 1,
+              "message": "assert_equals: expected \"A\" but got \"﻿A\""
+            },
+            {
+              "name": "Fatal flag, streaming error resets BOM handling: utf-16be",
+              "status": 1,
+              "message": "assert_equals: expected \"A\" but got \"﻿A\""
+            }
+          ]
+        },
+        {
+          "file": "encoding/textdecoder-fatal.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 36,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-ignorebom.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-labels.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 222,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textdecoder-streaming.any.js",
+          "slice": "encoding",
+          "status": "fail",
+          "passedSubtests": 16,
+          "failedSubtests": 16,
+          "failures": [
+            {
+              "name": "Streaming decode: utf-8, 1 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-8, 2 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-8, 3 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-8, 4 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-8, 5 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16le, 1 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16le, 2 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16le, 3 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16le, 4 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16le, 5 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16be, 1 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16be, 2 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16be, 3 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16be, 4 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: utf-16be, 5 byte window (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            },
+            {
+              "name": "Streaming decode: UTF-8 chunk tests (SharedArrayBuffer)",
+              "status": 1,
+              "message": "Value is not a constructor"
+            }
+          ]
+        },
+        {
+          "file": "encoding/textdecoder-utf16-surrogates.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 10,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textencoder-constructor-non-utf.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 79,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "encoding/textencoder-utf16-surrogates.any.js",
+          "slice": "encoding",
+          "status": "pass",
+          "passedSubtests": 7,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "slice": "compression",
+      "dir": "compression",
+      "apis": [
+        "CompressionStream",
+        "DecompressionStream"
+      ],
+      "totalDiscovered": 20,
+      "runnable": 17,
+      "skipped": 3,
+      "filesPassed": 12,
+      "filesFailed": 5,
+      "subtestsPassed": 280,
+      "subtestsFailed": 22,
+      "buildMs": 249735,
+      "outcomes": [
+        {
+          "file": "compression/compression-output-length.any.js",
+          "slice": "compression",
+          "status": "skipped",
+          "skipReason": "requires-wpt-http-server",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-stream.any.js",
+          "slice": "compression",
+          "status": "skipped",
+          "skipReason": "requires-wpt-http-server",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/idlharness.https.any.js",
+          "slice": "compression",
+          "status": "skipped",
+          "skipReason": "requires-idlharness-webidl-fetch",
+          "passedSubtests": 0,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-bad-chunks.any.js",
+          "slice": "compression",
+          "status": "fail",
+          "passedSubtests": 20,
+          "failedSubtests": 8,
+          "failures": [
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for deflate",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for deflate",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for deflate-raw",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for deflate-raw",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for gzip",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for gzip",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for brotli",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for brotli",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            }
+          ]
+        },
+        {
+          "file": "compression/compression-constructor-error.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-including-empty-chunk.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 12,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-large-flush-output.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-multiple-chunks.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 60,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/compression-with-detach.any.js",
+          "slice": "compression",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "data should be correctly compressed even if input is detached partway",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: crypto is not defined\""
+            }
+          ]
+        },
+        {
+          "file": "compression/decompression-bad-chunks.any.js",
+          "slice": "compression",
+          "status": "fail",
+          "passedSubtests": 28,
+          "failedSubtests": 8,
+          "failures": [
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for deflate",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for deflate",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for deflate-raw",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for deflate-raw",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for gzip",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for gzip",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type SharedArrayBuffer should error the stream for brotli",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            },
+            {
+              "name": "chunk of type shared Uint8Array should error the stream for brotli",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"ReferenceError: WebAssembly is not defined\""
+            }
+          ]
+        },
+        {
+          "file": "compression/decompression-brotli-large-window.tentative.any.js",
+          "slice": "compression",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 1,
+          "failures": [
+            {
+              "name": "DecompressionStream should support brotli large window",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"TypeError: Decompression failed\""
+            }
+          ]
+        },
+        {
+          "file": "compression/decompression-buffersource.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 48,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-constructor-error.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 3,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-correct-input.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-corrupt-input.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 29,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-empty-input.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-extra-input.any.js",
+          "slice": "compression",
+          "status": "fail",
+          "passedSubtests": 0,
+          "failedSubtests": 4,
+          "failures": [
+            {
+              "name": "decompressing deflate input with extra pad should still give the output",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"TypeError: Trailing junk found after the end of the compressed stream\""
+            },
+            {
+              "name": "decompressing gzip input with extra pad should still give the output",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"TypeError: Trailing junk found after the end of the compressed stream\""
+            },
+            {
+              "name": "decompressing deflate-raw input with extra pad should still give the output",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"TypeError: Trailing junk found after the end of the compressed stream\""
+            },
+            {
+              "name": "decompressing brotli input with extra pad should still give the output",
+              "status": 1,
+              "message": "promise_test: Unhandled rejection with value: object \"TypeError: Trailing junk found after the end of the compressed stream\""
+            }
+          ]
+        },
+        {
+          "file": "compression/decompression-split-chunk.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 60,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-uint8array-output.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 4,
+          "failedSubtests": 0,
+          "failures": []
+        },
+        {
+          "file": "compression/decompression-with-detach.any.js",
+          "slice": "compression",
+          "status": "pass",
+          "passedSubtests": 1,
+          "failedSubtests": 0,
+          "failures": []
+        }
+      ]
+    }
+  ]
+}

@@ -1002,3 +1002,111 @@ export function scriptArrayPop(value: unknown, realm: ErrorRealm): unknown {
   if (object === undefined) return realm.arrayPopMiss;
   return popPackedElement(object, realm);
 }
+
+/** Packed fast path for Array.prototype.fill(value, start, end) when `object`
+ * is a clean extensible packed array, `start <= count` (so no leading holes
+ * are introduced), and `end <= maximumCapacity`. Allocates exact storage once
+ * for large fills to avoid repeated doubling and per-index string keys. */
+export function fillPackedArray(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  value: unknown,
+  start: number,
+  end: number,
+  realm: ErrorRealm,
+): boolean {
+  if (start >= end) return true;
+  if (
+    (object.internalFlags &
+      (objectFlagExtensible |
+        objectFlagContractObserved |
+        objectFlagUsedAsPrototype)) !==
+    objectFlagExtensible
+  )
+    return false;
+  const elements = object.internalArrayElements;
+  if (
+    elements === undefined ||
+    object.prototype !== realm.arrayPrototype ||
+    end > maximumCapacity ||
+    end > elements.length ||
+    !hasCleanArrayPushPrototypes(realm)
+  )
+    return false;
+  if (elements.queueMode !== 0)
+    compactArrayElements<ScriptPropertyKey, unknown>(elements);
+  const count = arrayElementCount<ScriptPropertyKey, unknown>(elements);
+  if (start > count) return false;
+  const targetCapacity = (current: number): number =>
+    current >= end ? current : end >= 65536 ? end : grownCapacity(current, end);
+  if (typeof value === "number" && elements.generalCount === 0) {
+    let numbers = elements.numbers;
+    if (numbers.length < end) {
+      const next = new Float64Array(targetCapacity(numbers.length));
+      if (start > 0 && elements.numberCount > 0)
+        next.set(numbers.subarray(0, Math.min(start, elements.numberCount)), 0);
+      if (elements.numberCount > end)
+        next.set(numbers.subarray(end, elements.numberCount), end);
+      elements.numbers = next;
+      numbers = next;
+    }
+    for (let i = start; i < end; i++) numbers[i] = value;
+    if (end > elements.numberCount) elements.numberCount = end;
+    return true;
+  }
+  if (elements.numberCount > 0) {
+    const oldCount = elements.numberCount;
+    const oldNumbers = elements.numbers;
+    const cap = targetCapacity(oldCount);
+    const tags = new Uint8Array(cap);
+    const refs = allocGeneralRefs(cap);
+    const keepOldNumbers =
+      start > 0 || end < oldCount || typeof value === "number";
+    const numbers = keepOldNumbers ? new Float64Array(cap) : noNumbers;
+    if (start > 0) {
+      const prefix = Math.min(start, oldCount);
+      for (let i = 0; i < prefix; i++) {
+        tags[i] = 1;
+        numbers[i] = oldNumbers[i] ?? 0;
+      }
+    }
+    if (oldCount > end) {
+      for (let i = end; i < oldCount; i++) {
+        tags[i] = 1;
+        numbers[i] = oldNumbers[i] ?? 0;
+      }
+    }
+    elements.numberCount = 0;
+    elements.numbers = numbers;
+    elements.generalTags = tags;
+    elements.generalRefs = refs;
+    elements.generalCount = oldCount;
+  } else if (elements.generalTags.length < end) {
+    const cap = targetCapacity(elements.generalTags.length);
+    const oldCount = elements.generalCount;
+    const tags = new Uint8Array(cap);
+    if (oldCount > 0) tags.set(elements.generalTags.subarray(0, oldCount), 0);
+    const refs = allocGeneralRefs(cap);
+    if (oldCount > 0) copyGeneralRefs(elements.generalRefs, refs, oldCount);
+    const oldNumbers = elements.numbers;
+    const numbers =
+      oldNumbers.length > 0 || typeof value === "number"
+        ? new Float64Array(cap)
+        : noNumbers;
+    if (oldNumbers.length > 0 && oldCount > 0)
+      numbers.set(oldNumbers.subarray(0, oldCount), 0);
+    elements.generalTags = tags;
+    elements.generalRefs = refs;
+    elements.numbers = numbers;
+  }
+  if (typeof value === "number" && elements.numbers.length < end)
+    ensureGeneralNumbers<ScriptPropertyKey, unknown>(elements);
+  const tags = elements.generalTags;
+  const refs = elements.generalRefs;
+  const numbers = elements.numbers;
+  for (let i = start; i < end; i++) {
+    if (!writeGeneralSlot(tags, refs, numbers, i, value))
+      throw "ARRAY_ELEMENTS_INVARIANT";
+  }
+  if (end > elements.generalCount) elements.generalCount = end;
+  return true;
+}
