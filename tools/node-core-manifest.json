@@ -1,0 +1,33 @@
+{
+  "source": "nodejs/node",
+  "repoUrl": "https://github.com/nodejs/node.git",
+  "tag": "v24.12.0",
+  "commit": "70f6b58ac655234435a99d72b857dd7b316d34bf",
+  "defaultCheckoutDir": ".tint-bootstrap/node-tests",
+  "sparsePaths": ["/test/common", "/test/parallel", "/test/es-module"],
+  "categories": {
+    "querystring": { "prefix": "test-querystring", "nodeEventLoop": false },
+    "string-decoder": {
+      "prefix": "test-string-decoder",
+      "nodeEventLoop": false
+    },
+    "path": { "prefix": "test-path", "nodeEventLoop": false },
+    "events": { "prefix": "test-events", "nodeEventLoop": true },
+    "url": { "prefix": "test-url", "nodeEventLoop": false },
+    "assert": { "prefix": "test-assert", "nodeEventLoop": true },
+    "buffer": { "prefix": "test-buffer", "nodeEventLoop": true },
+    "util": { "prefix": "test-util", "nodeEventLoop": true },
+    "timers": { "prefix": "test-timers", "nodeEventLoop": true },
+    "console": { "prefix": "test-console", "nodeEventLoop": true },
+    "async-local-storage": {
+      "prefix": "test-async-local-storage",
+      "nodeEventLoop": true
+    },
+    "stream": { "prefix": "test-stream", "nodeEventLoop": true },
+    "zlib": { "prefix": "test-zlib", "nodeEventLoop": true },
+    "http": { "prefix": "test-http", "nodeEventLoop": true },
+    "net": { "prefix": "test-net", "nodeEventLoop": true },
+    "fs": { "prefix": "test-fs", "nodeEventLoop": true },
+    "crypto": { "prefix": "test-crypto", "nodeEventLoop": true }
+  }
+}

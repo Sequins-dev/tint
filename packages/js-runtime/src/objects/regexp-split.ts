@@ -1,14 +1,23 @@
 import {
+  executeRegExp,
+  type RegExpMatch,
+} from "@tint/foundation/regexp/engine";
+import {
   getProperty,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
-import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import {
+  createRuntimeError,
+  rejectUnsupportedExecution,
+  type ErrorRealm,
+} from "./errors.ts";
 import { viewObjectValue } from "./values.ts";
 import { speciesConstructor } from "./species.ts";
 import { constructObjectValue } from "./functions.ts";
 import { lengthOfArrayLike, createArrayFromList } from "./array-like.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
+import { updateRegExpLegacyState } from "./regexp-legacy-state.ts";
 import {
   regexpString,
   regexpInteger,
@@ -16,6 +25,7 @@ import {
   regexpExec,
   setRegExpLastIndex,
   advanceStringIndex,
+  unmodifiedBuiltInRegExp,
 } from "./regexp-runtime.ts";
 
 export function splitLimit(
@@ -41,6 +51,77 @@ export function splitRegExp(
   if (object === undefined) throw createRuntimeError(realm, "type");
   const input = regexpString(value, realm, hooks);
   const constructor = speciesConstructor(object, intrinsic, realm, hooks);
+  const fastData =
+    constructor === intrinsic
+      ? unmodifiedBuiltInRegExp(object, realm)
+      : undefined;
+  if (fastData !== undefined && fastData.program !== undefined) {
+    const program = fastData.program;
+    const unicode = fastData.flags.unicode || fastData.flags.unicodeSets;
+    const maximum = splitLimit(limit, realm, hooks);
+    const values: unknown[] = [];
+    const finishFast = (): OrdinaryObject<ScriptPropertyKey, unknown> =>
+      createArrayFromList(values, 0, realm.arrayPrototype, realm, hooks);
+    if (maximum === 0) return finishFast();
+    if (input === "") {
+      const probe = executeRegExp(
+        program,
+        input,
+        0,
+        false,
+        realm.regexpMaxSteps,
+      );
+      if (probe.kind === "limit" || probe.kind === "invalid")
+        return rejectUnsupportedExecution(realm);
+      if (probe.kind === "match")
+        updateRegExpLegacyState(realm.regexpLegacyState, input, probe.match);
+      else values.push(input);
+      return finishFast();
+    }
+    let previous = 0;
+    let searchStart = 0;
+    let lastMatch: RegExpMatch | undefined = undefined;
+    while (searchStart < input.length) {
+      const res = executeRegExp(
+        program,
+        input,
+        searchStart,
+        false,
+        realm.regexpMaxSteps,
+      );
+      if (res.kind === "limit" || res.kind === "invalid")
+        return rejectUnsupportedExecution(realm);
+      if (res.kind === "no-match") break;
+      const match = res.match;
+      if (match.start >= input.length) break;
+      lastMatch = match;
+      if (match.end === previous) {
+        searchStart = advanceStringIndex(input, match.start, unicode);
+        continue;
+      }
+      values.push(input.slice(previous, match.start));
+      if (values.length === maximum) {
+        updateRegExpLegacyState(realm.regexpLegacyState, input, lastMatch);
+        return finishFast();
+      }
+      previous = match.end;
+      for (let i = 1; i < match.captures.length; i++) {
+        const range = match.captures[i];
+        values.push(
+          range === undefined ? undefined : input.slice(range.start, range.end),
+        );
+        if (values.length === maximum) {
+          updateRegExpLegacyState(realm.regexpLegacyState, input, lastMatch);
+          return finishFast();
+        }
+      }
+      searchStart = previous;
+    }
+    if (lastMatch !== undefined)
+      updateRegExpLegacyState(realm.regexpLegacyState, input, lastMatch);
+    values.push(input.slice(previous));
+    return finishFast();
+  }
   const flags = regexpString(
     getProperty<ScriptPropertyKey, unknown>(object, "flags", object, hooks),
     realm,

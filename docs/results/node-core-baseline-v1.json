@@ -1,0 +1,1587 @@
+{
+  "source": "nodejs/node",
+  "nodeTag": "v24.12.0",
+  "nodeCommit": "70f6b58ac655234435a99d72b857dd7b316d34bf",
+  "generatedAt": "2026-12-13T23:17:45.402Z",
+  "categories": [
+    {
+      "category": "querystring",
+      "totalDiscovered": 4,
+      "runnable": 3,
+      "skipped": 1,
+      "skipBreakdown": {
+        "excluded-v8-or-vm": 1
+      },
+      "passed": 2,
+      "failed": 1,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-querystring.js",
+          "category": "querystring",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-querystring-escape.js",
+          "category": "querystring",
+          "status": "fail",
+          "error": "URIError"
+        },
+        {
+          "file": "test-querystring-maxKeys-non-finite.js",
+          "category": "querystring",
+          "status": "pass"
+        },
+        {
+          "file": "test-querystring-multichar-separator.js",
+          "category": "querystring",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "category": "string-decoder",
+      "totalDiscovered": 3,
+      "runnable": 3,
+      "skipped": 0,
+      "skipBreakdown": {},
+      "passed": 2,
+      "failed": 1,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-string-decoder-end.js",
+          "category": "string-decoder",
+          "status": "pass"
+        },
+        {
+          "file": "test-string-decoder-fuzz.js",
+          "category": "string-decoder",
+          "status": "pass"
+        },
+        {
+          "file": "test-string-decoder.js",
+          "category": "string-decoder",
+          "status": "fail",
+          "error": "TypeError"
+        }
+      ]
+    },
+    {
+      "category": "path",
+      "totalDiscovered": 17,
+      "runnable": 15,
+      "skipped": 2,
+      "skipBreakdown": {
+        "excluded-common-helper-or-fixture": 1,
+        "excluded-cli-spawn": 1
+      },
+      "passed": 12,
+      "failed": 2,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-path-makelong.js",
+          "category": "path",
+          "status": "skipped",
+          "skipReason": "excluded-common-helper-or-fixture"
+        },
+        {
+          "file": "test-path-resolve.js",
+          "category": "path",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-path-basename.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-dirname.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-extname.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-glob.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-isabsolute.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-join.js",
+          "category": "path",
+          "status": "fail",
+          "error": "AssertionError: \npath.win32.join(\"\\\\fileserver\\\\public\\\\uploads\",\"CON:..\\\\..\\\\..\\\\private\\\\db.conf\")\n  expect=\"\\\\fileserver\\\\public\\\\uploads\\\\CON:..\\\\..\\\\..\\\\private\\\\db.conf\"\n  actual=\"\\\\fileserver\\\\public\\\\private\\\\db.conf\""
+        },
+        {
+          "file": "test-path-normalize.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-parse-format.js",
+          "category": "path",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_INVALID_ARG_TYPE',\n+   message: 'The \"pathObject\" argument must be of type object. Received type number (1)',\n-   message: 'The \"pathObject\" argument must be of type object. Received type number',\n    name: 'TypeError'\n  }\n"
+        },
+        {
+          "file": "test-path-posix-exists.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-posix-relative-on-windows.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-relative.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-win32-exists.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path-win32-normalize-device-names.js",
+          "category": "path",
+          "status": "skipped",
+          "error": "SKIP: Windows only"
+        },
+        {
+          "file": "test-path-zero-length-strings.js",
+          "category": "path",
+          "status": "pass"
+        },
+        {
+          "file": "test-path.js",
+          "category": "path",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "category": "events",
+      "totalDiscovered": 9,
+      "runnable": 4,
+      "skipped": 5,
+      "skipBreakdown": {
+        "excluded-esm-common-mjs": 1,
+        "excluded-internals": 3,
+        "excluded-node-flags": 1
+      },
+      "passed": 1,
+      "failed": 3,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-events-add-abort-listener.mjs",
+          "category": "events",
+          "status": "skipped",
+          "skipReason": "excluded-esm-common-mjs"
+        },
+        {
+          "file": "test-events-customevent.js",
+          "category": "events",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-events-on-async-iterator.js",
+          "category": "events",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-events-once.js",
+          "category": "events",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-events-static-geteventlisteners.js",
+          "category": "events",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-events-getmaxlisteners.js",
+          "category": "events",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n\n10 !== 0\n"
+        },
+        {
+          "file": "test-events-list.js",
+          "category": "events",
+          "status": "pass"
+        },
+        {
+          "file": "test-events-listener-count-with-listener.js",
+          "category": "events",
+          "status": "fail",
+          "error": "Error: mustCall(noop): expected 1 call(s), got 3"
+        },
+        {
+          "file": "test-events-uncaught-exception-stack.js",
+          "category": "events",
+          "status": "fail",
+          "error": "Error"
+        }
+      ]
+    },
+    {
+      "category": "url",
+      "totalDiscovered": 14,
+      "runnable": 12,
+      "skipped": 2,
+      "skipBreakdown": {
+        "excluded-internals": 1,
+        "excluded-cli-spawn": 1
+      },
+      "passed": 8,
+      "failed": 4,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-url-is-url-internal.js",
+          "category": "url",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-url-parse-invalid-input.js",
+          "category": "url",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-url-domain-ascii-unicode.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-fileurltopath.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-format-invalid-input.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-format-whatwg.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-format.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-invalid-file-url-path-input.js",
+          "category": "url",
+          "status": "fail",
+          "error": "AssertionError: The expression evaluated to a falsy value"
+        },
+        {
+          "file": "test-url-parse-format.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-parse-query.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-pathtofileurl.js",
+          "category": "url",
+          "status": "pass"
+        },
+        {
+          "file": "test-url-relative.js",
+          "category": "url",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ Url {\n+   auth: null,\n+   hash: null,\n+   host: null,\n+   hostname: null,\n+   href: 'foo',\n+   path: 'foo',\n+   pathname: 'foo',\n+   port: null,\n+   protocol: null,\n+   query: null,\n+   search: null,\n+   slashes: null\n+ }\n- 'foo'\n"
+        },
+        {
+          "file": "test-url-revokeobjecturl.js",
+          "category": "url",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n-   code: 'ERR_MISSING_ARGS',\n    name: 'TypeError'\n  }\n"
+        },
+        {
+          "file": "test-url-urltooptions.js",
+          "category": "url",
+          "status": "fail",
+          "error": "TypeError: Cannot read properties of undefined (reading 'startsWith')"
+        }
+      ]
+    },
+    {
+      "category": "assert",
+      "totalDiscovered": 19,
+      "runnable": 13,
+      "skipped": 6,
+      "skipBreakdown": {
+        "excluded-cli-spawn": 1,
+        "excluded-node-flags": 1,
+        "excluded-common-helper-or-fixture": 1,
+        "excluded-internals": 1,
+        "excluded-v8-or-vm": 2
+      },
+      "passed": 9,
+      "failed": 4,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-assert-esm-cjs-message-verify.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-assert-fail-deprecation.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-assert-first-line.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-common-helper-or-fixture"
+        },
+        {
+          "file": "test-assert-myers-diff.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-assert-partial-deep-equal.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-assert.js",
+          "category": "assert",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-assert-async.js",
+          "category": "assert",
+          "status": "crash",
+          "error": "exited 7: AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'AssertionError: Expected values to be strictly deep-equal:'\n- 'Error'\n\n    at <anonymous>\n    at emit {\n  code: 'ERR_ASSERTION',\n  actual: 'AssertionError: Expected values to be strictly deep-equal:',\n  expected: 'Error',\n"
+        },
+        {
+          "file": "test-assert-calltracker-calls.js",
+          "category": "assert",
+          "status": "fail",
+          "error": "TypeError: Value is not a constructor"
+        },
+        {
+          "file": "test-assert-calltracker-getCalls.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-calltracker-report.js",
+          "category": "assert",
+          "status": "fail",
+          "error": "TypeError: Value is not a constructor"
+        },
+        {
+          "file": "test-assert-calltracker-verify.js",
+          "category": "assert",
+          "status": "fail",
+          "error": "TypeError: Value is not a constructor"
+        },
+        {
+          "file": "test-assert-checktag.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-class-destructuring.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-class.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-deep-with-error.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-deep.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-fail.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-if-error.js",
+          "category": "assert",
+          "status": "pass"
+        },
+        {
+          "file": "test-assert-typedarray-deepequal.js",
+          "category": "assert",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "category": "buffer",
+      "totalDiscovered": 66,
+      "runnable": 51,
+      "skipped": 15,
+      "skipBreakdown": {
+        "excluded-internals": 5,
+        "excluded-v8-or-vm": 3,
+        "excluded-cli-spawn": 2,
+        "excluded-node-flags": 5
+      },
+      "passed": 18,
+      "failed": 32,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-buffer-alloc-unsafe-is-initialized-with-zero-fill-flag.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-buffer-alloc-unsafe-is-uninitialized.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-buffer-alloc.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-buffer-backing-arraybuffer.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-buffer-bytelength.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-buffer-constructor-node-modules-paths.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-buffer-constructor-node-modules.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-buffer-constructor-outside-node-modules.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-buffer-fill.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-buffer-from.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-buffer-nopendingdep-map.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-buffer-pending-deprecation.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-buffer-resizable.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-buffer-write-fast.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-buffer-zero-fill-cli.js",
+          "category": "buffer",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-buffer-arraybuffer.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ undefined\n- ArrayBuffer {}\n"
+        },
+        {
+          "file": "test-buffer-ascii.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-badhex.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-bigint64.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-compare-offset.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-compare.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-concat.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_INVALID_ARG_TYPE',\n+   message: 'The \"list\" argument must be an Array'\n-   message: 'The \"list\" argument must be an instance of Array. Received undefined'\n  }\n"
+        },
+        {
+          "file": "test-buffer-constants.js",
+          "category": "buffer",
+          "status": "crash",
+          "error": "exited 134: FATAL ERROR: managed heap exhausted (limit: heap bytes, heap 536870912 bytes, allocation capacity 4194304)"
+        },
+        {
+          "file": "test-buffer-constructor-deprecation-error.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "Error: mustCall(noop): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-buffer-copy.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'Buffer copy range is out of bounds',\n-   message: 'The value of \"targetStart\" is out of range. It must be >= 0. Received -1',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-equals.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-failed-alloc-typed-arrays.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-fakes.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Missing expected exception."
+        },
+        {
+          "file": "test-buffer-includes.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: The expression evaluated to a falsy value"
+        },
+        {
+          "file": "test-buffer-indexof.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n\n0 !== -1\n"
+        },
+        {
+          "file": "test-buffer-inheritance.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-inspect.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "TypeError: undefined is not a function"
+        },
+        {
+          "file": "test-buffer-isascii.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   code: 'ERR_INVALID_ARG_VALUE'\n-   code: 'ERR_INVALID_STATE'\n  }\n"
+        },
+        {
+          "file": "test-buffer-isencoding.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-isutf8.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   code: 'ERR_INVALID_ARG_VALUE'\n-   code: 'ERR_INVALID_STATE'\n  }\n"
+        },
+        {
+          "file": "test-buffer-iterator.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-new.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Missing expected exception."
+        },
+        {
+          "file": "test-buffer-no-negative-allocation.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   name: 'TypeError'\n-   code: 'ERR_OUT_OF_RANGE',\n-   name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-of-no-deprecation.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-over-max-length.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   name: 'TypeError'\n-   code: 'ERR_OUT_OF_RANGE',\n-   name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-parent-property.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: The expression evaluated to a falsy value"
+        },
+        {
+          "file": "test-buffer-pool-untransferable.js",
+          "category": "buffer",
+          "status": "compile-error",
+          "error": "{\"ok\":false,\"error\":{\"stage\":\"resolve\",\"module\":\"node:worker_threads\",\"message\":\"MISSING_MODULE\",\"start\":0,\"end\":0,\"offsetKind\":\"none\"}}"
+        },
+        {
+          "file": "test-buffer-prototype-inspect.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ '<Buffer 66 68 ... 7 more bytes>'\n- '<Buffer 66 68 71 77 68 67 61 64 73>'\n                 ^\n"
+        },
+        {
+          "file": "test-buffer-read.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-readdouble.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 0. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-readfloat.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 0. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-readint.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 3. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-readuint.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 3. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-safe-unsafe.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-set-inspect-max-bytes.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Missing expected exception."
+        },
+        {
+          "file": "test-buffer-sharedarraybuffer.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-slice.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-slow.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "TypeError: undefined is not a function"
+        },
+        {
+          "file": "test-buffer-swap.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-tojson.js",
+          "category": "buffer",
+          "status": "pass"
+        },
+        {
+          "file": "test-buffer-tostring-4gb.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "TypeError: undefined is not a function"
+        },
+        {
+          "file": "test-buffer-tostring-range.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "TypeError: Unknown encoding: ascii"
+        },
+        {
+          "file": "test-buffer-tostring-rangeerror.js",
+          "category": "buffer",
+          "status": "skipped",
+          "error": "SKIP: skipped due to memory requirements"
+        },
+        {
+          "file": "test-buffer-tostring.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: The validation function is expected to return \"true\". Received undefined\n\nCaught error:\n\nTypeError: Unknown encoding: 1"
+        },
+        {
+          "file": "test-buffer-write.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: The validation function is expected to return \"true\". Received undefined\n\nCaught error:\n\nTypeError: Unknown encoding: 1"
+        },
+        {
+          "file": "test-buffer-writedouble.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 8. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-writefloat.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"offset\" is out of range. It must be >= 0 and <= 4. Received NaN',\n-   message: 'The value of \"offset\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-writeint.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"byteLength\" is out of range. It must be >= 1 and <= 6. Received NaN',\n-   message: 'The value of \"byteLength\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-writeuint.js",
+          "category": "buffer",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_OUT_OF_RANGE',\n+   message: 'The value of \"byteLength\" is out of range. It must be >= 1 and <= 6. Received NaN',\n-   message: 'The value of \"byteLength\" is out of range. It must be an integer. Received NaN',\n    name: 'RangeError'\n  }\n"
+        },
+        {
+          "file": "test-buffer-zero-fill-reset.js",
+          "category": "buffer",
+          "status": "crash",
+          "error": "exited 70: Unsupported execution: unimplemented runtime operation"
+        },
+        {
+          "file": "test-buffer-zero-fill.js",
+          "category": "buffer",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "category": "util",
+      "totalDiscovered": 26,
+      "runnable": 11,
+      "skipped": 15,
+      "skipBreakdown": {
+        "excluded-cli-spawn": 3,
+        "excluded-internals": 10,
+        "excluded-node-flags": 1,
+        "excluded-common-helper-or-fixture": 1
+      },
+      "passed": 3,
+      "failed": 8,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-util-callbackify.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-util-deprecate.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-emit-experimental-warning.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-getcallsites.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-util-inspect-namespace.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-node-flags"
+        },
+        {
+          "file": "test-util-inspect-proxy.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-inspect.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-internal.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-parse-env.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-common-helper-or-fixture"
+        },
+        {
+          "file": "test-util-promisify-custom-names.mjs",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-util-promisify.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-sigint-watchdog.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-sleep.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-types.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util.js",
+          "category": "util",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-util-deprecate-invalid-code.js",
+          "category": "util",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_INVALID_ARG_TYPE',\n+   message: 'The \"code\" argument must be of type string. Received type number (1)',\n-   message: 'The \"code\" argument must be of type string. Received type number',\n    name: 'TypeError'\n  }\n"
+        },
+        {
+          "file": "test-util-format.js",
+          "category": "util",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ '118059162071741140000 118059162071741140000 123123123'\n- '118_059_162_071_741_140_000 118_059_162_071_741_140_000 123_123_123'\n      ^\n"
+        },
+        {
+          "file": "test-util-inherits.js",
+          "category": "util",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n    code: 'ERR_INVALID_ARG_TYPE',\n+   message: 'The \"superCtor\" argument must be of type function. Received an instance of Object',\n-   message: 'The \"superCtor.prototype\" property must be of type object. Received undefined',\n    name: 'TypeError'\n  }\n"
+        },
+        {
+          "file": "test-util-inspect-getters-accessing-this.js",
+          "category": "util",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'X { _y: 123 }'\n- 'X { _y: 123, [y]: [Getter: 123] }'\n              ^\n"
+        },
+        {
+          "file": "test-util-inspect-long-running.js",
+          "category": "util",
+          "status": "timeout",
+          "error": "timed-out: "
+        },
+        {
+          "file": "test-util-isDeepStrictEqual.js",
+          "category": "util",
+          "status": "fail",
+          "error": "TypeError"
+        },
+        {
+          "file": "test-util-primordial-monkeypatching.js",
+          "category": "util",
+          "status": "pass"
+        },
+        {
+          "file": "test-util-stripvtcontrolcharacters.js",
+          "category": "util",
+          "status": "crash",
+          "error": "exited 1: Error: fhqwhgads\n    at <anonymous>\n    at <anonymous>\n    at ensureRootContext\n    at <anonymous>\n    at <anonymous>\n\nNode.js v26.13.1"
+        },
+        {
+          "file": "test-util-styletext.js",
+          "category": "util",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   code: 'ERR_INVALID_ARG_TYPE'\n-   code: 'ERR_INVALID_ARG_VALUE'\n  }\n"
+        },
+        {
+          "file": "test-util-text-decoder.js",
+          "category": "util",
+          "status": "pass"
+        },
+        {
+          "file": "test-util-types-exists.js",
+          "category": "util",
+          "status": "pass"
+        }
+      ]
+    },
+    {
+      "category": "async-local-storage",
+      "totalDiscovered": 9,
+      "runnable": 8,
+      "skipped": 1,
+      "skipBreakdown": {
+        "excluded-v8-or-vm": 1
+      },
+      "passed": 5,
+      "failed": 3,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-async-local-storage-contexts.js",
+          "category": "async-local-storage",
+          "status": "skipped",
+          "skipReason": "excluded-v8-or-vm"
+        },
+        {
+          "file": "test-async-local-storage-bind.js",
+          "category": "async-local-storage",
+          "status": "pass"
+        },
+        {
+          "file": "test-async-local-storage-deep-stack.js",
+          "category": "async-local-storage",
+          "status": "pass"
+        },
+        {
+          "file": "test-async-local-storage-enter-with.js",
+          "category": "async-local-storage",
+          "status": "pass"
+        },
+        {
+          "file": "test-async-local-storage-exit-does-not-leak.js",
+          "category": "async-local-storage",
+          "status": "pass"
+        },
+        {
+          "file": "test-async-local-storage-http-agent.js",
+          "category": "async-local-storage",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 2 call(s), got 0"
+        },
+        {
+          "file": "test-async-local-storage-http-multiclients.js",
+          "category": "async-local-storage",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-async-local-storage-isolation.js",
+          "category": "async-local-storage",
+          "status": "pass"
+        },
+        {
+          "file": "test-async-local-storage-snapshot.js",
+          "category": "async-local-storage",
+          "status": "crash",
+          "error": "exited 1: AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ undefined\n- 'first'\n\n    at <anonymous>\n    at <anonymous>\n    at head\n    at #data {\n  code: 'ERR_ASSERTION',\n  actual: undefined,\n  expected: 'first',\n  operator: 'strictEqual',\n  diff: 'simple',\n  generatedMessage: true\n"
+        }
+      ]
+    },
+    {
+      "category": "timers",
+      "totalDiscovered": 58,
+      "runnable": 44,
+      "skipped": 14,
+      "skipBreakdown": {
+        "excluded-internals": 10,
+        "excluded-deprecated-domain": 2,
+        "excluded-cli-spawn": 2
+      },
+      "passed": 2,
+      "failed": 42,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-timers-fast-calls.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-immediate-promisified.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-immediate-queue-throw.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-deprecated-domain"
+        },
+        {
+          "file": "test-timers-interval-promisified.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-linked-list.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-nan-duration-warning.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-timers-negative-duration-warning.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-cli-spawn"
+        },
+        {
+          "file": "test-timers-nested.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-next-tick.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-now.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-ordering.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-refresh.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-reset-process-domain-on-throw.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-deprecated-domain"
+        },
+        {
+          "file": "test-timers-timeout-promisified.js",
+          "category": "timers",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-timers-api-refs.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(timeoutCallback): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-args.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-clear-null-does-not-throw-error.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: clearInterval is not defined"
+        },
+        {
+          "file": "test-timers-clear-object-does-not-throw-error.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: clearTimeout is not defined"
+        },
+        {
+          "file": "test-timers-clear-timeout-interval-equivalent.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-clearImmediate-als.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(onImmediate): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-clearImmediate.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-destroyed.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-dispose.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-immediate-queue.js",
+          "category": "timers",
+          "status": "pass"
+        },
+        {
+          "file": "test-timers-immediate-unref-nested-once.js",
+          "category": "timers",
+          "status": "pass"
+        },
+        {
+          "file": "test-timers-immediate-unref-simple.js",
+          "category": "timers",
+          "status": "compile-error",
+          "error": "{\"ok\":false,\"error\":{\"stage\":\"resolve\",\"module\":\"node:worker_threads\",\"message\":\"MISSING_MODULE\",\"start\":0,\"end\":0,\"offsetKind\":\"none\"}}"
+        },
+        {
+          "file": "test-timers-immediate-unref.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(firstStep): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-immediate.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-interval-throw.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-invalid-clear.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-max-duration-warning.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-nan-duration-emit-once-per-process.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-nan-duration-warning-promises.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-negative-duration-warning-emit-once-per-process.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-non-integer-delay.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-not-emit-duration-zero.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-process-tampering.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(noop): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-promises-scheduler.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "AssertionError: Missing expected exception."
+        },
+        {
+          "file": "test-timers-promises.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-refresh-in-callback.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-same-timeout-wrong-list-deleted.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-setimmediate-infinite-loop.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-socket-timeout-removes-other-socket-unref-timer.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-this.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-throw-when-cb-not-function.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   name: 'ReferenceError'\n-   code: 'ERR_INVALID_ARG_TYPE',\n-   name: 'TypeError'\n  }\n"
+        },
+        {
+          "file": "test-timers-timeout-to-interval.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-timeout-with-non-integer.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-to-primitive.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-uncaught-exception.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-unenroll-unref-interval.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-unref-throw-then-ref.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-unref.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-unrefd-interval-still-fires.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-unrefed-in-beforeexit.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-timers-unrefed-in-callback.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setInterval is not defined"
+        },
+        {
+          "file": "test-timers-user-call.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers-zero-timeout.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        },
+        {
+          "file": "test-timers.js",
+          "category": "timers",
+          "status": "fail",
+          "error": "ReferenceError: setTimeout is not defined"
+        }
+      ]
+    },
+    {
+      "category": "console",
+      "totalDiscovered": 22,
+      "runnable": 21,
+      "skipped": 1,
+      "skipBreakdown": {
+        "excluded-internals": 1
+      },
+      "passed": 9,
+      "failed": 12,
+      "buildMs": 657695,
+      "outcomes": [
+        {
+          "file": "test-console-formatTime.js",
+          "category": "console",
+          "status": "skipped",
+          "skipReason": "excluded-internals"
+        },
+        {
+          "file": "test-console-assign-undefined.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-async-write-error.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-clear.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-count.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n\n'' !== 'default: 1\\n'\n"
+        },
+        {
+          "file": "test-console-diagnostics-channels.js",
+          "category": "console",
+          "status": "fail",
+          "error": "Error: mustCall(<anonymous>): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-console-group.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: Missing expected exception."
+        },
+        {
+          "file": "test-console-instance.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: The expression evaluated to a falsy value"
+        },
+        {
+          "file": "test-console-issue-43095.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-log-stdio-broken-dest.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-log-throw-primitive.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-methods.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly equal:\n+ actual - expected\n\n+ 'bound log'\n- undefined\n"
+        },
+        {
+          "file": "test-console-no-swallow-stack-overflow.js",
+          "category": "console",
+          "status": "timeout",
+          "error": "timed-out: string { key: /value/, added: true } [ 1, 2, 3 ]\nstring { key: /value/, added: true } [ 1, 2, 3 ]\n    More of level 3\n      More of level 3"
+        },
+        {
+          "file": "test-console-not-call-toString.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-self-assign.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-stdio-setters.js",
+          "category": "console",
+          "status": "fail",
+          "error": "Error: mustCall(noop): expected 1 call(s), got 0"
+        },
+        {
+          "file": "test-console-sync-write-error.js",
+          "category": "console",
+          "status": "crash",
+          "error": "exited 1: fhqwhgads\nError: foobar\n    at <anonymous>\n    at invokeWriteMethod\n    at doWriteSingle\n    at __tint_cjs_factory\n    at load\n    at run\n    at <anonymous>\n\nNode.js v26.13.1"
+        },
+        {
+          "file": "test-console-table.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  [\n+   '┌─────────┬───┬────────┐',\n+   '│ (index) │ a │ Values │',\n+   '├─────────┼───┼────────┤',\n+   '│ a       │   │ 1      │',\n+   '│ b       │   │ 2      │',\n+   '└─────────┴───┴────────┘',\n-   '┌─────────┬───┐',\n-   '│ (index) │ a │',\n-   '├─────────┼───┤',\n-   '│ a       │   │',\n-   '│ b       │   │',\n-   '└─────────┴───┘',\n    ''\n  ]\n"
+        },
+        {
+          "file": "test-console-tty-colors-per-stream.js",
+          "category": "console",
+          "status": "pass"
+        },
+        {
+          "file": "test-console-tty-colors.js",
+          "category": "console",
+          "status": "fail",
+          "error": "AssertionError: Expected values to be strictly deep-equal:\n+ actual - expected\n\n  Comparison {\n+   code: 'ERR_INVALID_ARG_TYPE',\n+   message: `The \"colorMode\" argument must be a boolean or 'auto'. Received type number (0)`\n-   code: 'ERR_INVALID_ARG_VALUE',\n-   message: \"The argument 'colorMode' must be one of: 'auto', true, false. Received 0\"\n  }\n"
+        },
+        {
+          "file": "test-console-with-frozen-intrinsics.js",
+          "category": "console",
+          "status": "crash",
+          "error": "exited 0: foo\nfoo bar\nfoo bar hop\nfoo\nfoo bar\nfoo bar hop\nTrace: foo\n    at __tint_cjs_factory\n    at load\n    at run\n    at <anonymous>\nTrace: foo bar\n    at __tint_cjs_factory\n    at load\n    at run\n    at <anonymous>\nTrace: foo bar hop\n    at __tint_cjs_factory\n    at load\n    at run\n    at <anonymous>"
+        },
+        {
+          "file": "test-console.js",
+          "category": "console",
+          "status": "compile-error",
+          "error": "{\"ok\":false,\"error\":{\"stage\":\"resolve\",\"module\":\"node:worker_threads\",\"message\":\"MISSING_MODULE\",\"start\":0,\"end\":0,\"offsetKind\":\"none\"}}"
+        }
+      ]
+    }
+  ]
+}

@@ -751,6 +751,7 @@
     "tools/closure-checking.test.ts",
     "tools/codegen-framework.test.ts",
     "tools/collation-input.test.ts",
+    "tools/compat-suites.test.ts",
     "tools/compiler-catalog.test.ts",
     "tools/compiler-framework.test.ts",
     "tools/compiler-project.test.ts",

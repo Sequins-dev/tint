@@ -107,6 +107,10 @@ export interface RegExpProgram {
   readonly repeats: number;
   readonly flags: RegExpFlags;
   readonly names: readonly NamedCapture[];
+  readonly anchoredStart: boolean;
+  readonly firstLiteralCode: number;
+  readonly requiredChar: string;
+  readonly minMatchLength: number;
 }
 export interface CaptureRange {
   readonly start: number;

@@ -176,6 +176,45 @@ export function replaceRegExp(
   if (!functional) {
     const fast = tryFastReplaceRegExp(object, input, template, realm, hooks);
     if (fast !== undefined) return fast;
+  } else {
+    // Fast no-match bypass for unmodified built-in RegExp + function replacer:
+    // avoids flags getter, exec property lookup, and result-array overhead.
+    const data = unmodifiedBuiltInRegExp(object, realm);
+    if (data !== undefined && data.program !== undefined) {
+      const program = data.program;
+      const fastGlobal = data.flags.global;
+      const fastSticky = data.flags.sticky;
+      const fastUpdates = fastGlobal || fastSticky;
+      let fastStart = 0;
+      let canProbe = true;
+      if (!fastGlobal && fastSticky) {
+        const desc = getOwnProperty<ScriptPropertyKey, unknown>(
+          object,
+          "lastIndex",
+        );
+        const raw = desc === undefined ? undefined : desc.value;
+        if (typeof raw !== "number") canProbe = false;
+        else
+          fastStart = raw > 0 ? Math.min(Math.floor(raw), 9007199254740991) : 0;
+      }
+      if (canProbe) {
+        if (fastStart > input.length) {
+          if (fastUpdates) setRegExpLastIndex(object, 0, realm, hooks);
+          return input;
+        }
+        const probe = executeRegExp(
+          program,
+          input,
+          fastStart,
+          fastSticky,
+          realm.regexpMaxSteps,
+        );
+        if (probe.kind === "no-match") {
+          if (fastUpdates) setRegExpLastIndex(object, 0, realm, hooks);
+          return input;
+        }
+      }
+    }
   }
   const flags = regexpString(
     getProperty<ScriptPropertyKey, unknown>(object, "flags", object, hooks),

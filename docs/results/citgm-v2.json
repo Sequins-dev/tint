@@ -1,0 +1,625 @@
+{
+  "source": "nodejs/citgm",
+  "citgmCommit": "09cae90a3c32e9dd2e46166339b9a4b1510c6065",
+  "catalogClassification": {
+    "totalPackages": 76,
+    "nativeAddons": [
+      "bcrypt",
+      "bufferutil",
+      "iconv",
+      "level",
+      "microtime",
+      "nan",
+      "node-gyp",
+      "serialport",
+      "thread-sleep"
+    ],
+    "wasm": [
+      "blake2b-wasm"
+    ],
+    "heavyRunnersOrCli": [
+      "@babel/core",
+      "@yarnpkg/cli",
+      "ava",
+      "browserify",
+      "ember-cli",
+      "eslint",
+      "gulp",
+      "jest",
+      "watchify",
+      "yeoman-generator"
+    ]
+  },
+  "generatedAt": "2026-12-14T02:15:45.489Z",
+  "packages": [
+    {
+      "package": "inherits",
+      "commit": "b10941ca718ae3a01b4183fb4d044f055f109a74",
+      "adapter": "tap",
+      "totalFiles": 3,
+      "filesPassed": 3,
+      "filesFailed": 0,
+      "casesPassed": 39,
+      "casesFailed": 0,
+      "buildMs": 118987,
+      "outcomes": [
+        {
+          "file": "test/browser.js",
+          "status": "pass",
+          "passedCases": 13,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/builtin.js",
+          "status": "pass",
+          "passedCases": 13,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/old.js",
+          "status": "pass",
+          "passedCases": 13,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "package": "isarray",
+      "commit": "5e92fd31ebca7c347c67ae85ee995509bf3db939",
+      "adapter": "tape",
+      "totalFiles": 1,
+      "filesPassed": 1,
+      "filesFailed": 0,
+      "casesPassed": 28,
+      "casesFailed": 0,
+      "buildMs": 100052,
+      "outcomes": [
+        {
+          "file": "test.js",
+          "status": "pass",
+          "passedCases": 28,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "package": "minimist",
+      "commit": "ecfdaea23e7931c0d529c52b743c711c3278a8ce",
+      "adapter": "tape",
+      "totalFiles": 16,
+      "filesPassed": 16,
+      "filesFailed": 0,
+      "casesPassed": 171,
+      "casesFailed": 0,
+      "buildMs": 145236,
+      "outcomes": [
+        {
+          "file": "test/all_bool.js",
+          "status": "pass",
+          "passedCases": 5,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/array.js",
+          "status": "pass",
+          "passedCases": 10,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/bool.js",
+          "status": "pass",
+          "passedCases": 23,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/dash.js",
+          "status": "pass",
+          "passedCases": 11,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/default_bool.js",
+          "status": "pass",
+          "passedCases": 4,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/dotted.js",
+          "status": "pass",
+          "passedCases": 8,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/kv_short.js",
+          "status": "pass",
+          "passedCases": 4,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/long.js",
+          "status": "pass",
+          "passedCases": 5,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/num.js",
+          "status": "pass",
+          "passedCases": 10,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/parse_modified.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/parse.js",
+          "status": "pass",
+          "passedCases": 48,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/proto.js",
+          "status": "pass",
+          "passedCases": 23,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/short.js",
+          "status": "pass",
+          "passedCases": 10,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/stop_early.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/unknown.js",
+          "status": "pass",
+          "passedCases": 7,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/whitespace.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "package": "on-finished",
+      "commit": "00ed69c7cf0175bdf6169df56b5e79e6df8c6137",
+      "adapter": "mocha",
+      "totalFiles": 1,
+      "filesPassed": 1,
+      "filesFailed": 0,
+      "casesPassed": 41,
+      "casesFailed": 0,
+      "buildMs": 244152,
+      "outcomes": [
+        {
+          "file": "test/test.js",
+          "status": "pass",
+          "passedCases": 41,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "package": "end-of-stream",
+      "commit": "5e21a156c45f808838e77cbe1abccbeb4e6e25a3",
+      "adapter": "tape",
+      "totalFiles": 1,
+      "filesPassed": 1,
+      "filesFailed": 0,
+      "casesPassed": 18,
+      "casesFailed": 0,
+      "buildMs": 175839,
+      "outcomes": [
+        {
+          "file": "test.js",
+          "status": "pass",
+          "passedCases": 18,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    },
+    {
+      "package": "semver",
+      "commit": "b37b033b585ad5e575afeccadb426ea41bc6cea4",
+      "adapter": "tap",
+      "totalFiles": 51,
+      "filesPassed": 51,
+      "filesFailed": 0,
+      "casesPassed": 23200,
+      "casesFailed": 0,
+      "buildMs": 204213,
+      "outcomes": [
+        {
+          "file": "test/classes/comparator.js",
+          "status": "pass",
+          "passedCases": 78,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/classes/range.js",
+          "status": "pass",
+          "passedCases": 2960,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/classes/semver.js",
+          "status": "pass",
+          "passedCases": 872,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/clean.js",
+          "status": "pass",
+          "passedCases": 13,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/cmp.js",
+          "status": "pass",
+          "passedCases": 545,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/coerce.js",
+          "status": "pass",
+          "passedCases": 227,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/compare-build.js",
+          "status": "pass",
+          "passedCases": 7,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/compare-loose.js",
+          "status": "pass",
+          "passedCases": 30,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/compare.js",
+          "status": "pass",
+          "passedCases": 309,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/diff.js",
+          "status": "pass",
+          "passedCases": 37,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/eq.js",
+          "status": "pass",
+          "passedCases": 272,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/gt.js",
+          "status": "pass",
+          "passedCases": 198,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/gte.js",
+          "status": "pass",
+          "passedCases": 198,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/inc.js",
+          "status": "pass",
+          "passedCases": 512,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/lt.js",
+          "status": "pass",
+          "passedCases": 198,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/lte.js",
+          "status": "pass",
+          "passedCases": 198,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/major.js",
+          "status": "pass",
+          "passedCases": 9,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/minor.js",
+          "status": "pass",
+          "passedCases": 9,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/neq.js",
+          "status": "pass",
+          "passedCases": 272,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/parse.js",
+          "status": "pass",
+          "passedCases": 16,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/patch.js",
+          "status": "pass",
+          "passedCases": 9,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/prerelease.js",
+          "status": "pass",
+          "passedCases": 9,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/rcompare.js",
+          "status": "pass",
+          "passedCases": 4,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/rsort.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/satisfies.js",
+          "status": "pass",
+          "passedCases": 229,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/sort.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/truncate.js",
+          "status": "pass",
+          "passedCases": 230,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/functions/valid.js",
+          "status": "pass",
+          "passedCases": 16,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/integration/comparator-normalization.js",
+          "status": "pass",
+          "passedCases": 8658,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/integration/long-identifiers.js",
+          "status": "pass",
+          "passedCases": 1376,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/integration/whitespace.js",
+          "status": "pass",
+          "passedCases": 26,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/constants.js",
+          "status": "pass",
+          "passedCases": 2,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/debug.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/identifiers.js",
+          "status": "pass",
+          "passedCases": 12,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/lrucache.js",
+          "status": "pass",
+          "passedCases": 2001,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/parse-options.js",
+          "status": "pass",
+          "passedCases": 19,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/re.js",
+          "status": "pass",
+          "passedCases": 317,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/internal/trim-comparator-whitespace.js",
+          "status": "pass",
+          "passedCases": 398,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/map.js",
+          "status": "pass",
+          "passedCases": 52,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/preload.js",
+          "status": "pass",
+          "passedCases": 1,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/gtr.js",
+          "status": "pass",
+          "passedCases": 136,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/intersects.js",
+          "status": "pass",
+          "passedCases": 705,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/ltr.js",
+          "status": "pass",
+          "passedCases": 141,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/max-satisfying.js",
+          "status": "pass",
+          "passedCases": 5,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/min-satisfying.js",
+          "status": "pass",
+          "passedCases": 5,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/min-version.js",
+          "status": "pass",
+          "passedCases": 43,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/outside.js",
+          "status": "pass",
+          "passedCases": 278,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/simplify.js",
+          "status": "pass",
+          "passedCases": 7,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/subset.js",
+          "status": "pass",
+          "passedCases": 93,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/to-comparators.js",
+          "status": "pass",
+          "passedCases": 73,
+          "failedCases": 0,
+          "failures": []
+        },
+        {
+          "file": "test/ranges/valid.js",
+          "status": "pass",
+          "passedCases": 1392,
+          "failedCases": 0,
+          "failures": []
+        }
+      ]
+    }
+  ]
+}
