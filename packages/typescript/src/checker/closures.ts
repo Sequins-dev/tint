@@ -449,6 +449,8 @@ export interface CheckedClosures {
   /** The registry those views come from (shapes by key). */
   readonly cViews?: CViewRegistry | undefined;
   readonly realmImports?: ReadonlyMap<string, "callable" | "value"> | undefined;
+  readonly realmBufferSpans?:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
   readonly bindings: BoundModule;
   readonly types: readonly Type[];
   /** The checker's own relation system, kept in lockstep with exactly
@@ -14003,6 +14005,7 @@ function checkClosureModuleLayout(
       cViewUses,
       cViews,
       realmImports: options.realmImports,
+      realmBufferSpans: options.realmBufferSpans,
       bodies,
     },
   };

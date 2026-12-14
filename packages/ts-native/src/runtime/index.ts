@@ -207,6 +207,8 @@ interface CollectionPassPlan {
   readonly sharedCount: number;
   readonly cViews: CViewRegistry | undefined;
   readonly realmImports: ReadonlyMap<string, "callable" | "value"> | undefined;
+  readonly realmBufferSpans:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
   readonly hasBigInt: boolean;
   readonly demandCount: number;
   readonly bindingInput: CollectionBindingContextInput | undefined;
@@ -219,6 +221,8 @@ interface CollectionPassInput {
   readonly records: readonly RuntimeBindingRecord[] | undefined;
   readonly cViews: CViewRegistry | undefined;
   readonly realmImports: ReadonlyMap<string, "callable" | "value"> | undefined;
+  readonly realmBufferSpans:
+    readonly { readonly start: number; readonly end: number }[] | undefined;
   readonly hasBigInt: boolean;
   readonly demandCount: number;
 }
@@ -631,6 +635,7 @@ function prepareCollectionPass(
       sharedCount: sharedRequests.length,
       cViews: checked?.cViews,
       realmImports: checked?.realmImports,
+      realmBufferSpans: checked?.realmBufferSpans,
       hasBigInt:
         helpers.has("bigint:literal") &&
         checked !== undefined &&
@@ -709,6 +714,7 @@ function prepareCollectionPass(
       records: control?.records,
       cViews: planned.cViews,
       realmImports: planned.realmImports,
+      realmBufferSpans: planned.realmBufferSpans,
       hasBigInt: planned.hasBigInt,
       demandCount: planned.demandCount,
     };
@@ -746,6 +752,7 @@ function prepareCollectionPass(
       interfaceCache,
       cViews: input.cViews,
       realmImports: input.realmImports,
+      realmBufferSpans: input.realmBufferSpans,
     });
     if (!result.ok)
       return {
