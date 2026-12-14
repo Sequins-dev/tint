@@ -973,6 +973,48 @@ class WritableBase extends Stream {
   get writable(): boolean {
     return !this.destroyed && !this.writableEnded && this.errored === null;
   }
+  get _writableState(): {
+    readonly ended: boolean;
+    readonly ending: boolean;
+    readonly finished: boolean;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: unknown;
+    readonly objectMode: boolean;
+    readonly highWaterMark: number;
+    readonly length: number;
+  } {
+    const self = this;
+    return {
+      get ended() {
+        return self.writableEnded;
+      },
+      get ending() {
+        return self.writableEnded;
+      },
+      get finished() {
+        return self.writableFinished;
+      },
+      get destroyed() {
+        return self.destroyed;
+      },
+      get closed() {
+        return self.closed;
+      },
+      get errored() {
+        return self.errored;
+      },
+      get objectMode() {
+        return self.writableObjectMode;
+      },
+      get highWaterMark() {
+        return self.writableHighWaterMark;
+      },
+      get length() {
+        return self.writableLength;
+      },
+    };
+  }
   _write(chunk: Chunk, encoding: string | undefined, done: Completion): void {
     const state = getWritableState(this);
     if (state.writeHook !== undefined) {
@@ -1966,6 +2008,48 @@ class ReadableBase<T = unknown> extends Stream {
   }
   get readable(): boolean {
     return !this.destroyed && !this.readableEnded;
+  }
+  get _readableState(): {
+    readonly ended: boolean;
+    readonly endEmitted: boolean;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: unknown;
+    readonly objectMode: boolean;
+    readonly highWaterMark: number;
+    readonly flowing: boolean | null;
+    readonly length: number;
+  } {
+    const self = this;
+    return {
+      get ended() {
+        return self.readableEnded;
+      },
+      get endEmitted() {
+        return self.readableEnded;
+      },
+      get destroyed() {
+        return self.destroyed;
+      },
+      get closed() {
+        return self.closed;
+      },
+      get errored() {
+        return self.errored;
+      },
+      get objectMode() {
+        return self.readableObjectMode;
+      },
+      get highWaterMark() {
+        return self.readableHighWaterMark;
+      },
+      get flowing() {
+        return self.readableFlowing;
+      },
+      get length() {
+        return self.readableLength;
+      },
+    };
   }
   get readableEncoding(): string | null {
     return getReadableState(this).encoding;
@@ -3562,6 +3646,48 @@ class DuplexBase extends Readable {
   }
   get writable(): boolean {
     return getDuplexState(this).sink.writable;
+  }
+  get _writableState(): {
+    readonly ended: boolean;
+    readonly ending: boolean;
+    readonly finished: boolean;
+    readonly destroyed: boolean;
+    readonly closed: boolean;
+    readonly errored: unknown;
+    readonly objectMode: boolean;
+    readonly highWaterMark: number;
+    readonly length: number;
+  } {
+    const self = this;
+    return {
+      get ended() {
+        return self.writableEnded;
+      },
+      get ending() {
+        return self.writableEnded;
+      },
+      get finished() {
+        return self.writableFinished;
+      },
+      get destroyed() {
+        return self.destroyed;
+      },
+      get closed() {
+        return self.closed;
+      },
+      get errored() {
+        return self.errored;
+      },
+      get objectMode() {
+        return self.writableObjectMode;
+      },
+      get highWaterMark() {
+        return self.writableHighWaterMark;
+      },
+      get length() {
+        return self.writableLength;
+      },
+    };
   }
   get writableEnded(): boolean {
     return getDuplexState(this).sink.writableEnded;

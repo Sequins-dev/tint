@@ -9,6 +9,7 @@
   "packages/typescript/test/syntax-module-names.test.ts": 1,
   "tools/c-bindgen.test.ts": 169,
   "tools/captured-module-exports.test.ts": 19,
+  "tools/commonjs-compat.test.ts": 60,
   "tools/compiler-observability.test.ts": 88,
   "tools/date-time-native-service.test.ts": 13,
   "tools/devtools-c.test.ts": 11,

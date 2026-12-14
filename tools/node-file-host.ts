@@ -7,6 +7,7 @@ import {
   closeSync,
   renameSync,
   unlinkSync,
+  readlinkSync,
 } from "node:fs";
 import { publishFile, type FileHost } from "@tint/platform/files/service";
 import { writeAll, type IOResult } from "@tint/platform/io/sync";
@@ -108,5 +109,6 @@ export function createNodeFileHost(): FileHost<number> {
         unlinkSync(path);
         return undefined;
       }),
+    readLink: (path) => attempt(() => readlinkSync(path)),
   };
 }

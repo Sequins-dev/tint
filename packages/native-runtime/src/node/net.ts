@@ -305,7 +305,9 @@ function endpoint(
 }
 function listener(value: unknown): Listener | undefined {
   return typeof value === "function"
-    ? (...args): unknown => value(...args)
+    ? function (this: unknown, ...args: unknown[]): unknown {
+        return Reflect.apply(value, this, args);
+      }
     : undefined;
 }
 function resolveEndpoint(

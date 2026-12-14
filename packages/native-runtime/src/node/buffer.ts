@@ -585,12 +585,10 @@ export function installNodeBuffer(core: ProgramRealmCore): RealmObject {
     length: number,
     body: ObjectCall<unknown>,
   ): void {
-    builtinProperty(
+    createDataProperty<ScriptPropertyKey, unknown>(
       object,
       name,
       builtinFunction(realm.functionPrototype, name, length, body, hooks),
-      true,
-      true,
       hooks,
     );
   }
@@ -2058,34 +2056,53 @@ const bufferModule = createObject<ScriptPropertyKey, unknown>(
   programRealmCore().realm.objectPrototype,
 );
 const moduleHooks = programRealmCore().hooks;
-builtinProperty(bufferModule, "Buffer", Buffer, true, true, moduleHooks);
-builtinProperty(bufferModule, "constants", constants, true, true, moduleHooks);
-builtinProperty(
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "Buffer",
+  Buffer,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "constants",
+  constants,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
   bufferModule,
   "kMaxLength",
   kMaxLength,
-  true,
-  true,
   moduleHooks,
 );
-builtinProperty(
+createDataProperty<ScriptPropertyKey, unknown>(
   bufferModule,
   "kStringMaxLength",
   kStringMaxLength,
-  true,
-  true,
   moduleHooks,
 );
-builtinProperty(
+createDataProperty<ScriptPropertyKey, unknown>(
   bufferModule,
   "INSPECT_MAX_BYTES",
   INSPECT_MAX_BYTES,
-  true,
-  true,
   moduleHooks,
 );
-builtinProperty(bufferModule, "isUtf8", isUtf8, true, true, moduleHooks);
-builtinProperty(bufferModule, "isAscii", isAscii, true, true, moduleHooks);
-builtinProperty(bufferModule, "transcode", transcode, true, true, moduleHooks);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "isUtf8",
+  isUtf8,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "isAscii",
+  isAscii,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "transcode",
+  transcode,
+  moduleHooks,
+);
 const bufferDefault: unknown = bufferModule;
 export { bufferDefault as default };

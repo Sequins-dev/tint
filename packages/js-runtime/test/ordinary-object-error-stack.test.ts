@@ -297,3 +297,115 @@ test("Error stack setter follows GetOwnProperty then DefineOwnProperty or Set an
   present = false;
   assert.throws(() => a.set(exotic, ["text"]), a.typeError);
 });
+
+test("Error.captureStackTrace supports stackTraceLimit, constructorOpt, and prepareStackTrace", () => {
+  const a = fixture();
+  const ErrorCtor = a.realm.constructors.get("error")!;
+  const limitDesc = o.getOwnProperty(ErrorCtor, "stackTraceLimit");
+  assert.ok(limitDesc);
+  assert.equal(limitDesc.value, 10);
+  assert.equal(limitDesc.writable, true);
+  assert.equal(limitDesc.enumerable, true);
+  assert.equal(limitDesc.configurable, true);
+
+  const captureDesc = o.getOwnProperty(ErrorCtor, "captureStackTrace");
+  assert.ok(captureDesc);
+  assert.equal(captureDesc.writable, true);
+  assert.equal(captureDesc.enumerable, false);
+  assert.equal(captureDesc.configurable, true);
+  const captureFn = captureDesc.value as ObjectValue;
+  assert.equal(o.getOwnProperty(captureFn, "length")?.value, 2);
+
+  for (const invalid of [undefined, null, 1, "x", false]) {
+    assert.throws(() => a.call(captureFn, ErrorCtor, [invalid]), a.typeError);
+  }
+
+  // Capture stack onto a plain object with constructorOpt stripping.
+  const plain = o.createObject(a.realm.objectPrototype);
+  o.createDataProperty(plain, "name", "CustomError", a.hooks);
+  o.createDataProperty(plain, "message", "boom", a.hooks);
+  let helperFn: ObjectValue;
+  const inner = o.createSourceFunction(
+    () => {
+      a.call(captureFn, ErrorCtor, [plain, helperFn]);
+      return undefined;
+    },
+    false,
+    a.realm,
+    a.hooks,
+    "inner",
+  );
+  helperFn = o.createSourceFunction(
+    () => a.call(inner, undefined),
+    false,
+    a.realm,
+    a.hooks,
+    "helper",
+  );
+  const outer = o.createSourceFunction(
+    () => a.call(helperFn, undefined),
+    false,
+    a.realm,
+    a.hooks,
+    "outer",
+  );
+  a.call(outer, undefined);
+  const stackDesc = o.getOwnProperty(plain, "stack");
+  assert.ok(stackDesc);
+  assert.equal(stackDesc.accessor, true);
+  assert.equal(stackDesc.enumerable, false);
+  assert.equal(stackDesc.configurable, true);
+  const trace = o.getProperty(plain, "stack", plain, a.hooks);
+  assert.equal(typeof trace, "string");
+  assert.match(trace as string, /^CustomError: boom\n/);
+  assert.match(trace as string, /outer/);
+  assert.doesNotMatch(trace as string, /helper|inner/);
+
+  // Assigning .stack replaces the accessor with a data property.
+  o.setProperty(
+    plain,
+    "stack",
+    "manual",
+    { object: plain, value: plain },
+    a.hooks,
+  );
+  assert.equal(o.getProperty(plain, "stack", plain, a.hooks), "manual");
+  assert.equal(o.getOwnProperty(plain, "stack")?.accessor, false);
+
+  // Error.prepareStackTrace receives V8-compatible CallSite objects.
+  const preparedTarget = o.createObject(a.realm.objectPrototype);
+  const receivedNames: unknown[] = [];
+  const prepare = o.createCallableObject<Objects.ScriptPropertyKey, unknown>(
+    a.realm.functionPrototype,
+    (_self, args) => {
+      assert.equal(args[0], preparedTarget);
+      const sites = args[1] as ObjectValue;
+      const len = o.getProperty(sites, "length", sites, a.hooks) as number;
+      for (let i = 0; i < len; i++) {
+        const site = o.getProperty(
+          sites,
+          String(i),
+          sites,
+          a.hooks,
+        ) as ObjectValue;
+        const getFnName = o.getProperty(site, "getFunctionName", site, a.hooks);
+        receivedNames.push(a.call(getFnName, site));
+      }
+      return "prepared:" + receivedNames.join(",");
+    },
+  );
+  o.createDataProperty(ErrorCtor, "prepareStackTrace", prepare, a.hooks);
+  const caller = o.createSourceFunction(
+    () => {
+      a.call(captureFn, ErrorCtor, [preparedTarget]);
+      return o.getProperty(preparedTarget, "stack", preparedTarget, a.hooks);
+    },
+    false,
+    a.realm,
+    a.hooks,
+    "caller",
+  );
+  const preparedResult = a.call(caller, undefined);
+  assert.equal(preparedResult, "prepared:caller");
+  assert.deepEqual(receivedNames, ["caller"]);
+});

@@ -16,6 +16,7 @@ export interface FileHost<H> {
     destination: string,
   ) => IOResult<undefined>;
   readonly remove: (path: string) => IOResult<undefined>;
+  readonly readLink?: (path: string) => IOResult<string>;
 }
 export type Operation =
   | "open"

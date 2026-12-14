@@ -25,6 +25,19 @@ import {
   eventLoopNodeBuiltins,
   scanEventLoopGlobals,
 } from "./general-globals.ts";
+import {
+  buildCommonJsEsmFacadeModule,
+  buildCommonJsFactoryModule,
+  buildCommonJsGlobalModule,
+  buildCommonJsRuntimeModule,
+  buildJsonCommonJsFactoryModule,
+  detectModuleFormat,
+  parseCommonJsSource,
+  type CommonJsDependencyBinding,
+  type CommonJsLegacyTargets,
+  type DetectedModuleFormat,
+  type ParsedCommonJsModule,
+} from "./cjs-compat.ts";
 
 const maxSourceFileBytes = 67108864;
 
@@ -54,6 +67,8 @@ export interface EntryLoadOptions {
   readonly mappings: readonly ImportMapping[];
   readonly workspaceRoot?: string;
   readonly workspaceFileIds?: ReadonlySet<string>;
+  /** Whether to enable automatic CommonJS compatibility (default: true). */
+  readonly commonjs?: boolean;
 }
 
 export function normalizePosixPath(raw: string): string {
@@ -96,39 +111,132 @@ function tryReadBytes(
   return loaded.ok ? loaded.value : undefined;
 }
 
+function resolveRealPath(
+  host: FileHost<number>,
+  rawPath: string,
+  realPathCache: Map<string, string>,
+  readLinkCache: Map<string, string>,
+): string {
+  const normalized = normalizePosixPath(rawPath);
+  const readLink = host.readLink;
+  if (readLink === undefined) return normalized;
+  const cached = realPathCache.get(normalized);
+  if (cached !== undefined) return cached;
+
+  let current = normalized;
+  for (let hops = 0; hops < 40; hops++) {
+    const isAbs = current.startsWith("/");
+    const parts = current.split("/");
+    let prefix = "";
+    let replaced = false;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part === undefined || part.length === 0) continue;
+      const nextPrefix = isAbs
+        ? prefix + "/" + part
+        : prefix.length === 0
+          ? part
+          : prefix + "/" + part;
+      let target = readLinkCache.get(nextPrefix);
+      if (target === undefined) {
+        const res = readLink(nextPrefix);
+        target = res.ok ? res.value : "\0";
+        readLinkCache.set(nextPrefix, target);
+      }
+      if (target !== "\0") {
+        const restParts: string[] = [];
+        for (let j = i + 1; j < parts.length; j++) {
+          const restPart = parts[j];
+          if (restPart !== undefined && restPart.length > 0)
+            restParts.push(restPart);
+        }
+        const suffix = restParts.length > 0 ? "/" + restParts.join("/") : "";
+        if (target.startsWith("/")) {
+          current = normalizePosixPath(target + suffix);
+        } else {
+          const base = isAbs
+            ? prefix.length === 0
+              ? "/"
+              : prefix
+            : prefix.length === 0
+              ? "."
+              : prefix;
+          current = normalizePosixPath(joinPosixPath(base, target) + suffix);
+        }
+        replaced = true;
+        break;
+      }
+      prefix = nextPrefix;
+    }
+    if (!replaced) break;
+  }
+
+  realPathCache.set(normalized, current);
+  return current;
+}
+
 function resolveFileCandidate(
   host: FileHost<number>,
   candidate: string,
+  allowCommonJs: boolean = false,
+  realPathCache?: Map<string, string>,
+  readLinkCache?: Map<string, string>,
 ): { readonly path: string; readonly bytes: Uint8Array } | undefined {
+  function found(
+    path: string,
+    bytes: Uint8Array,
+  ): { readonly path: string; readonly bytes: Uint8Array } {
+    if (realPathCache === undefined || readLinkCache === undefined)
+      return { path, bytes };
+    return {
+      path: resolveRealPath(host, path, realPathCache, readLinkCache),
+      bytes,
+    };
+  }
   const exact = tryReadBytes(host, candidate);
-  if (exact !== undefined) return { path: candidate, bytes: exact };
+  if (exact !== undefined) return found(candidate, exact);
 
   // Support TypeScript ESM imports written with .js/.mjs extensions pointing to .ts/.mts sources.
   if (candidate.endsWith(".js")) {
     const tsPath = candidate.slice(0, candidate.length - 3) + ".ts";
     const tsBytes = tryReadBytes(host, tsPath);
-    if (tsBytes !== undefined) return { path: tsPath, bytes: tsBytes };
+    if (tsBytes !== undefined) return found(tsPath, tsBytes);
   } else if (candidate.endsWith(".mjs")) {
     const mtsPath = candidate.slice(0, candidate.length - 4) + ".mts";
     const mtsBytes = tryReadBytes(host, mtsPath);
-    if (mtsBytes !== undefined) return { path: mtsPath, bytes: mtsBytes };
+    if (mtsBytes !== undefined) return found(mtsPath, mtsBytes);
   }
 
-  const extensions = [
-    ".ts",
-    ".mts",
-    ".js",
-    ".mjs",
-    "/index.ts",
-    "/index.mts",
-    "/index.js",
-    "/index.mjs",
-  ];
+  const extensions: readonly string[] = allowCommonJs
+    ? [
+        ".ts",
+        ".mts",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".json",
+        "/index.ts",
+        "/index.mts",
+        "/index.js",
+        "/index.mjs",
+        "/index.cjs",
+        "/index.json",
+      ]
+    : [
+        ".ts",
+        ".mts",
+        ".js",
+        ".mjs",
+        "/index.ts",
+        "/index.mts",
+        "/index.js",
+        "/index.mjs",
+      ];
   for (const suffix of extensions) {
     if (suffix === undefined) continue;
     const withSuffix = candidate + suffix;
     const bytes = tryReadBytes(host, withSuffix);
-    if (bytes !== undefined) return { path: withSuffix, bytes };
+    if (bytes !== undefined) return found(withSuffix, bytes);
   }
   return undefined;
 }
@@ -147,15 +255,50 @@ function jsonObjectField(
 
 function resolvePackageExportTarget(
   node: JSONNode | undefined,
+  mode: "import" | "require" = "import",
 ): string | undefined {
   if (node === undefined) return undefined;
   if (node.kind === "string") return node.value;
   if (node.kind !== "object") return undefined;
-  const preferred = ["tint", "import", "node", "default"];
+  const preferred: readonly string[] =
+    mode === "require"
+      ? ["tint", "require", "node", "default"]
+      : ["tint", "import", "node", "default"];
   for (const condition of preferred) {
     if (condition === undefined) continue;
-    const found = resolvePackageExportTarget(jsonObjectField(node, condition));
+    const found = resolvePackageExportTarget(
+      jsonObjectField(node, condition),
+      mode,
+    );
     if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function resolvePackageExportPattern(
+  exportsNode: JSONNode,
+  exportKey: string,
+  mode: "import" | "require",
+): string | undefined {
+  if (exportsNode.kind !== "object") return undefined;
+  for (const entry of exportsNode.entries) {
+    if (entry === undefined) continue;
+    const star = entry.key.indexOf("*");
+    if (star < 0) continue;
+    const prefix = entry.key.slice(0, star);
+    const suffix = entry.key.slice(star + 1);
+    if (
+      exportKey.length >= prefix.length + suffix.length &&
+      exportKey.startsWith(prefix) &&
+      exportKey.endsWith(suffix)
+    ) {
+      const matched = exportKey.slice(
+        prefix.length,
+        exportKey.length - suffix.length,
+      );
+      const target = resolvePackageExportTarget(entry.value, mode);
+      if (target !== undefined) return target.replace("*", matched);
+    }
   }
   return undefined;
 }
@@ -186,6 +329,10 @@ function resolveNodeModule(
   host: FileHost<number>,
   importerDir: string,
   specifier: string,
+  mode: "import" | "require" = "import",
+  allowCommonJs: boolean = false,
+  realPathCache?: Map<string, string>,
+  readLinkCache?: Map<string, string>,
 ): { readonly path: string; readonly bytes: Uint8Array } | undefined {
   const split = splitBareSpecifier(specifier);
   let dir = importerDir;
@@ -208,31 +355,51 @@ function resolveNodeModule(
         else if (exportsNode.kind === "object") {
           const keyed = jsonObjectField(exportsNode, exportKey);
           if (keyed !== undefined)
-            targetRelative = resolvePackageExportTarget(keyed);
+            targetRelative = resolvePackageExportTarget(keyed, mode);
           else if (split.subpath.length === 0)
-            targetRelative = resolvePackageExportTarget(exportsNode);
+            targetRelative = resolvePackageExportTarget(exportsNode, mode);
+          else
+            targetRelative = resolvePackageExportPattern(
+              exportsNode,
+              exportKey,
+              mode,
+            );
         }
       }
       if (targetRelative === undefined && split.subpath.length === 0) {
         const moduleField = jsonObjectField(rootNode, "module");
         const mainField = jsonObjectField(rootNode, "main");
-        if (moduleField !== undefined && moduleField.kind === "string")
-          targetRelative = moduleField.value;
-        else if (mainField !== undefined && mainField.kind === "string")
-          targetRelative = mainField.value;
-        else targetRelative = "index.js";
+        if (mode === "require") {
+          if (mainField !== undefined && mainField.kind === "string")
+            targetRelative = mainField.value;
+          else if (moduleField !== undefined && moduleField.kind === "string")
+            targetRelative = moduleField.value;
+          else targetRelative = "index.js";
+        } else {
+          if (moduleField !== undefined && moduleField.kind === "string")
+            targetRelative = moduleField.value;
+          else if (mainField !== undefined && mainField.kind === "string")
+            targetRelative = mainField.value;
+          else targetRelative = "index.js";
+        }
       } else if (targetRelative === undefined) {
         targetRelative = split.subpath;
       }
       const found = resolveFileCandidate(
         host,
         joinPosixPath(pkgDir, targetRelative),
+        allowCommonJs,
+        realPathCache,
+        readLinkCache,
       );
       if (found !== undefined) return found;
     } else if (split.subpath.length > 0) {
       const found = resolveFileCandidate(
         host,
         joinPosixPath(pkgDir, split.subpath),
+        allowCommonJs,
+        realPathCache,
+        readLinkCache,
       );
       if (found !== undefined) return found;
     }
@@ -419,15 +586,60 @@ function collectDynamicImportSpecifiers(module: Module): readonly string[] {
   return found;
 }
 
-/** Load an arbitrary TypeScript/JavaScript/Node.js ESM entrypoint and its
- * local + node_modules + `node:*` + workspace module dependencies from disk. */
+interface DiscoveredRequireTarget {
+  readonly specifier: string;
+  readonly targetId: string;
+  readonly isBuiltin: boolean;
+  readonly importSpecifier: string;
+  readonly resolvedDisplay: string;
+}
+
+interface DiscoveredEntryFile {
+  readonly id: string;
+  readonly format: DetectedModuleFormat;
+  readonly esmModule?: SourceModule;
+  readonly parsedCjs?: ParsedCommonJsModule;
+  readonly cjsRequireTargets?: readonly DiscoveredRequireTarget[];
+  readonly cjsDynamicDeps?: ReadonlyMap<string, string>;
+  readonly cjsLegacyTargets?: CommonJsLegacyTargets;
+  readonly cjsSourcePosition?: (
+    offset: number,
+  ) => { readonly line: number; readonly column: number } | undefined;
+  readonly jsonText?: string;
+}
+
+/** Load an arbitrary TypeScript/JavaScript/Node.js ESM entrypoint (and, when
+ * `options.commonjs` is true, opt-in CommonJS/JSON modules) and its local +
+ * node_modules + `node:*` + workspace module dependencies from disk. */
 export function loadEntrySourceGraph(
   host: FileHost<number>,
   entryPath: string,
   options: EntryLoadOptions,
 ): EntryLoadResult {
-  const normalizedEntry = normalizePosixPath(entryPath);
-  if (isCommonJsModuleId(normalizedEntry))
+  const allowCommonJs = options.commonjs !== false;
+  const realPathCache = new Map<string, string>();
+  const readLinkCache = new Map<string, string>();
+  const normalizedEntry = resolveRealPath(
+    host,
+    entryPath,
+    realPathCache,
+    readLinkCache,
+  );
+  const canonicalWorkspaceRoot =
+    options.workspaceRoot === undefined
+      ? undefined
+      : resolveRealPath(
+          host,
+          options.workspaceRoot,
+          realPathCache,
+          readLinkCache,
+        );
+  if (normalizedEntry.endsWith(".cts"))
+    return {
+      ok: false,
+      error: "CommonJS modules are not supported: " + entryPath,
+    };
+  if (!allowCommonJs && isCommonJsModuleId(normalizedEntry))
     return {
       ok: false,
       error: "CommonJS modules are not supported: " + entryPath,
@@ -436,7 +648,6 @@ export function loadEntrySourceGraph(
   if (entryBytes === undefined)
     return { ok: false, error: "cannot read entry file: " + entryPath };
 
-  const modules: SourceModule[] = [];
   const workspaceRoots: string[] = [];
   const workspaceRootSet = new Set<string>();
   const seenFiles = new Set<string>();
@@ -445,12 +656,20 @@ export function loadEntrySourceGraph(
   ];
   seenFiles.add(normalizedEntry);
 
+  const packageTypeCache = new Map<string, "module" | "commonjs" | "none">();
+  const discovered: DiscoveredEntryFile[] = [];
+  const formatById = new Map<string, DetectedModuleFormat>();
+  const cjsById = new Map<string, DiscoveredEntryFile>();
+  const esmImportedFiles = new Set<string>();
+
   let usesNodeBuiltins = false;
   let usesNodeEventLoop = false;
   let usesNodeWorkers = false;
   let usesNodeCrypto = false;
   const eventLoopGlobalReferences: EventLoopGlobalReference[] = [];
   const referencedEventLoopBuiltins: string[] = [];
+  let hasAnyCjs = false;
+  let hasAnyCjsGlobal = false;
 
   function addWorkspaceRoot(id: string): void {
     if (!workspaceRootSet.has(id)) {
@@ -459,22 +678,66 @@ export function loadEntrySourceGraph(
     }
   }
 
-  function resolveSpecifier(
+  function resolveBuiltinSpec(specifier: string):
+    | {
+        readonly canonical: string;
+        readonly targetId: string;
+      }
+    | undefined {
+    const canonicalNode = canonicalNodeBuiltinSpecifier(specifier);
+    if (canonicalNode === undefined) return undefined;
+    const builtin = resolveNodeBuiltinTarget(canonicalNode, options.target);
+    if (builtin === undefined) return undefined;
+    usesNodeBuiltins = true;
+    if (builtin.eventLoop) {
+      usesNodeEventLoop = true;
+      if (!referencedEventLoopBuiltins.includes(canonicalNode))
+        referencedEventLoopBuiltins.push(canonicalNode);
+    }
+    if (builtin.workers) usesNodeWorkers = true;
+    if (builtin.crypto) usesNodeCrypto = true;
+    if (!builtin.synthetic) addWorkspaceRoot(builtin.targetId);
+    return { canonical: canonicalNode, targetId: builtin.targetId };
+  }
+
+  function resolveEdge(
     itemPath: string,
     importerDir: string,
-    dependencies: Map<string, string>,
     specifier: string,
+    mode: "import" | "require",
     required: boolean,
-  ): string | undefined {
-    if (dependencies.has(specifier)) return undefined;
-    if (isCommonJsModuleId(specifier))
-      return (
-        "resolve " +
-        itemPath +
-        ": CommonJS modules are not supported ('" +
-        specifier +
-        "')"
-      );
+  ):
+    | {
+        readonly ok: true;
+        readonly found?: {
+          readonly targetId: string;
+          readonly isBuiltin: boolean;
+          readonly importSpecifier: string;
+          readonly resolvedDisplay: string;
+          readonly isLocalFile: boolean;
+        };
+      }
+    | { readonly ok: false; readonly error: string } {
+    if (specifier.endsWith(".cts"))
+      return {
+        ok: false,
+        error:
+          "resolve " +
+          itemPath +
+          ": CommonJS modules are not supported ('" +
+          specifier +
+          "')",
+      };
+    if (!allowCommonJs && isCommonJsModuleId(specifier))
+      return {
+        ok: false,
+        error:
+          "resolve " +
+          itemPath +
+          ": CommonJS modules are not supported ('" +
+          specifier +
+          "')",
+      };
 
     if (
       specifier.startsWith("./") ||
@@ -482,62 +745,102 @@ export function loadEntrySourceGraph(
       specifier.startsWith("/")
     ) {
       const candidate = joinPosixPath(importerDir, specifier);
-      const resolved = resolveFileCandidate(host, candidate);
+      const resolved = resolveFileCandidate(
+        host,
+        candidate,
+        allowCommonJs,
+        realPathCache,
+        readLinkCache,
+      );
       if (resolved === undefined) {
-        if (!required) return undefined;
-        return (
-          "resolve " + itemPath + ": cannot find module '" + specifier + "'"
-        );
+        if (!required) return { ok: true };
+        return {
+          ok: false,
+          error:
+            "resolve " + itemPath + ": cannot find module '" + specifier + "'",
+        };
       }
-      if (isCommonJsModuleId(resolved.path))
-        return (
-          "resolve " +
-          itemPath +
-          ": CommonJS modules are not supported ('" +
-          resolved.path +
-          "')"
-        );
+      if (resolved.path.endsWith(".cts"))
+        return {
+          ok: false,
+          error:
+            "resolve " +
+            itemPath +
+            ": CommonJS modules are not supported ('" +
+            resolved.path +
+            "')",
+        };
+      if (!allowCommonJs && isCommonJsModuleId(resolved.path))
+        return {
+          ok: false,
+          error:
+            "resolve " +
+            itemPath +
+            ": CommonJS modules are not supported ('" +
+            resolved.path +
+            "')",
+        };
       const workspaceId = workspaceIdForPath(
         resolved.path,
-        options.workspaceRoot,
+        canonicalWorkspaceRoot,
         options.workspaceFileIds,
       );
       if (workspaceId !== undefined) {
-        dependencies.set(specifier, workspaceId);
         addWorkspaceRoot(workspaceId);
-        return undefined;
+        return {
+          ok: true,
+          found: {
+            targetId: workspaceId,
+            isBuiltin: false,
+            importSpecifier: specifier,
+            resolvedDisplay: workspaceId,
+            isLocalFile: false,
+          },
+        };
       }
-      dependencies.set(specifier, resolved.path);
       if (!seenFiles.has(resolved.path)) {
         seenFiles.add(resolved.path);
         queue.push(resolved);
       }
-      return undefined;
+      return {
+        ok: true,
+        found: {
+          targetId: resolved.path,
+          isBuiltin: false,
+          importSpecifier: specifier,
+          resolvedDisplay: resolved.path,
+          isLocalFile: true,
+        },
+      };
     }
 
-    const canonicalNode = canonicalNodeBuiltinSpecifier(specifier);
-    if (canonicalNode !== undefined) {
-      const builtin = resolveNodeBuiltinTarget(canonicalNode, options.target);
-      if (builtin !== undefined) {
-        usesNodeBuiltins = true;
-        if (builtin.eventLoop) {
-          usesNodeEventLoop = true;
-          if (!referencedEventLoopBuiltins.includes(canonicalNode))
-            referencedEventLoopBuiltins.push(canonicalNode);
-        }
-        if (builtin.workers) usesNodeWorkers = true;
-        if (builtin.crypto) usesNodeCrypto = true;
-        dependencies.set(specifier, builtin.targetId);
-        if (!builtin.synthetic) addWorkspaceRoot(builtin.targetId);
-        return undefined;
-      }
+    const builtin = resolveBuiltinSpec(specifier);
+    if (builtin !== undefined) {
+      return {
+        ok: true,
+        found: {
+          targetId: builtin.targetId,
+          isBuiltin: true,
+          importSpecifier: builtin.canonical,
+          resolvedDisplay: specifier,
+          isLocalFile: false,
+        },
+      };
     }
 
     const mapped = lookupWorkspaceMapping(options.mappings, specifier);
     if (mapped !== undefined) {
-      dependencies.set(specifier, mapped);
       addWorkspaceRoot(mapped);
-      return undefined;
+      return {
+        ok: true,
+        found: {
+          targetId: mapped,
+          isBuiltin: false,
+          importSpecifier: specifier,
+          resolvedDisplay: mapped,
+          isLocalFile: false,
+        },
+      };
     }
 
     const workspaceExport = resolveWorkspacePackageExport(
@@ -547,37 +850,75 @@ export function loadEntrySourceGraph(
       specifier,
     );
     if (workspaceExport !== undefined) {
-      dependencies.set(specifier, workspaceExport);
       addWorkspaceRoot(workspaceExport);
-      return undefined;
+      return {
+        ok: true,
+        found: {
+          targetId: workspaceExport,
+          isBuiltin: false,
+          importSpecifier: specifier,
+          resolvedDisplay: workspaceExport,
+          isLocalFile: false,
+        },
+      };
     }
 
-    const pkg = resolveNodeModule(host, importerDir, specifier);
+    const pkg = resolveNodeModule(
+      host,
+      importerDir,
+      specifier,
+      mode,
+      allowCommonJs,
+      realPathCache,
+      readLinkCache,
+    );
     if (pkg !== undefined) {
-      if (isCommonJsModuleId(pkg.path))
-        return (
-          "resolve " +
-          itemPath +
-          ": CommonJS modules are not supported ('" +
-          pkg.path +
-          "')"
-        );
-      dependencies.set(specifier, pkg.path);
+      if (pkg.path.endsWith(".cts"))
+        return {
+          ok: false,
+          error:
+            "resolve " +
+            itemPath +
+            ": CommonJS modules are not supported ('" +
+            pkg.path +
+            "')",
+        };
+      if (!allowCommonJs && isCommonJsModuleId(pkg.path))
+        return {
+          ok: false,
+          error:
+            "resolve " +
+            itemPath +
+            ": CommonJS modules are not supported ('" +
+            pkg.path +
+            "')",
+        };
       if (!seenFiles.has(pkg.path)) {
         seenFiles.add(pkg.path);
         queue.push(pkg);
       }
-      return undefined;
+      return {
+        ok: true,
+        found: {
+          targetId: pkg.path,
+          isBuiltin: false,
+          importSpecifier: specifier,
+          resolvedDisplay: pkg.path,
+          isLocalFile: true,
+        },
+      };
     }
 
-    if (!required) return undefined;
-    return (
-      "resolve " +
-      itemPath +
-      ": unsupported or missing module '" +
-      specifier +
-      "'"
-    );
+    if (!required) return { ok: true };
+    return {
+      ok: false,
+      error:
+        "resolve " +
+        itemPath +
+        ": unsupported or missing module '" +
+        specifier +
+        "'",
+    };
   }
 
   for (let index = 0; index < queue.length; index++) {
@@ -589,10 +930,130 @@ export function loadEntrySourceGraph(
         ok: false,
         error: "decode " + item.path + ": " + sourceText.error.kind,
       };
-    const parsed = parseModule(
-      sourceText.value,
-      sourceLanguageForId(item.path),
-    );
+    const view = sourceText.value;
+
+    let format: DetectedModuleFormat = "module";
+    if (allowCommonJs) {
+      const detected = detectModuleFormat(
+        host,
+        item.path,
+        view,
+        packageTypeCache,
+      );
+      if (!detected.ok) return { ok: false, error: detected.error };
+      format = detected.format;
+    }
+    formatById.set(item.path, format);
+
+    if (format === "json") {
+      const jsonParsed = parseJSONText(view.text);
+      if (jsonParsed.node === undefined)
+        return { ok: false, error: "parse " + item.path + ": invalid JSON" };
+      hasAnyCjs = true;
+      const entry: DiscoveredEntryFile = {
+        id: item.path,
+        format: "json",
+        jsonText: view.text,
+      };
+      discovered.push(entry);
+      cjsById.set(item.path, entry);
+      continue;
+    }
+
+    if (format === "commonjs") {
+      const parsedCjs = parseCommonJsSource(view.text);
+      if (!parsedCjs.ok)
+        return {
+          ok: false,
+          error: "parse " + item.path + ": " + parsedCjs.error,
+        };
+      hasAnyCjs = true;
+      if (parsedCjs.value.legacyGlobals.global) hasAnyCjsGlobal = true;
+
+      let bufferTarget: string | undefined;
+      let processTarget: string | undefined;
+      let timersTarget: string | undefined;
+      if (parsedCjs.value.legacyGlobals.buffer) {
+        const b = resolveBuiltinSpec("node:buffer");
+        if (b !== undefined) bufferTarget = b.targetId;
+      }
+      if (parsedCjs.value.legacyGlobals.process) {
+        const p = resolveBuiltinSpec("node:process");
+        if (p !== undefined) processTarget = p.targetId;
+      }
+      if (
+        parsedCjs.value.legacyGlobals.setImmediate ||
+        parsedCjs.value.legacyGlobals.clearImmediate
+      ) {
+        const t = resolveBuiltinSpec("node:timers");
+        if (t !== undefined) timersTarget = t.targetId;
+      }
+
+      const importerDir = dirnamePosixPath(item.path);
+      const requireTargets: DiscoveredRequireTarget[] = [];
+      const seenReqSpec = new Set<string>();
+      for (const req of parsedCjs.value.requires) {
+        if (req === undefined || seenReqSpec.has(req.specifier)) continue;
+        seenReqSpec.add(req.specifier);
+        const resolved = resolveEdge(
+          item.path,
+          importerDir,
+          req.specifier,
+          "require",
+          !req.optional,
+        );
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        if (resolved.found !== undefined) {
+          requireTargets.push({
+            specifier: req.specifier,
+            targetId: resolved.found.targetId,
+            isBuiltin: resolved.found.isBuiltin,
+            importSpecifier: resolved.found.importSpecifier,
+            resolvedDisplay: resolved.found.resolvedDisplay,
+          });
+        }
+      }
+
+      const dynamicDeps = new Map<string, string>();
+      for (const dyn of parsedCjs.value.dynamicImports) {
+        if (dyn === undefined || dynamicDeps.has(dyn)) continue;
+        const resolved = resolveEdge(
+          item.path,
+          importerDir,
+          dyn,
+          "import",
+          false,
+        );
+        if (!resolved.ok) return { ok: false, error: resolved.error };
+        const found = resolved.found;
+        if (found !== undefined) {
+          dynamicDeps.set(dyn, found.targetId);
+          if (found.isLocalFile) esmImportedFiles.add(found.targetId);
+        }
+      }
+
+      const entry: DiscoveredEntryFile = {
+        id: item.path,
+        format: "commonjs",
+        parsedCjs: parsedCjs.value,
+        cjsRequireTargets: requireTargets,
+        cjsDynamicDeps: dynamicDeps,
+        cjsLegacyTargets: {
+          ...(bufferTarget === undefined ? {} : { bufferTarget }),
+          ...(processTarget === undefined ? {} : { processTarget }),
+          ...(timersTarget === undefined ? {} : { timersTarget }),
+        },
+        cjsSourcePosition: (offset: number) => {
+          const pos = view.positionAt(offset);
+          return pos.ok ? pos.value : undefined;
+        },
+      };
+      discovered.push(entry);
+      cjsById.set(item.path, entry);
+      continue;
+    }
+
+    const parsed = parseModule(view, sourceLanguageForId(item.path));
     if (!parsed.ok)
       return {
         ok: false,
@@ -614,29 +1075,38 @@ export function loadEntrySourceGraph(
     const dynamicSpecifiers = collectDynamicImportSpecifiers(parsed.value);
 
     for (const specifier of staticSpecifiers) {
-      if (specifier === undefined) continue;
-      const err = resolveSpecifier(
+      if (specifier === undefined || dependencies.has(specifier)) continue;
+      const resolved = resolveEdge(
         item.path,
         importerDir,
-        dependencies,
         specifier,
+        "import",
         true,
       );
-      if (err !== undefined) return { ok: false, error: err };
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      const found = resolved.found;
+      if (found !== undefined) {
+        dependencies.set(specifier, found.targetId);
+        if (found.isLocalFile) esmImportedFiles.add(found.targetId);
+      }
     }
     for (const specifier of dynamicSpecifiers) {
-      if (specifier === undefined) continue;
-      const err = resolveSpecifier(
+      if (specifier === undefined || dependencies.has(specifier)) continue;
+      const resolved = resolveEdge(
         item.path,
         importerDir,
-        dependencies,
         specifier,
+        "import",
         false,
       );
-      if (err !== undefined) return { ok: false, error: err };
+      if (!resolved.ok) return { ok: false, error: resolved.error };
+      const found = resolved.found;
+      if (found !== undefined) {
+        dependencies.set(specifier, found.targetId);
+        if (found.isLocalFile) esmImportedFiles.add(found.targetId);
+      }
     }
 
-    const view = sourceText.value;
     const loadedModule: SourceModule = {
       id: item.path,
       module: parsed.value,
@@ -659,7 +1129,124 @@ export function loadEntrySourceGraph(
         eventLoopGlobalReferences.push({ moduleId: loadedModule.id, name });
       }
     }
-    modules.push(loadedModule);
+    discovered.push({
+      id: item.path,
+      format: "module",
+      esmModule: loadedModule,
+    });
+  }
+
+  const modules: SourceModule[] = [];
+  if (!hasAnyCjs) {
+    for (const entry of discovered) {
+      if (entry !== undefined && entry.esmModule !== undefined)
+        modules.push(entry.esmModule);
+    }
+  } else {
+    // Propagate statically detected export names through `module.exports = require("./sub")`.
+    const effectiveExportNames = new Map<string, readonly string[]>();
+    function collectExportNames(
+      id: string,
+      visiting: Set<string>,
+    ): readonly string[] {
+      const cached = effectiveExportNames.get(id);
+      if (cached !== undefined) return cached;
+      if (visiting.has(id)) return [];
+      const entry = cjsById.get(id);
+      const entryParsed = entry?.parsedCjs;
+      if (entry === undefined || entryParsed === undefined) return [];
+      visiting.add(id);
+      const merged = new Set<string>();
+      for (const name of entryParsed.exportNames) {
+        if (name !== undefined) merged.add(name);
+      }
+      for (const reexportSpec of entryParsed.reexportSpecifiers) {
+        if (reexportSpec === undefined) continue;
+        const target = entry.cjsRequireTargets?.find(
+          (edge) => edge !== undefined && edge.specifier === reexportSpec,
+        );
+        if (target !== undefined) {
+          const subNames = collectExportNames(target.targetId, visiting);
+          for (const name of subNames) {
+            if (name !== undefined) merged.add(name);
+          }
+        }
+      }
+      visiting.delete(id);
+      const list: string[] = [];
+      for (const name of merged) list.push(name);
+      list.sort();
+      effectiveExportNames.set(id, list);
+      return list;
+    }
+
+    for (const entry of discovered) {
+      if (entry === undefined) continue;
+      const esmModule = entry.esmModule;
+      if (entry.format === "module" && esmModule !== undefined) {
+        modules.push(esmModule);
+        continue;
+      }
+      const needsFacade =
+        entry.id === normalizedEntry || esmImportedFiles.has(entry.id);
+      const jsonText = entry.jsonText;
+      if (entry.format === "json" && jsonText !== undefined) {
+        if (needsFacade) {
+          modules.push(
+            buildCommonJsEsmFacadeModule(
+              entry.id,
+              [],
+              entry.id === normalizedEntry,
+            ),
+          );
+        }
+        modules.push(buildJsonCommonJsFactoryModule(entry.id, jsonText));
+        continue;
+      }
+      const entryParsed = entry.parsedCjs;
+      if (entry.format === "commonjs" && entryParsed !== undefined) {
+        const bindings: CommonJsDependencyBinding[] = [];
+        for (const edge of entry.cjsRequireTargets ?? []) {
+          if (edge === undefined) continue;
+          const targetFormat = formatById.get(edge.targetId);
+          const kind: "cjs" | "esm" | "builtin" = edge.isBuiltin
+            ? "builtin"
+            : targetFormat === "commonjs" || targetFormat === "json"
+              ? "cjs"
+              : "esm";
+          bindings.push({
+            specifier: edge.specifier,
+            targetId: edge.targetId,
+            kind,
+            importSpecifier: edge.importSpecifier,
+            resolvedDisplay: edge.resolvedDisplay,
+          });
+        }
+        if (needsFacade) {
+          const names = collectExportNames(entry.id, new Set<string>());
+          modules.push(
+            buildCommonJsEsmFacadeModule(
+              entry.id,
+              names,
+              entry.id === normalizedEntry,
+            ),
+          );
+        }
+        modules.push(
+          buildCommonJsFactoryModule(
+            entry.id,
+            entryParsed,
+            bindings,
+            entry.cjsSourcePosition ?? (() => undefined),
+            entry.cjsLegacyTargets ?? {},
+            entry.cjsDynamicDeps,
+          ),
+        );
+      }
+    }
+
+    modules.push(buildCommonJsRuntimeModule());
+    if (hasAnyCjsGlobal) modules.push(buildCommonJsGlobalModule());
   }
 
   return {

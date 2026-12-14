@@ -1029,6 +1029,7 @@
     "tools/node-test-runtime.test.ts",
     "tools/node-observability.test.ts",
     "tools/node-module-runtime.test.ts",
+    "tools/commonjs-compat.test.ts",
     "tools/node-fs-async.test.ts",
     "tools/node-fs-parity-and-perf.test.ts",
     "tools/node-fs-sync.test.ts",

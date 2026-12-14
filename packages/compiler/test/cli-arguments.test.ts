@@ -186,6 +186,10 @@ test("entry, spec, and batch modes parse general AOT compiler flags", () => {
   assert.equal(optedOutEntry?.nodeEventLoop, false);
   assert.equal(optedOutEntry?.noNodeEventLoop, true);
 
+  const cjsEntry = parseCompilerArguments(["app/main.cjs", "build/app"], host);
+  assert.equal(cjsEntry?.mode, "entry");
+  assert.equal(cjsEntry?.root, "app/main.cjs");
+
   const spec = parseCompilerArguments(
     [
       "--spec",
@@ -286,9 +290,9 @@ test("compiler argument errors are usage errors", () => {
     assert.equal(parseCompilerArguments(args, host), undefined, args.join(" "));
 });
 
-test("hasSourceFileExtension accepts ESM TS/JS extensions and excludes CommonJS", () => {
-  for (const path of ["a.ts", "a.mts", "a.js", "a.mjs"])
+test("hasSourceFileExtension accepts TS/JS/CJS entry extensions and excludes .cts and directories", () => {
+  for (const path of ["a.ts", "a.mts", "a.js", "a.mjs", "a.cjs"])
     assert.equal(hasSourceFileExtension(path), true, path);
-  for (const path of ["a.cjs", "a.cts", "dir"])
+  for (const path of ["a.cts", "dir"])
     assert.equal(hasSourceFileExtension(path), false, path);
 });

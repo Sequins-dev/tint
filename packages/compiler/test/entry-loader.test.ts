@@ -17,7 +17,10 @@ import {
 } from "../src/general-globals.ts";
 import { projectMappings } from "../src/catalog.ts";
 
-function memoryFileHost(files: Record<string, string>): FileHost<number> {
+function memoryFileHost(
+  files: Record<string, string>,
+  links: Record<string, string> = {},
+): FileHost<number> {
   const handles = new Map<
     number,
     { readonly bytes: Uint8Array; offset: number }
@@ -69,6 +72,15 @@ function memoryFileHost(files: Record<string, string>): FileHost<number> {
     },
     remove() {
       return notFound;
+    },
+    readLink(path: string) {
+      const target = links[path];
+      if (target === undefined)
+        return {
+          ok: false as const,
+          error: { kind: "host" as const, code: "EINVAL", interrupted: false },
+        };
+      return { ok: true as const, value: target };
     },
   };
 }
@@ -187,7 +199,7 @@ test("loadEntrySourceGraph discovers static import(), deduplicates workspace fil
   ]);
 });
 
-test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs and rejects .cjs/.cts", () => {
+test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs, auto-loads .cjs, and rejects .cts", () => {
   const host = memoryFileHost({
     "/app/entry.js": `
       import { val } from "./helper.mjs";
@@ -225,7 +237,8 @@ test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs and rejects .cjs
     assert.equal(stmt.declarations[0]?.initializer?.kind, "binary", mod.id);
   }
 
-  // .cjs / .cts entries, relative imports, and node_modules targets are rejected.
+  // .cjs entries, relative imports, and node_modules CJS packages load automatically;
+  // .cts remains explicitly rejected.
   const cjsHost = memoryFileHost({
     "/app/main.cjs": "module.exports = 1;\n",
     "/app/main.cts": "export = 1;\n",
@@ -240,7 +253,6 @@ test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs and rejects .cjs
   });
   for (const entry of [
     "/app/main.cjs",
-    "/app/main.cts",
     "/app/imports-cjs.js",
     "/app/imports-cjs-pkg.js",
   ]) {
@@ -248,10 +260,15 @@ test("loadEntrySourceGraph uses JavaScript grammar for .js/.mjs and rejects .cjs
       target: darwinAArch64Target,
       mappings: [],
     });
-    assert.equal(result.ok, false, entry);
-    if (!result.ok)
-      assert.match(result.error, /CommonJS modules are not supported/, entry);
+    assert.equal(result.ok, true, entry);
   }
+  const ctsRejected = loadEntrySourceGraph(cjsHost, "/app/main.cts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(ctsRejected.ok, false);
+  if (!ctsRejected.ok)
+    assert.match(ctsRejected.error, /CommonJS modules are not supported/);
 });
 
 test("eventLoopGlobals derives directly from canonical runtime and prelude global lists", () => {
@@ -436,4 +453,172 @@ test("loadEntrySourceGraph auto-detects unshadowed event-loop globals and skips 
       assert.deepEqual(loaded.value.eventLoopGlobalReferences, [], source);
     }
   }
+});
+
+test("loadEntrySourceGraph automatically loads CJS, JSON, dual packages, and injects only referenced legacy globals", () => {
+  const host = memoryFileHost({
+    "/app/package.json": JSON.stringify({ name: "app", type: "module" }),
+    "/app/main.ts": `
+      import pkg, { greet, version } from "legacy-pkg";
+      import { fromSub } from "./sub.cjs";
+      console.log(pkg, greet, version, fromSub);
+    `,
+    "/app/sub.cjs": `
+      "use strict";
+      const cfg = require("./config.json");
+      let optional;
+      try { optional = require("not-installed-optional"); } catch {}
+      exports.fromSub = cfg.answer + (optional ? 1 : 0);
+    `,
+    "/app/config.json": JSON.stringify({ answer: 42 }),
+    "/app/node_modules/legacy-pkg/package.json": JSON.stringify({
+      name: "legacy-pkg",
+      main: "./index.js",
+      exports: {
+        ".": {
+          require: "./cjs.js",
+          default: "./index.js",
+        },
+        "./*": "./lib/*.js",
+      },
+    }),
+    "/app/node_modules/legacy-pkg/index.js": `
+      module.exports = require("./lib/core");
+    `,
+    "/app/node_modules/legacy-pkg/lib/core.js": `
+      const { join } = require("path");
+      const raw = Buffer.from("ok");
+      exports.greet = () => join("a", raw.toString());
+      exports.version = 1;
+    `,
+  });
+
+  const loaded = loadEntrySourceGraph(host, "/app/main.ts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(loaded.ok, true, JSON.stringify(loaded));
+  if (!loaded.ok) return;
+
+  const ids = loaded.value.modules.map((m) => m.id);
+  assert.ok(ids.includes("/app/main.ts"));
+  assert.ok(ids.includes("/app/sub.cjs"));
+  assert.ok(ids.includes("$cjs-factory:/app/sub.cjs"));
+  assert.ok(ids.includes("$cjs-factory:/app/config.json"));
+  assert.ok(ids.includes("/app/node_modules/legacy-pkg/index.js"));
+  assert.ok(ids.includes("$cjs-factory:/app/node_modules/legacy-pkg/index.js"));
+  assert.ok(
+    ids.includes("$cjs-factory:/app/node_modules/legacy-pkg/lib/core.js"),
+  );
+  assert.ok(ids.includes("$cjs:runtime"));
+  // No module referenced `global`, so `$cjs:global` is not emitted.
+  assert.equal(ids.includes("$cjs:global"), false);
+  // `sub.cjs` never referenced Buffer/process/timers, so its factory does not import them.
+  const subFactory = loaded.value.modules.find(
+    (m) => m.id === "$cjs-factory:/app/sub.cjs",
+  );
+  assert.ok(subFactory !== undefined);
+  assert.equal(subFactory.dependencies.has("node:buffer"), false);
+  assert.equal(subFactory.dependencies.has("node:process"), false);
+  assert.equal(subFactory.dependencies.has("node:timers"), false);
+  // `core.js` referenced `Buffer` (and `require("path")`), but NOT `process` or `setImmediate`.
+  const coreFactory = loaded.value.modules.find(
+    (m) => m.id === "$cjs-factory:/app/node_modules/legacy-pkg/lib/core.js",
+  );
+  assert.ok(coreFactory !== undefined);
+  assert.equal(
+    coreFactory.dependencies.get("node:buffer"),
+    "packages/native-runtime/src/node/buffer.ts",
+  );
+  assert.equal(
+    coreFactory.dependencies.get("node:path"),
+    "packages/native-runtime/src/node/path.ts",
+  );
+  assert.equal(coreFactory.dependencies.has("node:process"), false);
+  assert.equal(loaded.value.usesNodeEventLoop, false);
+
+  // `legacy-pkg/index.js` re-exported `./lib/core`, so its ESM facade exposes `greet` and `version`.
+  const pkgFacade = loaded.value.modules.find(
+    (m) => m.id === "/app/node_modules/legacy-pkg/index.js",
+  );
+  assert.ok(pkgFacade !== undefined);
+  const exportedNames = pkgFacade.module.statements
+    .filter((s) => s.kind === "variable" && s.exported)
+    .flatMap((s) =>
+      s.kind === "variable"
+        ? s.declarations.map((d) =>
+            d.kind !== "object-binding" && d.kind !== "array-binding"
+              ? d.name
+              : "",
+          )
+        : [],
+    );
+  assert.deepEqual(exportedNames, ["greet", "version"]);
+
+  // Pure ESM builds emit zero `$cjs:*` modules.
+  const pureEsmHost = memoryFileHost({
+    "/app/main.ts": `import { x } from "./lib.ts"; export const y: number = x + 1;\n`,
+    "/app/lib.ts": `export const x: number = 41;\n`,
+  });
+  const pureLoaded = loadEntrySourceGraph(pureEsmHost, "/app/main.ts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(pureLoaded.ok, true);
+  if (!pureLoaded.ok) return;
+  assert.deepEqual(
+    pureLoaded.value.modules.map((m) => m.id),
+    ["/app/main.ts", "/app/lib.ts"],
+  );
+
+  // `.cts` remains explicitly rejected.
+  const ctsHost = memoryFileHost({
+    "/app/main.cts": "export = 1;\n",
+  });
+  const ctsResult = loadEntrySourceGraph(ctsHost, "/app/main.cts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(ctsResult.ok, false);
+});
+
+test("loadEntrySourceGraph resolves pnpm-style symlinked node_modules via readLink", () => {
+  const realPkgA = "/app/node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-a";
+  const realPkgB = "/app/node_modules/.pnpm/pkg-b@2.0.0/node_modules/pkg-b";
+  const pkgAJson = JSON.stringify({ name: "pkg-a", main: "index.js" });
+  const pkgAIndex = `const b = require("pkg-b"); module.exports = { value: b.num + 1 };\n`;
+  const pkgBJson = JSON.stringify({ name: "pkg-b", main: "index.js" });
+  const pkgBIndex = `module.exports = { num: 41 };\n`;
+
+  const host = memoryFileHost(
+    {
+      "/app/main.ts": `import a from "pkg-a";\nexport const out = a.value;\n`,
+      "/app/node_modules/pkg-a/package.json": pkgAJson,
+      "/app/node_modules/pkg-a/index.js": pkgAIndex,
+      [`${realPkgA}/package.json`]: pkgAJson,
+      [`${realPkgA}/index.js`]: pkgAIndex,
+      "/app/node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-b/package.json":
+        pkgBJson,
+      "/app/node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-b/index.js":
+        pkgBIndex,
+      [`${realPkgB}/package.json`]: pkgBJson,
+      [`${realPkgB}/index.js`]: pkgBIndex,
+    },
+    {
+      "/app/node_modules/pkg-a": ".pnpm/pkg-a@1.0.0/node_modules/pkg-a",
+      "/app/node_modules/.pnpm/pkg-a@1.0.0/node_modules/pkg-b":
+        "../../pkg-b@2.0.0/node_modules/pkg-b",
+    },
+  );
+
+  const loaded = loadEntrySourceGraph(host, "/app/main.ts", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.error);
+  if (!loaded.ok) return;
+  const ids = new Set(loaded.value.modules.map((m) => m.id));
+  assert.equal(ids.has(`$cjs-factory:${realPkgA}/index.js`), true);
+  assert.equal(ids.has(`$cjs-factory:${realPkgB}/index.js`), true);
+  assert.equal(ids.has(`${realPkgA}/index.js`), true);
 });

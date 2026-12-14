@@ -81,6 +81,8 @@ import { installObjectPrototype } from "./object-prototype.ts";
 import { createPrimitiveObject } from "./boxed-primitives.ts";
 import type { TemplateCacheEntry } from "./templates.ts";
 import {
+  valueField,
+  writableField,
   getField,
   setField,
   enumerableField,
@@ -765,13 +767,7 @@ export function createErrorRealm(
       const name = exoticSlots(fn).internalInitialName;
       if (name !== undefined)
         return "function " + nativeFunctionName(name) + "() { [native code] }";
-      const rare = fn.internalRareSlots;
-      if (
-        (rare !== undefined && rare.internalBoundTarget !== undefined) ||
-        exoticSlots(fn).internalProxyData !== undefined
-      )
-        return "function () { [native code] }";
-      return rejectUnsupportedExecution(realm);
+      return "function () { [native code] }";
     },
     hooks,
   );
@@ -1405,6 +1401,195 @@ function messageString(
   return converted.value;
 }
 
+interface CapturedStackFrame {
+  readonly functionName: string;
+  readonly fileName: string;
+  readonly lineNumber: number;
+  readonly columnNumber: number;
+  readonly isToplevel: boolean;
+}
+
+function formatCapturedFrameLine(frame: CapturedStackFrame): string {
+  if (frame.fileName === "")
+    return frame.functionName === "" ? "<anonymous>" : frame.functionName;
+  const location =
+    frame.fileName +
+    ":" +
+    String(frame.lineNumber) +
+    ":" +
+    String(frame.columnNumber);
+  return frame.functionName === ""
+    ? location
+    : frame.functionName + " (" + location + ")";
+}
+
+function collectCapturedFrames(
+  agent: ScriptAgent,
+  witness: OrdinaryObject<ScriptPropertyKey, unknown>,
+  name: string,
+  limit: number,
+  skipFunctionName: string | undefined,
+): CapturedStackFrame[] {
+  if (limit <= 0) return [];
+  const rawFrames = activeExecutionFrames(agent, witness);
+  const collected: CapturedStackFrame[] = [];
+  if (rawFrames.length > 0) {
+    for (let index = 0; index < rawFrames.length; index++) {
+      const frame = rawFrames[index];
+      if (frame === undefined) continue;
+      const origin = lookupScriptOrigin(agent, frame.scriptOrModule);
+      if (origin === undefined) {
+        collected.push({
+          functionName: frame.name,
+          fileName: "",
+          lineNumber: 1,
+          columnNumber: 1,
+          isToplevel: frame.name === "",
+        });
+        continue;
+      }
+      let hasOuterSameScript = false;
+      for (let outer = index + 1; outer < rawFrames.length; outer++) {
+        const candidate = rawFrames[outer];
+        if (
+          candidate !== undefined &&
+          candidate.scriptOrModule === frame.scriptOrModule
+        ) {
+          hasOuterSameScript = true;
+          break;
+        }
+      }
+      const scope = selectScriptScope(origin, frame.name, hasOuterSameScript);
+      let pos: ScriptPosition = {
+        line: 1 + origin.wrapperLineOffset,
+        column: 1,
+      };
+      if (scope !== undefined) {
+        if (index === 0) {
+          pos =
+            lookupPosition(scope.errorSitesByName, name) ??
+            scope.errorSite ??
+            lookupPosition(scope.throwSitesByName, name) ??
+            scope.throwSite ??
+            scope.start;
+        } else {
+          const callee = rawFrames[index - 1];
+          const calleeName = callee === undefined ? "" : callee.name;
+          pos =
+            lookupPosition(scope.callSites, calleeName) ??
+            scope.firstCallSite ??
+            scope.errorSite ??
+            scope.start;
+        }
+      }
+      const userLine = Math.max(1, pos.line - origin.wrapperLineOffset);
+      const displayLine = userLine + origin.lineOffset;
+      const displayCol =
+        pos.column + (userLine === 1 ? origin.columnOffset : 0);
+      collected.push({
+        functionName: frame.name,
+        fileName: origin.filename,
+        lineNumber: displayLine,
+        columnNumber: displayCol,
+        isToplevel: frame.name === "" && !hasOuterSameScript,
+      });
+    }
+  } else {
+    const active = agent.activeContext;
+    if (active !== undefined) {
+      const origin = lookupScriptOrigin(agent, active.scriptOrModule);
+      if (origin !== undefined) {
+        const scope = selectScriptScope(origin, "", false);
+        const pos: ScriptPosition =
+          scope === undefined
+            ? { line: 1 + origin.wrapperLineOffset, column: 1 }
+            : (lookupPosition(scope.errorSitesByName, name) ??
+              scope.errorSite ??
+              lookupPosition(scope.throwSitesByName, name) ??
+              scope.throwSite ??
+              scope.start);
+        const userLine = Math.max(1, pos.line - origin.wrapperLineOffset);
+        const displayLine = userLine + origin.lineOffset;
+        const displayCol =
+          pos.column + (userLine === 1 ? origin.columnOffset : 0);
+        collected.push({
+          functionName: "",
+          fileName: origin.filename,
+          lineNumber: displayLine,
+          columnNumber: displayCol,
+          isToplevel: true,
+        });
+      }
+    }
+  }
+  let start = 0;
+  if (skipFunctionName !== undefined && skipFunctionName !== "") {
+    for (let i = 0; i < collected.length; i++) {
+      const item = collected[i];
+      if (item !== undefined && item.functionName === skipFunctionName) {
+        start = i + 1;
+        break;
+      }
+    }
+  }
+  const end = Math.min(collected.length, start + limit);
+  const sliced: CapturedStackFrame[] = [];
+  for (let i = start; i < end; i++) {
+    const item = collected[i];
+    if (item !== undefined) sliced.push(item);
+  }
+  return sliced;
+}
+
+function createCallSiteObject(
+  frame: CapturedStackFrame,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const site = createObject<ScriptPropertyKey, unknown>(realm.objectPrototype);
+  const fnName: unknown = frame.functionName === "" ? null : frame.functionName;
+  const fileName: unknown = frame.fileName === "" ? null : frame.fileName;
+  const lineNumber = frame.lineNumber;
+  const columnNumber = frame.columnNumber;
+  const isToplevel = frame.isToplevel;
+  const formatted = formatCapturedFrameLine(frame);
+  function method(name: string, result: unknown): void {
+    builtinProperty(
+      site,
+      name,
+      builtinFunction(
+        realm.functionPrototype,
+        name,
+        0,
+        (): unknown => result,
+        hooks,
+      ),
+      true,
+      true,
+      hooks,
+    );
+  }
+  method("getThis", undefined);
+  method("getTypeName", null);
+  method("getFunction", undefined);
+  method("getFunctionName", fnName);
+  method("getMethodName", null);
+  method("getFileName", fileName);
+  method("getLineNumber", lineNumber);
+  method("getColumnNumber", columnNumber);
+  method("getEvalOrigin", undefined);
+  method("getScriptNameOrSourceURL", fileName);
+  method("isToplevel", isToplevel);
+  method("isEval", false);
+  method("isNative", false);
+  method("isConstructor", false);
+  method("isAsync", false);
+  method("isPromiseAll", false);
+  method("getPromiseIndex", null);
+  method("toString", formatted);
+  return site;
+}
+
 export function installErrorIntrinsics(
   global: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
@@ -1503,6 +1688,201 @@ export function installErrorIntrinsics(
       (receiver, args): unknown => {
         const object = viewObjectValue(args[0], realm.objectPrototype);
         return object !== undefined && exoticSlots(object).internalErrorData;
+      },
+      hooks,
+    ),
+    true,
+    true,
+    hooks,
+  );
+  createDataProperty<ScriptPropertyKey, unknown>(
+    base,
+    "stackTraceLimit",
+    10,
+    hooks,
+  );
+  builtinProperty(
+    base,
+    "captureStackTrace",
+    builtinFunction(
+      realm.functionPrototype,
+      "captureStackTrace",
+      2,
+      (receiver, args): unknown => {
+        const targetValue = args[0];
+        const target = viewObjectValue(targetValue, realm.objectPrototype);
+        if (target === undefined) throw createRuntimeError(realm, "type");
+        const limitValue = getProperty<ScriptPropertyKey, unknown>(
+          base,
+          "stackTraceLimit",
+          base,
+          hooks,
+        );
+        let limit = 0;
+        if (typeof limitValue === "number" && !Number.isNaN(limitValue)) {
+          if (limitValue > 0) {
+            limit = Number.isFinite(limitValue) ? Math.floor(limitValue) : 1000;
+          }
+        }
+        let skipName: string | undefined = undefined;
+        const opt = viewObjectValue(args[1], realm.objectPrototype);
+        const optRare = opt === undefined ? undefined : opt.internalRareSlots;
+        if (
+          opt !== undefined &&
+          optRare !== undefined &&
+          optRare.internalCall !== undefined
+        ) {
+          const initial = exoticSlots(opt).internalInitialName;
+          if (initial !== undefined && initial !== "") {
+            skipName = initial;
+          } else {
+            const nameDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+              opt,
+              "name",
+            );
+            if (nameDesc !== undefined && !nameDesc.accessor) {
+              const nameValue = nameDesc.value;
+              if (typeof nameValue === "string" && nameValue !== "")
+                skipName = nameValue;
+            }
+          }
+        }
+        const frames = collectCapturedFrames(
+          realm.agent,
+          realm.objectPrototype,
+          "Error",
+          limit,
+          skipName,
+        );
+        let formatted: unknown = undefined;
+        let isFormatted = false;
+        const stackGetter = builtinFunction(
+          realm.functionPrototype,
+          "get stack",
+          0,
+          (): unknown => {
+            if (isFormatted) return formatted;
+            isFormatted = true;
+            const prep = getProperty<ScriptPropertyKey, unknown>(
+              base,
+              "prepareStackTrace",
+              base,
+              hooks,
+            );
+            const prepFn = viewObjectValue(prep, realm.objectPrototype);
+            const prepRare =
+              prepFn === undefined ? undefined : prepFn.internalRareSlots;
+            if (
+              prepFn !== undefined &&
+              prepRare !== undefined &&
+              prepRare.internalCall !== undefined
+            ) {
+              const sites: unknown[] = [];
+              for (let i = 0; i < frames.length; i++) {
+                const f = frames[i];
+                if (f !== undefined)
+                  sites.push(createCallSiteObject(f, realm, hooks));
+              }
+              const array = createArrayObject<ScriptPropertyKey, unknown>(
+                sites.length,
+                realm.arrayPrototype,
+                realm.arrayHooks,
+                hooks,
+              );
+              for (let i = 0; i < sites.length; i++) {
+                createDataProperty<ScriptPropertyKey, unknown>(
+                  array,
+                  String(i),
+                  sites[i],
+                  hooks,
+                );
+              }
+              formatted = hooks.call(prep, base, [targetValue, array]);
+              return formatted;
+            }
+            const nameValue = getProperty<ScriptPropertyKey, unknown>(
+              target,
+              "name",
+              targetValue,
+              hooks,
+            );
+            const nameText =
+              nameValue === undefined
+                ? "Error"
+                : messageString(nameValue, realm, hooks);
+            const messageValue = getProperty<ScriptPropertyKey, unknown>(
+              target,
+              "message",
+              targetValue,
+              hooks,
+            );
+            const messageText =
+              messageValue === undefined
+                ? ""
+                : messageString(messageValue, realm, hooks);
+            let trace =
+              nameText === ""
+                ? messageText
+                : messageText === ""
+                  ? nameText
+                  : nameText + ": " + messageText;
+            for (let i = 0; i < frames.length; i++) {
+              const f = frames[i];
+              if (f !== undefined)
+                trace += "\n    at " + formatCapturedFrameLine(f);
+            }
+            formatted = trace;
+            return formatted;
+          },
+          hooks,
+        );
+        const stackSetter = builtinFunction(
+          realm.functionPrototype,
+          "set stack",
+          1,
+          (self, setArgs): unknown => {
+            const selfObject = viewObjectValue(self, realm.objectPrototype);
+            if (selfObject === undefined)
+              throw createRuntimeError(realm, "type");
+            const ok = defineOwnProperty<ScriptPropertyKey, unknown>(
+              selfObject,
+              "stack",
+              {
+                fields:
+                  valueField |
+                  writableField |
+                  enumerableField |
+                  configurableField,
+                value: setArgs[0],
+                writable: true,
+                enumerable: true,
+                configurable: true,
+                get: undefined,
+                set: undefined,
+              },
+              hooks,
+            );
+            if (!ok) throw createRuntimeError(realm, "type");
+            return undefined;
+          },
+          hooks,
+        );
+        const installed = defineOwnProperty<ScriptPropertyKey, unknown>(
+          target,
+          "stack",
+          {
+            fields: getField | setField | enumerableField | configurableField,
+            value: undefined,
+            writable: false,
+            enumerable: false,
+            configurable: true,
+            get: stackGetter,
+            set: stackSetter,
+          },
+          hooks,
+        );
+        if (!installed) throw createRuntimeError(realm, "type");
+        return undefined;
       },
       hooks,
     ),

@@ -733,7 +733,16 @@ function hasVisibleOwnProperty(
 ): boolean {
   let keys: PropertyKey[];
   try {
-    keys = Reflect.ownKeys(value);
+    const indexedLength =
+      skipIndices && Array.isArray(value)
+        ? value.length
+        : skipIndices && ArrayBuffer.isView(value)
+          ? Number(Reflect.get(value, "length") ?? 0)
+          : 0;
+    keys =
+      indexedLength > 10000
+        ? Object.getOwnPropertySymbols(value)
+        : Reflect.ownKeys(value);
   } catch {
     return false;
   }
@@ -770,7 +779,18 @@ function collectOwnProperties(
   const entries: string[] = [];
   let keys: PropertyKey[];
   try {
-    keys = Reflect.ownKeys(value);
+    // Avoid materializing millions of numeric index key strings via Reflect.ownKeys
+    // when formatting large arrays or TypedArrays whose indices are already skipped.
+    const indexedLength =
+      skipIndices && Array.isArray(value)
+        ? value.length
+        : skipIndices && ArrayBuffer.isView(value)
+          ? Number(Reflect.get(value, "length") ?? 0)
+          : 0;
+    keys =
+      indexedLength > 10000
+        ? Object.getOwnPropertySymbols(value)
+        : Reflect.ownKeys(value);
   } catch {
     return entries;
   }
@@ -1689,8 +1709,10 @@ function hasCycle(value: unknown, seen: Set<object>): boolean {
   if (seen.has(value)) return true;
   seen.add(value);
   try {
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) {
+      const maxCheck = Math.min(value.length, 1000);
+      for (let i = 0; i < maxCheck; i++) {
         if (hasCycle(value[i], seen)) return true;
       }
     } else {

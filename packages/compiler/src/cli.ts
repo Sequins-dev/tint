@@ -107,6 +107,12 @@ import {
   findDisabledEventLoopGlobalError,
   formatDisabledEventLoopGlobalError,
 } from "./general-globals.ts";
+export {
+  loadEntrySourceGraph,
+  type EntryLoadOptions,
+  type EntryLoadResult,
+  type LoadedEntryGraph,
+} from "./entry-loader.ts";
 import type {
   CliGeneralLoweringFactory,
   CliGeneralOptions,
@@ -2201,8 +2207,8 @@ export function runCompilerCliWithHost(
   }
 
   if (
-    (parsed.mode === "project" || parsed.mode === "entry") &&
-    isCommonJsModuleId(parsed.root)
+    (parsed.mode === "project" && isCommonJsModuleId(parsed.root)) ||
+    (parsed.mode === "entry" && parsed.root.endsWith(".cts"))
   ) {
     report("CommonJS modules are not supported: " + parsed.root);
     return 1;

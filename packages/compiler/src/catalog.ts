@@ -375,6 +375,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/cjs-compat.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/cli-arguments.ts",
       packageId: "compiler",
     },

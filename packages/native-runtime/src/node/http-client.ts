@@ -582,6 +582,7 @@ export class ClientRequest extends OutgoingMessage {
             status === 101 ||
             (this.method === "CONNECT" && status >= 200 && status < 300)
           ) {
+            message.upgrade = true;
             this.#current = message;
             this.#handoff = status === 101 ? "upgrade" : "connect";
             return "handoff";

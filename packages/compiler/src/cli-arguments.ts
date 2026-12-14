@@ -8,7 +8,7 @@ import {
 
 export const compilerUsage = `usage:
   tint <project-root> <output> [options]
-  tint <entry.{ts,mts,js,mjs}> <output> [options]
+  tint <entry.{ts,mts,js,mjs,cjs}> <output> [options]
   tint --entry <entry-file> <output> [options]
   tint --spec <spec.json> <output> [options]
   tint --batch <batch.json> [options]
@@ -123,7 +123,8 @@ export function hasSourceFileExtension(path: string): boolean {
     path.endsWith(".ts") ||
     path.endsWith(".mts") ||
     path.endsWith(".js") ||
-    path.endsWith(".mjs")
+    path.endsWith(".mjs") ||
+    path.endsWith(".cjs")
   );
 }
 
