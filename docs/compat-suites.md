@@ -14,15 +14,23 @@ into gitignored `.tint-bootstrap/` or `$RUNNER_TEMP` (no git submodules). Every
 harness preserves the full upstream inventory in the denominator and stores each
 completed run in an immutable JSON report under `docs/results/`.
 
-### Daily CI Automation
+### Daily & Weekly CI Automation
 
-All suites run daily (08:00 UTC) and on manual `workflow_dispatch` (selectable
-per suite via `suite`: `all`, `wpt`, `wpt-extra`, `citgm`, `node-core`,
-`test262`, plus optional `test262_selection`) via
-[daily.yml](../.github/workflows/daily.yml) on `ubuntu-24.04-arm`. The
-workflow uses [compat-ci-summary.ts](../tools/compat-ci-summary.ts) to emit
-GitHub Step Summaries with baseline deltas, enforce 100%-passing regression
-floors on WinterTC WPT and CITGM, and upload JSON reports as artifacts.
+All compatibility suites run daily (08:00 UTC) and on manual `workflow_dispatch`
+(selectable per suite via `suite`: `all`, `wpt`, `wpt-extended`, `wpt-extra`,
+`citgm`, `citgm-full`, `node-core`, `test262`, plus optional
+`test262_selection`) via [daily.yml](../.github/workflows/daily.yml) on
+`ubuntu-24.04-arm`. The workflow uses
+[compat-ci-summary.ts](../tools/compat-ci-summary.ts) to emit GitHub Step
+Summaries with baseline deltas, enforce regression floors across WinterTC WPT
+(all 18/18 ECMA-429 groups), Extra WPT, curated & full 76-package CITGM, and
+Node.js core, and upload JSON reports as artifacts.
+
+Weekly comparative benchmarks against Node.js run every Sunday (06:00 UTC) and
+on manual `workflow_dispatch` via
+[weekly-bench.yml](../.github/workflows/weekly-bench.yml) across 14 parallel
+subsystem groups on `ubuntu-24.04-arm`, producing an aggregated JSON + Markdown
+scorecard.
 
 ---
 
@@ -62,7 +70,23 @@ Total: **14,876 / 14,877 subtests passed (99.993%)**, **109 / 111 runnable files
 | `compression` | 17 / 20 | 16 / 17 | 301 / 301 (100.0%) | Only `compression-with-detach.any.js` exits 70 |
 | `es-exceptions` | 6 / 6 | 5 / 6 | 123 / 124 (99.2%) | 1 upstream WPT subtest conflicts with ECMA-262 & Test262 `SetterThatIgnoresPrototypeProperties` throwing `TypeError` on `Error.prototype` |
 
-Additional configured WinterTC slices (`streams`, `fileapi`, `webcrypto`, `webmessaging`, `urlpattern`, `fetch`, `structured-clone`) are included in the manifest for follow-up runs.
+### Extended WinterTC Summary (v1 — Remaining 7 ECMA-429 Groups, 318 Runnable / 423 Discovered Files)
+
+- **Baseline report:** [wpt-wintertc-extended-v1.json](results/wpt-wintertc-extended-v1.json)
+
+Together with the 11 core slices above, all **18 / 18 ECMA-429 WinterTC groups** are exercised natively in CI (`wpt-wintertc` + `wpt-wintertc-extended`, totaling **27,568 / 39,755 subtests passed (69.3%)** across 429 runnable files).
+
+Total (remaining 7 slices): **12,692 / 24,878 subtests passed (51.0%)**, **83 / 318 runnable files passed (26.1%)**.
+
+| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
+| --- | --- | --- | --- | --- |
+| `structured-clone` | 1 / 1 | 0 / 1 | 129 / 137 (94.2%) | Core clone types pass; remaining edge cases in DOM/special object cloning |
+| `webmessaging` | 25 / 28 | 18 / 25 | 55 / 66 (83.3%) | `MessageChannel`, `MessagePort`, and `BroadcastChannel` exercised natively |
+| `fileapi` | 32 / 36 | 6 / 32 | 303 / 451 (67.2%) | `Blob` / `File` / `FileReader` core behavior; remaining gaps in streaming/slice edge cases |
+| `streams` | 72 / 73 | 24 / 72 | 888 / 1,049 (84.7%) | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB, piping |
+| `fetch` | 49 / 143 | 23 / 49 | 367 / 662 (55.4%) | `Headers`, `Request`, `Response`, `FormData`, data URLs (94 server-only/browser files skipped) |
+| `webcrypto` | 132 / 135 | 12 / 132 | 10,949 / 22,486 (48.7%) | `.https.any.js` unlocked via `allowSecureContext: true`; `Crypto`/`SubtleCrypto`/`CryptoKey` WebIDL `Symbol.toStringTag` landed after v1 |
+| `urlpattern` | 7 / 7 | 0 / 7 | 1 / 27 (3.7%) | `URLPattern` global not yet implemented |
 
 ---
 
@@ -130,6 +154,32 @@ Total: **73 / 73 files passed (100.0%)**, **23,497 / 23,497 assertions passed (1
 | `end-of-stream` | `tape` | 1 / 1 | 18 / 18 (100.0%) | Clean pass (`_readableState`/`_writableState` live views) |
 | `semver` | `tap` | 51 / 51 | 23,200 / 23,200 (100.0%) | Clean pass (including 500k-char `whitespace.js` via RegExp pre-scans & fast `splitRegExp`) |
 
+### Full Upstream CITGM (All 76 / 76 Packages, Zero Exclusions)
+
+- **Runner:** [citgm-full.ts](../tools/citgm-full.ts)
+- **Native `node` CLI shim:** [tint-node-shim.ts](../tools/tint-node-shim.ts)
+
+In addition to the fast curated 6-package 100%-pass regression gate above,
+`tools/citgm-full.ts` fetches pinned `nodejs/citgm` on demand, loads **all 76
+packages** from `lib/lookup.json` with **zero exclusions** (keeping all 76
+packages, including native-addon packages, in the denominator), installs each
+package with the host package manager, and executes each package's **unmodified**
+upstream test scripts with `PATH` prepended by `tint-node-shim.ts` (compiling
+and running every `node` invocation natively via Tint with no Node.js execution
+fallback).
+
+In [daily.yml](../.github/workflows/daily.yml), `citgm-full` runs sharded 4 ways
+(`--shard 1/4`..`4/4`) and merges all 76 package outcomes into a single
+scorecard via `tools/compat-ci-summary.ts --kind citgm-full --merge-dir ...`.
+
+```sh
+# Run a single unmodified upstream CITGM package natively
+node tools/citgm-full.ts --pkg isarray
+
+# Run shard 1 of 4 across all 76 upstream packages
+node tools/citgm-full.ts --shard 1/4 --report .tint-bootstrap/citgm-full-shard-1.json
+```
+
 ---
 
 ## 4. Node.js Core Public-API Suite
@@ -169,3 +219,51 @@ Total: **71 / 185 runnable files passed (38.4%)**, 62 mechanically excluded, 3 i
 | `util` | 3 / 11 (27.3%) | 15 / 26 | `ERR_INVALID_ARG_TYPE` message wording, getter inspect formatting, `isDeepStrictEqual` |
 | `events` | 1 / 4 (25.0%) | 5 / 9 | `getMaxListeners` default on EventTarget/EventEmitter, listener count edge case |
 | `timers` | 2 / 44 (4.5%) | 14 / 58 | Global `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval` not injected into CJS without explicit import |
+
+---
+
+## 5. Weekly Comparative Benchmarks (Tint vs. Node.js)
+
+- **Runner:** [comparative-bench.ts](../tools/comparative-bench.ts)
+- **Workloads:** [benchmarks/comparative/groups/](../benchmarks/comparative/groups/) (14 subsystem groups)
+- **Workflow:** [weekly-bench.yml](../.github/workflows/weekly-bench.yml) (Sundays 06:00 UTC + manual `workflow_dispatch`)
+
+Every benchmark uses **public JavaScript/TypeScript APIs only** (zero `@tint/*`
+imports) so the exact same source file runs identically in Node.js and as a
+compiled native Tint binary. Each workload emits a deterministic checksum that
+the runner verifies for exact equality between Node.js and Tint across
+alternating interleaved rounds on the same host.
+
+### Subsystem Groups (14 Parallel CI Matrix Jobs)
+
+1. `startup` — cold process launch (`startup-hello.ts` pure typed + `startup-runtime.mjs` URL/JSON)
+2. `language-typed` — pure typed AOT TypeScript kernels (`fib`, `sieve`, `numeric`, `convolution`, `class-alloc-and-dot`, `dense-object-array-read`, `map-set-ops`)
+3. `language-untyped` — identical untyped JavaScript twin (`language-js.mjs`) to measure the typed-vs-untyped gap directly
+4. `strings-regexp` — string ops, regex search/replace/split, Unicode normalization
+5. `json` — small/medium/large `JSON.parse` & `JSON.stringify`
+6. `buffer-encoding` — `Buffer` hex/base64/UTF-8, `TextEncoder`/`TextDecoder`, `atob`/`btoa`
+7. `url-web` — `URL`, `URLSearchParams`, `structuredClone`, `EventTarget`, `AbortController`
+8. `crypto` — SHA-256/512, HMAC, PBKDF2, AES-GCM, `randomBytes`, `randomUUID`, WebCrypto `SubtleCrypto`
+9. `zlib` — gzip, deflate, brotli, CRC32
+10. `fs-path` — `node:path` resolution/normalization + temp-dir `node:fs` read/write/stat/readdir
+11. `streams` — Node.js `Readable`/`Transform`/`Writable` pipelines + Web `ReadableStream`/`TransformStream`
+12. `events-timers` — `EventEmitter`, `AsyncLocalStorage`, `queueMicrotask`, timers
+13. `net-http-sqlite` — loopback TCP echo, loopback HTTP GET/POST, in-memory `node:sqlite` queries
+14. `worker-threads` — `node:worker_threads` spawn + `postMessage` round-trips
+
+### Usage
+
+```sh
+# Run one comparative group locally (alternating Node vs native Tint rounds)
+node tools/comparative-bench.ts --group language-typed --rounds 3
+
+# Run startup latency comparison and write JSON + Markdown reports
+node tools/comparative-bench.ts --group startup --rounds 5 \
+  --report .tint-bootstrap/bench-startup.json \
+  --markdown .tint-bootstrap/bench-startup.md
+
+# Merge sharded group JSON reports into one scorecard
+node tools/comparative-bench.ts --merge .tint-bootstrap/bench-reports \
+  --report .tint-bootstrap/weekly-scorecard.json \
+  --markdown .tint-bootstrap/weekly-scorecard.md
+```

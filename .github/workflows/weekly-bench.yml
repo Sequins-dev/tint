@@ -1,0 +1,147 @@
+name: Weekly Comparative Benchmarks (Tint vs Node.js)
+
+# Weekly (and manually dispatchable) comparative benchmark suite executing
+# identical public-API JavaScript/TypeScript workloads (zero @tint/* imports,
+# deterministic checksum equivalence verified on every benchmark) in both
+# Node.js and native Tint binaries on the same Linux arm64 host.
+#
+# Split across 14 parallel subsystem groups so each job finishes well within
+# CI time budgets, then aggregated into a single weekly JSON + Markdown
+# scorecard published to $GITHUB_STEP_SUMMARY and uploaded as an artifact.
+on:
+  schedule:
+    # Weekly on Sundays at 06:00 UTC.
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      group:
+        description: Which benchmark subsystem group(s) to run.
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - startup
+          - language-typed
+          - language-untyped
+          - strings-regexp
+          - json
+          - buffer-encoding
+          - url-web
+          - crypto
+          - zlib
+          - fs-path
+          - streams
+          - events-timers
+          - net-http-sqlite
+          - worker-threads
+      rounds:
+        description: Number of interleaved Node/Tint measurement rounds per group.
+        required: false
+        default: "3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-bench-${{ github.ref }}-${{ inputs.group || 'all' }}
+  cancel-in-progress: false
+
+env:
+  NODE_OPTIONS: --max-old-space-size=12288
+  TZ: UTC
+
+jobs:
+  plan:
+    name: Select Benchmark Groups
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      groups: ${{ steps.select.outputs.groups }}
+    steps:
+      - id: select
+        env:
+          REQUESTED_GROUP: ${{ inputs.group || 'all' }}
+        run: |
+          if [ "$REQUESTED_GROUP" = "all" ]; then
+            echo 'groups=["startup","language-typed","language-untyped","strings-regexp","json","buffer-encoding","url-web","crypto","zlib","fs-path","streams","events-timers","net-http-sqlite","worker-threads"]' >> "$GITHUB_OUTPUT"
+          else
+            printf 'groups=["%s"]\n' "$REQUESTED_GROUP" >> "$GITHUB_OUTPUT"
+          fi
+
+  benchmark:
+    name: Bench (${{ matrix.group }})
+    needs: plan
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJson(needs.plan.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: arm64
+          tools: "true"
+      - name: Build workspace
+        run: pnpm build
+      - name: Run comparative benchmark group (${{ matrix.group }})
+        env:
+          BENCH_GROUP: ${{ matrix.group }}
+          BENCH_ROUNDS: ${{ inputs.rounds || '3' }}
+        run: |
+          mkdir -p .tint-bootstrap/bench-reports
+          node tools/comparative-bench.ts \
+            --group "$BENCH_GROUP" \
+            --rounds "$BENCH_ROUNDS" \
+            --optimization basic \
+            --report ".tint-bootstrap/bench-reports/${BENCH_GROUP}.json"
+      - name: Upload group benchmark report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: weekly-bench-${{ matrix.group }}
+          path: .tint-bootstrap/bench-reports/${{ matrix.group }}.json
+          if-no-files-found: warn
+          retention-days: 90
+
+  scorecard:
+    name: Weekly Comparative Scorecard
+    needs: benchmark
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: x64
+      - name: Download group benchmark reports
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: weekly-bench-*
+          merge-multiple: true
+          path: .tint-bootstrap/bench-reports
+      - name: Build workspace
+        run: pnpm build
+      - name: Merge weekly comparative benchmark scorecard
+        run: |
+          mkdir -p .tint-bootstrap/bench-scorecard
+          node tools/comparative-bench.ts \
+            --merge .tint-bootstrap/bench-reports \
+            --report .tint-bootstrap/bench-scorecard/weekly-scorecard.json \
+            --markdown .tint-bootstrap/bench-scorecard/weekly-scorecard.md
+      - name: Upload weekly comparative scorecard
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: weekly-comparative-bench-scorecard
+          path: .tint-bootstrap/bench-scorecard
+          if-no-files-found: warn
+          retention-days: 90

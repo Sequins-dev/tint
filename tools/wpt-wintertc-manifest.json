@@ -46,7 +46,8 @@
     "urlpattern": {
       "dir": "urlpattern",
       "apis": ["URLPattern"],
-      "nodeEventLoop": false
+      "nodeEventLoop": false,
+      "allowSecureContext": true
     },
     "encoding": {
       "dir": "encoding",
@@ -121,7 +122,8 @@
     "webcrypto": {
       "dir": "WebCryptoAPI",
       "apis": ["crypto", "Crypto", "CryptoKey", "SubtleCrypto"],
-      "nodeEventLoop": true
+      "nodeEventLoop": true,
+      "allowSecureContext": true
     },
     "webmessaging": {
       "dir": "webmessaging",

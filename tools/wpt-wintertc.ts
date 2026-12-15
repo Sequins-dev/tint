@@ -26,6 +26,7 @@ export interface WptSliceSpec {
   readonly apis: readonly string[];
   readonly nodeEventLoop: boolean;
   readonly localServer?: boolean;
+  readonly allowSecureContext?: boolean;
 }
 
 export interface WptWinterTcManifest {
@@ -197,6 +198,7 @@ export function discoverWptSliceFiles(
         : source;
 
     const localServer = spec.localServer === true;
+    const allowSecureContext = spec.allowSecureContext === true;
     if (
       meta.scripts.some(
         (s) => s.includes("idlharness.js") || s.includes("WebIDLParser.js"),
@@ -205,7 +207,7 @@ export function discoverWptSliceFiles(
       skipReason = "requires-idlharness-webidl-fetch";
     } else if (file.includes("/stream/tentative/")) {
       skipReason = "unimplemented-tentative-subspec:WebSocketStream";
-    } else if (file.endsWith(".https.any.js")) {
+    } else if (file.endsWith(".https.any.js") && !allowSecureContext) {
       skipReason = "requires-browser-https-context";
     } else if (/^\/\/\s*META:\s*pac\s*=/m.test(source)) {
       skipReason = "requires-browser-pac-proxy";
@@ -238,10 +240,10 @@ export function discoverWptSliceFiles(
     } else if (missingScript !== undefined) {
       skipReason = `missing-meta-script:${missingScript}`;
     } else if (
-      (/\b(?:XMLHttpRequest|importScripts|ServiceWorker|SharedWorker|DedicatedWorker|BroadcastChannel)\b/.test(
+      (/\b(?:XMLHttpRequest|importScripts|ServiceWorker|SharedWorker|DedicatedWorker)\b/.test(
         combinedCheckSource,
       ) &&
-        !/typeof\s+(?:XMLHttpRequest|importScripts|ServiceWorker|SharedWorker|DedicatedWorker|BroadcastChannel)/.test(
+        !/typeof\s+(?:XMLHttpRequest|importScripts|ServiceWorker|SharedWorker|DedicatedWorker)/.test(
           combinedCheckSource,
         )) ||
       /\bnew\s+Worker\s*\(/.test(combinedCheckSource)
@@ -466,7 +468,7 @@ export function runWptBatchNative(options: {
 
   const runnerSource = `${importsLines.join("\n")}
 import process from "node:process";
-${needsFullCrypto ? 'import { webcrypto } from "node:crypto";\n' : ""}
+${needsFullCrypto ? 'import { webcrypto, Crypto, CryptoKey, SubtleCrypto } from "node:crypto";\n' : ""}
 
 const entries = [
 ${tableLines.join("\n")}
@@ -479,7 +481,7 @@ g.GLOBAL = {
   isWorker: () => false,
   isShadowRealm: () => false,
 };
-${needsFullCrypto ? 'if (!("crypto" in g)) g.crypto = webcrypto;\n' : ""}${
+${needsFullCrypto ? 'if (!("crypto" in g)) g.crypto = webcrypto;\nif (!("Crypto" in g)) g.Crypto = Crypto;\nif (!("CryptoKey" in g)) g.CryptoKey = CryptoKey;\nif (!("SubtleCrypto" in g)) g.SubtleCrypto = SubtleCrypto;\n' : ""}${
     needsRandomValues
       ? `if (!("crypto" in g)) {
   g.crypto = {
@@ -575,7 +577,7 @@ if (origQueueMicrotask !== undefined) {
     });
   };
 }
-const baselineKeys = new Set(Object.keys(g));
+const baselineKeys = new Set(Object.getOwnPropertyNames(g));
 const origFetch = typeof g.fetch === "function" ? (g.fetch as (u: unknown, init?: unknown) => unknown) : undefined;
 const activePerformanceObservers = new Set<{ disconnect(): void }>();
 const activeCloseables = new Set<{ close(): void }>();

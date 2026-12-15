@@ -5601,6 +5601,25 @@ export class Crypto {
   }
 }
 
+Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, {
+  value: "CryptoKey",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, {
+  value: "SubtleCrypto",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(Crypto.prototype, Symbol.toStringTag, {
+  value: "Crypto",
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+
 export const subtle = new SubtleCrypto();
 export const webcrypto = new Crypto(subtle);
 
