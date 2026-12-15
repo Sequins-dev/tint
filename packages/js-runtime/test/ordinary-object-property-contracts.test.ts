@@ -1608,3 +1608,72 @@ test("cached class-field contract bundles share transitions across instances and
     isRealmTypeError,
   );
 });
+
+test("private element access unwraps structural ContractView wrappers transparently", async () => {
+  const privateElements = await import("../src/objects/private-elements.ts");
+  const privateValues = await import("../src/objects/private-values.ts");
+  const prototype = operations.createObject<ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = createErrorRealm(prototype, hooks);
+  const instance = operations.createObject<ScriptPropertyKey, unknown>(
+    realm.objectPrototype,
+  );
+  operations.createDataProperty(instance, "x", 1, hooks);
+  const secret = privateElements.createPrivateName("#secret");
+  assert.equal(
+    privateElements.addPrivateField(instance, secret, "initial"),
+    "none",
+  );
+  const schema: ObjectShapeContract = {
+    root: 1,
+    types: [
+      { kind: "number" },
+      {
+        kind: "object",
+        stringIndex: -1,
+        readonlyIndex: false,
+        fields: [{ name: "x", value: 0, required: true, readonly: false }],
+      },
+    ],
+  };
+  const view = projectPropertyContract(instance, schema, realm, false);
+  assert.notEqual(view, instance);
+  assert.deepEqual(
+    privateValues.hasPrivateObjectValue(
+      view,
+      secret,
+      hooks,
+      realm.objectPrototype,
+    ),
+    { error: "none", value: true },
+  );
+  assert.deepEqual(
+    privateValues.getPrivateObjectValue(
+      view,
+      secret,
+      hooks,
+      realm.objectPrototype,
+    ),
+    { error: "none", value: "initial" },
+  );
+  assert.equal(
+    privateValues.setPrivateObjectValue(
+      view,
+      secret,
+      "updated",
+      hooks,
+      realm.objectPrototype,
+    ),
+    "none",
+  );
+  assert.deepEqual(
+    privateValues.getPrivateObjectValue(
+      instance,
+      secret,
+      hooks,
+      realm.objectPrototype,
+    ),
+    { error: "none", value: "updated" },
+  );
+});

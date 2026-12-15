@@ -233,6 +233,7 @@ export class Server extends NetServer {
   timeout = 0;
   maxHeadersCount: number | null = null;
   maxRequestsPerSocket = 0;
+  httpAllowHalfOpen = false;
   readonly #options: ServerOptions;
   readonly #sessions = new Map<Socket, Connection>();
   #checkTimer: TintTimerHandle | undefined = undefined;
@@ -362,7 +363,8 @@ export class Server extends NetServer {
     const Response = this.#options.ServerResponse ?? ServerResponse;
     this.#sessions.set(socket, connection);
     this.#startChecking();
-    let responseDone = false;
+    const pending: { request: IncomingMessage; response: ServerResponse }[] =
+      [];
     let handoff: "connect" | "upgrade" | undefined;
     let count = 0;
     let failed = false;
@@ -382,8 +384,16 @@ export class Server extends NetServer {
       detach();
       parser.stop();
       const message = connection.request;
-      const response = connection.response;
       if (message !== undefined && !message.complete) message._abort();
+      for (const entry of pending.splice(0)) {
+        if (!entry.response.writableFinished && !entry.response.destroyed)
+          entry.response.destroy();
+        if (!entry.request.complete && !entry.request.destroyed)
+          entry.request.destroy(
+            Object.assign(new Error("aborted"), { code: "ECONNRESET" }),
+          );
+      }
+      const response = connection.response;
       if (
         response !== undefined &&
         !response.writableFinished &&
@@ -402,8 +412,11 @@ export class Server extends NetServer {
       connection.headersDeadline = 0;
       connection.requestDeadline = 0;
       if (!this.emit("clientError", error, socket)) {
-        if (connection.response?.headersSent === true) socket.destroy();
-        else {
+        if (connection.request !== undefined && !connection.request.complete) {
+          socket.destroy(error);
+        } else if (connection.response?.headersSent === true) {
+          socket.destroy();
+        } else {
           socket.end(
             "HTTP/1.1 " +
               status +
@@ -435,7 +448,8 @@ export class Server extends NetServer {
         socket.destroy();
     };
     const onEnd = (): void => {
-      if (connection.idle && !socket.writableEnded) socket.end();
+      if ((connection.idle || !this.httpAllowHalfOpen) && !socket.writableEnded)
+        socket.end();
     };
     let receivingHead = false;
     const onData = (): void => {
@@ -451,7 +465,9 @@ export class Server extends NetServer {
       }
     };
     const advance = (): void => {
-      if (!responseDone || !connection.request?.complete) return;
+      if (pending.length > 0) return;
+      if (connection.request !== undefined && !connection.request.complete)
+        return;
       const reusable =
         connection.response?.shouldKeepAlive === true && !this.#closing;
       connection.request = undefined;
@@ -505,6 +521,7 @@ export class Server extends NetServer {
             return "handoff";
           }
           if (head.method === "CONNECT") {
+            message.upgrade = true;
             handoff = "connect";
             return "handoff";
           }
@@ -514,6 +531,7 @@ export class Server extends NetServer {
             (this.#options.shouldUpgradeCallback?.(message) ??
               this.listenerCount("upgrade") > 0)
           ) {
+            message.upgrade = true;
             handoff = "upgrade";
             return "handoff";
           }
@@ -526,12 +544,15 @@ export class Server extends NetServer {
           }
           const response = new Response(message);
           const perfStart = hasPerfObserver("http") ? perfNow() : -1;
-          connection.response = response;
-          response._setSocket(socket, true);
+          const entry = { request: message, response };
+          pending.push(entry);
+          if (pending.length === 1) {
+            connection.response = response;
+            response._setSocket(socket, true);
+          }
           const onServerResponseCreated = getServerChannels().responseCreated;
           if (onServerResponseCreated.hasSubscribers)
             onServerResponseCreated.publish({ request: message, response });
-          responseDone = false;
           count++;
           response.shouldKeepAlive =
             head.keepAlive &&
@@ -572,15 +593,27 @@ export class Server extends NetServer {
                 server: this,
               });
             response._detachSocket();
-            responseDone = true;
+            response._detachTimeout();
+            const idx = pending.indexOf(entry);
+            if (idx >= 0) pending.splice(idx, 1);
             if (
               !message.complete &&
               message.readableFlowing === null &&
               message.listenerCount("readable") === 0
             )
               message.resume();
-            advance();
             response._closeClean();
+            if (pending.length > 0 && !failed && !socket.destroyed) {
+              const next = pending[0];
+              if (next !== undefined) {
+                connection.response = next.response;
+                next.response._setSocket(socket, true);
+              }
+              if (pending.length < 16) parser.resume();
+            } else {
+              connection.response = response;
+              advance();
+            }
           });
           const onServerRequestStart = getServerChannels().requestStart;
           if (onServerRequestStart.hasSubscribers)
@@ -611,8 +644,14 @@ export class Server extends NetServer {
         body: (bytes) => connection.request?.push(bytes) ?? false,
         end: (trailers) => {
           connection.requestDeadline = 0;
-          parser.pause();
-          connection.request?._complete(trailers);
+          const finishedRequest = connection.request;
+          finishedRequest?._complete(trailers);
+          const headResponse = pending[0]?.response ?? connection.response;
+          const keepReading =
+            headResponse?.shouldKeepAlive === true &&
+            !this.#closing &&
+            pending.length < 16;
+          if (!keepReading) parser.pause();
           advance();
         },
         error: (error) =>

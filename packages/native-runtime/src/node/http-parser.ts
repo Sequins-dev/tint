@@ -760,7 +760,22 @@ export class HttpParser {
       }
       case "chunk-size": {
         const line = this.#line(false, this.limit);
-        if (line === undefined) return false;
+        if (line === undefined) {
+          // Reject invalid chunk-size bytes eagerly before CRLF arrives (matching llhttp).
+          for (let i = 0; i < this.#bufferedBytes; i++) {
+            const c = this.#peekByte(i);
+            if (c === 59 || c === 13) {
+              if (i === 0) throw parseError("HPE_INVALID_CHUNK_SIZE");
+              break;
+            }
+            const isHex =
+              (c >= 48 && c <= 57) ||
+              (c >= 65 && c <= 70) ||
+              (c >= 97 && c <= 102);
+            if (!isHex) throw parseError("HPE_INVALID_CHUNK_SIZE");
+          }
+          return false;
+        }
         const semi = line.indexOf(";");
         const end = semi < 0 ? line.length : semi;
         if (end === 0) throw parseError("HPE_INVALID_CHUNK_SIZE");

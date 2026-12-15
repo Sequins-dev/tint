@@ -167,6 +167,8 @@ export function scanScopedGlobals(
   source: SourceModule,
   names: readonly string[],
 ): ScopedGlobalScan {
+  if (source.id === "$cjs:global")
+    return { explicitNames: [], dynamicGlobalAccess: false };
   const prepared = bindForGlobalScan(source);
   const bound = prepared.bound;
   if (!bound.ok) return { explicitNames: [], dynamicGlobalAccess: true };
@@ -235,6 +237,7 @@ export function usesPreludeGlobals(
   source: SourceModule,
   names: readonly string[],
 ): boolean {
+  if (source.id === "$cjs:global") return false;
   const prepared = bindForGlobalScan(source);
   const bound = prepared.bound;
   if (!bound.ok) return true;

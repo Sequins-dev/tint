@@ -102,6 +102,7 @@ export class IncomingMessage extends Readable<Buffer> {
   rawTrailers: string[] = [];
   complete = false;
   aborted = false;
+  upgrade = false;
   #pull: (() => void) | undefined = undefined;
   #join = false;
   #timeoutManaged = false;

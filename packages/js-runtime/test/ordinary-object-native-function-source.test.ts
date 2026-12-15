@@ -58,4 +58,12 @@ test("Function.prototype.toString keeps NativeFunction syntax for non-identifier
     "function get [Symbol.species]() { [native code] }",
   );
   assert.equal(source(realm.throwTypeError), "function () { [native code] }");
+  // AOT-compiled user functions omit internalSourceText and internalInitialName;
+  // Function.prototype.toString falls back to NativeFunction syntax instead of aborting.
+  const aotFunction = objects.createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    () => undefined,
+  );
+  assert.equal(source(aotFunction), "function () { [native code] }");
+  assert.equal(realm.unsupported, false);
 });

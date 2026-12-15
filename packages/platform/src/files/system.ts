@@ -219,6 +219,7 @@ export function createFileSystem(raw: RawFileHost): NativeFileSystem {
       close: (fd) => status(raw.close(fd)),
       replace: rename,
       remove,
+      readLink,
     },
   };
 }

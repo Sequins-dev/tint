@@ -22292,7 +22292,11 @@ function lowerScriptEntry(
     };
     const factoryStatements: Statement[] = [];
     appendStatements(factoryStatements, htmlDDAExclusion);
-    if (globalCacheInitializers.length !== 0 && !dynamicBindings) {
+    if (
+      (globalCacheInitializers.length !== 0 ||
+        globalChainInitializers.length !== 0) &&
+      !dynamicBindings
+    ) {
       immutableTemporaries.add("$globalScope");
       factoryStatements.push({
         ...generated,

@@ -1,6 +1,7 @@
 import {
   ensureRareSlots,
   isExtensible,
+  unwrapContractView,
   type OrdinaryObject,
   type ObjectHooks,
   type Receiver,
@@ -42,7 +43,8 @@ export function findPrivateElement<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   name: PrivateName,
 ): PrivateElement<Value> | undefined {
-  const rare = object.internalRareSlots;
+  const target = unwrapContractView<Key, Value>(object);
+  const rare = target.internalRareSlots;
   const elements =
     rare === undefined ? undefined : rare.internalPrivateElements;
   if (elements === undefined) return undefined;
@@ -70,7 +72,8 @@ function addPrivateElement<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   element: PrivateElement<Value>,
 ): "none" | "type" {
-  const rare = ensureRareSlots<Key, Value>(object);
+  const target = unwrapContractView<Key, Value>(object);
+  const rare = ensureRareSlots<Key, Value>(target);
   let elements = rare.internalPrivateElements;
   if (elements === undefined) {
     elements = [element];
