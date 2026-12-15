@@ -1,11 +1,13 @@
-# External Compatibility Suites (CITGM, Node.js Core, Full Test262)
+# External Compatibility Suites (WPT, CITGM, Node.js Core, Full Test262)
 
 Tint validates runtime and ecosystem compatibility against external upstream
 suites executed **unchanged** through native binaries under LLDB:
 
-1. **CITGM (Canary in the Gold Mine)** — `nodejs/citgm` popular npm ecosystem packages
-2. **Node.js Core Public-API Suite** — `nodejs/node` `test/parallel/`
-3. **Full Sharded Native Test262** — `tc39/test262` (separate compilation units)
+1. **WinterTC (ECMA-429 Minimum Common Web Platform API) WPT Slice** — `web-platform-tests/wpt`
+2. **Extra WPT Slices (Non-WinterTC)** — supported Web Platform APIs tracked separately from ECMA-429 alignment
+3. **CITGM (Canary in the Gold Mine)** — `nodejs/citgm` popular npm ecosystem packages
+4. **Node.js Core Public-API Suite** — `nodejs/node` `test/parallel/`
+5. **Full Sharded Native Test262** — `tc39/test262` (separate compilation units)
 
 All suites pull pinned commits **on demand** via `git` sparse/shallow checkouts
 into gitignored `.tint-bootstrap/` or `$RUNNER_TEMP` (no git submodules). Every
@@ -15,16 +17,90 @@ completed run in an immutable JSON report under `docs/results/`.
 ### Daily CI Automation
 
 All suites run daily (08:00 UTC) and on manual `workflow_dispatch` (selectable
-per suite via `suite`: `all`, `citgm`, `node-core`, `test262`, plus optional
-`test262_selection`) via [daily.yml](../.github/workflows/daily.yml) on
-`ubuntu-24.04-arm`. The workflow uses
-[compat-ci-summary.ts](../tools/compat-ci-summary.ts) to emit GitHub Step
-Summaries with baseline deltas, enforce 100%-passing regression floors on CITGM,
-and upload JSON reports as artifacts.
+per suite via `suite`: `all`, `wpt`, `wpt-extra`, `citgm`, `node-core`,
+`test262`, plus optional `test262_selection`) via
+[daily.yml](../.github/workflows/daily.yml) on `ubuntu-24.04-arm`. The
+workflow uses [compat-ci-summary.ts](../tools/compat-ci-summary.ts) to emit
+GitHub Step Summaries with baseline deltas, enforce 100%-passing regression
+floors on WinterTC WPT and CITGM, and upload JSON reports as artifacts.
 
 ---
 
-## 1. CITGM (Ecosystem Packages)
+## 1. WinterTC WPT Slice (ECMA-429)
+
+- **Runner:** [wpt-wintertc.ts](../tools/wpt-wintertc.ts) (`--group wintertc`)
+- **Manifest:** [wpt-wintertc-manifest.json](../tools/wpt-wintertc-manifest.json) (ECMA-429 API list, pinned WPT commit `c154e12b61df783fb65da501f1b414c4a35db3bb`)
+- **Latest report:** [wpt-wintertc-v3.json](results/wpt-wintertc-v3.json) (previous: [v1](results/wpt-wintertc-baseline-v1.json), [v2](results/wpt-wintertc-v2.json))
+
+### Usage
+
+```sh
+# List discovered vs runnable files across configured WinterTC slices
+node tools/wpt-wintertc.ts --list
+
+# Run WinterTC slices natively under LLDB (fetches sparse WPT into .tint-bootstrap/wpt on first run)
+NODE_OPTIONS=--max-old-space-size=16384 node tools/wpt-wintertc.ts \
+  --group wintertc --batch 120 --slice abort --slice url --slice encoding \
+  --report docs/results/wpt-wintertc-run.json
+```
+
+### Current Summary (v3 — 11 Slices, 111 Runnable Files)
+
+Total: **14,876 / 14,877 subtests passed (99.993%)**, **109 / 111 runnable files passed (98.2%)**, **9 / 11 slices at strict 100.0%** (up from 14,317 / 14,877 / 96.2% in v1).
+
+| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
+| --- | --- | --- | --- | --- |
+| `abort` | 4 / 4 | 4 / 4 | 35 / 35 (100.0%) | Clean pass |
+| `atob` | 1 / 1 | 1 / 1 | 380 / 380 (100.0%) | Clean pass |
+| `console` | 6 / 7 | 6 / 6 | 23 / 23 (100.0%) | Clean pass (including 10M-element `console-log-large-array`) |
+| `encoding` | 33 / 38 | 33 / 33 | 11,644 / 11,644 (100.0%) | Clean pass |
+| `events` | 9 / 9 | 9 / 9 | 41 / 41 (100.0%) | Clean pass |
+| `hr-time` | 2 / 3 | 2 / 2 | 7 / 7 (100.0%) | Clean pass |
+| `microtask` | 2 / 2 | 2 / 2 | 6 / 6 (100.0%) | Clean pass |
+| `timers` | 9 / 10 | 9 / 9 | 12 / 12 (100.0%) | Clean in v3 snapshot; `main` retains Node.js's 1ms minimum clamp (`zero-settimeout.any.js` conflicts with Node `setTimeout(fn, 0)` parity tested by `m1p6-process-timers-console`) |
+| `url` | 22 / 25 | 22 / 22 | 2,304 / 2,304 (100.0%) | Clean pass |
+| `compression` | 17 / 20 | 16 / 17 | 301 / 301 (100.0%) | Only `compression-with-detach.any.js` exits 70 |
+| `es-exceptions` | 6 / 6 | 5 / 6 | 123 / 124 (99.2%) | 1 upstream WPT subtest conflicts with ECMA-262 & Test262 `SetterThatIgnoresPrototypeProperties` throwing `TypeError` on `Error.prototype` |
+
+Additional configured WinterTC slices (`streams`, `fileapi`, `webcrypto`, `webmessaging`, `urlpattern`, `fetch`, `structured-clone`) are included in the manifest for follow-up runs.
+
+---
+
+## 2. Extra WPT Slices (Non-WinterTC)
+
+Supported Web Platform APIs outside ECMA-429 are run in a **separate** job and
+report so WinterTC alignment stays cleanly isolated. Slices requiring WPT's
+HTTP/SSE/WebSocket endpoints (`websockets`, `eventsource`) run against our
+test-only local server [wpt-test-server.ts](../tools/wpt-test-server.ts)
+(started automatically in a dedicated Node child process).
+
+- **Runner:** [wpt-wintertc.ts](../tools/wpt-wintertc.ts) (`--group extra`)
+- **Test server:** [wpt-test-server.ts](../tools/wpt-test-server.ts) (HTTP/SSE handlers, `?pipe=sub` / `.sub.js` template expansion, RFC 6455 WebSocket upgrade endpoints)
+- **Latest report:** [wpt-extra-v2.json](results/wpt-extra-v2.json) (previous: [v1](results/wpt-extra-baseline-v1.json))
+
+### Usage
+
+```sh
+NODE_OPTIONS=--max-old-space-size=16384 node tools/wpt-wintertc.ts \
+  --group extra --batch 0 \
+  --slice user-timing --slice performance-timeline --slice websockets --slice eventsource \
+  --report docs/results/wpt-extra-run.json
+```
+
+### Current Summary (v2 — 4 Slices, 141 Runnable / 160 Discovered Files)
+
+Total: **245 / 247 subtests passed (99.2%)**, **139 / 141 runnable files passed (98.6%)**, **3 / 4 slices at strict 100.0%** (up from 107 / 147 subtests, 27 / 48 runnable files in v1).
+
+| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
+| --- | --- | --- | --- | --- |
+| `user-timing` | 20 / 21 | 20 / 20 | 81 / 81 (100.0%) | Clean pass (`PerformanceMark`, `PerformanceMeasure`); 1 skipped (`idlharness`) |
+| `performance-timeline` | 18 / 21 | 18 / 18 | 36 / 36 (100.0%) | Clean pass (`PerformanceEntry`, `PerformanceObserver`); 3 skipped (`idlharness`, browser Resource Timing, window-only) |
+| `websockets` | 65 / 80 | 65 / 65 | 87 / 87 (100.0%) | Clean pass against local RFC 6455 WS server; 15 skipped (9 tentative `WebSocketStream`, `idlharness`, PAC proxy, `.https`, sync XHR, `new Worker`, `targetAddressSpace` PNA) |
+| `eventsource` | 38 / 38 | 36 / 38 | 41 / 43 (95.3%) | All semantic SSE tests pass (BOM, UTF-8 `Last-Event-ID`, redirects, MIME, `isTrusted`); 2 wall-clock `±25%` 3s retry-timer tests (`format-field-retry*`) sensitive to stop-the-world GC under LLDB |
+
+---
+
+## 3. CITGM (Ecosystem Packages)
 
 - **Runner:** [citgm-runner.ts](../tools/citgm-runner.ts)
 - **Manifest:** [citgm-manifest.json](../tools/citgm-manifest.json) (pinned `nodejs/citgm` commit `09cae90a3c32e9dd2e46166339b9a4b1510c6065`, classifying all 76 official CITGM packages)
@@ -56,7 +132,7 @@ Total: **73 / 73 files passed (100.0%)**, **23,497 / 23,497 assertions passed (1
 
 ---
 
-## 2. Node.js Core Public-API Suite
+## 4. Node.js Core Public-API Suite
 
 - **Runner:** [node-core-suite-runner.ts](../tools/node-core-suite-runner.ts)
 - **Manifest:** [node-core-manifest.json](../tools/node-core-manifest.json) (pinned `nodejs/node` `v24.12.0` / `70f6b58ac655234435a99d72b857dd7b316d34bf`)

@@ -102,6 +102,8 @@ const byGlobal: ReadonlyMap<string, readonly string[]> = stringListMap([
   { key: "MessageEvent", value: ["installWebEventIntrinsics"] },
   { key: "EventTarget", value: ["installWebEventIntrinsics"] },
   { key: "DOMException", value: ["installWebEventIntrinsics"] },
+  { key: "atob", value: ["installWebEventIntrinsics"] },
+  { key: "btoa", value: ["installWebEventIntrinsics"] },
   { key: "AbortController", value: ["installWebEventIntrinsics"] },
   { key: "AbortSignal", value: ["installWebEventIntrinsics"] },
   {

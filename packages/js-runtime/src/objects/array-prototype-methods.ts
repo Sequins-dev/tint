@@ -1,6 +1,7 @@
 import { joinIndexedProperties } from "./join-indexed-properties.ts";
 import {
   appendPackedElement,
+  fillPackedArray,
   popPackedElement,
   shiftPackedElement,
   slicePackedArray,
@@ -379,6 +380,7 @@ export function installArrayPrototypeCoreMethods(
       const start = clampedIndex(args[1], length);
       const end =
         args[2] === undefined ? length : clampedIndex(args[2], length);
+      if (fillPackedArray(object, args[0], start, end, realm)) return object;
       for (let index = start; index < end; index++)
         set(object, String(index), args[0]);
       return object;

@@ -186,14 +186,23 @@ function decodeSequences(
         if (byte === 0xf0) state.lower = 0x90;
         if (byte === 0xf4) state.upper = 0x8f;
       } else {
-        if (state.fatal) return undefined;
+        if (state.fatal) {
+          resetSequence(state);
+          state.bomSeen = false;
+          state.streaming = false;
+          return undefined;
+        }
         append(0xfffd);
       }
       continue;
     }
     if (byte < state.lower || byte > state.upper) {
       resetSequence(state);
-      if (state.fatal) return undefined;
+      if (state.fatal) {
+        state.bomSeen = false;
+        state.streaming = false;
+        return undefined;
+      }
       append(0xfffd);
       index--;
       continue;
@@ -210,7 +219,11 @@ function decodeSequences(
   }
   if (!stream && state.needed !== 0) {
     resetSequence(state);
-    if (state.fatal) return undefined;
+    if (state.fatal) {
+      state.bomSeen = false;
+      state.streaming = false;
+      return undefined;
+    }
     append(0xfffd);
   }
   state.bomSeen = bomSeen;
@@ -756,7 +769,11 @@ function decodeUTF16WithState(
     if (!stream && (byte >= 0 || lead >= 0)) {
       state.utf16Byte = -1;
       state.utf16Lead = -1;
-      if (fatal) return undefined;
+      if (fatal) {
+        state.utf16SeenBOM = false;
+        state.utf16Streaming = false;
+        return undefined;
+      }
       state.utf16SeenBOM = true;
       return "\ufffd";
     }
@@ -792,7 +809,8 @@ function decodeUTF16WithState(
         if (fatal) {
           state.utf16Byte = -1;
           state.utf16Lead = -1;
-          state.utf16SeenBOM = seenBOM;
+          state.utf16SeenBOM = false;
+          state.utf16Streaming = false;
           return undefined;
         }
         seenBOM = true;
@@ -804,7 +822,8 @@ function decodeUTF16WithState(
           if (fatal) {
             state.utf16Byte = -1;
             state.utf16Lead = -1;
-            state.utf16SeenBOM = seenBOM;
+            state.utf16SeenBOM = false;
+            state.utf16Streaming = false;
             return undefined;
           }
           scratchPos = writeUTF8BMP(scratch, scratchPos, 0xfffd);
@@ -819,7 +838,8 @@ function decodeUTF16WithState(
       if (fatal) {
         state.utf16Byte = -1;
         state.utf16Lead = -1;
-        state.utf16SeenBOM = seenBOM;
+        state.utf16SeenBOM = false;
+        state.utf16Streaming = false;
         return undefined;
       }
       seenBOM = true;
@@ -876,7 +896,8 @@ function decodeUTF16WithState(
       if (fatal) {
         state.utf16Byte = -1;
         state.utf16Lead = -1;
-        state.utf16SeenBOM = seenBOM;
+        state.utf16SeenBOM = false;
+        state.utf16Streaming = false;
         return undefined;
       }
       seenBOM = true;
@@ -892,7 +913,8 @@ function decodeUTF16WithState(
         if (fatal) {
           state.utf16Byte = -1;
           state.utf16Lead = -1;
-          state.utf16SeenBOM = seenBOM;
+          state.utf16SeenBOM = false;
+          state.utf16Streaming = false;
           return undefined;
         }
         scratchPos = writeUTF8BMP(scratch, scratchPos, 0xfffd);
@@ -976,7 +998,8 @@ function decodeUTF16WithState(
           if (fatal) {
             state.utf16Byte = -1;
             state.utf16Lead = -1;
-            state.utf16SeenBOM = seenBOM;
+            state.utf16SeenBOM = false;
+            state.utf16Streaming = false;
             return undefined;
           }
           scratch[scratchPos] = 0xef;
@@ -993,7 +1016,8 @@ function decodeUTF16WithState(
         if (fatal) {
           state.utf16Byte = -1;
           state.utf16Lead = -1;
-          state.utf16SeenBOM = seenBOM;
+          state.utf16SeenBOM = false;
+          state.utf16Streaming = false;
           return undefined;
         }
         scratch[scratchPos] = 0xef;
@@ -1017,7 +1041,8 @@ function decodeUTF16WithState(
     if (fatal) {
       state.utf16Byte = -1;
       state.utf16Lead = -1;
-      state.utf16SeenBOM = seenBOM;
+      state.utf16SeenBOM = false;
+      state.utf16Streaming = false;
       return undefined;
     }
     seenBOM = true;

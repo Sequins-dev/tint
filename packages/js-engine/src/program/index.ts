@@ -3485,7 +3485,7 @@ export function $tintCallUnit(${signature}):number {
  }`;
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
+import {createObject,createCallableObject,createDataProperty,builtinProperty,wellKnownSymbol,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
@@ -3509,10 +3509,12 @@ export function programRealm():ProgramRealm{
  realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
-${installs}${evalSetup} const console=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
+${installs}${evalSetup} const consoleProto=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
+ const console=createObject<ScriptPropertyKey,unknown>(consoleProto);
  function printer(fd:number):unknown{return createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>{let line="";for(let i=0;i<args.length;i++){if(i>0)line+=" ";line+=describe(args[i],hooks,realm);}emit(fd,line+"\\n");return undefined;},realm.executionContext);}
  createDataProperty<ScriptPropertyKey,unknown>(console,"log",printer(1),hooks);createDataProperty<ScriptPropertyKey,unknown>(console,"error",printer(2),hooks);
- createDataProperty<ScriptPropertyKey,unknown>(object,"console",console,hooks);
+ builtinProperty(console,wellKnownSymbol(realm.symbolRegistry,"toStringTag"),"console",false,true,hooks);
+ builtinProperty(object,"console",console,true,true,hooks);
  const created:ProgramRealm={global,realm,hooks,object};
  current=created;
  return created;

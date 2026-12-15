@@ -4,6 +4,7 @@ import {
   codecChunks,
   openClassic,
   openCodec,
+  setCodecParameter,
 } from "./compression-host.ts";
 import {
   ByteLengthQueuingStrategy,
@@ -192,6 +193,8 @@ function createCompressionTransform(
     storage = openClassic(mode, spec.window, -1, 8, 0, undefined);
   } else {
     state = openCodec(mode);
+    // Enable RFC 7932 / WHATWG Compression Streams large-window Brotli decoding.
+    if (mode === 9) setCodecParameter(mode, state, 1, 1);
   }
   open = true;
 
@@ -255,6 +258,7 @@ function createCompressionTransform(
       try {
         const result = step(input, spec.processOp);
         if (result.finished) ended = true;
+        if (result.output.byteLength > 0) controller.enqueue(result.output);
         if (decompress && ended && result.consumed < input.byteLength) {
           dispose();
           throw codedError(
@@ -264,7 +268,6 @@ function createCompressionTransform(
             "ERR_TRAILING_JUNK_AFTER_STREAM_END",
           );
         }
-        if (result.output.byteLength > 0) controller.enqueue(result.output);
       } catch (error) {
         dispose();
         throw decompress ? toDecompressionError(error) : error;

@@ -164,6 +164,28 @@ export function installTextEncodingIntrinsics(
       );
     return object;
   }
+  function validateInput(value: unknown): void {
+    if (value === undefined) return;
+    const object = viewObjectValue(value, global);
+    if (object === undefined)
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.',
+      );
+    const slots = exoticSlots(object);
+    if (
+      slots.internalTypedArrayData === undefined &&
+      slots.internalDataViewData === undefined &&
+      slots.internalArrayBufferData === undefined &&
+      slots.internalSharedArrayBufferData === undefined
+    )
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "list" argument must be an instance of SharedArrayBuffer, ArrayBuffer or ArrayBufferView.',
+      );
+  }
   function inputBytes(value: unknown): Uint8Array {
     if (value === undefined) return emptyBytes;
     const object = viewObjectValue(value, global);
@@ -182,6 +204,13 @@ export function installTextEncodingIntrinsics(
         emptyBytes,
       );
     const slots = exoticSlots(object);
+    // A TypedArray or DataView whose underlying buffer was detached during
+    // options conversion decodes as empty bytes per WHATWG Encoding.
+    if (
+      slots.internalTypedArrayData !== undefined ||
+      slots.internalDataViewData !== undefined
+    )
+      return emptyBytes;
     const storage =
       slots.internalArrayBufferData ?? slots.internalSharedArrayBufferData;
     if (storage === undefined)
@@ -285,7 +314,7 @@ export function installTextEncodingIntrinsics(
       );
     return state;
   }
-  function destination(value: unknown): ArrayBufferViewRange {
+  function destination(value: unknown): ArrayBufferViewRange | undefined {
     const object = viewObjectValue(value, global);
     if (object === undefined)
       throw codedError(
@@ -295,8 +324,16 @@ export function installTextEncodingIntrinsics(
           describeReceived(value),
       );
     const data = exoticSlots(object).internalTypedArrayData;
+    if (data?.kind !== "Uint8")
+      throw codedError(
+        "type",
+        "ERR_INVALID_ARG_TYPE",
+        'The "dest" argument must be an instance of Uint8Array. Received ' +
+          describeReceived(value),
+      );
     const range = projectArrayBufferViewRange(object);
-    if (data?.kind !== "Uint8" || range === undefined || !range.writable)
+    if (range === undefined || range.kind === "detached") return undefined;
+    if (!range.writable)
       throw codedError(
         "type",
         "ERR_INVALID_ARG_TYPE",
@@ -349,6 +386,19 @@ export function installTextEncodingIntrinsics(
       );
     const text = src;
     const range = destination(args[1]);
+    if (range === undefined) {
+      const output = createObject<ScriptPropertyKey, unknown>(
+        realm.objectPrototype,
+      );
+      createDataProperty<ScriptPropertyKey, unknown>(output, "read", 0, hooks);
+      createDataProperty<ScriptPropertyKey, unknown>(
+        output,
+        "written",
+        0,
+        hooks,
+      );
+      return output;
+    }
     const target = range.bytes;
     const bytes =
       target === undefined
@@ -420,10 +470,11 @@ export function installTextEncodingIntrinsics(
   );
   method(decodePrototype, "decode", 0, (receiver, args): unknown => {
     const state = decoder(receiver);
-    const bytes = inputBytes(args[0]);
+    validateInput(args[0]);
     const optObj = optionsObject(args[1]);
     const stream =
       optObj !== undefined && scriptBoolean(property(optObj, "stream"), global);
+    const bytes = inputBytes(args[0]);
     const text = decodeTextWithState(state, bytes, stream);
     if (text === undefined)
       throw codedError(

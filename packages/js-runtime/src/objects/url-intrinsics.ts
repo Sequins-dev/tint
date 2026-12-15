@@ -305,6 +305,7 @@ export function installURLIntrinsics(
     const result: URLParameter[] = [];
     const iterate = property(object, iteratorKey);
     if (iterate === undefined || iterate === null) {
+      const seenIndex = new Map<string, number>();
       for (const key of ownKeys<ScriptPropertyKey, unknown>(
         object,
         (key): number => scriptPropertyKeyOrder(key),
@@ -314,11 +315,17 @@ export function installURLIntrinsics(
           object,
           key,
         );
-        if (descriptor !== undefined && descriptor.enumerable)
-          result.push({
-            name: string(key),
-            value: string(property(object, key)),
-          });
+        if (descriptor !== undefined && descriptor.enumerable) {
+          const name = string(key);
+          const val = string(property(object, key));
+          const existing = seenIndex.get(name);
+          if (existing !== undefined) {
+            result[existing] = { name, value: val };
+          } else {
+            seenIndex.set(name, result.length);
+            result.push({ name, value: val });
+          }
+        }
       }
     } else {
       const outer = getScriptIterator(object, realm, hooks);

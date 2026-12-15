@@ -18,6 +18,12 @@ import {
   discoverNodeCoreCategoryFiles,
   loadNodeCoreManifest,
 } from "./node-core-suite-runner.ts";
+import {
+  loadWptManifest,
+  parseWptMeta,
+  resolveWptScriptPath,
+} from "./wpt-wintertc.ts";
+import { expandWptSubTemplate, startWptTestServer } from "./wpt-test-server.ts";
 import { buildTest262ShardEntries } from "./test262-shard-manifest.ts";
 
 const sha40 = /^[0-9a-f]{40}$/;
@@ -28,6 +34,12 @@ test("compatibility suite manifests pin commits and fetch on demand without git 
     false,
     "compatibility suites must not use git submodules",
   );
+
+  const wpt = loadWptManifest();
+  assert.match(wpt.commit, sha40);
+  assert.ok(wpt.defaultCheckoutDir.startsWith(".tint-bootstrap/"));
+  assert.ok(Object.keys(wpt.slices).length >= 15);
+  assert.ok(wpt.sparsePaths.includes("/resources/testharness.js"));
 
   const citgm = loadCitgmManifest();
   assert.match(citgm.citgmCommit, sha40);
@@ -46,6 +58,42 @@ test("compatibility suite manifests pin commits and fetch on demand without git 
   assert.ok(nodeCore.defaultCheckoutDir.startsWith(".tint-bootstrap/"));
   assert.ok(Object.keys(nodeCore.categories).length >= 15);
   assert.ok(nodeCore.sparsePaths.includes("/test/parallel"));
+});
+
+test("parseWptMeta and resolveWptScriptPath parse WPT headers accurately", () => {
+  const meta = parseWptMeta(`
+// META: global=window,worker,shadowrealm
+// META: title=Encoding smoke
+// META: timeout=long
+// META: script=/common/utils.js
+// META: script=./resources/helper.js
+// META: variant=?a=1
+// META: variant=?b=2
+test(() => {}, "ok");
+`);
+  assert.deepEqual(meta.globals, ["window", "worker", "shadowrealm"]);
+  assert.equal(meta.title, "Encoding smoke");
+  assert.equal(meta.timeout, "long");
+  assert.deepEqual(meta.scripts, ["/common/utils.js", "./resources/helper.js"]);
+  assert.deepEqual(meta.variants, ["?a=1", "?b=2"]);
+
+  const root = "/tmp/fake-wpt";
+  assert.equal(
+    resolveWptScriptPath(
+      root,
+      "encoding/textdecoder.any.js",
+      "/common/utils.js",
+    ),
+    resolve(root, "common/utils.js"),
+  );
+  assert.equal(
+    resolveWptScriptPath(
+      root,
+      "encoding/textdecoder.any.js",
+      "./resources/helper.js",
+    ),
+    resolve(root, "encoding/resources/helper.js"),
+  );
 });
 
 test("wrapScriptAsEsmModule preserves classic sloppy vs strict script semantics", () => {
@@ -158,7 +206,7 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
   }
 });
 
-test("daily CI workflow is valid YAML with CITGM, Node core, and full Test262 jobs using pinned actions", () => {
+test("daily CI workflow is valid YAML with WPT, extra WPT, CITGM, Node core, and full Test262 jobs using pinned actions", () => {
   assert.equal(
     existsSync(resolve(".github/workflows/weekly.yml")),
     false,
@@ -185,12 +233,21 @@ test("daily CI workflow is valid YAML with CITGM, Node core, and full Test262 jo
   assert.ok(parsed.on?.workflow_dispatch !== undefined);
   const suiteOptions =
     parsed.on?.workflow_dispatch?.inputs?.suite?.options ?? [];
-  for (const opt of ["all", "citgm", "node-core", "test262"]) {
+  for (const opt of [
+    "all",
+    "wpt",
+    "wpt-extra",
+    "citgm",
+    "node-core",
+    "test262",
+  ]) {
     assert.ok(
       suiteOptions.includes(opt),
       `daily.yml workflow_dispatch suite input must include "${opt}"`,
     );
   }
+  assert.ok(parsed.jobs?.["wpt-wintertc"] !== undefined);
+  assert.ok(parsed.jobs?.["wpt-extra"] !== undefined);
   assert.ok(parsed.jobs?.["citgm"] !== undefined);
   assert.ok(parsed.jobs?.["node-core"] !== undefined);
   assert.ok(parsed.jobs?.["test262-full"] !== undefined);
@@ -228,6 +285,44 @@ test("buildTest262ShardEntries partitions variants into disjoint covering shards
 });
 
 test("summarizeCompatReport formats baseline summaries and detects regression floor violations", () => {
+  const wpt = summarizeCompatReport({
+    kind: "wpt",
+    reportPath: resolve("docs/results/wpt-wintertc-v3.json"),
+    baselinePath: resolve("docs/results/wpt-wintertc-v3.json"),
+    assertPassing: [
+      "abort",
+      "atob",
+      "console",
+      "encoding",
+      "events",
+      "hr-time",
+      "microtask",
+      "timers",
+      "url",
+    ],
+  });
+  assert.deepEqual(wpt.errors, []);
+  assert.ok(wpt.passedCount >= 14876);
+  assert.ok(wpt.markdown.includes("WinterTC WPT Compatibility"));
+
+  const wptExtra = summarizeCompatReport({
+    kind: "wpt",
+    reportPath: resolve("docs/results/wpt-extra-v2.json"),
+    baselinePath: resolve("docs/results/wpt-extra-v2.json"),
+    assertPassing: ["user-timing", "performance-timeline", "websockets"],
+    minPassed: 240,
+  });
+  assert.deepEqual(wptExtra.errors, []);
+  assert.ok(wptExtra.passedCount >= 245);
+  assert.ok(wptExtra.markdown.includes("Extra WPT Compatibility"));
+
+  const wptRegressed = summarizeCompatReport({
+    kind: "wpt",
+    reportPath: resolve("docs/results/wpt-wintertc-baseline-v1.json"),
+    assertPassing: ["atob"],
+  });
+  assert.equal(wptRegressed.errors.length, 1);
+
   const citgm = summarizeCompatReport({
     kind: "citgm",
     reportPath: resolve("docs/results/citgm-v2.json"),
@@ -263,4 +358,75 @@ test("summarizeCompatReport formats baseline summaries and detects regression fl
     minPassed: 999,
   });
   assert.equal(nodeCoreFloorFail.errors.length, 1);
+});
+
+test("local WPT test server serves SSE, template substitution, and RFC 6455 WebSockets", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tint-wpt-srv-"));
+  try {
+    mkdirSync(join(dir, "eventsource/resources"), { recursive: true });
+    writeFileSync(
+      join(dir, "eventsource/resources/accept.event_stream"),
+      "data: {{headers[accept]}}\n\n",
+    );
+
+    const server = await startWptTestServer({ wptRoot: dir });
+    try {
+      assert.equal(
+        expandWptSubTemplate("ws://{{host}}:{{ports[ws][0]}}", server),
+        `ws://localhost:${server.wsPort}`,
+      );
+
+      // `?pipe=sub` template substitution + `.event_stream` MIME type
+      const acceptRes = await fetch(
+        `${server.baseUrl}/eventsource/resources/accept.event_stream?pipe=sub`,
+        { headers: { accept: "text/event-stream" } },
+      );
+      assert.equal(acceptRes.status, 200);
+      assert.equal(acceptRes.headers.get("content-type"), "text/event-stream");
+      assert.equal(await acceptRes.text(), "data: text/event-stream\n\n");
+
+      // Raw byte preservation for UTF-16 BOM percent-encoding in message.py
+      const bomRes = await fetch(
+        `${server.baseUrl}/eventsource/resources/message.py?message=%FF%FEdata%3A1`,
+      );
+      const bomBytes = new Uint8Array(await bomRes.arrayBuffer());
+      assert.equal(bomBytes[0], 0xff);
+      assert.equal(bomBytes[1], 0xfe);
+
+      // UTF-8 Last-Event-ID header round-trip without double-encoding
+      const idRes = await fetch(
+        `${server.baseUrl}/eventsource/resources/last-event-id.py`,
+        { headers: { "last-event-id": "\xe2\x80\xa6" } },
+      );
+      assert.equal(await idRes.text(), "data: \u2026\n\n");
+
+      // RFC 6455 WebSocket echo + subprotocol selection
+      const ws = new WebSocket(`${server.wsUrl}/echo`, "echo");
+      const echoed = await new Promise<{ protocol: string; data: unknown }>(
+        (resolveMsg, rejectMsg) => {
+          ws.onopen = () => ws.send("hello-wpt");
+          ws.onmessage = (ev) => {
+            const out = { protocol: ws.protocol, data: ev.data };
+            ws.close(1000, "done");
+            resolveMsg(out);
+          };
+          ws.onerror = () => rejectMsg(new Error("ws error"));
+        },
+      );
+      assert.equal(echoed.protocol, "echo");
+      assert.equal(echoed.data, "hello-wpt");
+
+      // Wrong Sec-WebSocket-Accept key rejection
+      const badWs = new WebSocket(`${server.wsUrl}/wrong_accept_key`);
+      const failed = await new Promise<boolean>((resolveFail) => {
+        badWs.onopen = () => resolveFail(false);
+        badWs.onerror = () => resolveFail(true);
+      });
+      assert.equal(failed, true);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
