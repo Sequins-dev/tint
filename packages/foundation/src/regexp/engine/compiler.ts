@@ -292,9 +292,115 @@ export function compileRegExp(
       next,
     });
   }
+  function nodeMinLength(node: PatternNode): number {
+    if (
+      node.kind === "character" ||
+      node.kind === "dot" ||
+      node.kind === "class"
+    )
+      return 1;
+    if (node.kind === "group" || node.kind === "modifiers")
+      return nodeMinLength(node.body);
+    if (node.kind === "repeat") {
+      if (node.min === 0) return 0;
+      const bodyLen = nodeMinLength(node.body);
+      return bodyLen === 0 ? 0 : Math.min(1000000, node.min * bodyLen);
+    }
+    if (node.kind === "sequence") {
+      let sum = 0;
+      for (let i = 0; i < node.terms.length; i++) {
+        const term = node.terms[i];
+        if (term === undefined) continue;
+        sum = Math.min(1000000, sum + nodeMinLength(term));
+      }
+      return sum;
+    }
+    if (node.kind === "alternation") {
+      if (node.alternatives.length === 0) return 0;
+      let min = 1000000;
+      for (let i = 0; i < node.alternatives.length; i++) {
+        const alt = node.alternatives[i];
+        if (alt === undefined) continue;
+        const len = nodeMinLength(alt);
+        if (len < min) min = len;
+        if (min === 0) return 0;
+      }
+      return min;
+    }
+    return 0;
+  }
+  function nodeRequiredChar(
+    node: PatternNode,
+    ignoreCase: boolean,
+    unicode: boolean,
+  ): string {
+    if (node.kind === "character") {
+      if (
+        !ignoreCase &&
+        node.value <= 0xffff &&
+        (!unicode || node.value < 0xd800 || node.value > 0xdfff)
+      )
+        return String.fromCharCode(node.value);
+      return "";
+    }
+    if (node.kind === "group")
+      return nodeRequiredChar(node.body, ignoreCase, unicode);
+    if (node.kind === "modifiers") {
+      const nextIgnore = node.enable.includes("i")
+        ? true
+        : node.disable.includes("i")
+          ? false
+          : ignoreCase;
+      return nodeRequiredChar(node.body, nextIgnore, unicode);
+    }
+    if (node.kind === "repeat")
+      return node.min >= 1
+        ? nodeRequiredChar(node.body, ignoreCase, unicode)
+        : "";
+    if (node.kind === "sequence") {
+      for (let i = 0; i < node.terms.length; i++) {
+        const term = node.terms[i];
+        if (term === undefined) continue;
+        const ch = nodeRequiredChar(term, ignoreCase, unicode);
+        if (ch !== "") return ch;
+      }
+    }
+    return "";
+  }
   try {
     const accept = push({ kind: "accept" });
     const entry = emit(syntax.body, accept, syntax.flags, 1);
+    const unicode = syntax.flags.unicode || syntax.flags.unicodeSets;
+    let anchoredStart = false;
+    let firstLiteralCode = -1;
+    let scanPc = entry;
+    for (let steps = 0; steps < 64; steps++) {
+      const ins = instructions[scanPc];
+      if (ins === undefined) break;
+      if (ins.kind === "save") {
+        scanPc = ins.next;
+        continue;
+      }
+      if (ins.kind === "assert") {
+        if (ins.assertion === "start" && !ins.multiline) anchoredStart = true;
+        scanPc = ins.next;
+        continue;
+      }
+      if (
+        ins.kind === "character" &&
+        !ins.ignoreCase &&
+        ins.value <= 0xffff &&
+        (!unicode || ins.value < 0xd800 || ins.value > 0xdfff)
+      ) {
+        firstLiteralCode = ins.value;
+      }
+      break;
+    }
+    const requiredChar =
+      firstLiteralCode >= 0
+        ? ""
+        : nodeRequiredChar(syntax.body, syntax.flags.ignoreCase, unicode);
+    const minMatchLength = nodeMinLength(syntax.body);
     return {
       ok: true,
       value: {
@@ -304,6 +410,10 @@ export function compileRegExp(
         repeats,
         flags: syntax.flags,
         names: syntax.names,
+        anchoredStart,
+        firstLiteralCode,
+        requiredChar,
+        minMatchLength,
       },
     };
   } catch (error) {

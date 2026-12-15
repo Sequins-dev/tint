@@ -1,0 +1,226 @@
+name: Daily Compatibility & Full Test262
+
+# Daily (and manually dispatchable) comprehensive compatibility suites that
+# pull pinned external upstream tests on demand (no git submodules) and execute
+# them natively on Linux arm64 (ubuntu-24.04-arm, 16 GiB RAM):
+#   - CITGM ecosystem packages (CommonJS + Node.js APIs)
+#   - Node.js core public-API suite
+#   - Full sharded native Test262 suite (separate compilation units)
+on:
+  schedule:
+    # Daily at 08:00 UTC.
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Which daily suite(s) to run.
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - citgm
+          - node-core
+          - test262
+      test262_selection:
+        description: Test262 directory selection under test/ ('.' for the full pinned suite).
+        required: false
+        default: "."
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-compat-${{ github.ref }}-${{ inputs.suite || 'all' }}
+  cancel-in-progress: false
+
+env:
+  NODE_OPTIONS: --max-old-space-size=12288
+  TEST262_SHA: 91c70759363c46557b694792bf34a2551a7af5ba
+
+jobs:
+  citgm:
+    name: CITGM Ecosystem Suite
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'citgm'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: arm64
+          debugger: "true"
+          tools: "true"
+      - name: Restore CITGM package checkout cache
+        id: citgm-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tint-bootstrap/citgm
+          key: daily-citgm-v1-${{ hashFiles('tools/citgm-manifest.json') }}
+      - name: Build workspace
+        run: pnpm build
+      - name: Run CITGM packages natively
+        run: |
+          mkdir -p .tint-bootstrap/daily-reports
+          node tools/citgm-runner.ts \
+            --report .tint-bootstrap/daily-reports/citgm.json
+      - name: Save CITGM package checkout cache
+        if: steps.citgm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tint-bootstrap/citgm
+          key: daily-citgm-v1-${{ hashFiles('tools/citgm-manifest.json') }}
+      - name: Summarize CITGM results and check 100% pass gate
+        run: |
+          node tools/compat-ci-summary.ts \
+            --kind citgm \
+            --report .tint-bootstrap/daily-reports/citgm.json \
+            --baseline docs/results/citgm-v2.json \
+            --assert-passing inherits \
+            --assert-passing isarray \
+            --assert-passing minimist \
+            --assert-passing on-finished \
+            --assert-passing end-of-stream \
+            --assert-passing semver
+      - name: Upload CITGM report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: daily-citgm-report
+          path: .tint-bootstrap/daily-reports/citgm.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  node-core:
+    name: Node.js Core Public-API Suite
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'node-core'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: arm64
+          debugger: "true"
+          tools: "true"
+      - name: Restore sparse Node.js test checkout cache
+        id: node-tests-cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tint-bootstrap/node-tests
+          key: daily-node-tests-v1-${{ hashFiles('tools/node-core-manifest.json') }}
+      - name: Build workspace
+        run: pnpm build
+      - name: Run Node.js core public-API categories natively
+        run: |
+          mkdir -p .tint-bootstrap/daily-reports
+          node tools/node-core-suite-runner.ts \
+            --batch 100 \
+            --category querystring \
+            --category string-decoder \
+            --category path \
+            --category events \
+            --category url \
+            --category assert \
+            --category buffer \
+            --category util \
+            --category async-local-storage \
+            --category timers \
+            --category console \
+            --report .tint-bootstrap/daily-reports/node-core.json
+      - name: Save sparse Node.js test checkout cache
+        if: steps.node-tests-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .tint-bootstrap/node-tests
+          key: daily-node-tests-v1-${{ hashFiles('tools/node-core-manifest.json') }}
+      - name: Summarize Node.js core results and check floor
+        run: |
+          node tools/compat-ci-summary.ts \
+            --kind node-core \
+            --report .tint-bootstrap/daily-reports/node-core.json \
+            --baseline docs/results/node-core-baseline-v1.json \
+            --min-passed 65
+      - name: Upload Node.js core report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: daily-node-core-report
+          path: .tint-bootstrap/daily-reports/node-core.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  test262-full:
+    name: Full Test262 (${{ matrix.shard }}/8)
+    if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'test262'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/gate-setup
+        with:
+          arch: arm64
+          debugger: "true"
+          tools: "true"
+          test262: "true"
+      - name: Build workspace
+        run: pnpm build
+      - name: Run Test262 native shard ${{ matrix.shard }}/8
+        env:
+          TZ: UTC
+          SHARD: ${{ matrix.shard }}
+          SELECTION: ${{ inputs.test262_selection || '.' }}
+          TINT_TEST262_LINKING: units
+          TINT_TEST262_MODULES: "1"
+        run: |
+          mkdir -p .tint-bootstrap/daily-reports
+          manifest=".tint-bootstrap/daily-reports/test262-shard-${SHARD}-variants.json"
+          journal=".tint-bootstrap/daily-reports/test262-shard-${SHARD}.jsonl"
+          report=".tint-bootstrap/daily-reports/test262-shard-${SHARD}.json"
+          node tools/test262-shard-manifest.ts \
+            "$TINT_GATE_TEST262" \
+            "$SELECTION" \
+            "${SHARD}/8" \
+            "$manifest"
+          TINT_TEST262_VARIANTS="$manifest" \
+          TINT_TEST262_JOURNAL="$journal" \
+          node tools/test262-native-run.ts \
+            "$TINT_GATE_TEST262" \
+            "$SELECTION" \
+            128 > "$report"
+          node --input-type=module -e '
+            import { appendFileSync, readFileSync } from "node:fs";
+            const data = JSON.parse(readFileSync(process.argv[1], "utf8"));
+            const totals = data.totals ?? {};
+            const total = totals.total ?? 0;
+            const passed = totals.pass ?? 0;
+            const pct = total > 0 ? ((passed / total) * 100).toFixed(2) : "0.00";
+            const line = `### Test262 Shard ${process.env.SHARD}/8 (${process.env.SELECTION}): **${passed}/${total} (${pct}%)** — fail=${totals.fail ?? 0}, unsupported=${totals.unsupported ?? 0}, timeout=${totals.timeout ?? 0}, crash=${totals.crash ?? 0}\n`;
+            console.log(line.trim());
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              appendFileSync(process.env.GITHUB_STEP_SUMMARY, line, "utf8");
+            }
+          ' "$report"
+      - name: Upload Test262 shard report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: daily-test262-shard-${{ matrix.shard }}
+          path: |
+            .tint-bootstrap/daily-reports/test262-shard-${{ matrix.shard }}.json
+            .tint-bootstrap/daily-reports/test262-shard-${{ matrix.shard }}.jsonl
+          if-no-files-found: warn
+          retention-days: 14

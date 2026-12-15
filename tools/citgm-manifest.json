@@ -1,0 +1,78 @@
+{
+  "source": "nodejs/citgm",
+  "citgmRepoUrl": "https://github.com/nodejs/citgm.git",
+  "citgmCommit": "09cae90a3c32e9dd2e46166339b9a4b1510c6065",
+  "defaultWorkDir": ".tint-bootstrap/citgm",
+  "catalogClassification": {
+    "totalPackages": 76,
+    "nativeAddons": [
+      "bcrypt",
+      "bufferutil",
+      "iconv",
+      "level",
+      "microtime",
+      "nan",
+      "node-gyp",
+      "serialport",
+      "thread-sleep"
+    ],
+    "wasm": ["blake2b-wasm"],
+    "heavyRunnersOrCli": [
+      "@babel/core",
+      "@yarnpkg/cli",
+      "ava",
+      "browserify",
+      "ember-cli",
+      "eslint",
+      "gulp",
+      "jest",
+      "watchify",
+      "yeoman-generator"
+    ]
+  },
+  "packages": {
+    "inherits": {
+      "repoUrl": "https://github.com/isaacs/inherits.git",
+      "commit": "b10941ca718ae3a01b4183fb4d044f055f109a74",
+      "adapter": "tap",
+      "testDir": "test",
+      "nodeEventLoop": false
+    },
+    "isarray": {
+      "repoUrl": "https://github.com/juliangruber/isarray.git",
+      "commit": "5e92fd31ebca7c347c67ae85ee995509bf3db939",
+      "adapter": "tape",
+      "testFiles": ["test.js"],
+      "nodeEventLoop": false
+    },
+    "minimist": {
+      "repoUrl": "https://github.com/minimistjs/minimist.git",
+      "commit": "ecfdaea23e7931c0d529c52b743c711c3278a8ce",
+      "adapter": "tape",
+      "testDir": "test",
+      "nodeEventLoop": false
+    },
+    "on-finished": {
+      "repoUrl": "https://github.com/jshttp/on-finished.git",
+      "commit": "00ed69c7cf0175bdf6169df56b5e79e6df8c6137",
+      "adapter": "mocha",
+      "testDir": "test",
+      "nodeEventLoop": true
+    },
+    "end-of-stream": {
+      "repoUrl": "https://github.com/mafintosh/end-of-stream.git",
+      "commit": "5e21a156c45f808838e77cbe1abccbeb4e6e25a3",
+      "adapter": "tape",
+      "testFiles": ["test.js"],
+      "nodeEventLoop": true
+    },
+    "semver": {
+      "repoUrl": "https://github.com/npm/node-semver.git",
+      "commit": "b37b033b585ad5e575afeccadb426ea41bc6cea4",
+      "adapter": "tap",
+      "testDir": "test",
+      "excludePatterns": ["bin/", "fixtures/", "index.js"],
+      "nodeEventLoop": true
+    }
+  }
+}

@@ -385,39 +385,82 @@ export function executeRegExp(
   input: string,
   start: number = 0,
   sticky: boolean = program.flags.sticky,
-  maxSteps: number = Math.max(1000000, (input.length + 1) * 16),
+  maxSteps?: number,
 ): MatchResult {
+  const explicitBudget = maxSteps !== undefined;
+  const stepLimit = maxSteps ?? Math.max(1000000, (input.length + 1) * 16);
   if (
     !Number.isSafeInteger(start) ||
     start < 0 ||
-    !Number.isSafeInteger(maxSteps) ||
-    maxSteps < 1
+    !Number.isSafeInteger(stepLimit) ||
+    stepLimit < 1
   )
     return {
       kind: "invalid",
       message:
         "matching requires a nonnegative integer start and positive work budget",
     };
-  const budget: WorkBudget = { remaining: maxSteps };
+  const budget: WorkBudget = { remaining: stepLimit };
   let position = start;
+  const unicode = program.flags.unicode || program.flags.unicodeSets;
   // A UTF-16 index into a surrogate pair identifies its containing code point.
-  if (
-    (program.flags.unicode || program.flags.unicodeSets) &&
-    position > 0 &&
-    position < input.length
-  ) {
+  if (unicode && position > 0 && position < input.length) {
     const trail = input.charCodeAt(position),
       lead = input.charCodeAt(position - 1);
     if (trail >= 56320 && trail <= 57343 && lead >= 55296 && lead <= 56319)
       position--;
   }
+  // Precomputed linear entry hints let non-matching long or empty inputs fail
+  // in O(1)/O(indexOf) without allocating per-position scratch arrays.
+  // Explicit caller budgets bypass pre-scans so exact step limits stay observable.
+  const anchoredStart = !explicitBudget && program.anchoredStart;
+  const firstLiteralCode = explicitBudget ? -1 : program.firstLiteralCode;
+  const requiredChar = explicitBudget ? "" : program.requiredChar;
+  if (anchoredStart && position > 0) return { kind: "no-match" };
+  if (!explicitBudget && program.minMatchLength > input.length - position)
+    return { kind: "no-match" };
+  if (requiredChar !== "" && input.indexOf(requiredChar, position) < 0)
+    return { kind: "no-match" };
+  const firstLiteralChar =
+    firstLiteralCode >= 0 ? String.fromCharCode(firstLiteralCode) : "";
+  if (firstLiteralChar !== "") {
+    if (sticky || anchoredStart) {
+      if (
+        position >= input.length ||
+        input.charCodeAt(position) !== firstLiteralCode
+      )
+        return { kind: "no-match" };
+    } else {
+      const found = input.indexOf(firstLiteralChar, position);
+      if (found < 0) return { kind: "no-match" };
+      position = found;
+    }
+  }
+  const captureSlots = (program.captures + 1) * 2;
+  const captureScratch = filled(captureSlots, -1);
+  let firstIteration = true;
   while (position <= input.length) {
+    if (!firstIteration && firstLiteralChar !== "") {
+      if (sticky || anchoredStart) {
+        if (
+          position >= input.length ||
+          input.charCodeAt(position) !== firstLiteralCode
+        )
+          return { kind: "no-match" };
+      } else {
+        const found = input.indexOf(firstLiteralChar, position);
+        if (found < 0) return { kind: "no-match" };
+        position = found;
+      }
+    }
+    firstIteration = false;
+    for (let i = 0; i < captureSlots; i++) captureScratch[i] = -1;
     const result = run(
       program,
       input,
       program.entry,
       position,
-      filled((program.captures + 1) * 2, -1),
+      captureScratch,
       1,
       budget,
     );
@@ -444,13 +487,8 @@ export function executeRegExp(
         match: { start: position, end: result.position, captures },
       };
     }
-    if (sticky || position === input.length) break;
-    const character = readCharacter(
-      input,
-      position,
-      1,
-      program.flags.unicode || program.flags.unicodeSets,
-    );
+    if (sticky || anchoredStart || position === input.length) break;
+    const character = readCharacter(input, position, 1, unicode);
     if (character === undefined) break;
     position = character.end;
   }
