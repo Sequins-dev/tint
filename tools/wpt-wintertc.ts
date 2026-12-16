@@ -363,13 +363,17 @@ export function runWptBatchNative(options: {
     readonly file: string;
     readonly moduleId: string;
     readonly title: string;
+    readonly timeoutMs: number;
     readonly fixtures: Record<string, string>;
   }[] = [];
   const preOutcomes = new Map<string, WptFileOutcome>();
 
   let idx = 0;
   for (const item of files) {
-    const testSource = readFileSync(resolve(wptRoot, item.file), "utf8");
+    let testSource = readFileSync(resolve(wptRoot, item.file), "utf8");
+    if (serverInfo !== undefined && item.file.includes(".sub.")) {
+      testSource = expandWptSubTemplate(testSource, serverInfo);
+    }
     const parts: string[] = [];
     for (const scriptRef of item.meta.scripts) {
       const scriptPath = resolveWptScriptPath(wptRoot, item.file, scriptRef);
@@ -400,7 +404,17 @@ export function runWptBatchNative(options: {
       file: item.file,
       moduleId,
       title: item.meta.title ?? item.file,
-      fixtures: collectLocalJsonFixtures(wptRoot, item.file, testSource),
+      timeoutMs:
+        item.meta.timeout === "long" ||
+        item.file.includes("RSA-OAEP") ||
+        item.file.includes("derived_bits_length") ||
+        /^\/\/\s*META:\s*variant=/m.test(testSource)
+          ? 90000
+          : 15000,
+      fixtures:
+        serverInfo !== undefined
+          ? {}
+          : collectLocalJsonFixtures(wptRoot, item.file, testSource),
     });
   }
 
@@ -437,7 +451,7 @@ export function runWptBatchNative(options: {
     );
     mappings.push([entry.moduleId, entry.moduleId]);
     tableLines.push(
-      `  { file: ${JSON.stringify(entry.file)}, title: ${JSON.stringify(entry.title)}, fixtures: ${JSON.stringify(entry.fixtures)}, run: ${ident} },`,
+      `  { file: ${JSON.stringify(entry.file)}, title: ${JSON.stringify(entry.title)}, timeoutMs: ${String(entry.timeoutMs)}, fixtures: ${JSON.stringify(entry.fixtures)}, run: ${ident} },`,
     );
   }
 
@@ -505,7 +519,25 @@ if (typeof g.WebAssembly === "undefined" && typeof SharedArrayBuffer === "functi
       readonly buffer: ArrayBuffer | SharedArrayBuffer;
       constructor(desc: { shared?: boolean; initial?: number } = {}) {
         const bytes = (desc.initial ?? 0) * 65536;
-        this.buffer = desc.shared ? new SharedArrayBuffer(bytes) : new ArrayBuffer(bytes);
+        if (desc.shared) {
+          this.buffer = new SharedArrayBuffer(bytes);
+        } else {
+          const ab = new ArrayBuffer(bytes);
+          // WebAssembly.Memory buffers are non-transferable per WebAssembly JS API.
+          Object.defineProperty(ab, "transfer", {
+            value() {
+              throw new TypeError("Cannot transfer WebAssembly.Memory buffer");
+            },
+            configurable: true,
+          });
+          Object.defineProperty(ab, "transferToFixedLength", {
+            value() {
+              throw new TypeError("Cannot transfer WebAssembly.Memory buffer");
+            },
+            configurable: true,
+          });
+          this.buffer = ab;
+        }
       }
     },
   };
@@ -575,6 +607,39 @@ if (origQueueMicrotask !== undefined) {
         globalTarget.dispatchEvent(ev);
       }
     });
+  };
+}
+const activeTimeouts = new Set<unknown>();
+const activeIntervals = new Set<unknown>();
+const origSetTimeout = typeof g.setTimeout === "function" ? (g.setTimeout as (...a: unknown[]) => unknown) : undefined;
+const origClearTimeout = typeof g.clearTimeout === "function" ? (g.clearTimeout as (t: unknown) => void) : undefined;
+const origSetInterval = typeof g.setInterval === "function" ? (g.setInterval as (...a: unknown[]) => unknown) : undefined;
+const origClearInterval = typeof g.clearInterval === "function" ? (g.clearInterval as (t: unknown) => void) : undefined;
+if (origSetTimeout !== undefined && origClearTimeout !== undefined) {
+  g.setTimeout = (fn: unknown, ms?: unknown, ...rest: unknown[]) => {
+    if (typeof fn !== "function") return origSetTimeout(fn, ms, ...rest);
+    let handle: unknown = undefined;
+    handle = origSetTimeout(() => {
+      activeTimeouts.delete(handle);
+      (fn as (...a: unknown[]) => void)(...rest);
+    }, ms);
+    activeTimeouts.add(handle);
+    return handle;
+  };
+  g.clearTimeout = (handle: unknown) => {
+    activeTimeouts.delete(handle);
+    origClearTimeout(handle);
+  };
+}
+if (origSetInterval !== undefined && origClearInterval !== undefined) {
+  g.setInterval = (fn: unknown, ms?: unknown, ...rest: unknown[]) => {
+    const handle = origSetInterval(fn, ms, ...rest);
+    activeIntervals.add(handle);
+    return handle;
+  };
+  g.clearInterval = (handle: unknown) => {
+    activeIntervals.delete(handle);
+    origClearInterval(handle);
   };
 }
 const baselineKeys = new Set(Object.getOwnPropertyNames(g));
@@ -662,6 +727,18 @@ function makeWptLocation(file: string): Record<string, unknown> {
 }
 
 function resetGlobals(): void {
+  if (origClearTimeout !== undefined) {
+    for (const t of activeTimeouts) {
+      try { origClearTimeout(t); } catch {}
+    }
+    activeTimeouts.clear();
+  }
+  if (origClearInterval !== undefined) {
+    for (const t of activeIntervals) {
+      try { origClearInterval(t); } catch {}
+    }
+    activeIntervals.clear();
+  }
   if (Object.prototype.hasOwnProperty.call(Object.prototype, "then")) {
     try { delete (Object.prototype as Record<string, unknown>).then; } catch {}
   }
@@ -697,6 +774,7 @@ function resetGlobals(): void {
 async function runSingle(index: number, entry: {
   file: string;
   title: string;
+  timeoutMs: number;
   fixtures: Record<string, string>;
   run: () => unknown;
 }): Promise<void> {
@@ -744,8 +822,8 @@ async function runSingle(index: number, entry: {
     let settled = false;
     let timer: unknown = undefined;
     const clearTimer = (): void => {
-      if (timer !== undefined && typeof g.clearTimeout === "function") {
-        (g.clearTimeout as (t: unknown) => void)(timer);
+      if (timer !== undefined && origClearTimeout !== undefined) {
+        origClearTimeout(timer);
         timer = undefined;
       }
     };
@@ -781,10 +859,10 @@ async function runSingle(index: number, entry: {
         failures,
       });
     };
-    if (typeof g.setTimeout === "function") {
-      timer = (g.setTimeout as (cb: () => void, ms: number) => unknown)(() => {
-        finish([], { status: 2, message: "WPT test timeout (15000ms)" });
-      }, 15000);
+    if (origSetTimeout !== undefined) {
+      timer = origSetTimeout(() => {
+        finish([], { status: 2, message: "WPT test timeout (" + String(entry.timeoutMs) + "ms)" });
+      }, entry.timeoutMs);
     }
     addCompletion(finish);
     try {

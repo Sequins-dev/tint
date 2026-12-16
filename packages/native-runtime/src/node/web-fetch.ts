@@ -299,7 +299,7 @@ function forgivingBase64Decode(input: Uint8Array): Uint8Array | null {
   }
   return out;
 }
-function fetchDataUrl(url: URL, redirected: boolean): Response {
+function fetchDataUrl(url: URL, redirected: boolean, method: string): Response {
   const endpoint = new URL(url.href);
   endpoint.hash = "";
   const input = endpoint.href.slice(5);
@@ -335,7 +335,7 @@ function fetchDataUrl(url: URL, redirected: boolean): Response {
       url: endpoint.href,
       redirected,
       type: "basic",
-      bytes: streamFromBytes(decoded),
+      bytes: method === "HEAD" ? null : streamFromBytes(decoded),
       immutable: true,
     },
   );
@@ -487,6 +487,20 @@ function dispatch(
       if (channels.clientBeforeConnect.hasSubscribers)
         channels.clientBeforeConnect.publish({ connectParams });
     }
+    let settled = false;
+    let dispatchAbortSub: Record<symbol, () => void> | undefined = undefined;
+    const resolveOnce = (value: Response): void => {
+      if (settled) return;
+      settled = true;
+      dispatchAbortSub?.[Symbol.dispose]?.();
+      resolve(value);
+    };
+    const rejectOnce = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
+      dispatchAbortSub?.[Symbol.dispose]?.();
+      reject(error);
+    };
     const client = submit(
       url,
       { method, headers: outgoing, signal, _diagnostics: false },
@@ -497,7 +511,15 @@ function dispatch(
             incoming.rawHeaders[i] ?? "",
             incoming.rawHeaders[i + 1] ?? "",
           ]);
-        const responseHeaders = new Headers(fields);
+        let responseHeaders: Headers;
+        try {
+          responseHeaders = new Headers(fields);
+        } catch (err) {
+          if (!incoming.destroyed) incoming.destroy();
+          if (!client.destroyed) client.destroy();
+          rejectOnce(failure(err));
+          return;
+        }
         const status = incoming.statusCode ?? 0;
         const responseStart = performance.now();
         const isRedirectHop = willFollowRedirect(
@@ -600,6 +622,7 @@ function dispatch(
           ? null
           : new ReadableStream<Uint8Array>(
               {
+                type: undefined,
                 start(controller) {
                   source.once("error", (error: unknown) =>
                     controller.error(reason(error)),
@@ -670,7 +693,7 @@ function dispatch(
         }
         const endpoint = new URL(url.href);
         endpoint.hash = "";
-        resolve(
+        resolveOnce(
           new Response(
             null,
             {},
@@ -688,6 +711,10 @@ function dispatch(
         );
       },
     );
+    dispatchAbortSub = addAbortListener(signal, () => {
+      if (!client.destroyed) client.destroy();
+      rejectOnce(signal.reason);
+    });
     if (connectParams !== undefined || undiciReq !== undefined) {
       const cp = connectParams;
       const reqRef = undiciReq;
@@ -746,11 +773,11 @@ function dispatch(
     client.once("error", (cause: unknown) => {
       if (undiciReq !== undefined && channels.requestError.hasSubscribers)
         channels.requestError.publish({ request: undiciReq, error: cause });
-      reject(signal.aborted ? signal.reason : failure(cause));
+      rejectOnce(signal.aborted ? signal.reason : failure(cause));
     });
     client.once("upgrade", (_message, socket) => {
       if (socket instanceof Socket) socket.destroy();
-      reject(failure(new Error("unexpected upgrade")));
+      rejectOnce(failure(new Error("unexpected upgrade")));
     });
     if (body === null) {
       if (undiciReq !== undefined && channels.requestBodySent.hasSubscribers)
@@ -795,7 +822,7 @@ function dispatch(
       } catch (error) {
         if (undiciReq !== undefined && channels.requestError.hasSubscribers)
           channels.requestError.publish({ request: undiciReq, error });
-        reject(signal.aborted ? signal.reason : failure(error));
+        rejectOnce(signal.aborted ? signal.reason : failure(error));
         client.destroy();
       } finally {
         subscription[Symbol.dispose]?.();
@@ -830,15 +857,25 @@ export async function fetch(
     request.redirect !== "manual";
   for (let count = 0; ; count++) {
     signal.throwIfAborted();
-    if (url.protocol === "data:") return fetchDataUrl(url, count !== 0);
+    if (url.protocol === "data:") {
+      if (count !== 0)
+        throw failure(new Error("cannot redirect to a data URL"));
+      return fetchDataUrl(url, false, method);
+    }
     if (url.protocol === "blob:") {
       if (count !== 0 || method !== "GET")
         throw failure(new Error("cannot fetch blob URL"));
       const cleanHref = url.href.split("#")[0] ?? url.href;
       const blob = resolveBlobURL(cleanHref);
       if (blob === undefined) throw failure(new Error("blob URL not found"));
-      const blobHeaders: Entry[] =
-        blob.type.length > 0 ? [["content-type", blob.type]] : [];
+      const validMime =
+        /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\/[!#$%&'*+\-.^_`|~0-9A-Za-z]+/.test(
+          blob.type,
+        );
+      const blobHeaders: Entry[] = [
+        ["content-length", String(blob.size)],
+        ["content-type", validMime ? blob.type : ""],
+      ];
       return new Response(
         null,
         {},
@@ -853,6 +890,21 @@ export async function fetch(
           immutable: true,
         },
       );
+    }
+    if (request.mode === "same-origin") {
+      const loc: unknown = Reflect.get(globalThis, "location");
+      const baseOrigin: unknown =
+        loc !== null && typeof loc === "object"
+          ? Reflect.get(loc, "origin")
+          : undefined;
+      if (
+        typeof baseOrigin === "string" &&
+        baseOrigin.length > 0 &&
+        baseOrigin !== "null" &&
+        url.origin !== baseOrigin
+      ) {
+        throw failure(new Error("Cross-origin request in same-origin mode"));
+      }
     }
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw failure(new Error("unknown scheme"));
