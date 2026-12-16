@@ -181,6 +181,7 @@ function resolveFileCandidate(
   allowCommonJs: boolean = false,
   realPathCache?: Map<string, string>,
   readLinkCache?: Map<string, string>,
+  allowDirectoryPackageMain: boolean = true,
 ): { readonly path: string; readonly bytes: Uint8Array } | undefined {
   function found(
     path: string,
@@ -193,28 +194,69 @@ function resolveFileCandidate(
       bytes,
     };
   }
-  const exact = tryReadBytes(host, candidate);
-  if (exact !== undefined) return found(candidate, exact);
+  const hasTrailingSlash = candidate.length > 1 && candidate.endsWith("/");
+  const cleanCandidate = hasTrailingSlash
+    ? candidate.slice(0, candidate.length - 1)
+    : candidate;
 
-  // Support TypeScript ESM imports written with .js/.mjs extensions pointing to .ts/.mts sources.
-  if (candidate.endsWith(".js")) {
-    const tsPath = candidate.slice(0, candidate.length - 3) + ".ts";
-    const tsBytes = tryReadBytes(host, tsPath);
-    if (tsBytes !== undefined) return found(tsPath, tsBytes);
-  } else if (candidate.endsWith(".mjs")) {
-    const mtsPath = candidate.slice(0, candidate.length - 4) + ".mts";
-    const mtsBytes = tryReadBytes(host, mtsPath);
-    if (mtsBytes !== undefined) return found(mtsPath, mtsBytes);
+  if (!hasTrailingSlash) {
+    const exact = tryReadBytes(host, cleanCandidate);
+    if (exact !== undefined) return found(cleanCandidate, exact);
+
+    // Support TypeScript ESM imports written with .js/.mjs extensions pointing to .ts/.mts sources.
+    if (cleanCandidate.endsWith(".js")) {
+      const tsPath = cleanCandidate.slice(0, cleanCandidate.length - 3) + ".ts";
+      const tsBytes = tryReadBytes(host, tsPath);
+      if (tsBytes !== undefined) return found(tsPath, tsBytes);
+    } else if (cleanCandidate.endsWith(".mjs")) {
+      const mtsPath =
+        cleanCandidate.slice(0, cleanCandidate.length - 4) + ".mts";
+      const mtsBytes = tryReadBytes(host, mtsPath);
+      if (mtsBytes !== undefined) return found(mtsPath, mtsBytes);
+    }
+
+    const fileExtensions: readonly string[] = allowCommonJs
+      ? [".ts", ".mts", ".js", ".mjs", ".cjs", ".json"]
+      : [".ts", ".mts", ".js", ".mjs"];
+    for (const suffix of fileExtensions) {
+      if (suffix === undefined) continue;
+      const withSuffix = cleanCandidate + suffix;
+      const bytes = tryReadBytes(host, withSuffix);
+      if (bytes !== undefined) return found(withSuffix, bytes);
+    }
   }
 
-  const extensions: readonly string[] = allowCommonJs
+  // Node LOAD_AS_DIRECTORY step 1: check `<dir>/package.json#main` for CJS directory requires
+  // such as `require('../')` or `require('./subdir')`.
+  if (allowCommonJs && allowDirectoryPackageMain) {
+    const manifestBytes = tryReadBytes(
+      host,
+      joinPosixPath(cleanCandidate, "package.json"),
+    );
+    if (manifestBytes !== undefined) {
+      const text = new TextDecoder("utf-8").decode(manifestBytes);
+      const parsed = parseJSONText(text);
+      const mainField = jsonObjectField(parsed.node, "main");
+      if (
+        mainField !== undefined &&
+        mainField.kind === "string" &&
+        mainField.value.length > 0
+      ) {
+        const resolvedMain = resolveFileCandidate(
+          host,
+          joinPosixPath(cleanCandidate, mainField.value),
+          allowCommonJs,
+          realPathCache,
+          readLinkCache,
+          false,
+        );
+        if (resolvedMain !== undefined) return resolvedMain;
+      }
+    }
+  }
+
+  const indexExtensions: readonly string[] = allowCommonJs
     ? [
-        ".ts",
-        ".mts",
-        ".js",
-        ".mjs",
-        ".cjs",
-        ".json",
         "/index.ts",
         "/index.mts",
         "/index.js",
@@ -222,19 +264,10 @@ function resolveFileCandidate(
         "/index.cjs",
         "/index.json",
       ]
-    : [
-        ".ts",
-        ".mts",
-        ".js",
-        ".mjs",
-        "/index.ts",
-        "/index.mts",
-        "/index.js",
-        "/index.mjs",
-      ];
-  for (const suffix of extensions) {
+    : ["/index.ts", "/index.mts", "/index.js", "/index.mjs"];
+  for (const suffix of indexExtensions) {
     if (suffix === undefined) continue;
-    const withSuffix = candidate + suffix;
+    const withSuffix = cleanCandidate + suffix;
     const bytes = tryReadBytes(host, withSuffix);
     if (bytes !== undefined) return found(withSuffix, bytes);
   }

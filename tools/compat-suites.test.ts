@@ -11,13 +11,27 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
+import { selectCitgmShard } from "./citgm-full.ts";
 import { loadCitgmManifest } from "./citgm-runner.ts";
-import { summarizeCompatReport } from "./compat-ci-summary.ts";
+import {
+  mergeFullCitgmReports,
+  summarizeCompatReport,
+  type FullCitgmReportJson,
+} from "./compat-ci-summary.ts";
 import { wrapScriptAsEsmModule } from "./compat-harness-helpers.ts";
+import {
+  COMPARATIVE_GROUPS,
+  formatComparativeMarkdown,
+  geometricMean,
+  mergeComparativeReports,
+  summarizeSamples,
+  type ComparativeReport,
+} from "./comparative-bench.ts";
 import {
   discoverNodeCoreCategoryFiles,
   loadNodeCoreManifest,
 } from "./node-core-suite-runner.ts";
+import { parseNodeCliArgs } from "./tint-node-shim.ts";
 import {
   loadWptManifest,
   parseWptMeta,
@@ -236,8 +250,10 @@ test("daily CI workflow is valid YAML with WPT, extra WPT, CITGM, Node core, and
   for (const opt of [
     "all",
     "wpt",
+    "wpt-extended",
     "wpt-extra",
     "citgm",
+    "citgm-full",
     "node-core",
     "test262",
   ]) {
@@ -247,8 +263,11 @@ test("daily CI workflow is valid YAML with WPT, extra WPT, CITGM, Node core, and
     );
   }
   assert.ok(parsed.jobs?.["wpt-wintertc"] !== undefined);
+  assert.ok(parsed.jobs?.["wpt-wintertc-extended"] !== undefined);
   assert.ok(parsed.jobs?.["wpt-extra"] !== undefined);
   assert.ok(parsed.jobs?.["citgm"] !== undefined);
+  assert.ok(parsed.jobs?.["citgm-full"] !== undefined);
+  assert.ok(parsed.jobs?.["citgm-full-summary"] !== undefined);
   assert.ok(parsed.jobs?.["node-core"] !== undefined);
   assert.ok(parsed.jobs?.["test262-full"] !== undefined);
   // Every external action in daily.yml must be SHA-pinned, matching ci.yml conventions.
@@ -428,5 +447,289 @@ test("local WPT test server serves SSE, template substitution, and RFC 6455 WebS
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extended WinterTC WPT manifest and v1 baseline cover all 18 ECMA-429 groups", () => {
+  const manifest = loadWptManifest();
+  const wintertcSlices = Object.keys(manifest.slices);
+  assert.equal(wintertcSlices.length, 18);
+  assert.equal(manifest.slices["webcrypto"]?.allowSecureContext, true);
+  assert.equal(manifest.slices["urlpattern"]?.allowSecureContext, true);
+
+  const extended = summarizeCompatReport({
+    kind: "wpt",
+    reportPath: resolve("docs/results/wpt-wintertc-extended-v1.json"),
+    baselinePath: resolve("docs/results/wpt-wintertc-extended-v1.json"),
+    minPassed: 12500,
+  });
+  assert.deepEqual(extended.errors, []);
+  assert.ok(extended.passedCount >= 12692);
+  assert.ok(extended.markdown.includes("`webcrypto`"));
+  assert.ok(extended.markdown.includes("`streams`"));
+});
+
+test("parseNodeCliArgs handles standard node flags, eval/print, test mode, and script args", () => {
+  const fileMode = parseNodeCliArgs([
+    "--no-warnings",
+    "-r",
+    "./preload.js",
+    "--require=./extra.cjs",
+    "test.js",
+    "--flag",
+    "val",
+  ]);
+  assert.equal(fileMode.mode, "file");
+  assert.equal(fileMode.entry, "test.js");
+  assert.deepEqual(fileMode.requires, ["./preload.js", "./extra.cjs"]);
+  assert.deepEqual(fileMode.scriptArgs, ["--flag", "val"]);
+
+  const evalMode = parseNodeCliArgs(["-e", "console.log(1)", "arg1"]);
+  assert.equal(evalMode.mode, "eval");
+  assert.equal(evalMode.code, "console.log(1)");
+
+  const printMode = parseNodeCliArgs(["--print=2 + 2"]);
+  assert.equal(printMode.mode, "print");
+  assert.equal(printMode.code, "2 + 2");
+
+  const testMode = parseNodeCliArgs(["--test", "test/a.js", "test/b.js"]);
+  assert.equal(testMode.mode, "test");
+  assert.deepEqual(testMode.testTargets, ["test/a.js", "test/b.js"]);
+
+  const versionMode = parseNodeCliArgs(["-v"]);
+  assert.equal(versionMode.mode, "version");
+});
+
+test("selectCitgmShard and citgm-full summary merge shards without dropping packages from denominator", () => {
+  const all = Array.from(
+    { length: 76 },
+    (_, i) => `pkg-${String(i).padStart(2, "0")}`,
+  );
+  const seen = new Set<string>();
+  for (let s = 1; s <= 4; s++) {
+    const part = selectCitgmShard(all, s, 4);
+    assert.equal(part.length, 19);
+    for (const name of part) {
+      assert.equal(seen.has(name), false);
+      seen.add(name);
+    }
+  }
+  assert.equal(seen.size, 76);
+
+  const dir = mkdtempSync(join(tmpdir(), "tint-citgm-full-merge-"));
+  try {
+    const shard1: FullCitgmReportJson = {
+      source: "https://github.com/nodejs/citgm.git",
+      citgmCommit: "09cae90a3c32e9dd2e46166339b9a4b1510c6065",
+      mode: "full-unmodified",
+      shard: { index: 1, total: 2 },
+      totalCatalogPackages: 4,
+      attemptedPackages: 2,
+      passedPackages: 1,
+      failedPackages: 1,
+      packages: [
+        {
+          package: "isarray",
+          version: "2.0.5",
+          status: "pass",
+          nativeAddon: false,
+          scripts: ["npm test"],
+          exitCode: 0,
+          durationMs: 1200,
+        },
+        {
+          package: "bcrypt",
+          version: "5.1.1",
+          status: "install-error",
+          nativeAddon: true,
+          scripts: ["npm test"],
+          exitCode: 1,
+          durationMs: 3000,
+          error: "node-gyp build failed",
+        },
+      ],
+    };
+    const shard2: FullCitgmReportJson = {
+      source: "https://github.com/nodejs/citgm.git",
+      citgmCommit: "09cae90a3c32e9dd2e46166339b9a4b1510c6065",
+      mode: "full-unmodified",
+      shard: { index: 2, total: 2 },
+      totalCatalogPackages: 4,
+      attemptedPackages: 2,
+      passedPackages: 1,
+      failedPackages: 1,
+      packages: [
+        {
+          package: "inherits",
+          version: "2.0.4",
+          status: "pass",
+          nativeAddon: false,
+          scripts: ["npm test"],
+          exitCode: 0,
+          durationMs: 900,
+        },
+        {
+          package: "undici",
+          version: "6.0.0",
+          status: "compile-error",
+          nativeAddon: false,
+          scripts: ["npm test"],
+          exitCode: 1,
+          durationMs: 4100,
+          error: "unsupported syntax",
+        },
+      ],
+    };
+    writeFileSync(join(dir, "shard-1.json"), JSON.stringify(shard1));
+    writeFileSync(join(dir, "shard-2.json"), JSON.stringify(shard2));
+
+    const merged = mergeFullCitgmReports([shard1, shard2]);
+    assert.equal(merged.totalCatalogPackages, 4);
+    assert.equal(merged.attemptedPackages, 4);
+    assert.equal(merged.passedPackages, 2);
+    assert.equal(merged.failedPackages, 2);
+
+    const outPath = join(dir, "out", "merged.json");
+    const summary = summarizeCompatReport({
+      kind: "citgm-full",
+      mergeDir: dir,
+      outReportPath: outPath,
+      assertPassing: ["isarray", "inherits"],
+      minPassed: 2,
+    });
+    assert.deepEqual(summary.errors, []);
+    assert.equal(summary.passedCount, 2);
+    assert.equal(summary.totalCount, 4);
+    assert.ok(summary.markdown.includes("Full Upstream CITGM Compatibility"));
+    assert.ok(summary.markdown.includes("2/4 upstream packages passed"));
+    assert.ok(existsSync(outPath));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("comparative benchmark suite uses only public APIs, merges canonically, and validates weekly-bench.yml", () => {
+  assert.equal(COMPARATIVE_GROUPS.length, 14);
+  for (const group of COMPARATIVE_GROUPS) {
+    for (const entry of group.entries) {
+      const fullPath = resolve(entry.file);
+      assert.ok(existsSync(fullPath), `missing benchmark entry ${entry.file}`);
+      const src = readFileSync(fullPath, "utf8");
+      assert.equal(
+        src.includes("@tint/"),
+        false,
+        `comparative benchmark ${entry.file} must not import internal @tint/* APIs`,
+      );
+    }
+  }
+  for (const harnessFile of [
+    "benchmarks/comparative/harness.ts",
+    "benchmarks/comparative/harness-sync.ts",
+  ]) {
+    const src = readFileSync(resolve(harnessFile), "utf8");
+    assert.equal(
+      src.includes("@tint/"),
+      false,
+      `${harnessFile} must use public APIs only`,
+    );
+  }
+
+  const stat = summarizeSamples([10, 20, 30, 40, 50]);
+  assert.equal(stat.median, 30);
+  assert.equal(stat.iqr, 20);
+  assert.ok(Math.abs(geometricMean([4, 9]) - 6) < 1e-9);
+
+  const mkReport = (group: string, speedup: number): ComparativeReport => ({
+    protocol: "tint-comparative-bench-v1",
+    generatedAt: "2026-01-01T00:00:00.000Z",
+    rounds: 3,
+    optimization: "basic",
+    environment: {
+      platform: "linux",
+      arch: "arm64",
+      osRelease: "6.8.0",
+      cpu: "Neoverse",
+      nodeVersion: "v24.12.0",
+    },
+    overallGeoMeanSpeedup: speedup,
+    fasterCount: speedup >= 1 ? 1 : 0,
+    totalCases: 1,
+    groups: [
+      {
+        group,
+        buildMs: 1200,
+        binarySizeBytes: 2 * 1024 * 1024,
+        geoMeanSpeedup: speedup,
+        cases: [
+          {
+            group,
+            variant: "default",
+            name: `${group}-case`,
+            operations: 100,
+            checksum: "abc",
+            equivalenceVerified: true,
+            nodeMedianMs: 10 * speedup,
+            nodeIqrMs: 1,
+            tintMedianMs: 10,
+            tintIqrMs: 1,
+            speedup,
+            sampleCount: 3,
+          },
+        ],
+      },
+    ],
+  });
+  const merged = mergeComparativeReports([
+    mkReport("zlib", 1.0),
+    mkReport("startup", 16.0),
+  ]);
+  assert.deepEqual(
+    merged.groups.map((g) => g.group),
+    ["startup", "zlib"],
+    "merged reports must follow canonical COMPARATIVE_GROUPS order",
+  );
+  assert.ok(Math.abs(merged.overallGeoMeanSpeedup - 4.0) < 1e-9);
+  const md = formatComparativeMarkdown(merged);
+  assert.ok(md.includes("Weekly Comparative Benchmarks"));
+  assert.ok(md.includes("4.00x"));
+
+  const wfText = readFileSync(
+    resolve(".github/workflows/weekly-bench.yml"),
+    "utf8",
+  );
+  const parsed = parseYaml(wfText) as {
+    on?: {
+      schedule?: { cron: string }[];
+      workflow_dispatch?: {
+        inputs?: { group?: { options?: string[] } };
+      };
+    };
+    jobs?: Record<string, unknown>;
+  };
+  assert.ok(
+    Array.isArray(parsed.on?.schedule) &&
+      parsed.on.schedule.some((s) => s.cron === "0 6 * * 0"),
+    "weekly-bench.yml must run on a weekly Sunday cron schedule",
+  );
+  const groupOptions =
+    parsed.on?.workflow_dispatch?.inputs?.group?.options ?? [];
+  assert.ok(groupOptions.includes("all"));
+  for (const g of COMPARATIVE_GROUPS) {
+    assert.ok(
+      groupOptions.includes(g.name),
+      `weekly-bench.yml must include group "${g.name}"`,
+    );
+  }
+  assert.ok(parsed.jobs?.["plan"] !== undefined);
+  assert.ok(parsed.jobs?.["benchmark"] !== undefined);
+  assert.ok(parsed.jobs?.["scorecard"] !== undefined);
+  for (const match of wfText.matchAll(/uses:\s*([^\s#]+)/g)) {
+    const ref = match[1]!;
+    if (ref.startsWith("./")) continue;
+    assert.match(
+      ref,
+      /@[0-9a-f]{40}$/,
+      `weekly-bench.yml action ${ref} must be SHA-pinned`,
+    );
   }
 });

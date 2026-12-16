@@ -622,3 +622,30 @@ test("loadEntrySourceGraph resolves pnpm-style symlinked node_modules via readLi
   assert.equal(ids.has(`$cjs-factory:${realPkgB}/index.js`), true);
   assert.equal(ids.has(`${realPkgA}/index.js`), true);
 });
+
+test("loadEntrySourceGraph resolves relative CJS directory require('../') via package.json#main", () => {
+  const host = memoryFileHost({
+    "/app/package.json": JSON.stringify({
+      name: "parent-pkg",
+      main: "./dist/entry.js",
+    }),
+    "/app/dist/entry.js": `exports.answer = 42;\n`,
+    "/app/register/index.js": `const parent = require("../"); const sub = require("./sub/"); module.exports = parent.answer + sub.delta;\n`,
+    "/app/register/sub/package.json": JSON.stringify({
+      name: "sub-pkg",
+      main: "lib/main",
+    }),
+    "/app/register/sub/lib/main.js": `exports.delta = 8;\n`,
+  });
+
+  const loaded = loadEntrySourceGraph(host, "/app/register/index.js", {
+    target: darwinAArch64Target,
+    mappings: [],
+  });
+  assert.equal(loaded.ok, true, loaded.ok ? "" : loaded.error);
+  if (!loaded.ok) return;
+  const ids = new Set(loaded.value.modules.map((m) => m.id));
+  assert.equal(ids.has("$cjs-factory:/app/register/index.js"), true);
+  assert.equal(ids.has("$cjs-factory:/app/dist/entry.js"), true);
+  assert.equal(ids.has("$cjs-factory:/app/register/sub/lib/main.js"), true);
+});
