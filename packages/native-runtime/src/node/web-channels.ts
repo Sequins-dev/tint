@@ -96,7 +96,11 @@ function iterateToList(target: object, errorMessage: string): unknown[] {
 interface PortLink {
   channelId: number;
   peer: MessagePort | null;
-  queue: { readonly data: unknown; readonly ports: readonly MessagePort[] }[];
+  queue: {
+    readonly data: unknown;
+    readonly ports: readonly MessagePort[];
+    readonly includeUserActivation?: boolean;
+  }[];
   started: boolean;
   closed: boolean;
   referenced: boolean;
@@ -161,6 +165,13 @@ function schedulePortDrain(port: MessagePort, link: PortLink): void {
       const next = link.queue.shift();
       if (next === undefined) break;
       const ev = createMessageEvent("message", next.data, next.ports);
+      Object.defineProperty(ev, "userActivation", {
+        value: next.includeUserActivation
+          ? { isActive: false, hasBeenActive: false }
+          : null,
+        enumerable: true,
+        configurable: true,
+      });
       port.dispatchEvent(ev);
       const list = link.nodeListeners.get("message");
       if (list !== undefined && list.length > 0) {
@@ -388,7 +399,16 @@ export class MessagePort extends EventTarget {
     const peer = link.peer;
     const peerLink = portLinks.get(peer);
     if (peerLink === undefined || peerLink.closed) return;
-    peerLink.queue.push({ data: cloned, ports: movedPorts });
+    const includeUserActivation =
+      transferOrOptions !== null &&
+      typeof transferOrOptions === "object" &&
+      typeof Reflect.get(transferOrOptions, Symbol.iterator) !== "function" &&
+      Boolean(Reflect.get(transferOrOptions, "includeUserActivation"));
+    peerLink.queue.push({
+      data: cloned,
+      ports: movedPorts,
+      includeUserActivation,
+    });
     schedulePortDrain(peer, peerLink);
   }
 

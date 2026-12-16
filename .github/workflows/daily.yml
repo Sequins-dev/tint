@@ -142,9 +142,9 @@ jobs:
       - name: Run remaining 7 WinterTC WPT slices natively
         run: |
           mkdir -p .tint-bootstrap/daily-reports
-          node tools/wpt-wintertc.ts \
+          NODE_OPTIONS=--max-old-space-size=8192 node tools/wpt-wintertc.ts \
             --group wintertc \
-            --batch 60 \
+            --batch 45 \
             --slice structured-clone \
             --slice webmessaging \
             --slice fileapi \
@@ -168,7 +168,8 @@ jobs:
             --baseline docs/results/wpt-wintertc-extended-v2.json \
             --assert-passing fileapi \
             --assert-passing urlpattern \
-            --min-passed 15000
+            --assert-passing webmessaging \
+            --min-passed 21000
       - name: Upload extended WinterTC WPT report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

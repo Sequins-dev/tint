@@ -119,6 +119,26 @@ export type HeadersInit =
 const iteratorPrototype: object = Object.getPrototypeOf(
   Object.getPrototypeOf([][Symbol.iterator]()),
 );
+interface HeadersIteratorState {
+  readonly next: () => IteratorResult<unknown>;
+}
+const headersIteratorStates = new WeakMap<object, HeadersIteratorState>();
+const headersIteratorPrototype: object = Object.create(iteratorPrototype);
+Object.defineProperty(headersIteratorPrototype, "next", {
+  value(this: unknown): IteratorResult<unknown> {
+    const state =
+      this !== null && typeof this === "object"
+        ? headersIteratorStates.get(this)
+        : undefined;
+    if (state === undefined) {
+      throw new TypeError("Illegal invocation");
+    }
+    return state.next();
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
 
 type HeadersGuard = "none" | "request" | "request-no-cors" | "immutable";
 
@@ -238,6 +258,7 @@ export class Headers implements Iterable<Entry> {
       }
     } else {
       const ownKeys = Reflect.ownKeys(init);
+      const pairs: [string, string][] = [];
       for (let i = 0; i < ownKeys.length; i++) {
         const rawKey = ownKeys[i];
         if (rawKey === undefined) continue;
@@ -246,8 +267,14 @@ export class Headers implements Iterable<Entry> {
         if (typeof rawKey === "symbol") {
           throw new TypeError("Cannot convert a Symbol value to a string");
         }
+        const keyStr = toByteString(rawKey);
         const rawVal: unknown = Reflect.get(init, rawKey);
-        this.append(String(rawKey), String(rawVal));
+        const valStr = toByteString(rawVal);
+        pairs.push([keyStr, valStr]);
+      }
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
+        if (pair !== undefined) this.append(pair[0], pair[1]);
       }
     }
   }
@@ -332,9 +359,9 @@ export class Headers implements Iterable<Entry> {
   #createIterator<R>(kind: "entries" | "keys" | "values"): IterableIterator<R> {
     let index = 0;
     const self = this;
-    const iter = Object.create(iteratorPrototype);
-    Object.defineProperty(iter, "next", {
-      value(): IteratorResult<unknown> {
+    const iter = Object.create(headersIteratorPrototype);
+    headersIteratorStates.set(iter, {
+      next(): IteratorResult<unknown> {
         const pairs = self.#valuePairs();
         if (index >= pairs.length) {
           return { value: undefined, done: true };
@@ -347,9 +374,6 @@ export class Headers implements Iterable<Entry> {
           kind === "keys" ? pair[0] : kind === "values" ? pair[1] : pair;
         return { value, done: false };
       },
-      writable: true,
-      enumerable: false,
-      configurable: true,
     });
     return iter;
   }
@@ -1007,23 +1031,19 @@ function formSource(form: FormData): Source {
   const last = encode.encode("--" + boundary + "--\r\n");
   length += last.length;
   parts.push(last);
+  const byteParts: Uint8Array[] = [];
+  for (const part of parts) {
+    if (part instanceof File) {
+      byteParts.push(Blob.copyBytes(part));
+    } else {
+      byteParts.push(part);
+    }
+  }
   return {
     type: "multipart/form-data; boundary=" + boundary,
     length,
     replayable: true,
-    stream: () => {
-      let index = 0;
-      return new ReadableStream({
-        async pull(controller) {
-          const part = parts[index++];
-          if (part === undefined) controller.close();
-          else
-            controller.enqueue(
-              part instanceof File ? await part.bytes() : part.slice(),
-            );
-        },
-      });
-    },
+    stream: () => streamFromParts(byteParts),
   };
 }
 function bodySource(value: BodyInit | null | undefined): Source | null {
@@ -1150,7 +1170,13 @@ function tee(stream: ByteStream): [ByteStream, ByteStream] {
         const chunk = item.value;
         if (!canceled[0] && !canceled[1]) {
           pending[0].push(chunk);
-          pending[1].push(chunk.slice());
+          let clonedChunk: unknown = chunk;
+          if (typeof structuredClone === "function") {
+            clonedChunk = structuredClone(chunk);
+          } else if (chunk instanceof Uint8Array) {
+            clonedChunk = chunk.slice();
+          }
+          Reflect.apply(Array.prototype.push, pending[1], [clonedChunk]);
         } else if (!canceled[0]) pending[0].push(chunk);
         else if (!canceled[1]) pending[1].push(chunk);
       }
@@ -1478,18 +1504,31 @@ export class Body {
     const stream = Body.take(this);
     if (stream === null) return new Uint8Array();
     const reader = stream.getReader();
-    const chunks: Uint8Array[] = [];
-    try {
-      while (true) {
-        const item = await reader.read();
-        if (item.done) break;
-        if (!(item.value instanceof Uint8Array))
-          throw new TypeError("Expected body bytes");
-        chunks.push(item.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
+    const chunks = await new Promise<Uint8Array[]>((resolve, reject) => {
+      const collected: Uint8Array[] = [];
+      const pump = (): void => {
+        stream._readInternal(reader, {
+          onChunk(chunk: unknown): void {
+            if (!(chunk instanceof Uint8Array)) {
+              reader._releaseInternal();
+              reject(new TypeError("Expected body bytes"));
+              return;
+            }
+            collected.push(chunk);
+            pump();
+          },
+          onDone(): void {
+            reader._releaseInternal();
+            resolve(collected);
+          },
+          onError(error: unknown): void {
+            reader._releaseInternal();
+            reject(error);
+          },
+        });
+      };
+      pump();
+    });
     if (chunks.length === 0) return new Uint8Array(0);
     if (chunks.length === 1) {
       const only = chunks[0];
@@ -1604,6 +1643,8 @@ export interface RequestInit {
   integrity?: string;
   keepalive?: boolean;
   duplex?: "half";
+  priority?: "high" | "low" | "auto";
+  window?: null;
 }
 function currentBaseURL(): string | undefined {
   const loc: unknown = Reflect.get(globalThis, "location");
@@ -1669,20 +1710,20 @@ function parseReferrerPolicy(value: unknown): ReferrerPolicy {
   throw new TypeError("Invalid referrerPolicy");
 }
 export class Request extends Body {
-  readonly url: string;
-  readonly method: string;
-  readonly headers: Headers;
-  readonly signal: AbortSignal;
-  readonly redirect: Redirect;
-  readonly credentials: Credentials;
-  readonly mode: RequestMode;
-  readonly cache: RequestCache;
-  readonly destination: string;
-  readonly referrer: string;
-  readonly referrerPolicy: ReferrerPolicy;
-  readonly integrity: string;
-  readonly keepalive: boolean;
-  readonly duplex = "half";
+  readonly #url: string;
+  readonly #method: string;
+  readonly #headers: Headers;
+  readonly #signal: AbortSignal;
+  readonly #redirect: Redirect;
+  readonly #credentials: Credentials;
+  readonly #mode: RequestMode;
+  readonly #cache: RequestCache;
+  readonly #destination: string;
+  readonly #referrer: string;
+  readonly #referrerPolicy: ReferrerPolicy;
+  readonly #integrity: string;
+  readonly #keepalive: boolean;
+  readonly #duplex = "half";
   readonly #source: Source | null;
   constructor(
     input: string | URL | Request,
@@ -1691,6 +1732,25 @@ export class Request extends Body {
   ) {
     if (arguments.length < 1)
       requireArgs("Request constructor", arguments.length, 1);
+    if (init !== undefined && init !== null && typeof init === "object") {
+      const win: unknown = Reflect.get(init, "window");
+      if (win !== undefined && win !== null) {
+        throw new TypeError("RequestInit window must be null");
+      }
+      const prio: unknown = Reflect.get(init, "priority");
+      if (
+        prio !== undefined &&
+        prio !== "high" &&
+        prio !== "low" &&
+        prio !== "auto"
+      ) {
+        throw new TypeError("Invalid RequestInit priority: " + String(prio));
+      }
+      const dup: unknown = Reflect.get(init, "duplex");
+      if (dup !== undefined && dup !== "half") {
+        throw new TypeError("Invalid RequestInit duplex: " + String(dup));
+      }
+    }
     const url = webURL(input);
     const previous = input instanceof Request ? input : null;
     const method = String(init.method ?? previous?.method ?? "GET");
@@ -1698,6 +1758,18 @@ export class Request extends Body {
     if (!token.test(method) || ["CONNECT", "TRACE", "TRACK"].includes(upper))
       throw new TypeError("Invalid request method");
     const mode = parseRequestMode(init.mode ?? previous?.mode ?? "cors");
+    if (
+      mode === "no-cors" &&
+      upper !== "GET" &&
+      upper !== "HEAD" &&
+      upper !== "POST"
+    ) {
+      throw new TypeError(
+        "Request constructor: method " +
+          method +
+          " is not allowed in no-cors mode",
+      );
+    }
     const cache = parseRequestCache(init.cache ?? previous?.cache ?? "default");
     if (cache === "only-if-cached" && mode !== "same-origin")
       throw new TypeError(
@@ -1768,27 +1840,75 @@ export class Request extends Body {
             : (source?.stream() ?? null),
       lazyDirect,
     );
-    this.url = url.href;
-    this.method = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(
+    this.#url = url.href;
+    this.#method = ["DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"].includes(
       upper,
     )
       ? upper
       : method;
-    this.headers = headers;
-    this.signal = derived;
-    this.redirect = redirect;
-    this.credentials = credentials;
-    this.mode = mode;
-    this.cache = cache;
-    this.destination = destination;
-    this.referrer = referrer;
-    this.referrerPolicy = referrerPolicy;
-    this.integrity = integrity;
-    this.keepalive = keepalive;
+    this.#headers = headers;
+    this.#signal = derived;
+    this.#redirect = redirect;
+    this.#credentials = credentials;
+    this.#mode = mode;
+    this.#cache = cache;
+    this.#destination = destination;
+    this.#referrer = referrer;
+    this.#referrerPolicy = referrerPolicy;
+    this.#integrity = integrity;
+    this.#keepalive = keepalive;
     this.#source = source;
   }
+  get url(): string {
+    return this.#url;
+  }
+  get method(): string {
+    return this.#method;
+  }
+  get headers(): Headers {
+    return this.#headers;
+  }
+  get signal(): AbortSignal {
+    return this.#signal;
+  }
+  get redirect(): Redirect {
+    return this.#redirect;
+  }
+  get credentials(): Credentials {
+    return this.#credentials;
+  }
+  get mode(): RequestMode {
+    return this.#mode;
+  }
+  get cache(): RequestCache {
+    return this.#cache;
+  }
+  get destination(): string {
+    return this.#destination;
+  }
+  get referrer(): string {
+    return this.#referrer;
+  }
+  get referrerPolicy(): ReferrerPolicy {
+    return this.#referrerPolicy;
+  }
+  get integrity(): string {
+    return this.#integrity;
+  }
+  get keepalive(): boolean {
+    return this.#keepalive;
+  }
+  get isReloadNavigation(): boolean {
+    return false;
+  }
+  get isHistoryNavigation(): boolean {
+    return false;
+  }
+  get duplex(): string {
+    return this.#duplex;
+  }
   override _contentType(): string | null {
-    return this.headers.get("content-type");
+    return this.#headers.get("content-type");
   }
   clone(): Request {
     return new Request(this, {}, Body.cloneStream(this));
@@ -1811,12 +1931,12 @@ interface ResponseState extends ResponseInit {
   immutable: boolean;
 }
 export class Response extends Body {
-  readonly status: number;
-  readonly statusText: string;
-  readonly headers: Headers;
-  readonly url: string;
-  readonly redirected: boolean;
-  readonly type: "basic" | "default" | "error";
+  readonly #status: number;
+  readonly #statusText: string;
+  readonly #headers: Headers;
+  readonly #url: string;
+  readonly #redirected: boolean;
+  readonly #type: "basic" | "default" | "error";
   constructor(
     body?: BodyInit | null,
     init: ResponseInit = {},
@@ -1845,18 +1965,36 @@ export class Response extends Body {
     const headers = new Headers(state?.headers ?? init.headers);
     if (source?.type != null && !headers.has("content-type"))
       headers.set("content-type", source.type);
-    this.headers = state?.immutable ? Headers.immutable(headers) : headers;
-    this.status = status;
-    this.statusText = state?.statusText ?? reason;
-    this.url = state?.url ?? "";
-    this.redirected = state?.redirected ?? false;
-    this.type = state?.type ?? "default";
+    this.#headers = state?.immutable ? Headers.immutable(headers) : headers;
+    this.#status = status;
+    this.#statusText = state?.statusText ?? reason;
+    this.#url = state?.url ?? "";
+    this.#redirected = state?.redirected ?? false;
+    this.#type = state?.type ?? "default";
+  }
+  get status(): number {
+    return this.#status;
+  }
+  get statusText(): string {
+    return this.#statusText;
+  }
+  get headers(): Headers {
+    return this.#headers;
+  }
+  get url(): string {
+    return this.#url;
+  }
+  get redirected(): boolean {
+    return this.#redirected;
+  }
+  get type(): "basic" | "default" | "error" {
+    return this.#type;
   }
   override _contentType(): string | null {
-    return this.headers.get("content-type");
+    return this.#headers.get("content-type");
   }
   get ok(): boolean {
-    return this.status >= 200 && this.status < 300;
+    return this.#status >= 200 && this.#status < 300;
   }
   clone(): Response {
     return new Response(
