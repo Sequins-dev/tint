@@ -70,23 +70,23 @@ Total: **14,876 / 14,877 subtests passed (99.993%)**, **109 / 111 runnable files
 | `compression` | 17 / 20 | 16 / 17 | 301 / 301 (100.0%) | Only `compression-with-detach.any.js` exits 70 |
 | `es-exceptions` | 6 / 6 | 5 / 6 | 123 / 124 (99.2%) | 1 upstream WPT subtest conflicts with ECMA-262 & Test262 `SetterThatIgnoresPrototypeProperties` throwing `TypeError` on `Error.prototype` |
 
-### Extended WinterTC Summary (v1 — Remaining 7 ECMA-429 Groups, 318 Runnable / 423 Discovered Files)
+### Extended WinterTC Summary (v2 — Remaining 7 ECMA-429 Groups, 403 Runnable / 423 Discovered Files)
 
-- **Baseline report:** [wpt-wintertc-extended-v1.json](results/wpt-wintertc-extended-v1.json)
+- **Latest report:** [wpt-wintertc-extended-v2.json](results/wpt-wintertc-extended-v2.json) (previous: [v1](results/wpt-wintertc-extended-v1.json))
 
-Together with the 11 core slices above, all **18 / 18 ECMA-429 WinterTC groups** are exercised natively in CI (`wpt-wintertc` + `wpt-wintertc-extended`, totaling **27,568 / 39,755 subtests passed (69.3%)** across 429 runnable files).
+Together with the 11 core slices above, all **18 / 18 ECMA-429 WinterTC groups** are exercised natively in CI (`wpt-wintertc` + `wpt-wintertc-extended`, totaling **30,477 / 41,745 subtests passed (73.0%)** across 514 runnable files, with **11 / 18 groups at strict 100.0%**).
 
-Total (remaining 7 slices): **12,692 / 24,878 subtests passed (51.0%)**, **83 / 318 runnable files passed (26.1%)**.
+Total (remaining 7 slices): **15,601 / 26,868 subtests passed (58.1%)**, **196 / 403 runnable files passed (48.6%)** (up from 12,692 / 24,878 subtests and 83 / 318 files in v1).
 
 | Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
 | --- | --- | --- | --- | --- |
-| `structured-clone` | 1 / 1 | 0 / 1 | 129 / 137 (94.2%) | Core clone types pass; remaining edge cases in DOM/special object cloning |
-| `webmessaging` | 25 / 28 | 18 / 25 | 55 / 66 (83.3%) | `MessageChannel`, `MessagePort`, and `BroadcastChannel` exercised natively |
-| `fileapi` | 32 / 36 | 6 / 32 | 303 / 451 (67.2%) | `Blob` / `File` / `FileReader` core behavior; remaining gaps in streaming/slice edge cases |
-| `streams` | 72 / 73 | 24 / 72 | 888 / 1,049 (84.7%) | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB, piping |
-| `fetch` | 49 / 143 | 23 / 49 | 367 / 662 (55.4%) | `Headers`, `Request`, `Response`, `FormData`, data URLs (94 server-only/browser files skipped) |
-| `webcrypto` | 132 / 135 | 12 / 132 | 10,949 / 22,486 (48.7%) | `.https.any.js` unlocked via `allowSecureContext: true`; `Crypto`/`SubtleCrypto`/`CryptoKey` WebIDL `Symbol.toStringTag` landed after v1 |
-| `urlpattern` | 7 / 7 | 0 / 7 | 1 / 27 (3.7%) | `URLPattern` global not yet implemented |
+| `fileapi` | 33 / 36 | 33 / 33 | 457 / 457 (100.0%) | Clean pass (`Blob`, `File`, `FileReader`, `URL.createObjectURL`, `blob:` fetch, BYOB `Blob.stream()`, `Blob.textStream()`) |
+| `urlpattern` | 7 / 7 | 7 / 7 | 815 / 815 (100.0%) | Clean pass (full WHATWG `URLPattern`, `hasRegExpGroups`, `compareComponent`, `generate`) |
+| `webmessaging` | 25 / 28 | 24 / 25 | 65 / 66 (98.5%) | All non-tentative tests pass; only browser-only `user-activation.tentative.any.js` fails |
+| `structured-clone` | 1 / 1 | 0 / 1 | 134 / 137 (97.8%) | All transferable/uncloneable platform object tests pass (`MessagePort`, `ReadableStream`, `Response`); remaining 3 are `OffscreenCanvas`/`ImageBitmap` (2) and upstream WPT SAB `instanceof ArrayBuffer` check (1) |
+| `streams` | 72 / 73 | 39 / 72 | 975 / 1,060 (92.0%) | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB, `pipeTo`/`pipeThrough`, async iteration |
+| `fetch` | 133 / 143 | 47 / 133 | 1,000 / 1,847 (54.1%) | `body` 37/37 (100%), `headers` 217/223 (97.3%), `response` 218/224 (97.3%); enabling `localServer` unlocked 84 additional CORS/redirect/server `.py` tests |
+| `webcrypto` | 132 / 135 | 46 / 132 | 12,155 / 22,486 (54.1%) | All 14/14 core `serialization` files pass; remaining gaps concentrated in 39 `modern-algos` Level-2 files (ChaCha20-Poly1305, AES-OCB, ML-KEM, ML-DSA, Argon2, KMAC, SHA3) |
 
 ---
 

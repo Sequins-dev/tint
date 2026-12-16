@@ -57,7 +57,9 @@ export const networkGlobals: readonly string[] = [
   "EventSource",
   "Blob",
   "File",
+  "FileReader",
   "FormData",
+  "URLPattern",
   "CloseEvent",
 ];
 

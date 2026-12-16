@@ -46,7 +46,8 @@
     "urlpattern": {
       "dir": "urlpattern",
       "apis": ["URLPattern"],
-      "nodeEventLoop": false,
+      "nodeEventLoop": true,
+      "localServer": true,
       "allowSecureContext": true
     },
     "encoding": {
@@ -111,13 +112,15 @@
     },
     "fileapi": {
       "dir": "FileAPI",
-      "apis": ["Blob", "File"],
-      "nodeEventLoop": true
+      "apis": ["Blob", "File", "FileReader"],
+      "nodeEventLoop": true,
+      "localServer": true
     },
     "fetch": {
       "dir": "fetch/api",
       "apis": ["fetch", "Headers", "Request", "Response", "FormData"],
-      "nodeEventLoop": true
+      "nodeEventLoop": true,
+      "localServer": true
     },
     "webcrypto": {
       "dir": "WebCryptoAPI",

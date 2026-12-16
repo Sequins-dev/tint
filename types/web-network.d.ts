@@ -19,11 +19,15 @@ declare class Headers implements Iterable<[string, string]> {
 }
 type BlobPart = Blob | ArrayBuffer | ArrayBufferView | string;
 declare class Blob {
-  constructor(parts?: Iterable<BlobPart>, options?: { type?: string });
+  constructor(
+    parts?: Iterable<BlobPart>,
+    options?: { type?: string; endings?: "transparent" | "native" },
+  );
   readonly size: number;
   readonly type: string;
   slice(start?: number, end?: number, type?: string): Blob;
   stream(): import("node:stream/web").ReadableStream<Uint8Array>;
+  textStream(): import("node:stream/web").ReadableStream<string>;
   text(): Promise<string>;
   bytes(): Promise<Uint8Array>;
   arrayBuffer(): Promise<ArrayBuffer>;
@@ -32,10 +36,36 @@ declare class File extends Blob {
   constructor(
     parts: Iterable<BlobPart>,
     name: string,
-    options?: { type?: string; lastModified?: number },
+    options?: {
+      type?: string;
+      endings?: "transparent" | "native";
+      lastModified?: number;
+    },
   );
   readonly name: string;
   readonly lastModified: number;
+}
+declare class FileReader extends EventTarget {
+  static readonly EMPTY: 0;
+  static readonly LOADING: 1;
+  static readonly DONE: 2;
+  readonly EMPTY: 0;
+  readonly LOADING: 1;
+  readonly DONE: 2;
+  readonly readyState: number;
+  readonly result: string | ArrayBuffer | null;
+  readonly error: DOMException | null;
+  onloadstart: ((ev: Event) => void) | null;
+  onprogress: ((ev: Event) => void) | null;
+  onload: ((ev: Event) => void) | null;
+  onabort: ((ev: Event) => void) | null;
+  onerror: ((ev: Event) => void) | null;
+  onloadend: ((ev: Event) => void) | null;
+  readAsArrayBuffer(blob: Blob): void;
+  readAsBinaryString(blob: Blob): void;
+  readAsText(blob: Blob, encoding?: string): void;
+  readAsDataURL(blob: Blob): void;
+  abort(): void;
 }
 type FormDataEntryValue = string | File;
 declare class FormData implements Iterable<[string, FormDataEntryValue]> {

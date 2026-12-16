@@ -165,8 +165,10 @@ jobs:
           node tools/compat-ci-summary.ts \
             --kind wpt \
             --report .tint-bootstrap/daily-reports/wpt-wintertc-extended.json \
-            --baseline docs/results/wpt-wintertc-extended-v1.json \
-            --min-passed 12500
+            --baseline docs/results/wpt-wintertc-extended-v2.json \
+            --assert-passing fileapi \
+            --assert-passing urlpattern \
+            --min-passed 15000
       - name: Upload extended WinterTC WPT report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

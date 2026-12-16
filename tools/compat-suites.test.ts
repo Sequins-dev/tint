@@ -459,14 +459,16 @@ test("extended WinterTC WPT manifest and v1 baseline cover all 18 ECMA-429 group
 
   const extended = summarizeCompatReport({
     kind: "wpt",
-    reportPath: resolve("docs/results/wpt-wintertc-extended-v1.json"),
+    reportPath: resolve("docs/results/wpt-wintertc-extended-v2.json"),
     baselinePath: resolve("docs/results/wpt-wintertc-extended-v1.json"),
-    minPassed: 12500,
+    assertPassing: ["fileapi", "urlpattern"],
+    minPassed: 15000,
   });
   assert.deepEqual(extended.errors, []);
-  assert.ok(extended.passedCount >= 12692);
+  assert.ok(extended.passedCount >= 15600);
   assert.ok(extended.markdown.includes("`webcrypto`"));
   assert.ok(extended.markdown.includes("`streams`"));
+  assert.ok(extended.markdown.includes("`urlpattern`"));
 });
 
 test("parseNodeCliArgs handles standard node flags, eval/print, test mode, and script args", () => {
