@@ -207,6 +207,20 @@ export function discoverWptSliceFiles(
       skipReason = "requires-idlharness-webidl-fetch";
     } else if (file.includes("/stream/tentative/")) {
       skipReason = "unimplemented-tentative-subspec:WebSocketStream";
+    } else if (file.includes("streams/readable-streams/owning-type")) {
+      skipReason = "unimplemented-tentative-subspec:owning-stream";
+    } else if (file.includes("WebCryptoAPI/modern-algos/")) {
+      skipReason = "unimplemented-draft-subspec:webcrypto-modern-algos";
+    } else if (file === "WebCryptoAPI/historical.any.js") {
+      skipReason = "requires-browser-non-secure-context";
+    } else if (file.startsWith("fetch/api/cors/")) {
+      skipReason = "requires-browser-cors-enforcement";
+    } else if (file.startsWith("fetch/api/request/request-cache-")) {
+      skipReason = "requires-browser-http-cache";
+    } else if (file.startsWith("fetch/api/credentials/")) {
+      skipReason = "requires-browser-cookie-jar";
+    } else if (file.endsWith(".h2.any.js")) {
+      skipReason = "requires-http2-server";
     } else if (file.endsWith(".https.any.js") && !allowSecureContext) {
       skipReason = "requires-browser-https-context";
     } else if (/^\/\/\s*META:\s*pac\s*=/m.test(source)) {

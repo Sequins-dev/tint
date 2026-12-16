@@ -576,14 +576,14 @@ function requireBroadcastState(channel: unknown): BroadcastState {
 }
 
 export class BroadcastChannel extends EventTarget {
-  constructor(name: string) {
-    if (arguments.length < 1) {
+  constructor(...args: unknown[]) {
+    if (args.length < 1) {
       throw new TypeError(
         "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
       );
     }
     super();
-    const channelName = String(name);
+    const channelName = String(args[0]);
     const state: BroadcastState = {
       name: channelName,
       closed: false,
@@ -637,9 +637,9 @@ export class BroadcastChannel extends EventTarget {
     }
   }
 
-  postMessage(message: unknown): void {
+  postMessage(...args: unknown[]): void {
     const state = requireBroadcastState(this);
-    if (arguments.length < 1) {
+    if (args.length < 1) {
       throw new TypeError(
         "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
       );
@@ -650,7 +650,7 @@ export class BroadcastChannel extends EventTarget {
         "InvalidStateError",
       );
     }
-    const validated = cloneValue(message);
+    const validated = cloneValue(args[0]);
     const peers = broadcastRegistry.get(state.name);
     if (peers === undefined) return;
     const targets: BroadcastChannel[] = [];

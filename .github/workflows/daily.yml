@@ -169,6 +169,7 @@ jobs:
             --assert-passing fileapi \
             --assert-passing urlpattern \
             --assert-passing webmessaging \
+            --assert-passing streams \
             --min-passed 21000
       - name: Upload extended WinterTC WPT report
         if: always()

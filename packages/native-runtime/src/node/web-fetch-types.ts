@@ -2126,14 +2126,14 @@ if (typeof URL === "function") {
   }
   if (typeof Reflect.get(URL, "revokeObjectURL") !== "function") {
     Object.defineProperty(URL, "revokeObjectURL", {
-      value(url: unknown): void {
-        if (arguments.length < 1) {
+      value(...args: unknown[]): void {
+        if (args.length < 1) {
           throw codedError(
             new TypeError('The "id" argument must be specified'),
             "ERR_MISSING_ARGS",
           );
         }
-        blobUrlStore.delete(String(url));
+        blobUrlStore.delete(String(args[0]));
       },
       writable: true,
       enumerable: true,
