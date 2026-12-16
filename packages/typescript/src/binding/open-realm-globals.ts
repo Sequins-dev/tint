@@ -381,7 +381,23 @@ export const openRealmGlobals: readonly OpenRealmGlobal[] = [
     prelude: "network",
   },
   {
+    name: "FileReader",
+    kind: "callable",
+    installer: "",
+    typeName: true,
+    eventLoop: true,
+    prelude: "network",
+  },
+  {
     name: "FormData",
+    kind: "callable",
+    installer: "",
+    typeName: true,
+    eventLoop: true,
+    prelude: "network",
+  },
+  {
+    name: "URLPattern",
     kind: "callable",
     installer: "",
     typeName: true,

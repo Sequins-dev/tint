@@ -10,10 +10,12 @@ import "./diagnostics-channel.ts";
 export {
   Blob,
   File,
+  FileReader,
   FormData,
   Headers,
   Request,
   Response,
+  URLPattern,
 } from "./web-fetch-types.ts";
 export { fetch } from "./web-fetch.ts";
 export { WebSocket } from "./web-socket.ts";

@@ -185,6 +185,7 @@ export function isBuiltinContractClass(name: string): boolean {
   switch (name) {
     case "URL":
     case "URLSearchParams":
+    case "URLPattern":
     case "AbortController":
     case "AbortSignal":
     case "Event":
@@ -198,6 +199,7 @@ export function isBuiltinContractClass(name: string): boolean {
     case "FormData":
     case "Blob":
     case "File":
+    case "FileReader":
     case "ReadableStream":
     case "WritableStream":
     case "TransformStream":

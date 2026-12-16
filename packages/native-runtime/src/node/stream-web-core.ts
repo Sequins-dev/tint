@@ -7,11 +7,63 @@ interface Strategy<T> {
   readonly highWaterMark?: number;
   readonly size?: (chunk: T) => number;
 }
-function highWater(value: number | undefined, fallback: number): number {
+function highWater(value: unknown, fallback: number): number {
   if (value === undefined) return fallback;
-  if (Number.isNaN(Number(value)) || value < 0)
+  const num = Number(value);
+  if (Number.isNaN(num) || num < 0)
     throw new RangeError("Invalid highWaterMark");
-  return Number(value);
+  return num;
+}
+function extractStrategy<T>(
+  raw: unknown,
+  defaultHighWaterMark: number,
+  disallowSize: boolean = false,
+): { readonly strategy: Strategy<T>; readonly mark: number } {
+  if (raw === undefined || raw === null) {
+    return { strategy: {}, mark: defaultHighWaterMark };
+  }
+  if (typeof raw !== "object" && typeof raw !== "function") {
+    throw new TypeError("Queuing strategy must be an object");
+  }
+  // Per WebIDL QueuingStrategy dictionary, properties are read in lexicographic
+  // order: `highWaterMark` then `size` (Wait: `bad-strategies.any.js` checks
+  // "invalid size beats invalid highWaterMark", meaning `size` type-validation
+  // happens at IDL conversion BEFORE `ExtractHighWaterMark` RangeError!).
+  const rawHwm: unknown = Reflect.get(raw, "highWaterMark");
+  const hwmNumber = rawHwm === undefined ? undefined : Number(rawHwm);
+  const rawSize: unknown = Reflect.get(raw, "size");
+  if (rawSize !== undefined && typeof rawSize !== "function") {
+    throw new TypeError("strategy.size must be a function");
+  }
+  if (disallowSize && rawSize !== undefined) {
+    throw codedError(
+      new RangeError(
+        "The property 'strategy.size' is invalid for a byte stream",
+      ),
+      "ERR_INVALID_ARG_VALUE",
+    );
+  }
+  const mark = highWater(hwmNumber, defaultHighWaterMark);
+  if (typeof rawSize === "function") {
+    const sizeFn = (chunk: T): number =>
+      Number(Reflect.apply(rawSize, undefined, [chunk]));
+    return {
+      strategy: { highWaterMark: mark, size: sizeFn },
+      mark,
+    };
+  }
+  return { strategy: { highWaterMark: mark }, mark };
+}
+function extractOptionalCallback(
+  obj: object,
+  key: string,
+): ((...args: unknown[]) => unknown) | undefined {
+  const val: unknown = Reflect.get(obj, key);
+  if (val === undefined) return undefined;
+  if (typeof val !== "function") {
+    throw new TypeError("Property '" + key + "' must be a function");
+  }
+  return (...args: unknown[]): unknown => Reflect.apply(val, obj, args);
 }
 function sizeOf<T>(chunk: T | undefined, strategy: Strategy<T>): number {
   const size =
@@ -965,7 +1017,10 @@ export class ReadableStream<T = unknown> {
   static from<U>(
     iterable: Iterable<U> | AsyncIterable<U>,
   ): ReadableStream<Awaited<U>> {
-    if (iterable === null || iterable === undefined)
+    if (
+      iterable === null ||
+      (typeof iterable !== "object" && typeof iterable !== "function")
+    )
       throw new TypeError("The argument must be iterable");
     const source = Object(iterable);
     const iteratorMethod: unknown =
@@ -1061,13 +1116,38 @@ export class ReadableStream<T = unknown> {
     source: UnderlyingSource<T> | UnderlyingByteSource = {},
     strategy: Strategy<T> = {},
   ) {
-    const sourceType: unknown =
-      source !== null && typeof source === "object"
-        ? Reflect.get(source, "type")
-        : undefined;
+    // Per WHATWG Streams: QueuingStrategy is converted at the WebIDL layer
+    // before underlyingSource is converted in prose.
+    if (
+      strategy !== undefined &&
+      strategy !== null &&
+      typeof strategy !== "object" &&
+      typeof strategy !== "function"
+    ) {
+      throw new TypeError("Queuing strategy must be an object");
+    }
+    const rawHwm: unknown =
+      strategy === undefined || strategy === null
+        ? undefined
+        : Reflect.get(strategy, "highWaterMark");
+    const hwmNumber = rawHwm === undefined ? undefined : Number(rawHwm);
+    const rawSize: unknown =
+      strategy === undefined || strategy === null
+        ? undefined
+        : Reflect.get(strategy, "size");
+    if (rawSize !== undefined && typeof rawSize !== "function") {
+      throw new TypeError("strategy.size must be a function");
+    }
+    const sourceObj: object =
+      source === undefined || source === null
+        ? {}
+        : typeof source === "object" || typeof source === "function"
+          ? source
+          : {};
+    const sourceType: unknown = Reflect.get(sourceObj, "type");
     if (sourceType !== undefined && sourceType !== "bytes") {
       throw codedError(
-        new RangeError(
+        new TypeError(
           "The property 'source.type' is invalid. Received '" +
             String(sourceType) +
             "'",
@@ -1075,17 +1155,19 @@ export class ReadableStream<T = unknown> {
         "ERR_INVALID_ARG_VALUE",
       );
     }
-    this.#strategy = strategy;
-    if (source.type === "bytes") {
-      if (strategy.size !== undefined)
+    if (sourceType === "bytes") {
+      if (rawSize !== undefined)
         throw codedError(
           new RangeError(
             "The property 'strategy.size' is invalid for a byte stream",
           ),
           "ERR_INVALID_ARG_VALUE",
         );
+      const startFn = extractOptionalCallback(sourceObj, "start");
+      const pullFn = extractOptionalCallback(sourceObj, "pull");
+      const cancelFn = extractOptionalCallback(sourceObj, "cancel");
       const autoAllocateRaw: unknown = Reflect.get(
-        source,
+        sourceObj,
         "autoAllocateChunkSize",
       );
       const autoAllocateChunkSize =
@@ -1095,10 +1177,20 @@ export class ReadableStream<T = unknown> {
               autoAllocateRaw,
               "source.autoAllocateChunkSize",
             );
-      const mark = highWater(strategy.highWaterMark, 0);
+      const mark = highWater(hwmNumber, 0);
+      this.#strategy = { highWaterMark: mark };
       this.#source = {};
       this.#mark = mark;
       this.#controller = undefined;
+      const normalizedByteSource: UnderlyingByteSource = {
+        type: "bytes",
+        ...(autoAllocateChunkSize === undefined
+          ? {}
+          : { autoAllocateChunkSize }),
+        ...(startFn === undefined ? {} : { start: (c) => startFn(c) }),
+        ...(pullFn === undefined ? {} : { pull: (c) => pullFn(c) }),
+        ...(cancelFn === undefined ? {} : { cancel: (r) => cancelFn(r) }),
+      };
       const host: ByteStreamHost = {
         state: () => this.#state,
         hasDefaultReader: () =>
@@ -1136,24 +1228,40 @@ export class ReadableStream<T = unknown> {
       const byteController = new ReadableByteStreamController(
         internalToken,
         host,
-        source,
+        normalizedByteSource,
         mark,
         autoAllocateChunkSize,
       );
       this.#byteController = byteController;
-      const started = source.start?.(byteController);
+      const started = normalizedByteSource.start?.(byteController);
       void Promise.resolve(started).then(
         (): void => byteController._onStarted(),
         (error: unknown): void => byteController._error(error),
       );
       return;
     }
-    this.#source = source;
-    this.#mark = highWater(strategy.highWaterMark, 1);
+    const startFn = extractOptionalCallback(sourceObj, "start");
+    const pullFn = extractOptionalCallback(sourceObj, "pull");
+    const cancelFn = extractOptionalCallback(sourceObj, "cancel");
+    const mark = highWater(hwmNumber, 1);
+    this.#strategy =
+      typeof rawSize === "function"
+        ? {
+            highWaterMark: mark,
+            size: (chunk: T): number =>
+              Number(Reflect.apply(rawSize, undefined, [chunk])),
+          }
+        : { highWaterMark: mark };
+    this.#source = {
+      ...(startFn === undefined ? {} : { start: (c) => startFn(c) }),
+      ...(pullFn === undefined ? {} : { pull: (c) => pullFn(c) }),
+      ...(cancelFn === undefined ? {} : { cancel: (r) => cancelFn(r) }),
+    };
+    this.#mark = mark;
     const defaultController = new ReadableStreamDefaultController<T>(this);
     this.#controller = defaultController;
     this.#byteController = undefined;
-    const started = source.start?.(defaultController);
+    const started = this.#source.start?.(defaultController);
     void Promise.resolve(started).then(
       (): void => {
         this.#started = true;
@@ -1463,7 +1571,8 @@ export class ReadableStream<T = unknown> {
     const entry = this.#queueShift();
     if (entry === undefined) return undefined;
     disturbReadableStream(this);
-    this.#length -= entry.size;
+    this.#length =
+      this.#queueLength() === 0 ? 0 : Math.max(0, this.#length - entry.size);
     this.#closeIfDrained();
     this.#pull();
     return { value: entry.value };
@@ -1488,7 +1597,8 @@ export class ReadableStream<T = unknown> {
     }
     const entry = this.#queueShift();
     if (entry !== undefined) {
-      this.#length -= entry.size;
+      this.#length =
+        this.#queueLength() === 0 ? 0 : Math.max(0, this.#length - entry.size);
       this.#closeIfDrained();
       this.#pull();
       return Promise.resolve({ value: entry.value, done: false });
@@ -1833,7 +1943,7 @@ export class ReadableStream<T = unknown> {
   values(
     options: { readonly preventCancel?: boolean } = {},
   ): AsyncIterableIterator<T | undefined> {
-    const preventCancel = options.preventCancel === true;
+    const preventCancel = Boolean(options.preventCancel);
     const reader = this.getReader();
     let finished = false;
     const iterator: AsyncIterableIterator<T | undefined> = {
@@ -1856,16 +1966,19 @@ export class ReadableStream<T = unknown> {
           throw error;
         }
       },
-      async return(reason?: unknown): Promise<IteratorResult<T | undefined>> {
+      return(
+        reason?: unknown,
+      ): Promise<IteratorResult<T | undefined, unknown>> {
         if (!finished) {
           finished = true;
-          try {
-            if (!preventCancel) await reader.cancel(reason);
-          } finally {
+          if (!preventCancel) {
+            const cancelPromise = reader.cancel(reason);
             reader.releaseLock();
+            return cancelPromise.then(() => ({ done: true, value: reason }));
           }
+          reader.releaseLock();
         }
-        return { done: true, value: undefined };
+        return Promise.resolve({ done: true, value: reason });
       },
     };
     return iterator;
@@ -1880,12 +1993,60 @@ export class ReadableStream<T = unknown> {
     },
     options?: PipeOptions,
   ): ReadableStream<U> {
-    if (this.locked || transform.writable.locked)
-      throw new TypeError("Stream is locked");
-    void this.pipeTo(transform.writable, options).catch(() => {});
-    return transform.readable;
+    if (!(this instanceof ReadableStream))
+      throw new TypeError("Illegal invocation");
+    if (
+      transform === null ||
+      (typeof transform !== "object" && typeof transform !== "function")
+    ) {
+      throw new TypeError(
+        "Failed to execute 'pipeThrough' on 'ReadableStream': parameter 1 is not an object.",
+      );
+    }
+    const readable: unknown = Reflect.get(transform, "readable");
+    const writable: unknown = Reflect.get(transform, "writable");
+    if (!(readable instanceof ReadableStream)) {
+      throw new TypeError(
+        "Failed to execute 'pipeThrough' on 'ReadableStream': readable must be a ReadableStream.",
+      );
+    }
+    if (!(writable instanceof WritableStream)) {
+      throw new TypeError(
+        "Failed to execute 'pipeThrough' on 'ReadableStream': writable must be a WritableStream.",
+      );
+    }
+    if (
+      options !== undefined &&
+      options !== null &&
+      typeof options !== "object" &&
+      typeof options !== "function"
+    ) {
+      throw new TypeError(
+        "Failed to execute 'pipeThrough' on 'ReadableStream': options must be an object.",
+      );
+    }
+    const signal: unknown =
+      options === undefined || options === null
+        ? undefined
+        : Reflect.get(options, "signal");
+    if (signal !== undefined && !(signal instanceof AbortSignal)) {
+      throw codedError(
+        new TypeError('The "options.signal" argument must be an AbortSignal'),
+        "ERR_INVALID_ARG_TYPE",
+      );
+    }
+    if (this.locked) throw new TypeError("ReadableStream is locked");
+    if (writable.locked) throw new TypeError("WritableStream is locked");
+    void this.#pipeTo(writable, options).catch(() => {});
+    return readable;
   }
   pipeTo(
+    destination: WritableStream<T>,
+    options: PipeOptions = {},
+  ): Promise<void> {
+    return this.#pipeTo(destination, options);
+  }
+  #pipeTo(
     destination: WritableStream<T>,
     options: PipeOptions = {},
   ): Promise<void> {
@@ -1906,9 +2067,9 @@ export class ReadableStream<T = unknown> {
       reader.releaseLock();
       return Promise.reject(error);
     }
-    const preventClose = options.preventClose === true;
-    const preventAbort = options.preventAbort === true;
-    const preventCancel = options.preventCancel === true;
+    const preventClose = Boolean(options.preventClose);
+    const preventAbort = Boolean(options.preventAbort);
+    const preventCancel = Boolean(options.preventCancel);
     const signal = options.signal;
     if (signal !== undefined && !(signal instanceof AbortSignal)) {
       reader.releaseLock();
@@ -1920,6 +2081,7 @@ export class ReadableStream<T = unknown> {
         ),
       );
     }
+    disturbReadableStream(this);
     const done = deferred();
     let shuttingDown = false;
     let sourceClosed = false;
@@ -1957,7 +2119,15 @@ export class ReadableStream<T = unknown> {
       shuttingDown = true;
       void waitForWrite().then(() => finalize(isError, error));
     };
-    const onAbort = (): void => {
+    const onAbort = (fromEvent: boolean): void => {
+      if (
+        fromEvent &&
+        (shuttingDown ||
+          this._state() === "closed" ||
+          this._state() === "errored")
+      ) {
+        return;
+      }
       const error = signal?.reason;
       const actions: (() => Promise<void>)[] = [];
       if (!preventAbort)
@@ -1978,10 +2148,10 @@ export class ReadableStream<T = unknown> {
     };
     if (signal !== undefined) {
       if (signal.aborted) {
-        onAbort();
+        onAbort(false);
         return done.promise;
       }
-      subscription = addAbortListener(signal, onAbort);
+      subscription = addAbortListener(signal, () => onAbort(true));
     }
     const onSourceErrored = (error: unknown): void => {
       if (!preventAbort)
@@ -2087,7 +2257,15 @@ export class ReadableStreamDefaultReader<T = unknown> {
   constructor(stream: ReadableStream<T>) {
     this.#stream = stream;
     const closed = this.#closed;
-    void stream.acquire(this).then(closed.resolve, closed.reject);
+    const streamClosed = stream.acquire(this);
+    const st = stream._state();
+    if (st === "closed") {
+      closed.resolve();
+    } else if (st === "errored") {
+      closed.reject(stream._reason());
+    } else {
+      void streamClosed.then(closed.resolve, closed.reject);
+    }
   }
   get closed(): Promise<void> {
     return this.#closed.promise;
@@ -2104,14 +2282,19 @@ export class ReadableStreamDefaultReader<T = unknown> {
     await stream.cancelSource(reason);
   }
   releaseLock(): void {
-    if (this.#stream === undefined) return;
-    this.#stream.release(this);
+    const stream = this.#stream;
+    if (stream === undefined) return;
+    const wasReadable = stream._state() === "readable";
+    stream.release(this);
     this.#stream = undefined;
     const error = new TypeError("Reader was released");
-    this.#closed.reject(error);
-    const released = deferred();
-    released.reject(error);
-    this.#closed = released;
+    if (wasReadable) {
+      this.#closed.reject(error);
+    } else {
+      const released = deferred();
+      released.reject(error);
+      this.#closed = released;
+    }
   }
 }
 
@@ -2232,7 +2415,13 @@ export interface UnderlyingSink<T> {
 export class WritableStreamDefaultController<T = unknown> {
   readonly #stream: WritableStream<T>;
   readonly #signal = new AbortController();
-  constructor(stream: WritableStream<T>) {
+  constructor(token: symbol, stream: WritableStream<T>) {
+    if (token !== internalToken) {
+      throw codedError(
+        new TypeError("Illegal constructor"),
+        "ERR_ILLEGAL_CONSTRUCTOR",
+      );
+    }
     this.#stream = stream;
   }
   get signal(): AbortSignal {
@@ -2267,13 +2456,40 @@ export class WritableStream<T = unknown> {
   #length = 0;
   #pressured = false;
   constructor(sink: UnderlyingSink<T> = {}, strategy: Strategy<T> = {}) {
-    this.#sink = sink;
-    this.#strategy = strategy;
-    this.#mark = highWater(strategy.highWaterMark, 1);
-    this.#controller = new WritableStreamDefaultController<T>(this);
+    const extractedStrategy = extractStrategy<T>(strategy, 1, false);
+    const sinkObj: object =
+      sink === undefined || sink === null
+        ? {}
+        : typeof sink === "object" || typeof sink === "function"
+          ? sink
+          : {};
+    const sinkType: unknown = Reflect.get(sinkObj, "type");
+    if (sinkType !== undefined) {
+      throw codedError(
+        new RangeError("Invalid sink type: " + String(sinkType)),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
+    const startFn = extractOptionalCallback(sinkObj, "start");
+    const writeFn = extractOptionalCallback(sinkObj, "write");
+    const closeFn = extractOptionalCallback(sinkObj, "close");
+    const abortFn = extractOptionalCallback(sinkObj, "abort");
+    this.#sink = {
+      ...(startFn === undefined ? {} : { start: (c) => startFn(c) }),
+      ...(writeFn === undefined ? {} : { write: (ch, c) => writeFn(ch, c) }),
+      ...(closeFn === undefined ? {} : { close: () => closeFn() }),
+      ...(abortFn === undefined ? {} : { abort: (r) => abortFn(r) }),
+    };
+    this.#strategy = extractedStrategy.strategy;
+    this.#mark = extractedStrategy.mark;
+    this.#controller = new WritableStreamDefaultController<T>(
+      internalToken,
+      this,
+    );
     this.#pressured = this.#mark === 0;
     if (!this.#pressured) this.#ready.resolve();
-    void Promise.resolve(sink.start?.(this.#controller)).then(
+    const started = this.#sink.start?.(this.#controller);
+    void Promise.resolve(started).then(
       (): void => {
         this.#started = true;
         this.#advance();
@@ -2345,10 +2561,14 @@ export class WritableStream<T = unknown> {
     while (this.#writeHead < this.#writeQueue.length) {
       const req = this.#shiftWrite();
       if (req !== undefined) {
-        this.#length -= req.size;
+        this.#length =
+          this.#writeHead >= this.#writeQueue.length
+            ? 0
+            : Math.max(0, this.#length - req.size);
         req.reject?.(error);
       }
     }
+    this.#length = 0;
   }
   #notifyDrained(): void {
     if (this.#drainWaiters.length === 0) return;
@@ -2357,7 +2577,11 @@ export class WritableStream<T = unknown> {
     for (const wake of waiters) wake();
   }
   #completeWriteOk(req: WriteRequest<T>): void {
-    this.#length -= req.size;
+    this.#length =
+      this.#writeHead >= this.#writeQueue.length
+        ? 0
+        : Math.max(0, this.#length - req.size);
+    req.resolve?.();
     if (
       this.#pressured &&
       this.#length < this.#mark &&
@@ -2366,10 +2590,12 @@ export class WritableStream<T = unknown> {
       this.#pressured = false;
       this.#ready.resolve();
     }
-    req.resolve?.();
   }
   #completeWriteError(req: WriteRequest<T>, error: unknown): void {
-    this.#length -= req.size;
+    this.#length =
+      this.#writeHead >= this.#writeQueue.length
+        ? 0
+        : Math.max(0, this.#length - req.size);
     this.errorSink(error);
     req.reject?.(error);
     this.#failQueuedWrites(this.#reason);
@@ -2512,10 +2738,10 @@ export class WritableStream<T = unknown> {
     if (this.#state === "errored" || this.#state === "closed") return;
     this.#state = "errored";
     this.#reason = error;
-    this.#closed.reject(error);
     if (!this.#pressured) this.#ready = deferred();
     this.#ready.reject(error);
     this.#failQueuedWrites(error);
+    this.#closed.reject(error);
     if (!this.#inFlight) this.#notifyDrained();
   }
   _writeFromPipe(chunk: T | undefined): void {
@@ -2980,3 +3206,167 @@ export class TextDecoderStream {
     return this.#transform.writable;
   }
 }
+
+const streamCloneExportSymbol = Symbol.for("tint.web.cloneExport");
+const streamTransferCheckSymbol = Symbol.for("tint.web.transferCheck");
+const streamTransferDetachSymbol = Symbol.for("tint.web.transferDetach");
+
+function uncloneableStream(): readonly [string, string, Uint8Array] {
+  return ["uncloneable", "", new Uint8Array(0)];
+}
+
+Object.defineProperty(ReadableStream.prototype, streamCloneExportSymbol, {
+  value: uncloneableStream,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(ReadableStream.prototype, streamTransferCheckSymbol, {
+  value(this: ReadableStream<unknown>): boolean {
+    if (!(this instanceof ReadableStream) || this.locked) {
+      throw new DOMException(
+        "Cannot transfer a locked ReadableStream",
+        "DataCloneError",
+      );
+    }
+    return true;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(ReadableStream.prototype, streamTransferDetachSymbol, {
+  value(this: ReadableStream<unknown>): ReadableStream<unknown> {
+    if (!(this instanceof ReadableStream) || this.locked) {
+      throw new DOMException(
+        "Cannot transfer a locked ReadableStream",
+        "DataCloneError",
+      );
+    }
+    const reader = this.getReader();
+    return new ReadableStream({
+      async pull(controller): Promise<void> {
+        const result = await reader.read();
+        if (result.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(result.value);
+      },
+      cancel(reason): Promise<void> {
+        return reader.cancel(reason);
+      },
+    });
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+
+Object.defineProperty(WritableStream.prototype, streamCloneExportSymbol, {
+  value: uncloneableStream,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(WritableStream.prototype, streamTransferCheckSymbol, {
+  value(this: WritableStream<unknown>): boolean {
+    if (!(this instanceof WritableStream) || this.locked) {
+      throw new DOMException(
+        "Cannot transfer a locked WritableStream",
+        "DataCloneError",
+      );
+    }
+    return true;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(WritableStream.prototype, streamTransferDetachSymbol, {
+  value(this: WritableStream<unknown>): WritableStream<unknown> {
+    if (!(this instanceof WritableStream) || this.locked) {
+      throw new DOMException(
+        "Cannot transfer a locked WritableStream",
+        "DataCloneError",
+      );
+    }
+    const writer = this.getWriter();
+    return new WritableStream({
+      write(chunk): Promise<void> {
+        return writer.write(chunk);
+      },
+      close(): Promise<void> {
+        return writer.close();
+      },
+      abort(reason): Promise<void> {
+        return writer.abort(reason);
+      },
+    });
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+
+Object.defineProperty(TransformStream.prototype, streamCloneExportSymbol, {
+  value: uncloneableStream,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(TransformStream.prototype, streamTransferCheckSymbol, {
+  value(this: TransformStream<unknown, unknown>): boolean {
+    if (
+      !(this instanceof TransformStream) ||
+      this.readable.locked ||
+      this.writable.locked
+    ) {
+      throw new DOMException(
+        "Cannot transfer a locked TransformStream",
+        "DataCloneError",
+      );
+    }
+    return true;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(TransformStream.prototype, streamTransferDetachSymbol, {
+  value(
+    this: TransformStream<unknown, unknown>,
+  ): TransformStream<unknown, unknown> {
+    if (
+      !(this instanceof TransformStream) ||
+      this.readable.locked ||
+      this.writable.locked
+    ) {
+      throw new DOMException(
+        "Cannot transfer a locked TransformStream",
+        "DataCloneError",
+      );
+    }
+    const origReader = this.readable.getReader();
+    const origWriter = this.writable.getWriter();
+    const out = new TransformStream<unknown, unknown>({
+      async transform(chunk, controller): Promise<void> {
+        await origWriter.write(chunk);
+        const res = await origReader.read();
+        if (!res.done) controller.enqueue(res.value);
+      },
+      async flush(controller): Promise<void> {
+        await origWriter.close();
+        for (;;) {
+          const res = await origReader.read();
+          if (res.done) break;
+          controller.enqueue(res.value);
+        }
+      },
+    });
+    return out;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});

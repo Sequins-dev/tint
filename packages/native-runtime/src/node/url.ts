@@ -1,10 +1,15 @@
 import { codedError, invalidArgument } from "./coded-errors.ts";
 import { posix, win32 } from "./path-variants.ts";
 import { platform } from "./process.ts";
+import { URLPattern } from "./url-pattern.ts";
 
 const URLConstructor = URL;
 const ParamsConstructor = URLSearchParams;
-export { URLConstructor as URL, ParamsConstructor as URLSearchParams };
+export {
+  URLConstructor as URL,
+  ParamsConstructor as URLSearchParams,
+  URLPattern,
+};
 
 export interface FileOptions {
   readonly windows?: boolean;
@@ -761,6 +766,7 @@ export function format(
 export default {
   URL: URLConstructor,
   URLSearchParams: ParamsConstructor,
+  URLPattern,
   Url,
   domainToASCII,
   domainToUnicode,

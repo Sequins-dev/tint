@@ -3723,6 +3723,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/url-pattern.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/url.ts",
       packageId: "native-runtime",
     },

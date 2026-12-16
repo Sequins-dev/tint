@@ -102,6 +102,7 @@ export function checkBoundaries(
     "web-fetch.ts",
     "web-fetch-types.ts",
     "web-fetch-decode.ts",
+    "url-pattern.ts",
     "web-socket.ts",
     "tls-host.ts",
     "tls-runtime.ts",

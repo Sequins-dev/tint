@@ -19,6 +19,7 @@ import {
   Request,
   Response,
   parseMimeType,
+  resolveBlobURL,
   streamFromBytes,
   type ByteStream,
   type Entry,
@@ -830,6 +831,29 @@ export async function fetch(
   for (let count = 0; ; count++) {
     signal.throwIfAborted();
     if (url.protocol === "data:") return fetchDataUrl(url, count !== 0);
+    if (url.protocol === "blob:") {
+      if (count !== 0 || method !== "GET")
+        throw failure(new Error("cannot fetch blob URL"));
+      const cleanHref = url.href.split("#")[0] ?? url.href;
+      const blob = resolveBlobURL(cleanHref);
+      if (blob === undefined) throw failure(new Error("blob URL not found"));
+      const blobHeaders: Entry[] =
+        blob.type.length > 0 ? [["content-type", blob.type]] : [];
+      return new Response(
+        null,
+        {},
+        {
+          status: 200,
+          statusText: "OK",
+          headers: blobHeaders,
+          url: url.href,
+          redirected: false,
+          type: "basic",
+          bytes: blob.stream(),
+          immutable: true,
+        },
+      );
+    }
     if (url.protocol !== "http:" && url.protocol !== "https:")
       throw failure(new Error("unknown scheme"));
     const runtime = ensureFetchModules(url.protocol === "https:");

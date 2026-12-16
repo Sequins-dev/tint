@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { codedError } from "./coded-errors.ts";
 import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
+export { URLPattern } from "./url-pattern.ts";
 
 const token = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
@@ -78,6 +79,16 @@ function toLongLong(input: unknown): number {
   if (!Number.isFinite(num) || num === 0) return 0;
   return Math.trunc(num);
 }
+function toClampedLongLong(input: unknown): number {
+  const num = Number(input);
+  if (!Number.isFinite(num) || num === 0) return 0;
+  const clamped = Math.min(Math.max(num, -9007199254740991), 9007199254740991);
+  const floor = Math.floor(clamped);
+  const frac = clamped - floor;
+  if (frac < 0.5) return floor;
+  if (frac > 0.5) return floor + 1;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
 function nameOf(input: unknown): string {
   const raw = toByteString(input);
   if (!token.test(raw)) throw new TypeError("Invalid header name");
@@ -105,17 +116,119 @@ function statusTextOf(input: unknown): string {
 export type Entry = [string, string];
 export type HeadersInit =
   Headers | Iterable<readonly string[]> | Record<string, string>;
+const iteratorPrototype: object = Object.getPrototypeOf(
+  Object.getPrototypeOf([][Symbol.iterator]()),
+);
+
+type HeadersGuard = "none" | "request" | "request-no-cors" | "immutable";
+
+const forbiddenMethodOverrideNames = new Set([
+  "x-http-method",
+  "x-http-method-override",
+  "x-method-override",
+]);
+const forbiddenOverrideMethods = new Set(["CONNECT", "TRACE", "TRACK"]);
+const forbiddenCompressionDictionaryNames = new Set([
+  "available-dictionary",
+  "dictionary-id",
+]);
+
+function isForbiddenRequestHeader(key: string, value: string): boolean {
+  if (forbiddenCompressionDictionaryNames.has(key)) return true;
+  if (forbiddenMethodOverrideNames.has(key)) {
+    const parts = value.split(",");
+    for (let i = 0; i < parts.length; i++) {
+      const part = (parts[i] ?? "").trim().toUpperCase();
+      if (forbiddenOverrideMethods.has(part)) return true;
+    }
+  }
+  return false;
+}
+
+function hasCorsUnsafeRequestHeaderByte(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (
+      (c < 0x20 && c !== 0x09) ||
+      c === 0x22 ||
+      c === 0x28 ||
+      c === 0x29 ||
+      c === 0x3a ||
+      c === 0x3c ||
+      c === 0x3e ||
+      c === 0x3f ||
+      c === 0x40 ||
+      c === 0x5b ||
+      c === 0x5c ||
+      c === 0x5d ||
+      c === 0x7b ||
+      c === 0x7d ||
+      c === 0x7f
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isNoCorsSafelistedRequestHeader(key: string, value: string): boolean {
+  if (value.length > 128) return false;
+  if (key === "accept") {
+    return !hasCorsUnsafeRequestHeaderByte(value);
+  }
+  if (key === "accept-language" || key === "content-language") {
+    for (let i = 0; i < value.length; i++) {
+      const c = value.charCodeAt(i);
+      const ok =
+        (c >= 0x30 && c <= 0x39) ||
+        (c >= 0x41 && c <= 0x5a) ||
+        (c >= 0x61 && c <= 0x7a) ||
+        c === 0x20 ||
+        c === 0x2a ||
+        c === 0x2c ||
+        c === 0x2d ||
+        c === 0x2e ||
+        c === 0x3b ||
+        c === 0x3d;
+      if (!ok) return false;
+    }
+    return true;
+  }
+  if (key === "content-type") {
+    if (hasCorsUnsafeRequestHeaderByte(value)) return false;
+    const parsed = parseMimeType(value);
+    if (parsed === null) return false;
+    return (
+      parsed.essence === "application/x-www-form-urlencoded" ||
+      parsed.essence === "multipart/form-data" ||
+      parsed.essence === "text/plain"
+    );
+  }
+  return false;
+}
+
 export class Headers implements Iterable<Entry> {
   readonly #entries = new Map<string, string[]>();
-  #immutable = false;
+  #guard: HeadersGuard = "none";
   constructor(init?: HeadersInit) {
     if (init === undefined) return;
     if (typeof init !== "object" || init === null)
       throw new TypeError(
         "Headers constructor: Argument 1 cannot be converted to a sequence or record.",
       );
-    if (isIterableObject(init)) {
-      for (const pair of init) {
+    const iterMethod: unknown = Reflect.get(init, Symbol.iterator);
+    if (typeof iterMethod === "function") {
+      const iterator: unknown = Reflect.apply(iterMethod, init, []);
+      if (iterator === null || typeof iterator !== "object")
+        throw new TypeError("Expected an iterable HeadersInit");
+      const nextFn: unknown = Reflect.get(iterator, "next");
+      if (typeof nextFn !== "function")
+        throw new TypeError("Expected an iterable HeadersInit");
+      for (;;) {
+        const step: unknown = Reflect.apply(nextFn, iterator, []);
+        if (step === null || typeof step !== "object") break;
+        if (Reflect.get(step, "done") === true) break;
+        const pair: unknown = Reflect.get(step, "value");
         if (!isIterableObject(pair))
           throw new TypeError("Expected a header name and value");
         const items = Array.from(pair);
@@ -124,18 +237,39 @@ export class Headers implements Iterable<Entry> {
         this.append(String(items[0]), String(items[1]));
       }
     } else {
-      for (const name of Object.keys(init))
-        this.append(name, String(Reflect.get(init, name)));
+      const ownKeys = Reflect.ownKeys(init);
+      for (let i = 0; i < ownKeys.length; i++) {
+        const rawKey = ownKeys[i];
+        if (rawKey === undefined) continue;
+        const desc = Object.getOwnPropertyDescriptor(init, rawKey);
+        if (desc === undefined || !desc.enumerable) continue;
+        if (typeof rawKey === "symbol") {
+          throw new TypeError("Cannot convert a Symbol value to a string");
+        }
+        const rawVal: unknown = Reflect.get(init, rawKey);
+        this.append(String(rawKey), String(rawVal));
+      }
     }
   }
   #requireMutable(): void {
-    if (this.#immutable) throw new TypeError("immutable");
+    if (this.#guard === "immutable") throw new TypeError("immutable");
   }
   append(name: string, value: string): void {
     requireArgs("Headers.append", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
     this.#requireMutable();
+    if (this.#guard === "request" && isForbiddenRequestHeader(key, field)) {
+      return;
+    }
+    if (this.#guard === "request-no-cors") {
+      const existing = this.#entries.get(key);
+      const combined =
+        existing !== undefined && existing.length > 0
+          ? existing.join(", ") + ", " + field
+          : field;
+      if (!isNoCorsSafelistedRequestHeader(key, combined)) return;
+    }
     const current = this.#entries.get(key);
     if (current === undefined) this.#entries.set(key, [field]);
     else current.push(field);
@@ -145,12 +279,31 @@ export class Headers implements Iterable<Entry> {
     const key = nameOf(name);
     const field = valueOf(value);
     this.#requireMutable();
+    if (this.#guard === "request" && isForbiddenRequestHeader(key, field)) {
+      return;
+    }
+    if (
+      this.#guard === "request-no-cors" &&
+      !isNoCorsSafelistedRequestHeader(key, field)
+    ) {
+      return;
+    }
     this.#entries.set(key, [field]);
   }
   delete(name: string): void {
     requireArgs("Headers.delete", arguments.length, 1);
     const key = nameOf(name);
     this.#requireMutable();
+    if (this.#guard === "request-no-cors") {
+      if (
+        key !== "accept" &&
+        key !== "accept-language" &&
+        key !== "content-language" &&
+        key !== "content-type"
+      ) {
+        return;
+      }
+    }
     this.#entries.delete(key);
   }
   has(name: string): boolean {
@@ -176,19 +329,38 @@ export class Headers implements Iterable<Entry> {
     }
     return pairs;
   }
-  *entries(): IterableIterator<Entry> {
-    for (let index = 0; ; index++) {
-      const pairs = this.#valuePairs();
-      if (index >= pairs.length) return;
-      const pair = pairs[index];
-      if (pair !== undefined) yield pair;
-    }
+  #createIterator<R>(kind: "entries" | "keys" | "values"): IterableIterator<R> {
+    let index = 0;
+    const self = this;
+    const iter = Object.create(iteratorPrototype);
+    Object.defineProperty(iter, "next", {
+      value(): IteratorResult<unknown> {
+        const pairs = self.#valuePairs();
+        if (index >= pairs.length) {
+          return { value: undefined, done: true };
+        }
+        const pair = pairs[index++];
+        if (pair === undefined) {
+          return { value: undefined, done: true };
+        }
+        const value =
+          kind === "keys" ? pair[0] : kind === "values" ? pair[1] : pair;
+        return { value, done: false };
+      },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    return iter;
   }
-  *keys(): IterableIterator<string> {
-    for (const [key] of this) yield key;
+  entries(): IterableIterator<Entry> {
+    return this.#createIterator<Entry>("entries");
   }
-  *values(): IterableIterator<string> {
-    for (const [, value] of this) yield value;
+  keys(): IterableIterator<string> {
+    return this.#createIterator<string>("keys");
+  }
+  values(): IterableIterator<string> {
+    return this.#createIterator<string>("values");
   }
   forEach(
     fn: (value: string, key: string, headers: Headers) => void,
@@ -202,16 +374,32 @@ export class Headers implements Iterable<Entry> {
     return this.entries();
   }
   static immutable(headers: Headers): Headers {
-    headers.#immutable = true;
+    headers.#guard = "immutable";
+    return headers;
+  }
+  static setGuard(headers: Headers, guard: HeadersGuard): Headers {
+    headers.#guard = guard;
     return headers;
   }
 }
 defineStringTag(Headers, "Headers");
 
 function bytes(input: ArrayBuffer | ArrayBufferView): Uint8Array {
-  return input instanceof ArrayBuffer
-    ? new Uint8Array(input.slice(0))
-    : new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice();
+  try {
+    if (input instanceof ArrayBuffer) {
+      if (input.byteLength === 0) return new Uint8Array(0);
+      return new Uint8Array(input.slice(0));
+    }
+    if (input.buffer.byteLength === 0 || input.byteLength === 0)
+      return new Uint8Array(0);
+    return new Uint8Array(
+      input.buffer,
+      input.byteOffset,
+      input.byteLength,
+    ).slice();
+  } catch {
+    return new Uint8Array(0);
+  }
 }
 
 const blobChunkSize = 65536;
@@ -219,58 +407,146 @@ let pendingBlobParts:
   { readonly parts: readonly Uint8Array[]; readonly size: number } | undefined =
   undefined;
 
+function convertNativeLineEndings(text: string): string {
+  return text.replace(/\r\n|\r|\n/g, "\n");
+}
+
+function readBlobOptions(options: unknown): {
+  readonly endings: "transparent" | "native";
+  readonly type: string;
+} {
+  if (
+    options !== undefined &&
+    options !== null &&
+    typeof options !== "object" &&
+    typeof options !== "function"
+  ) {
+    throw codedError(
+      new TypeError('The "options" argument must be of type object.'),
+      "ERR_INVALID_ARG_TYPE",
+    );
+  }
+  const rawEndings: unknown =
+    options === undefined || options === null
+      ? undefined
+      : Reflect.get(options, "endings");
+  const endings = rawEndings === undefined ? "transparent" : String(rawEndings);
+  if (endings !== "transparent" && endings !== "native") {
+    throw new TypeError(
+      "Failed to construct 'Blob': The provided value '" +
+        endings +
+        "' is not a valid enum value of type EndingType.",
+    );
+  }
+  const rawType: unknown =
+    options === undefined || options === null
+      ? undefined
+      : Reflect.get(options, "type");
+  const type = rawType === undefined ? "" : String(rawType);
+  return { endings, type };
+}
+
 export class Blob {
   readonly #parts: readonly Uint8Array[];
   readonly #size: number;
   readonly type: string;
   constructor(
     parts: Iterable<Blob | ArrayBuffer | ArrayBufferView | string> = [],
-    options: { type?: string } = {},
+    options: { type?: string; endings?: "transparent" | "native" } = {},
   ) {
     const adopted = pendingBlobParts;
     if (adopted !== undefined) {
       pendingBlobParts = undefined;
       this.#parts = adopted.parts;
       this.#size = adopted.size;
-    } else {
-      if (parts !== undefined && !isIterableObject(parts))
+      const parsedOptions = readBlobOptions(options);
+      this.type = /^[\x20-\x7e]*$/.test(parsedOptions.type)
+        ? parsedOptions.type.toLowerCase()
+        : "";
+      return;
+    }
+    const rawItems: unknown[] = [];
+    if (parts !== undefined) {
+      if (
+        (typeof parts !== "object" && typeof parts !== "function") ||
+        parts === null
+      ) {
         throw codedError(
           new TypeError('The "sources" argument must be a sequence.'),
           "ERR_INVALID_ARG_TYPE",
         );
-      const data: Uint8Array[] = [];
-      let size = 0;
-      for (const value of parts) {
-        if (value instanceof Blob) {
-          for (const part of value.#parts) {
-            data.push(part);
-            size += part.byteLength;
-          }
+      }
+      const iterMethod: unknown = Reflect.get(parts, Symbol.iterator);
+      if (typeof iterMethod !== "function") {
+        throw codedError(
+          new TypeError('The "sources" argument must be a sequence.'),
+          "ERR_INVALID_ARG_TYPE",
+        );
+      }
+      const iterator: unknown = Reflect.apply(iterMethod, parts, []);
+      if (iterator === null || typeof iterator !== "object") {
+        throw codedError(
+          new TypeError('The "sources" argument must be a sequence.'),
+          "ERR_INVALID_ARG_TYPE",
+        );
+      }
+      const nextFn: unknown = Reflect.get(iterator, "next");
+      if (typeof nextFn !== "function") {
+        throw codedError(
+          new TypeError('The "sources" argument must be a sequence.'),
+          "ERR_INVALID_ARG_TYPE",
+        );
+      }
+      for (;;) {
+        const step: unknown = Reflect.apply(nextFn, iterator, []);
+        if (step === null || typeof step !== "object") break;
+        if (Reflect.get(step, "done") === true) break;
+        const val: unknown = Reflect.get(step, "value");
+        if (
+          val instanceof Blob ||
+          val instanceof ArrayBuffer ||
+          ArrayBuffer.isView(val)
+        ) {
+          rawItems.push(val);
         } else {
-          const chunk =
-            value instanceof ArrayBuffer || ArrayBuffer.isView(value)
-              ? bytes(value)
-              : new TextEncoder().encode(String(value));
-          if (chunk.byteLength !== 0) {
-            data.push(chunk);
-            size += chunk.byteLength;
-          }
+          rawItems.push(String(val));
         }
       }
-      this.#parts = data;
-      this.#size = size;
     }
-    if (
-      options !== undefined &&
-      options !== null &&
-      typeof options !== "object"
-    )
-      throw codedError(
-        new TypeError('The "options" argument must be of type object.'),
-        "ERR_INVALID_ARG_TYPE",
-      );
-    const type = String(options?.type ?? "");
-    this.type = /^[\x20-\x7e]*$/.test(type) ? type.toLowerCase() : "";
+    const parsedOptions = readBlobOptions(options);
+    const data: Uint8Array[] = [];
+    let size = 0;
+    const encoder = new TextEncoder();
+    for (let i = 0; i < rawItems.length; i++) {
+      const value = rawItems[i];
+      if (value instanceof Blob) {
+        for (const part of value.#parts) {
+          data.push(part);
+          size += part.byteLength;
+        }
+      } else if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+        const chunk = bytes(value);
+        if (chunk.byteLength !== 0) {
+          data.push(chunk);
+          size += chunk.byteLength;
+        }
+      } else {
+        const str =
+          parsedOptions.endings === "native"
+            ? convertNativeLineEndings(String(value))
+            : String(value);
+        const chunk = encoder.encode(str);
+        if (chunk.byteLength !== 0) {
+          data.push(chunk);
+          size += chunk.byteLength;
+        }
+      }
+    }
+    this.#parts = data;
+    this.#size = size;
+    this.type = /^[\x20-\x7e]*$/.test(parsedOptions.type)
+      ? parsedOptions.type.toLowerCase()
+      : "";
   }
   static copyBytes(blob: Blob): Uint8Array {
     const out = new Uint8Array(blob.#size);
@@ -315,10 +591,18 @@ export class Blob {
   async bytes(): Promise<Uint8Array> {
     return Blob.copyBytes(this);
   }
-  slice(start = 0, end = this.#size, type = ""): Blob {
+  slice(start?: number, end?: number, contentType?: string): Blob {
     const size = this.#size;
-    const from = start < 0 ? Math.max(size + start, 0) : Math.min(start, size);
-    const to = end < 0 ? Math.max(size + end, 0) : Math.min(end, size);
+    const relativeStart = start === undefined ? 0 : toClampedLongLong(start);
+    const relativeEnd = end === undefined ? size : toClampedLongLong(end);
+    const from =
+      relativeStart < 0
+        ? Math.max(size + relativeStart, 0)
+        : Math.min(relativeStart, size);
+    const to =
+      relativeEnd < 0
+        ? Math.max(size + relativeEnd, 0)
+        : Math.min(relativeEnd, size);
     const span = Math.max(to - from, 0);
     const sliced: Uint8Array[] = [];
     if (span > 0) {
@@ -339,9 +623,10 @@ export class Blob {
         cursor = next;
       }
     }
+    const typeStr = contentType === undefined ? "" : String(contentType);
     pendingBlobParts = { parts: sliced, size: span };
     try {
-      return new Blob([], { type });
+      return new Blob([], { type: typeStr });
     } finally {
       pendingBlobParts = undefined;
     }
@@ -349,6 +634,29 @@ export class Blob {
   stream(): ReadableStream<Uint8Array> {
     return streamFromParts(this.#parts);
   }
+  textStream(): ReadableStream<string> {
+    return decodeUtf8ByteStream(this.stream());
+  }
+}
+function decodeUtf8ByteStream(stream: ByteStream): ReadableStream<string> {
+  const decoder = new TextDecoder("utf-8");
+  const reader = stream.getReader();
+  return new ReadableStream<string>({
+    async pull(controller): Promise<void> {
+      const next = await reader.read();
+      if (next.done) {
+        const tail = decoder.decode();
+        if (tail.length > 0) controller.enqueue(tail);
+        controller.close();
+        return;
+      }
+      const chunk = decoder.decode(next.value, { stream: true });
+      if (chunk.length > 0) controller.enqueue(chunk);
+    },
+    cancel(reason): Promise<void> {
+      return reader.cancel(reason);
+    },
+  });
 }
 defineStringTag(Blob, "Blob");
 Object.defineProperty(Blob.prototype, cloneExportSymbol, {
@@ -542,9 +850,30 @@ interface Source {
   readonly replayable: boolean;
 }
 export function streamFromBytes(data: Uint8Array): ByteStream {
+  let offset = 0;
   return new ReadableStream({
-    start(controller) {
-      if (data.length !== 0) controller.enqueue(data);
+    type: "bytes",
+    pull(controller) {
+      if (offset >= data.byteLength) {
+        controller.close();
+        const byob = controller.byobRequest;
+        if (byob !== null) byob.respond(0);
+        return;
+      }
+      const byob = controller.byobRequest;
+      if (byob !== null && byob.view !== null) {
+        const view = byob.view;
+        const take = Math.min(data.byteLength - offset, view.byteLength);
+        const dest = new Uint8Array(view.buffer, view.byteOffset, take);
+        dest.set(data.subarray(offset, offset + take));
+        offset += take;
+        byob.respond(take);
+        if (offset >= data.byteLength) controller.close();
+        return;
+      }
+      const chunk = offset === 0 ? data : data.subarray(offset);
+      offset = data.byteLength;
+      if (chunk.byteLength !== 0) controller.enqueue(chunk);
       controller.close();
     },
   });
@@ -553,6 +882,7 @@ function streamFromParts(parts: readonly Uint8Array[]): ByteStream {
   let partIndex = 0;
   let partOffset = 0;
   return new ReadableStream({
+    type: "bytes",
     pull(controller) {
       while (partIndex < parts.length) {
         const part = parts[partIndex];
@@ -560,6 +890,38 @@ function streamFromParts(parts: readonly Uint8Array[]): ByteStream {
           partIndex++;
           partOffset = 0;
           continue;
+        }
+        const byob = controller.byobRequest;
+        if (byob !== null && byob.view !== null) {
+          const view = byob.view;
+          let filled = 0;
+          const dest = new Uint8Array(
+            view.buffer,
+            view.byteOffset,
+            view.byteLength,
+          );
+          while (filled < view.byteLength && partIndex < parts.length) {
+            const cur = parts[partIndex];
+            if (cur === undefined || partOffset >= cur.byteLength) {
+              partIndex++;
+              partOffset = 0;
+              continue;
+            }
+            const take = Math.min(
+              cur.byteLength - partOffset,
+              view.byteLength - filled,
+            );
+            dest.set(cur.subarray(partOffset, partOffset + take), filled);
+            partOffset += take;
+            filled += take;
+            if (partOffset >= cur.byteLength) {
+              partIndex++;
+              partOffset = 0;
+            }
+          }
+          byob.respond(filled);
+          if (partIndex >= parts.length) controller.close();
+          return;
         }
         const take = Math.min(part.byteLength - partOffset, blobChunkSize);
         const chunk = new Uint8Array(take);
@@ -573,6 +935,8 @@ function streamFromParts(parts: readonly Uint8Array[]): ByteStream {
         return;
       }
       controller.close();
+      const byob = controller.byobRequest;
+      if (byob !== null) byob.respond(0);
     },
   });
 }
@@ -1150,6 +1514,17 @@ export class Body {
   async text(): Promise<string> {
     return new TextDecoder().decode(await this.bytes());
   }
+  textStream(): ReadableStream<string> {
+    const stream = Body.take(this);
+    if (stream === null) {
+      return new ReadableStream<string>({
+        start(controller) {
+          controller.close();
+        },
+      });
+    }
+    return decodeUtf8ByteStream(stream);
+  }
   async arrayBuffer(): Promise<ArrayBuffer> {
     const data = await this.bytes();
     return data.buffer instanceof ArrayBuffer &&
@@ -1230,8 +1605,18 @@ export interface RequestInit {
   keepalive?: boolean;
   duplex?: "half";
 }
+function currentBaseURL(): string | undefined {
+  const loc: unknown = Reflect.get(globalThis, "location");
+  if (loc !== null && typeof loc === "object") {
+    const href: unknown = Reflect.get(loc, "href");
+    if (typeof href === "string" && href.length > 0) return href;
+  }
+  return undefined;
+}
 function webURL(input: string | URL | Request): URL {
-  const url = new URL(input instanceof Request ? input.url : String(input));
+  const raw = input instanceof Request ? input.url : String(input);
+  const base = currentBaseURL();
+  const url = base !== undefined ? new URL(raw, base) : new URL(raw);
   if (url.username !== "" || url.password !== "")
     throw new TypeError("URL contains credentials");
   return url;
@@ -1241,7 +1626,8 @@ function parseReferrer(value: unknown): string {
   if (text === "") return "";
   if (text === "about:client") return "about:client";
   try {
-    return new URL(text).href;
+    const base = currentBaseURL();
+    return (base !== undefined ? new URL(text, base) : new URL(text)).href;
   } catch {
     throw new TypeError('Referrer "' + text + '" is not a valid URL.');
   }
@@ -1352,7 +1738,15 @@ export class Request extends Body {
           "RequestInit: duplex option is required when sending a body.",
         );
     }
-    const headers = new Headers(init.headers ?? previous?.headers);
+    const headers = Headers.setGuard(
+      new Headers(),
+      mode === "no-cors" ? "request-no-cors" : "request",
+    );
+    const initialHeaders = init.headers ?? previous?.headers;
+    if (initialHeaders !== undefined) {
+      const copy = new Headers(initialHeaders);
+      for (const [k, v] of copy) headers.append(k, v);
+    }
     if (source?.type != null && !headers.has("content-type"))
       headers.set("content-type", source.type);
     const signal = init.signal ?? previous?.signal;
@@ -1518,7 +1912,16 @@ export class Response extends Body {
         type: "default",
         bytes: null,
         immutable: true,
-        headers: { location: new URL(String(url)).href },
+        headers: {
+          location: (() => {
+            const base = currentBaseURL();
+            return (
+              base !== undefined
+                ? new URL(String(url), base)
+                : new URL(String(url))
+            ).href;
+          })(),
+        },
       },
     );
     frozenResponses.add(response);
@@ -1527,3 +1930,353 @@ export class Response extends Body {
 }
 defineStringTag(Response, "Response");
 const frozenResponses = new WeakSet<Response>();
+
+// ---------------------------------------------------------------------------
+// Blob Object URL store (`URL.createObjectURL` / `URL.revokeObjectURL`)
+// ---------------------------------------------------------------------------
+
+const blobUrlStore = new Map<string, Blob>();
+
+function generateUuidV4(): string {
+  const hex = "0123456789abcdef";
+  const b = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) b[i] = (Math.random() * 256) | 0;
+  b[6] = ((b[6] ?? 0) & 0x0f) | 0x40;
+  b[8] = ((b[8] ?? 0) & 0x3f) | 0x80;
+  let out = "";
+  for (let i = 0; i < 16; i++) {
+    const v = b[i] ?? 0;
+    if (i === 4 || i === 6 || i === 8 || i === 10) out += "-";
+    out += (hex[v >> 4] ?? "0") + (hex[v & 0x0f] ?? "0");
+  }
+  return out;
+}
+
+function currentBlobOrigin(): string {
+  const loc: unknown = Reflect.get(globalThis, "location");
+  if (loc !== null && typeof loc === "object") {
+    const origin: unknown = Reflect.get(loc, "origin");
+    if (typeof origin === "string" && origin.length > 0 && origin !== "null") {
+      return origin;
+    }
+  }
+  return "nodedata";
+}
+
+export function resolveBlobURL(url: string): Blob | undefined {
+  return blobUrlStore.get(url);
+}
+
+if (typeof URL === "function") {
+  if (typeof Reflect.get(URL, "createObjectURL") !== "function") {
+    Object.defineProperty(URL, "createObjectURL", {
+      value(obj: unknown): string {
+        if (!(obj instanceof Blob)) {
+          throw codedError(
+            new TypeError('The "obj" argument must be an instance of Blob.'),
+            "ERR_INVALID_ARG_TYPE",
+          );
+        }
+        const url = "blob:" + currentBlobOrigin() + "/" + generateUuidV4();
+        blobUrlStore.set(url, obj);
+        return url;
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+  if (typeof Reflect.get(URL, "revokeObjectURL") !== "function") {
+    Object.defineProperty(URL, "revokeObjectURL", {
+      value(url: unknown): void {
+        if (arguments.length < 1) {
+          throw codedError(
+            new TypeError('The "id" argument must be specified'),
+            "ERR_MISSING_ARGS",
+          );
+        }
+        blobUrlStore.delete(String(url));
+      },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FileReader (W3C File API)
+// ---------------------------------------------------------------------------
+
+type FileReaderHandler = ((ev: Event) => void) | null;
+
+function createProgressEvent(
+  type: string,
+  loaded: number,
+  total: number,
+  lengthComputable: boolean,
+): Event {
+  const ev = new Event(type);
+  Object.defineProperty(ev, "loaded", { value: loaded, enumerable: true });
+  Object.defineProperty(ev, "total", { value: total, enumerable: true });
+  Object.defineProperty(ev, "lengthComputable", {
+    value: lengthComputable,
+    enumerable: true,
+  });
+  return ev;
+}
+
+function decodeBlobTextForFileReader(
+  raw: Uint8Array,
+  blobType: string,
+  explicitEncoding: string | undefined,
+): string {
+  // 1. BOM sniffing takes precedence per File API / Encoding standard.
+  if (
+    raw.byteLength >= 3 &&
+    raw[0] === 0xef &&
+    raw[1] === 0xbb &&
+    raw[2] === 0xbf
+  ) {
+    return new TextDecoder("utf-8").decode(raw);
+  }
+  if (raw.byteLength >= 2 && raw[0] === 0xfe && raw[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(raw);
+  }
+  if (raw.byteLength >= 2 && raw[0] === 0xff && raw[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(raw);
+  }
+  // 2. Explicit encoding label if valid.
+  if (explicitEncoding !== undefined) {
+    try {
+      return new TextDecoder(explicitEncoding).decode(raw);
+    } catch {
+      // Fall through to Blob type charset / UTF-8.
+    }
+  }
+  // 3. Blob type MIME `charset` parameter if valid.
+  if (blobType.length > 0) {
+    const parsed = parseMimeType(blobType);
+    const charset = parsed?.params.get("charset");
+    if (charset !== undefined && charset.length > 0) {
+      try {
+        return new TextDecoder(charset).decode(raw);
+      } catch {
+        // Fall through to UTF-8.
+      }
+    }
+  }
+  // 4. Default UTF-8.
+  return new TextDecoder("utf-8").decode(raw);
+}
+
+export class FileReader extends EventTarget {
+  static readonly EMPTY = 0;
+  static readonly LOADING = 1;
+  static readonly DONE = 2;
+  readonly EMPTY = 0;
+  readonly LOADING = 1;
+  readonly DONE = 2;
+
+  #readyState = 0;
+  #result: string | ArrayBuffer | null = null;
+  #error: DOMException | null = null;
+  #opId = 0;
+  #handlers: Record<string, FileReaderHandler> = {
+    loadstart: null,
+    progress: null,
+    load: null,
+    abort: null,
+    error: null,
+    loadend: null,
+  };
+
+  get readyState(): number {
+    return this.#readyState;
+  }
+  get result(): string | ArrayBuffer | null {
+    return this.#result;
+  }
+  get error(): DOMException | null {
+    return this.#error;
+  }
+
+  #getHandler(name: string): FileReaderHandler {
+    return this.#handlers[name] ?? null;
+  }
+  #setHandler(name: string, fn: FileReaderHandler): void {
+    const prev = this.#handlers[name] ?? null;
+    if (prev !== null) {
+      this.removeEventListener(name, prev);
+      this.#handlers[name] = null;
+    }
+    if (typeof fn === "function") {
+      this.#handlers[name] = fn;
+      this.addEventListener(name, fn);
+    }
+  }
+
+  get onloadstart(): FileReaderHandler {
+    return this.#getHandler("loadstart");
+  }
+  set onloadstart(fn: FileReaderHandler) {
+    this.#setHandler("loadstart", fn);
+  }
+  get onprogress(): FileReaderHandler {
+    return this.#getHandler("progress");
+  }
+  set onprogress(fn: FileReaderHandler) {
+    this.#setHandler("progress", fn);
+  }
+  get onload(): FileReaderHandler {
+    return this.#getHandler("load");
+  }
+  set onload(fn: FileReaderHandler) {
+    this.#setHandler("load", fn);
+  }
+  get onabort(): FileReaderHandler {
+    return this.#getHandler("abort");
+  }
+  set onabort(fn: FileReaderHandler) {
+    this.#setHandler("abort", fn);
+  }
+  get onerror(): FileReaderHandler {
+    return this.#getHandler("error");
+  }
+  set onerror(fn: FileReaderHandler) {
+    this.#setHandler("error", fn);
+  }
+  get onloadend(): FileReaderHandler {
+    return this.#getHandler("loadend");
+  }
+  set onloadend(fn: FileReaderHandler) {
+    this.#setHandler("loadend", fn);
+  }
+
+  #startRead(
+    blob: unknown,
+    mode: "arrayBuffer" | "binaryString" | "text" | "dataURL",
+    encoding?: string,
+  ): void {
+    if (!(blob instanceof Blob)) {
+      throw new TypeError(
+        "Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.",
+      );
+    }
+    if (this.#readyState === 1) {
+      throw new DOMException(
+        "Failed to read from 'FileReader': The object is already busy reading Blobs.",
+        "InvalidStateError",
+      );
+    }
+    this.#readyState = 1;
+    this.#result = null;
+    this.#error = null;
+    const opId = ++this.#opId;
+    const raw = Blob.copyBytes(blob);
+    const blobType = blob.type;
+    const total = raw.byteLength;
+
+    setImmediate((): void => {
+      if (this.#opId !== opId) return;
+      this.dispatchEvent(createProgressEvent("loadstart", 0, total, true));
+      if (this.#opId !== opId) return;
+      setImmediate((): void => {
+        if (this.#opId !== opId) return;
+        const finishLoad = (): void => {
+          if (this.#opId !== opId) return;
+          let decoded: string | ArrayBuffer;
+          if (mode === "arrayBuffer") {
+            decoded =
+              raw.buffer instanceof ArrayBuffer &&
+              raw.byteOffset === 0 &&
+              raw.byteLength === raw.buffer.byteLength
+                ? raw.buffer
+                : new Uint8Array(raw).buffer;
+          } else if (mode === "binaryString") {
+            let s = "";
+            for (let i = 0; i < raw.byteLength; i++) {
+              s += String.fromCharCode(raw[i] ?? 0);
+            }
+            decoded = s;
+          } else if (mode === "dataURL") {
+            const mime =
+              blobType.length > 0 ? blobType : "application/octet-stream";
+            decoded =
+              "data:" + mime + ";base64," + Buffer.from(raw).toString("base64");
+          } else {
+            decoded = decodeBlobTextForFileReader(raw, blobType, encoding);
+          }
+          this.#readyState = 2;
+          this.#result = decoded;
+          this.dispatchEvent(createProgressEvent("load", total, total, true));
+          if (this.#opId !== opId) return;
+          setImmediate((): void => {
+            if (this.#opId !== opId) return;
+            this.dispatchEvent(
+              createProgressEvent("loadend", total, total, true),
+            );
+          });
+        };
+        if (total > 0) {
+          this.dispatchEvent(
+            createProgressEvent("progress", total, total, true),
+          );
+          if (this.#opId !== opId) return;
+          setImmediate(finishLoad);
+        } else {
+          finishLoad();
+        }
+      });
+    });
+  }
+
+  readAsArrayBuffer(blob: Blob): void {
+    this.#startRead(blob, "arrayBuffer");
+  }
+  readAsBinaryString(blob: Blob): void {
+    this.#startRead(blob, "binaryString");
+  }
+  readAsText(blob: Blob, encoding?: string): void {
+    this.#startRead(
+      blob,
+      "text",
+      encoding === undefined ? undefined : String(encoding),
+    );
+  }
+  readAsDataURL(blob: Blob): void {
+    this.#startRead(blob, "dataURL");
+  }
+
+  abort(): void {
+    if (this.#readyState === 0 || this.#readyState === 2) {
+      this.#result = null;
+      return;
+    }
+    const abortOpId = ++this.#opId;
+    this.#readyState = 2;
+    this.#result = null;
+    this.dispatchEvent(createProgressEvent("abort", 0, 0, false));
+    if (this.#opId !== abortOpId) return;
+    this.dispatchEvent(createProgressEvent("loadend", 0, 0, false));
+  }
+}
+defineStringTag(FileReader, "FileReader");
+
+function markUncloneablePlatform(ctor: { readonly prototype: object }): void {
+  Object.defineProperty(ctor.prototype, cloneExportSymbol, {
+    value: (): readonly [string, string, Uint8Array] => [
+      "uncloneable",
+      "",
+      new Uint8Array(0),
+    ],
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  });
+}
+markUncloneablePlatform(Headers);
+markUncloneablePlatform(FormData);
+markUncloneablePlatform(Request);
+markUncloneablePlatform(Response);
+markUncloneablePlatform(FileReader);

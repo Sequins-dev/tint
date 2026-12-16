@@ -525,6 +525,21 @@ export async function startWptTestServer(options: {
         return;
       }
 
+      if (pathname === "/fetch/api/resources/echo-content.py") {
+        const chunks: Buffer[] = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks);
+          const ct = req.headers["content-type"] ?? "text/plain; charset=utf-8";
+          res.writeHead(200, {
+            "Content-Type": ct,
+            "Content-Length": String(body.length),
+          });
+          res.end(body);
+        });
+        return;
+      }
+
       if (pathname === "/xhr/resources/content-in-chunks.py") {
         const mime = query.firstString("type", "text/plain")!;
         const chunks = query.allStrings("chunk");
