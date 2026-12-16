@@ -170,6 +170,12 @@ function createMarkedOrdinaryObject(
  * The codec only refers to grant indices. It never moves native ownership. */
 export interface WorkerCloneAttachments {
   encode?(object: ScriptObject): number | undefined;
+  /** The grant index of a transferable platform object (e.g. MessagePort or
+   * ReadableStream) listed in structuredClone's transfer list. */
+  encodePlatform?(object: ScriptObject): number | undefined;
+  /** Attach an already-cloned realm object (e.g. CryptoKey) to the transfer/
+   * attachment table and return its grant index. */
+  attachObject?(object: ScriptObject): number;
   /** The grant index of the shared block that `buffer`, the buffer of a
    * typed program's native typed array (or a typed SharedArrayBuffer
    * itself), views; undefined for an ordinary buffer, which is copied. */
@@ -1213,6 +1219,11 @@ function serializeWorkerGraph(
       return varint(seen);
     }
     table.set(identity, objectCount++);
+    const platformGrant = attachments?.encodePlatform?.(object);
+    if (platformGrant !== undefined) {
+      tag(tagAttachment);
+      return varint(platformGrant);
+    }
     if (existingExotic !== undefined) {
       const grant = attachments?.encode?.(object);
       if (grant !== undefined) {
@@ -1503,7 +1514,12 @@ function serializeWorkerGraph(
       )
         return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
     }
-    if (object.internalRareSlots?.internalPrivateElements !== undefined) {
+    if (
+      object.internalRareSlots?.internalPrivateElements !== undefined ||
+      (object.prototype !== realm.objectPrototype &&
+        object.prototype !== realm.arrayPrototype &&
+        object.prototype !== null)
+    ) {
       const exportSym = registeredSymbol(
         realm.symbolRegistry,
         "tint.web.cloneExport",
@@ -1544,6 +1560,16 @@ function serializeWorkerGraph(
             exported,
             hooks,
           );
+          if (kind === "custom") {
+            const customObj = viewObjectValue(typeVal, realm.objectPrototype);
+            if (customObj !== undefined) {
+              const grant = attachments?.attachObject?.(customObj);
+              if (grant !== undefined) {
+                tag(tagAttachment);
+                return varint(grant);
+              }
+            }
+          }
           if (typeof typeVal === "string" && bytesVal !== undefined) {
             if (kind === "uncloneable") {
               return throwWorkerCloneError(
@@ -2421,6 +2447,15 @@ export function installStructuredClone(
           'The "value" argument must be specified',
         );
       const transfers: ByteStorage[] = [];
+      const platformTransfers: ScriptObject[] = [];
+      const transferCheckSym = registeredSymbol(
+        realm.symbolRegistry,
+        "tint.web.transferCheck",
+      );
+      const transferDetachSym = registeredSymbol(
+        realm.symbolRegistry,
+        "tint.web.transferDetach",
+      );
       const options = args[1];
       if (options !== undefined && options !== null) {
         const object = viewObjectValue(options, global);
@@ -2495,21 +2530,53 @@ export function installStructuredClone(
               item === undefined
                 ? undefined
                 : exoticSlots(item).internalArrayBufferData;
-            if (
-              storage === undefined ||
-              storage.immutable ||
-              storage.data === undefined
-            )
-              return throwWorkerCloneError(
-                realm,
-                "The object cannot be transferred",
+            if (storage !== undefined) {
+              if (storage.immutable || storage.data === undefined)
+                return throwWorkerCloneError(
+                  realm,
+                  "The object cannot be transferred",
+                );
+              if (transfers.includes(storage))
+                return throwWorkerCloneError(
+                  realm,
+                  "Transfer list contains duplicate ArrayBuffer",
+                );
+              transfers.push(storage);
+              continue;
+            }
+            if (item !== undefined) {
+              const checker = getProperty<ScriptPropertyKey, unknown>(
+                item,
+                transferCheckSym,
+                item,
+                hooks,
               );
-            if (transfers.includes(storage))
-              return throwWorkerCloneError(
-                realm,
-                "Transfer list contains duplicate ArrayBuffer",
-              );
-            transfers.push(storage);
+              if (checker !== undefined) {
+                if (platformTransfers.includes(item))
+                  return throwWorkerCloneError(
+                    realm,
+                    "Transfer list contains duplicate object",
+                  );
+                const ok = callObjectValueOrThrow(
+                  checker,
+                  item,
+                  [],
+                  realm.objectPrototype,
+                  realm,
+                );
+                if (ok !== true)
+                  return throwWorkerCloneError(
+                    realm,
+                    "The object cannot be transferred",
+                  );
+                platformTransfers.push(item);
+                continue;
+              }
+            }
+            return throwWorkerCloneError(
+              realm,
+              "The object cannot be transferred",
+            );
           }
         }
       }
@@ -2543,6 +2610,10 @@ export function installStructuredClone(
         readonly grant: number;
         readonly storage: ByteStorage;
       }[] = [];
+      const pendingPlatformTransfers: {
+        readonly grant: number;
+        readonly source: ScriptObject;
+      }[] = [];
       const sharedStrings: string[] = [];
       const attachments: WorkerCloneAttachments = {
         sharedStringUnits: 0,
@@ -2552,6 +2623,18 @@ export function installStructuredClone(
           return index;
         },
         decodeString: (index): string | undefined => sharedStrings[index],
+        encodePlatform: (object: ScriptObject): number | undefined => {
+          if (platformTransfers.length === 0) return undefined;
+          if (!platformTransfers.includes(object)) return undefined;
+          const grant = attached.length;
+          attached.push(undefined);
+          pendingPlatformTransfers.push({ grant, source: object });
+          return grant;
+        },
+        attachObject: (object: ScriptObject): number => {
+          attached.push(object);
+          return attached.length - 1;
+        },
         encode: (object): number | undefined => {
           const slots = exoticSlots(object);
           const sharedStorage = slots.internalSharedArrayBufferData;
@@ -2649,6 +2732,69 @@ export function installStructuredClone(
         );
         ensureExoticSlots(buffer).internalArrayBufferData = adopted.value;
         attached[item.grant] = buffer;
+      }
+      if (platformTransfers.length > 0) {
+        const transferredObjects = new Map<ScriptObject, ScriptObject>();
+        for (let i = 0; i < platformTransfers.length; i++) {
+          const sourceObj = platformTransfers[i];
+          if (sourceObj === undefined) continue;
+          const checker = getProperty<ScriptPropertyKey, unknown>(
+            sourceObj,
+            transferCheckSym,
+            sourceObj,
+            hooks,
+          );
+          if (
+            checker === undefined ||
+            callObjectValueOrThrow(
+              checker,
+              sourceObj,
+              [],
+              realm.objectPrototype,
+              realm,
+            ) !== true
+          )
+            return throwWorkerCloneError(
+              realm,
+              "The object was detached during cloning",
+            );
+        }
+        for (let i = 0; i < platformTransfers.length; i++) {
+          const sourceObj = platformTransfers[i];
+          if (sourceObj === undefined) continue;
+          const detacher = getProperty<ScriptPropertyKey, unknown>(
+            sourceObj,
+            transferDetachSym,
+            sourceObj,
+            hooks,
+          );
+          if (detacher === undefined)
+            return throwWorkerCloneError(
+              realm,
+              "The object cannot be transferred",
+            );
+          const created = viewObjectValue(
+            callObjectValueOrThrow(
+              detacher,
+              sourceObj,
+              [],
+              realm.objectPrototype,
+              realm,
+            ),
+            global,
+          );
+          if (created === undefined)
+            return throwWorkerCloneError(
+              realm,
+              "The object cannot be transferred",
+            );
+          transferredObjects.set(sourceObj, created);
+        }
+        for (let i = 0; i < pendingPlatformTransfers.length; i++) {
+          const entry = pendingPlatformTransfers[i];
+          if (entry === undefined) continue;
+          attached[entry.grant] = transferredObjects.get(entry.source);
+        }
       }
       const source: WorkerCloneSource = {
         bytes: sink.bytes,

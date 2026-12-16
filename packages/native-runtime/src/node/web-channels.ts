@@ -5,19 +5,34 @@
 type ChannelEventHandler = ((ev: Event) => void) | null;
 
 const MAX_TIMER_MS = 2147483647;
+const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
+const transferCheckSymbol = Symbol.for("tint.web.transferCheck");
+const transferDetachSymbol = Symbol.for("tint.web.transferDetach");
 
 function createKeepAliveTimer(): ReturnType<typeof setInterval> {
   return setInterval((): void => {}, MAX_TIMER_MS);
+}
+
+function currentEnvironmentOrigin(): string {
+  const loc: unknown = Reflect.get(globalThis, "location");
+  if (loc !== null && typeof loc === "object") {
+    const origin: unknown = Reflect.get(loc, "origin");
+    if (typeof origin === "string") return origin;
+  }
+  return "";
 }
 
 function createMessageEvent(
   type: string,
   data: unknown,
   ports?: readonly unknown[],
+  origin?: string,
 ): Event {
   const ctor: unknown = Reflect.get(globalThis, "MessageEvent");
   if (typeof ctor === "function") {
-    const init = ports !== undefined ? { data, ports } : { data };
+    const init: Record<string, unknown> = { data };
+    if (ports !== undefined) init.ports = ports;
+    if (origin !== undefined) init.origin = origin;
     const created: unknown = Reflect.construct(ctor, [type, init]);
     if (created instanceof Event) return created;
   }
@@ -81,7 +96,11 @@ function iterateToList(target: object, errorMessage: string): unknown[] {
 interface PortLink {
   channelId: number;
   peer: MessagePort | null;
-  queue: { readonly data: unknown; readonly ports: readonly MessagePort[] }[];
+  queue: {
+    readonly data: unknown;
+    readonly ports: readonly MessagePort[];
+    readonly includeUserActivation?: boolean;
+  }[];
   started: boolean;
   closed: boolean;
   referenced: boolean;
@@ -146,6 +165,13 @@ function schedulePortDrain(port: MessagePort, link: PortLink): void {
       const next = link.queue.shift();
       if (next === undefined) break;
       const ev = createMessageEvent("message", next.data, next.ports);
+      Object.defineProperty(ev, "userActivation", {
+        value: next.includeUserActivation
+          ? { isActive: false, hasBeenActive: false }
+          : null,
+        enumerable: true,
+        configurable: true,
+      });
       port.dispatchEvent(ev);
       const list = link.nodeListeners.get("message");
       if (list !== undefined && list.length > 0) {
@@ -252,8 +278,9 @@ function closePortInternal(
     }
   }
   if (notifyClose) {
-    const ev = new Event("close");
-    port.dispatchEvent(ev);
+    // Per HTML spec (`MessagePort` historical test), MessagePort does not fire
+    // a DOM `EventTarget` "close" event; only Node.js EventEmitter listeners
+    // registered via `.on("close")` / `.once("close")` / `close(cb)` fire.
     const list = link.nodeListeners.get("close");
     if (list !== undefined && list.length > 0) {
       const snapshot = list.slice();
@@ -312,8 +339,8 @@ export class MessagePort extends EventTarget {
     const link = requirePortLink(this);
     const transfers = extractTransferList(transferOrOptions);
     const seen = new Set<unknown>();
-    const bufferTransfers: unknown[] = [];
     const portTransfers: MessagePort[] = [];
+    let doomed = false;
     for (let i = 0; i < transfers.length; i++) {
       const item = transfers[i];
       if (
@@ -331,65 +358,57 @@ export class MessagePort extends EventTarget {
         );
       seen.add(item);
       if (item instanceof MessagePort) {
+        if (item === this)
+          throw new DOMException(
+            "A message port cannot transfer itself",
+            "DataCloneError",
+          );
         const itemLink = portLinks.get(item);
         if (itemLink === undefined || itemLink.closed)
           throw new DOMException(
             "Found invalid value in transferList.",
             "DataCloneError",
           );
-        if (!link.closed && itemLink.channelId === link.channelId)
-          throw new DOMException(
-            "A message port cannot transfer its own channel",
-            "DataCloneError",
-          );
+        if (!link.closed && item === link.peer) {
+          doomed = true;
+        }
         portTransfers.push(item);
-      } else {
-        bufferTransfers.push(item);
       }
     }
     let cloned: unknown;
-    const movedPorts: MessagePort[] = [];
+    let movedPorts: MessagePort[] = [];
     if (portTransfers.length === 0) {
-      cloned = cloneValue(value, bufferTransfers);
+      cloned = cloneValue(value, transfers);
     } else {
-      const portMap = new Map<MessagePort, MessagePort>();
-      for (let i = 0; i < portTransfers.length; i++) {
-        const src = portTransfers[i];
-        if (src === undefined) continue;
-        const srcLink = portLinks.get(src);
-        if (srcLink === undefined) continue;
-        const dst = createInternalPort(srcLink.channelId);
-        const dstLink = portLinks.get(dst);
-        if (dstLink !== undefined) {
-          dstLink.peer = srcLink.peer;
-          dstLink.queue = srcLink.queue.slice();
+      const envelope: unknown = cloneValue(
+        { __v: value, __p: portTransfers },
+        transfers,
+      );
+      if (envelope !== null && typeof envelope === "object") {
+        cloned = Reflect.get(envelope, "__v");
+        const rawPorts: unknown = Reflect.get(envelope, "__p");
+        if (Array.isArray(rawPorts)) {
+          for (let i = 0; i < rawPorts.length; i++) {
+            const p: unknown = rawPorts[i];
+            if (p instanceof MessagePort) movedPorts.push(p);
+          }
         }
-        if (srcLink.peer !== null) {
-          const peerLink = portLinks.get(srcLink.peer);
-          if (peerLink !== undefined && peerLink.peer === src)
-            peerLink.peer = dst;
-        }
-        srcLink.peer = null;
-        srcLink.queue.length = 0;
-        srcLink.closed = true;
-        if (srcLink.refTimer !== null) {
-          clearInterval(srcLink.refTimer);
-          srcLink.refTimer = null;
-        }
-        portMap.set(src, dst);
-        movedPorts.push(dst);
-      }
-      if (value instanceof MessagePort && portMap.has(value)) {
-        cloned = portMap.get(value);
-      } else {
-        cloned = cloneValue(value, bufferTransfers);
       }
     }
-    if (link.closed || link.peer === null) return;
+    if (doomed || link.closed || link.peer === null) return;
     const peer = link.peer;
     const peerLink = portLinks.get(peer);
     if (peerLink === undefined || peerLink.closed) return;
-    peerLink.queue.push({ data: cloned, ports: movedPorts });
+    const includeUserActivation =
+      transferOrOptions !== null &&
+      typeof transferOrOptions === "object" &&
+      typeof Reflect.get(transferOrOptions, Symbol.iterator) !== "function" &&
+      Boolean(Reflect.get(transferOrOptions, "includeUserActivation"));
+    peerLink.queue.push({
+      data: cloned,
+      ports: movedPorts,
+      includeUserActivation,
+    });
     schedulePortDrain(peer, peerLink);
   }
 
@@ -557,9 +576,14 @@ function requireBroadcastState(channel: unknown): BroadcastState {
 }
 
 export class BroadcastChannel extends EventTarget {
-  constructor(name: string) {
+  constructor(...args: unknown[]) {
+    if (args.length < 1) {
+      throw new TypeError(
+        "Failed to construct 'BroadcastChannel': 1 argument required, but only 0 present.",
+      );
+    }
     super();
-    const channelName = String(name);
+    const channelName = String(args[0]);
     const state: BroadcastState = {
       name: channelName,
       closed: false,
@@ -613,15 +637,20 @@ export class BroadcastChannel extends EventTarget {
     }
   }
 
-  postMessage(message: unknown): void {
+  postMessage(...args: unknown[]): void {
     const state = requireBroadcastState(this);
+    if (args.length < 1) {
+      throw new TypeError(
+        "Failed to execute 'postMessage' on 'BroadcastChannel': 1 argument required, but only 0 present.",
+      );
+    }
     if (state.closed) {
       throw new DOMException(
         "BroadcastChannel is closed.",
         "InvalidStateError",
       );
     }
-    const validated = cloneValue(message);
+    const validated = cloneValue(args[0]);
     const peers = broadcastRegistry.get(state.name);
     if (peers === undefined) return;
     const targets: BroadcastChannel[] = [];
@@ -632,6 +661,7 @@ export class BroadcastChannel extends EventTarget {
           targets.push(candidate);
       }
     }
+    const origin = currentEnvironmentOrigin();
     for (let i = 0; i < targets.length; i++) {
       const target = targets[i];
       if (target === undefined) continue;
@@ -639,7 +669,9 @@ export class BroadcastChannel extends EventTarget {
       setImmediate((): void => {
         const current = broadcastStates.get(target);
         if (current === undefined || current.closed) return;
-        target.dispatchEvent(createMessageEvent("message", cloned));
+        target.dispatchEvent(
+          createMessageEvent("message", cloned, undefined, origin),
+        );
       });
     }
   }
@@ -679,3 +711,75 @@ export class BroadcastChannel extends EventTarget {
     return this;
   }
 }
+
+function uncloneablePlatformObject(): readonly [string, string, Uint8Array] {
+  return ["uncloneable", "", new Uint8Array(0)];
+}
+
+Object.defineProperty(MessagePort.prototype, cloneExportSymbol, {
+  value: uncloneablePlatformObject,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(MessagePort.prototype, transferCheckSymbol, {
+  value(this: MessagePort): boolean {
+    const link = portLinks.get(this);
+    if (link === undefined || link.closed) {
+      throw new DOMException(
+        "The object cannot be transferred",
+        "DataCloneError",
+      );
+    }
+    return true;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(MessagePort.prototype, transferDetachSymbol, {
+  value(this: MessagePort): MessagePort {
+    const srcLink = portLinks.get(this);
+    if (srcLink === undefined || srcLink.closed) {
+      throw new DOMException(
+        "The object cannot be transferred",
+        "DataCloneError",
+      );
+    }
+    const dst = createInternalPort(srcLink.channelId);
+    const dstLink = portLinks.get(dst);
+    if (dstLink !== undefined) {
+      dstLink.peer = srcLink.peer;
+      dstLink.queue = srcLink.queue.slice();
+    }
+    if (srcLink.peer !== null) {
+      const peerLink = portLinks.get(srcLink.peer);
+      if (peerLink !== undefined && peerLink.peer === this) {
+        peerLink.peer = dst;
+      }
+    }
+    srcLink.peer = null;
+    srcLink.queue.length = 0;
+    srcLink.closed = true;
+    if (srcLink.refTimer !== null) {
+      clearInterval(srcLink.refTimer);
+      srcLink.refTimer = null;
+    }
+    return dst;
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(MessageChannel.prototype, cloneExportSymbol, {
+  value: uncloneablePlatformObject,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
+Object.defineProperty(BroadcastChannel.prototype, cloneExportSymbol, {
+  value: uncloneablePlatformObject,
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});

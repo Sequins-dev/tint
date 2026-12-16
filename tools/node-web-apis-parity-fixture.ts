@@ -246,10 +246,14 @@ export async function run(isNodeOracle = false): Promise<number> {
     try { Response.redirect("http://127.0.0.1/", 200); } catch (e) { redirErr = e; }
     if (!(redirErr instanceof RangeError)) return 37;
 
-    // BYOB reader rejection on non-byte streams (Tint does not implement byte streams yet)
-    if (!isNodeOracle) {
+    // BYOB reader succeeds on byte-stream Response.body and rejects on non-byte ReadableStream
+    {
+      const byobReader = (new Response("abcdef").body as any).getReader({ mode: "byob" });
+      const first = await byobReader.read(new Uint8Array(6));
+      if (first.done || new TextDecoder().decode(first.value) !== "abcdef") return 38;
+      byobReader.releaseLock();
       let byobErr: any = null;
-      try { (new Response("abcdef").body as any).getReader({ mode: "byob" }); } catch (e) { byobErr = e; }
+      try { (new ReadableStream({}) as any).getReader({ mode: "byob" }); } catch (e) { byobErr = e; }
       if (!(byobErr instanceof TypeError)) return 38;
     }
   }

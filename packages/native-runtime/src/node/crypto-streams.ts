@@ -1618,6 +1618,31 @@ function makeDomException(message: string, name: string, code: number): Error {
   return Object.assign(err, { code });
 }
 
+export class QuotaExceededError extends DOMException {
+  readonly quota: number | null;
+  readonly requested: number | null;
+  constructor(
+    message: string = "",
+    options?: {
+      readonly quota?: number | null;
+      readonly requested?: number | null;
+    },
+  ) {
+    super(message, "QuotaExceededError");
+    this.quota = options?.quota ?? null;
+    this.requested = options?.requested ?? null;
+  }
+}
+
+if (Reflect.get(globalThis, "QuotaExceededError") === undefined) {
+  Object.defineProperty(globalThis, "QuotaExceededError", {
+    value: QuotaExceededError,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+}
+
 export function getRandomValues<T extends ArrayBufferView>(typedArray: T): T {
   if (!isIntegerTypedArray(typedArray))
     throw makeDomException(
@@ -1626,11 +1651,7 @@ export function getRandomValues<T extends ArrayBufferView>(typedArray: T): T {
       17,
     );
   if (typedArray.byteLength > 65536)
-    throw makeDomException(
-      "The requested length exceeds 65,536 bytes",
-      "QuotaExceededError",
-      22,
-    );
+    throw new QuotaExceededError("The requested length exceeds 65,536 bytes");
   randomFillSyncHost(typedArray, 0, typedArray.byteLength);
   return typedArray;
 }
@@ -3674,9 +3695,19 @@ function domSyntaxError(message: string): Error {
 }
 
 function bufferSourceBytes(value: unknown, argName: string): Buffer {
-  if (ArrayBuffer.isView(value))
-    return Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-  if (value instanceof ArrayBuffer) return Buffer.from(value);
+  if (ArrayBuffer.isView(value)) {
+    const buf = value.buffer;
+    if (Reflect.get(buf, "detached") === true || value.byteLength === 0) {
+      return Buffer.alloc(0);
+    }
+    return Buffer.from(buf, value.byteOffset, value.byteLength);
+  }
+  if (value instanceof ArrayBuffer) {
+    if (Reflect.get(value, "detached") === true || value.byteLength === 0) {
+      return Buffer.alloc(0);
+    }
+    return Buffer.from(value);
+  }
   throw invalidArg(
     argName,
     "an instance of ArrayBuffer, Buffer, TypedArray, or DataView",
@@ -3736,13 +3767,58 @@ export class CryptoKey {
   get algorithm(): Record<string, unknown> {
     return this.#algorithm;
   }
-  get usages(): string[] {
-    return [...this.#usages];
+  get usages(): readonly string[] {
+    return this.#usages;
   }
   _keyObject(): KeyObject {
     return this.#keyObj;
   }
 }
+
+function cloneKeyAlgorithm(
+  alg: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(alg);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k === undefined) continue;
+    const v: unknown = Reflect.get(alg, k);
+    if (v instanceof Uint8Array) {
+      out[k] = new Uint8Array(v);
+    } else if (v !== null && typeof v === "object") {
+      const nested: Record<string, unknown> = {};
+      const nKeys = Object.keys(v);
+      for (let j = 0; j < nKeys.length; j++) {
+        const nk = nKeys[j];
+        if (nk !== undefined) nested[nk] = Reflect.get(v, nk);
+      }
+      out[k] = nested;
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+Object.defineProperty(CryptoKey.prototype, Symbol.for("tint.web.cloneExport"), {
+  value(this: CryptoKey): readonly [string, CryptoKey] {
+    return [
+      "custom",
+      new CryptoKey(
+        cryptoKeySentinel,
+        this.type,
+        this.extractable,
+        cloneKeyAlgorithm(this.algorithm),
+        this.usages,
+        this._keyObject(),
+      ),
+    ];
+  },
+  writable: false,
+  enumerable: false,
+  configurable: true,
+});
 
 interface NormalizedAlgorithm {
   readonly name: string;
@@ -3772,23 +3848,55 @@ const canonicalAlgorithms: Readonly<Record<string, string>> = {
   hkdf: "HKDF",
 };
 
+function asciiLowerCase(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    out +=
+      code >= 0x41 && code <= 0x5a
+        ? String.fromCharCode(code + 32)
+        : (value[i] ?? "");
+  }
+  return out;
+}
+
 function normalizeWebCryptoAlgorithm(alg: unknown): NormalizedAlgorithm {
   if (typeof alg === "string") {
-    const canonical = canonicalAlgorithms[alg.toLowerCase()];
+    const canonical = canonicalAlgorithms[asciiLowerCase(alg)];
     if (canonical === undefined)
       throw domNotSupported("Unrecognized algorithm name: " + alg);
     return { name: canonical, raw: { name: canonical } };
   }
-  if (typeof alg === "object" && alg !== null && !Array.isArray(alg)) {
+  if ((typeof alg === "object" && alg !== null) || typeof alg === "function") {
     const rawName: unknown = Reflect.get(alg, "name");
-    if (typeof rawName !== "string")
-      throw domNotSupported("Algorithm name must be a string");
-    const canonical = canonicalAlgorithms[rawName.toLowerCase()];
+    if (rawName === undefined)
+      throw new TypeError("Algorithm name must be specified");
+    const nameStr = String(rawName);
+    const canonical = canonicalAlgorithms[asciiLowerCase(nameStr)];
     if (canonical === undefined)
-      throw domNotSupported("Unrecognized algorithm name: " + rawName);
+      throw domNotSupported("Unrecognized algorithm name: " + nameStr);
     return { name: canonical, raw: alg };
   }
   throw new TypeError("Algorithm must be a string or an object");
+}
+
+function enforceUintRange(
+  value: unknown,
+  max: number,
+  fieldName: string,
+): number {
+  if (value === undefined) {
+    throw new TypeError(fieldName + " is required");
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num)) {
+    throw new TypeError(fieldName + " must be a finite number");
+  }
+  const truncated = Math.trunc(num);
+  if (truncated < 0 || truncated > max) {
+    throw new TypeError(fieldName + " is out of range");
+  }
+  return truncated;
 }
 
 function webCryptoHashToOpenSSL(alg: unknown): {
@@ -3796,6 +3904,7 @@ function webCryptoHashToOpenSSL(alg: unknown): {
   readonly openssl: string;
   readonly blockBits: number;
 } {
+  if (alg === undefined) throw new TypeError("hash algorithm is required");
   const norm = normalizeWebCryptoAlgorithm(alg);
   if (norm.name === "SHA-1")
     return { canonical: "SHA-1", openssl: "sha1", blockBits: 512 };
@@ -3812,25 +3921,68 @@ function webCryptoCurveToOpenSSL(curve: unknown): {
   readonly canonical: string;
   readonly openssl: string;
 } {
-  if (typeof curve !== "string")
-    throw domNotSupported("namedCurve must be a string");
-  if (curve === "P-256") return { canonical: "P-256", openssl: "prime256v1" };
-  if (curve === "P-384") return { canonical: "P-384", openssl: "secp384r1" };
-  if (curve === "P-521") return { canonical: "P-521", openssl: "secp521r1" };
-  throw domNotSupported("Unsupported namedCurve: " + curve);
+  if (curve === undefined) throw new TypeError("namedCurve is required");
+  const curveStr = String(curve);
+  if (curveStr === "P-256")
+    return { canonical: "P-256", openssl: "prime256v1" };
+  if (curveStr === "P-384") return { canonical: "P-384", openssl: "secp384r1" };
+  if (curveStr === "P-521") return { canonical: "P-521", openssl: "secp521r1" };
+  throw domNotSupported("Unsupported namedCurve: " + curveStr);
 }
+
+const validWebCryptoKeyUsages = new Set([
+  "encrypt",
+  "decrypt",
+  "sign",
+  "verify",
+  "deriveKey",
+  "deriveBits",
+  "wrapKey",
+  "unwrapKey",
+  "encapsulateKey",
+  "encapsulateBits",
+  "decapsulateKey",
+  "decapsulateBits",
+]);
 
 function normalizeUsages(
   usages: unknown,
   allowed: readonly string[],
   allowEmpty: boolean,
 ): string[] {
-  if (!Array.isArray(usages))
+  if (
+    usages === null ||
+    (typeof usages !== "object" && typeof usages !== "function")
+  ) {
     throw new TypeError("keyUsages must be an iterable");
+  }
+  const iterFn: unknown = Reflect.get(usages, Symbol.iterator);
+  if (typeof iterFn !== "function") {
+    throw new TypeError("keyUsages must be an iterable");
+  }
+  const iterator: unknown = Reflect.apply(iterFn, usages, []);
+  if (iterator === null || typeof iterator !== "object") {
+    throw new TypeError("keyUsages must be an iterable");
+  }
+  const nextFn: unknown = Reflect.get(iterator, "next");
+  if (typeof nextFn !== "function") {
+    throw new TypeError("keyUsages must be an iterable");
+  }
+  const items: string[] = [];
+  for (;;) {
+    const step: unknown = Reflect.apply(nextFn, iterator, []);
+    if (step === null || typeof step !== "object") break;
+    if (Reflect.get(step, "done") === true) break;
+    const item = String(Reflect.get(step, "value"));
+    if (!validWebCryptoKeyUsages.has(item)) {
+      throw new TypeError("Invalid keyUsage: " + item);
+    }
+    items.push(item);
+  }
   const unique: string[] = [];
-  for (const item of usages) {
-    if (typeof item !== "string")
-      throw new TypeError("keyUsage must be a string");
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (item === undefined) continue;
     if (!allowed.includes(item))
       throw domSyntaxError("Unsupported key usage: " + item);
     if (!unique.includes(item)) unique.push(item);
@@ -3871,7 +4023,9 @@ function parsePublicExponentBytes(value: unknown): {
   readonly num: number;
   readonly bytes: Uint8Array;
 } {
-  if (!(value instanceof Uint8Array) || value.length === 0)
+  if (!(value instanceof Uint8Array))
+    throw new TypeError("publicExponent must be a Uint8Array");
+  if (value.length === 0)
     throw domOperationError("publicExponent must be a non-empty Uint8Array");
   let start = 0;
   while (start < value.length - 1 && (value[start] ?? 0) === 0) start++;
@@ -4127,7 +4281,7 @@ function jwkAlgForKey(key: CryptoKey): string | undefined {
     if (hName === "SHA-384") return "RSA-OAEP-384";
     if (hName === "SHA-512") return "RSA-OAEP-512";
   } else if (algName === "Ed25519" || algName === "Ed448") {
-    return "EdDSA";
+    return algName;
   }
   return undefined;
 }
@@ -4144,6 +4298,11 @@ function validateJwkMetadata(
   const keyOps = Reflect.get(jwk, "key_ops");
   if (keyOps !== undefined) {
     if (!Array.isArray(keyOps)) throw domDataError("Invalid JWK key_ops");
+    const seenOps = new Set<unknown>();
+    for (const op of keyOps) {
+      if (seenOps.has(op)) throw domDataError("Duplicate JWK key_ops entry");
+      seenOps.add(op);
+    }
     for (const u of usages) {
       if (!keyOps.includes(u))
         throw domDataError('JWK key_ops does not include "' + u + '"');
@@ -4186,14 +4345,12 @@ function pbkdf2Promise(
   keylen: number,
   digest: string,
 ): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    pbkdf2(password, salt, iterations, keylen, digest, (err, derived) => {
-      if (err !== null || derived === undefined) {
-        reject(domOperationError(err === null ? "PBKDF2 failed" : err.message));
-        return;
-      }
-      resolve(derived);
-    });
+  return Promise.resolve().then(() => {
+    try {
+      return pbkdf2Sync(password, salt, iterations, keylen, digest);
+    } catch (err) {
+      throw domOperationError(errorValue(err).message);
+    }
   });
 }
 
@@ -4204,14 +4361,12 @@ function hkdfPromise(
   info: Buffer,
   keylen: number,
 ): Promise<ArrayBuffer> {
-  return new Promise((resolve, reject) => {
-    hkdf(digest, ikm, salt, info, keylen, (err, derived) => {
-      if (err !== null || derived === undefined) {
-        reject(domOperationError(err === null ? "HKDF failed" : err.message));
-        return;
-      }
-      resolve(derived);
-    });
+  return Promise.resolve().then(() => {
+    try {
+      return hkdfSync(digest, ikm, salt, info, keylen);
+    } catch (err) {
+      throw domOperationError(errorValue(err).message);
+    }
   });
 }
 
@@ -4464,7 +4619,7 @@ function importEcWebKey(
         ? ["deriveKey", "deriveBits"]
         : [];
     const checkedUsages = normalizeUsages(keyUsages, allowedForType, !isPriv);
-    validateJwkMetadata(jwk, ext, checkedUsages, isEcdsa ? "sig" : undefined);
+    validateJwkMetadata(jwk, ext, checkedUsages, isEcdsa ? "sig" : "enc");
     try {
       const state = importJwkToPKey(jwk, isPriv);
       keyObj = isPriv
@@ -4484,6 +4639,22 @@ function importEcWebKey(
       : keyObj.asymmetricKeyDetails.namedCurve;
   if (keyCurve !== undefined && keyCurve !== curve.openssl)
     throw domDataError("EC key namedCurve mismatch");
+  if (format === "spki" && keyObj instanceof PublicKeyObject) {
+    // Normalize compressed EC SPKI points to canonical uncompressed form so
+    // subsequent SPKI exports match uncompressed SEC1 encoding.
+    try {
+      const uncompressedRaw = asBuffer(
+        exportEcRawPublicKeyHost(keyObj._pkeyState()),
+      );
+      const pkeyState = importEcRawPublicKeyHost(
+        curve.openssl,
+        uncompressedRaw,
+      );
+      keyObj = new PublicKeyObject(keyObjectSentinel, pkeyState);
+    } catch {
+      /* Preserve original key object if raw re-import is unavailable. */
+    }
+  }
   const allowed = isEcdsa
     ? keyType === "private"
       ? ["sign"]
@@ -4546,6 +4717,20 @@ function importOkpWebKey(
       throw domDataError('OKP JWK "kty" must be "OKP"');
     if (Reflect.get(jwk, "crv") !== name)
       throw domDataError("OKP JWK curve mismatch");
+    const algVal = Reflect.get(jwk, "alg");
+    if (algVal !== undefined) {
+      if (isSign) {
+        if (algVal !== "EdDSA" && algVal !== name) {
+          throw domDataError("Invalid OKP JWK alg");
+        }
+      } else {
+        throw domDataError("Invalid OKP JWK alg");
+      }
+    }
+    const xVal = Reflect.get(jwk, "x");
+    if (typeof xVal !== "string") {
+      throw domDataError('Missing OKP JWK "x"');
+    }
     const isPriv = Reflect.get(jwk, "d") !== undefined;
     keyType = isPriv ? "private" : "public";
     const allowedForType = isSign
@@ -4559,6 +4744,17 @@ function importOkpWebKey(
     validateJwkMetadata(jwk, ext, checkedUsages, isSign ? "sig" : undefined);
     try {
       const state = importJwkToPKey(jwk, isPriv);
+      if (isPriv) {
+        const derivedPub = derivePublicKeyHost(state, undefined);
+        const derivedRaw = asBuffer(exportOkpRawPublicKeyHost(derivedPub));
+        const expectedRaw = Buffer.from(xVal, "base64url");
+        if (
+          derivedRaw.length !== expectedRaw.length ||
+          !derivedRaw.equals(expectedRaw)
+        ) {
+          throw domDataError("OKP JWK public/private key mismatch");
+        }
+      }
       keyObj = isPriv
         ? new PrivateKeyObject(keyObjectSentinel, state)
         : new PublicKeyObject(keyObjectSentinel, state);
@@ -4928,9 +5124,51 @@ function subtleVerifySync(
   }
   if (name === "Ed25519" || name === "Ed448") {
     const k = requireCryptoKey(key, name, "verify", "public");
+    if (name === "Ed25519") {
+      if (sig.length !== 64) return false;
+      const keyObj = k._keyObject();
+      if (keyObj instanceof PublicKeyObject) {
+        const pubBytes = asBuffer(
+          exportOkpRawPublicKeyHost(keyObj._pkeyState()),
+        );
+        if (
+          isEd25519SmallOrderPoint(pubBytes) ||
+          isEd25519SmallOrderPoint(sig.subarray(0, 32))
+        ) {
+          return false;
+        }
+      }
+    }
     return verify(null, input, k._keyObject(), sig) === true;
   }
   throw domNotSupported("verify is not supported for " + name);
+}
+
+const ED25519_SMALL_ORDER_POINTS_HEX = new Set([
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "0000000000000000000000000000000000000000000000000000000000000080",
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+  "0100000000000000000000000000000000000000000000000000000000000080",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+]);
+
+function isEd25519SmallOrderPoint(point: Uint8Array): boolean {
+  if (point.length !== 32) return false;
+  let hex = "";
+  for (let i = 0; i < 32; i++) {
+    const b = point[i] ?? 0;
+    hex += (b < 16 ? "0" : "") + b.toString(16);
+  }
+  return ED25519_SMALL_ORDER_POINTS_HEX.has(hex);
 }
 
 function subtleExportKeySync(
@@ -4939,6 +5177,10 @@ function subtleExportKeySync(
 ): ArrayBuffer | JsonWebKey {
   if (!(key instanceof CryptoKey))
     throw invalidArg("key", "an instance of CryptoKey", key);
+  const algName = Reflect.get(key.algorithm, "name");
+  if (algName === "HKDF" || algName === "PBKDF2") {
+    throw domNotSupported("exportKey is not supported for " + String(algName));
+  }
   if (!key.extractable) throw domInvalidAccess("Key is not extractable");
   const keyObj = key._keyObject();
   if (format === "raw") {
@@ -5076,14 +5318,18 @@ function subtleGenerateKeyImpl(
     name === "AES-GCM" ||
     name === "AES-KW"
   ) {
+    const length = enforceUintRange(
+      Reflect.get(norm.raw, "length"),
+      65535,
+      "algorithm.length",
+    );
+    if (length !== 128 && length !== 192 && length !== 256)
+      throw domOperationError("AES key length must be 128, 192, or 256 bits");
     const allowed =
       name === "AES-KW"
         ? ["wrapKey", "unwrapKey"]
         : ["encrypt", "decrypt", "wrapKey", "unwrapKey"];
     const usages = normalizeUsages(keyUsages, allowed, false);
-    const length = Reflect.get(norm.raw, "length");
-    if (length !== 128 && length !== 192 && length !== 256)
-      throw domOperationError("AES key length must be 128, 192, or 256 bits");
     const rawKey = asBuffer(randomBytes(length / 8));
     return new CryptoKey(
       cryptoKeySentinel,
@@ -5095,19 +5341,14 @@ function subtleGenerateKeyImpl(
     );
   }
   if (name === "HMAC") {
-    const usages = normalizeUsages(keyUsages, ["sign", "verify"], false);
     const h = webCryptoHashToOpenSSL(Reflect.get(norm.raw, "hash"));
     const rawLen = Reflect.get(norm.raw, "length");
     let bitLen = h.blockBits;
     if (rawLen !== undefined) {
-      if (
-        typeof rawLen !== "number" ||
-        !Number.isInteger(rawLen) ||
-        rawLen <= 0
-      )
-        throw domOperationError("Invalid HMAC key length");
-      bitLen = rawLen;
+      bitLen = enforceUintRange(rawLen, 0xffffffff, "algorithm.length");
     }
+    const usages = normalizeUsages(keyUsages, ["sign", "verify"], false);
+    if (bitLen === 0) throw domOperationError("Invalid HMAC key length");
     const rawKey = asBuffer(randomBytes(Math.ceil(bitLen / 8)));
     return new CryptoKey(
       cryptoKeySentinel,
@@ -5123,6 +5364,15 @@ function subtleGenerateKeyImpl(
     name === "RSA-PSS" ||
     name === "RSA-OAEP"
   ) {
+    const modulusLength = enforceUintRange(
+      Reflect.get(norm.raw, "modulusLength"),
+      0xffffffff,
+      "algorithm.modulusLength",
+    );
+    const exp = parsePublicExponentBytes(
+      Reflect.get(norm.raw, "publicExponent"),
+    );
+    const h = webCryptoHashToOpenSSL(Reflect.get(norm.raw, "hash"));
     const isOaep = name === "RSA-OAEP";
     const allowed = isOaep
       ? ["encrypt", "decrypt", "wrapKey", "unwrapKey"]
@@ -5136,18 +5386,8 @@ function subtleGenerateKeyImpl(
     );
     if (privUsages.length === 0)
       throw domSyntaxError("Private key usages cannot be empty");
-    const modulusLength = Reflect.get(norm.raw, "modulusLength");
-    if (
-      typeof modulusLength !== "number" ||
-      !Number.isInteger(modulusLength) ||
-      modulusLength < 256 ||
-      modulusLength > 16384
-    )
+    if (modulusLength < 256 || modulusLength > 16384)
       throw domOperationError("Invalid RSA modulusLength");
-    const exp = parsePublicExponentBytes(
-      Reflect.get(norm.raw, "publicExponent"),
-    );
-    const h = webCryptoHashToOpenSSL(Reflect.get(norm.raw, "hash"));
     const keyAlg: Record<string, unknown> = {
       name,
       modulusLength,
@@ -5178,6 +5418,7 @@ function subtleGenerateKeyImpl(
     }));
   }
   if (name === "ECDSA" || name === "ECDH") {
+    const curve = webCryptoCurveToOpenSSL(Reflect.get(norm.raw, "namedCurve"));
     const isEcdsa = name === "ECDSA";
     const allowed = isEcdsa ? ["sign", "verify"] : ["deriveKey", "deriveBits"];
     const allUsages = normalizeUsages(keyUsages, allowed, false);
@@ -5187,7 +5428,6 @@ function subtleGenerateKeyImpl(
       : allUsages;
     if (privUsages.length === 0)
       throw domSyntaxError("Private key usages cannot be empty");
-    const curve = webCryptoCurveToOpenSSL(Reflect.get(norm.raw, "namedCurve"));
     const keyAlg: Record<string, unknown> = {
       name,
       namedCurve: curve.canonical,
@@ -5317,9 +5557,11 @@ function subtleDeriveBitsImpl(
     return hkdfPromise(h.openssl, secretKeyBytes(k), salt, info, length / 8);
   }
   if (name === "ECDH" || name === "X25519" || name === "X448") {
-    const k = requireCryptoKey(baseKey, name, requiredUsage, "private");
     const peerKey = Reflect.get(norm.raw, "public");
-    if (!(peerKey instanceof CryptoKey) || peerKey.type !== "public")
+    if (!(peerKey instanceof CryptoKey))
+      throw new TypeError("algorithm.public must be a CryptoKey");
+    const k = requireCryptoKey(baseKey, name, requiredUsage, "private");
+    if (peerKey.type !== "public")
       throw domInvalidAccess("algorithm.public must be a public CryptoKey");
     if (Reflect.get(peerKey.algorithm, "name") !== name)
       throw domInvalidAccess("Peer key algorithm mismatch");
@@ -5329,10 +5571,15 @@ function subtleDeriveBitsImpl(
         Reflect.get(k.algorithm, "namedCurve")
     )
       throw domInvalidAccess("ECDH namedCurve mismatch");
-    const secret = diffieHellman({
-      privateKey: k._keyObject(),
-      publicKey: peerKey._keyObject(),
-    });
+    let secret: Buffer;
+    try {
+      secret = diffieHellman({
+        privateKey: k._keyObject(),
+        publicKey: peerKey._keyObject(),
+      });
+    } catch (err) {
+      throw domOperationError(errorValue(err).message);
+    }
     if (length === null || length === undefined) {
       return bufferToArrayBuffer(secret);
     }

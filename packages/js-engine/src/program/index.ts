@@ -88,7 +88,9 @@ const networkFetchTypeGlobals = [
   "Response",
   "Blob",
   "File",
+  "FileReader",
   "FormData",
+  "URLPattern",
 ];
 const networkFetchGlobals = ["fetch"];
 const networkWebSocketGlobals = ["WebSocket"];

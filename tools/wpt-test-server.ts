@@ -38,8 +38,11 @@ export function expandWptSubTemplate(
   }
   return source.replace(/\{\{([^}]+)\}\}/g, (match, exprRaw: string) => {
     const expr = exprRaw.trim();
-    if (expr === "host") return info.host;
+    if (expr === "host" || expr === "domains[www]" || expr === "domains[]") {
+      return info.host;
+    }
     if (
+      expr === "domains[www1]" ||
       expr === "domains[www2]" ||
       expr === "hosts[alt][]" ||
       expr === "hosts[alt][www]" ||
@@ -411,6 +414,10 @@ export async function startWptTestServer(options: {
   const reconnectState = new Map<string, string>();
   const statusReconnectState = new Map<string, boolean>();
   const stashStore = new Map<string, string>();
+  const redirectStashStore = new Map<
+    string,
+    { count: number; preflight: string }
+  >();
 
   const trackTimeout = (fn: () => void, ms: number): void => {
     const t = setTimeout(() => {
@@ -514,222 +521,654 @@ export async function startWptTestServer(options: {
 
   const server: Server = createServer(
     (req: IncomingMessage, res: ServerResponse) => {
-      const rawUrl = req.url ?? "/";
-      const qIdx = rawUrl.indexOf("?");
-      const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
-      const rawQuery = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : "";
-      const query = new RawQuery(rawQuery);
-
-      if (pathname === "/common/redirect.py") {
-        handleRedirectPy(req, query, res);
-        return;
-      }
-
-      if (pathname === "/xhr/resources/content-in-chunks.py") {
-        const mime = query.firstString("type", "text/plain")!;
-        const chunks = query.allStrings("chunk");
-        res.writeHead(200, { "Content-Type": mime });
-        let idx = 0;
-        const sendNext = (): void => {
-          if (res.writableEnded || res.destroyed) return;
-          if (idx >= chunks.length) {
-            res.end();
-            return;
+      try {
+        handleHttpRequest(req, res);
+      } catch (err) {
+        try {
+          if (!res.headersSent) {
+            res.writeHead(500, { "Content-Type": "text/plain" });
           }
-          const hex = chunks[idx++]!;
-          res.write(Buffer.from(hex, "hex"));
-          trackTimeout(sendNext, 10);
-        };
-        sendNext();
-        return;
+          if (!res.writableEnded) {
+            res.end(String(err));
+          }
+        } catch {}
       }
+    },
+  );
+  function handleHttpRequest(req: IncomingMessage, res: ServerResponse): void {
+    const rawUrl = req.url ?? "/";
+    const qIdx = rawUrl.indexOf("?");
+    const pathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+    const rawQuery = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : "";
+    const query = new RawQuery(rawQuery);
 
-      if (pathname === "/eventsource/resources/message.py") {
-        handleMessagePy(query, res);
-        return;
-      }
+    if (pathname === "/common/redirect.py") {
+      handleRedirectPy(req, query, res);
+      return;
+    }
 
-      if (pathname === "/eventsource/resources/message2.py") {
+    if (pathname === "/fetch/api/resources/echo-content.py") {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const ct = req.headers["content-type"] ?? "text/plain; charset=utf-8";
         res.writeHead(200, {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
+          "Content-Type": ct,
+          "Content-Length": String(body.length),
         });
-        const payload =
-          "data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n";
-        res.write(payload);
-        const timer = setInterval(() => {
-          if (res.writableEnded || res.destroyed) {
-            clearInterval(timer);
-            activeIntervals.delete(timer);
+        res.end(body);
+      });
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/status.py") {
+      const code =
+        Number.parseInt(query.firstString("code", "200")!, 10) || 200;
+      const text = query.firstString("text", "OMG")!;
+      const content = query.firstBytes("content", Buffer.alloc(0))!;
+      const type = query.firstString("type", "")!;
+      const headers: Record<string, string> = {
+        "Content-Type": type,
+        "X-Request-Method": req.method ?? "GET",
+      };
+      res.writeHead(code, text, headers);
+      res.end(
+        req.method === "HEAD" || code === 204 || code === 205 || code === 304
+          ? undefined
+          : content,
+      );
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/inspect-headers.py") {
+      const headers: Record<string, string> = { "Content-Type": "text/plain" };
+      const rawList = query.firstString("headers");
+      const checked = rawList ? rawList.split("|") : [];
+      for (const h of checked) {
+        const lower = h.toLowerCase();
+        const val = req.headers[lower];
+        if (val !== undefined) {
+          headers["x-request-" + lower] = Array.isArray(val)
+            ? val.join(", ")
+            : val;
+        }
+      }
+      if (query.has("cors")) {
+        headers["Access-Control-Allow-Origin"] =
+          typeof req.headers.origin === "string" ? req.headers.origin : "*";
+        headers["Access-Control-Allow-Credentials"] = "true";
+        headers["Access-Control-Allow-Methods"] = "GET, POST, HEAD";
+        headers["Access-Control-Expose-Headers"] = checked
+          .map((h) => "x-request-" + h)
+          .join(", ");
+        headers["Access-Control-Allow-Headers"] =
+          query.firstString("allow_headers") ??
+          Object.keys(req.headers).join(", ");
+      }
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/echo-header-bytes.py") {
+      const rawList = query.firstString("headers", "")!;
+      const lines: string[] = [];
+      for (const h of rawList.split("|")) {
+        if (!h) continue;
+        const lower = h.toLowerCase();
+        const val = req.headers[lower];
+        const str =
+          val === undefined ? "" : Array.isArray(val) ? val.join(", ") : val;
+        lines.push(h + ": " + Buffer.from(str, "latin1").toString("hex"));
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(lines.join("\n"));
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/method.py") {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        const getHdr = (name: string): string => {
+          const v = req.headers[name];
+          if (v === undefined) return "NO";
+          return Array.isArray(v) ? v.join(", ") : v;
+        };
+        const headers: Record<string, string> = {
+          "x-request-method": req.method ?? "GET",
+          "x-request-content-type": getHdr("content-type"),
+          "x-request-content-length": getHdr("content-length"),
+          "x-request-content-encoding": getHdr("content-encoding"),
+          "x-request-content-language": getHdr("content-language"),
+          "x-request-content-location": getHdr("content-location"),
+        };
+        if (query.has("cors")) {
+          headers["Access-Control-Allow-Origin"] = "*";
+          headers["Access-Control-Allow-Credentials"] = "true";
+          headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, FOO";
+          headers["Access-Control-Allow-Headers"] = "x-test, x-foo";
+          headers["Access-Control-Expose-Headers"] = "x-request-method";
+        }
+        res.writeHead(200, headers);
+        res.end(body);
+      });
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/redirect-empty-location.py") {
+      const status =
+        Number.parseInt(query.firstString("status", "302")!, 10) || 302;
+      res.writeHead(status, { Location: "" });
+      res.end();
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/redirect.py") {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const token = query.firstString("token");
+        const stashed = (token !== undefined
+          ? redirectStashStore.get(token)
+          : undefined) ?? { count: 0, preflight: "0" };
+        if (token !== undefined) redirectStashStore.delete(token);
+        const headers: Record<string, string> = {
+          "Content-Type": "text/plain",
+          "Cache-Control": "no-cache",
+          Pragma: "no-cache",
+          "Access-Control-Allow-Origin":
+            typeof req.headers.origin === "string" ? req.headers.origin : "*",
+        };
+        if (typeof req.headers.origin === "string") {
+          headers["Access-Control-Allow-Credentials"] = "true";
+        }
+        if (req.method === "OPTIONS") {
+          const allowHeaders = query.firstString("allow_headers");
+          if (allowHeaders !== undefined) {
+            headers["Access-Control-Allow-Headers"] = allowHeaders;
+          }
+          stashed.preflight = "1";
+          if (!query.has("redirect_preflight")) {
+            if (token !== undefined) redirectStashStore.set(token, stashed);
+            res.writeHead(200, headers);
+            res.end("");
             return;
           }
-          res.write(payload);
-        }, 2000);
-        timer.unref();
-        activeIntervals.add(timer);
-        req.on("close", () => {
+        }
+        const postParams = new RawQuery(Buffer.concat(chunks).toString("utf8"));
+        const statusRaw =
+          query.firstString("redirect_status") ??
+          postParams.firstString("redirect_status") ??
+          "302";
+        const status = Number.parseInt(statusRaw, 10) || 302;
+        stashed.count += 1;
+        if (query.has("location")) {
+          let loc = query.firstString("location", "")!;
+          if (!query.has("simple")) {
+            const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.exec(loc);
+            const scheme = hasScheme
+              ? hasScheme[0].slice(0, -1).toLowerCase()
+              : "";
+            if (scheme === "" || scheme === "http" || scheme === "https") {
+              loc += loc.includes("?") ? "&" : "?";
+              loc += rawQuery;
+              loc += "&count=" + String(stashed.count);
+            }
+          }
+          headers.Location = loc;
+        }
+        const refPol = query.firstString("redirect_referrerpolicy");
+        if (refPol !== undefined) headers["Referrer-Policy"] = refPol;
+        const delayMs =
+          Number.parseFloat(query.firstString("delay", "0")!) || 0;
+        const finish = (): void => {
+          if (res.writableEnded || res.destroyed) return;
+          if (token !== undefined) {
+            redirectStashStore.set(token, stashed);
+            const maxCountStr = query.firstString("max_count");
+            if (maxCountStr !== undefined) {
+              const maxCount = Number.parseInt(maxCountStr, 10);
+              if (stashed.count > maxCount) {
+                res.writeHead(200, headers);
+                res.end(String(stashed.count - 1));
+                return;
+              }
+            }
+          }
+          res.writeHead(status, headers);
+          res.end("");
+        };
+        if (delayMs > 0) trackTimeout(finish, delayMs);
+        else finish();
+      });
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/trickle.py") {
+      const delayMs = Math.max(
+        0,
+        Number.parseFloat(query.firstString("ms", "500")!) || 0,
+      );
+      const count =
+        Number.parseInt(query.firstString("count", "50")!, 10) || 50;
+      req.resume();
+      req.on("end", () => {
+        trackTimeout(() => {
+          if (res.writableEnded || res.destroyed) return;
+          const headers: Record<string, string> = {};
+          if (!query.has("notype")) headers["Content-Type"] = "text/plain";
+          res.writeHead(200, headers);
+          let sent = 0;
+          const sendChunk = (): void => {
+            if (res.writableEnded || res.destroyed) return;
+            if (sent >= count) {
+              res.end();
+              return;
+            }
+            sent++;
+            res.write("TEST_TRICKLE\n");
+            trackTimeout(sendChunk, delayMs);
+          };
+          trackTimeout(sendChunk, delayMs);
+        }, delayMs);
+      });
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/infinite-slow-response.py") {
+      const stateKey = query.firstString("stateKey");
+      const abortKey = query.firstString("abortKey");
+      if (stateKey !== undefined) stashStore.set(stateKey, "open");
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.write(".".repeat(2048));
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
           clearInterval(timer);
           activeIntervals.delete(timer);
-        });
-        return;
-      }
-
-      if (pathname === "/eventsource/resources/last-event-id.py") {
-        const lastEventId = req.headers["last-event-id"];
-        const lastStr = Array.isArray(lastEventId)
-          ? lastEventId.join(", ")
-          : (lastEventId ?? "");
-        res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (lastStr.length > 0) {
-          res.end(
-            Buffer.concat([
-              Buffer.from("data: "),
-              Buffer.from(lastStr, "latin1"),
-              Buffer.from("\n\n"),
-            ]),
-          );
-        } else {
-          const idVal = query.firstBytes(
-            "idvalue",
-            Buffer.from("\u2026", "utf8"),
-          )!;
-          res.end(
-            Buffer.concat([
-              Buffer.from("id: "),
-              idVal,
-              Buffer.from("\nretry: 200\ndata: hello\n\n"),
-            ]),
-          );
+          if (stateKey !== undefined) stashStore.set(stateKey, "closed");
+          return;
         }
-        return;
-      }
-
-      if (pathname === "/eventsource/resources/last-event-id2.py") {
-        const type = query.firstString("type", "1")!;
-        res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (type === "1") {
-          res.end("id: 1\ndata: 1\n\ndata: 2\n\nid: 2\ndata:3\n\ndata:4\n\n");
-        } else if (type === "2") {
-          res.end("id: 1\ndata: 1\n\nid:\ndata:2\n\ndata:3\n\n");
-        } else {
-          res.end("id: 1\ndata: 1\n\nid\ndata:2\n\ndata:3\n\n");
-        }
-        return;
-      }
-
-      if (pathname === "/eventsource/resources/status-error.py") {
-        const status =
-          Number.parseInt(query.firstString("status", "404")!, 10) || 404;
-        res.writeHead(status, { "Content-Type": "text/event-stream" });
-        res.end(status === 204 || status === 205 ? "" : "data: data\n\n");
-        return;
-      }
-
-      if (pathname === "/eventsource/resources/status-reconnect.py") {
-        handleStatusReconnectPy(req, query, res);
-        return;
-      }
-
-      if (pathname === "/eventsource/resources/reconnect-fail.py") {
-        const id = query.firstString("id", "default")!;
-        const cookieName = `recon_fail_${id}`;
-        const cookies = parseCookies(req.headers.cookie);
-        const state = cookies.get(cookieName) ?? reconnectState.get(id);
-        if (state === undefined) {
-          reconnectState.set(id, "opened");
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream",
-            "Set-Cookie": `${cookieName}=opened; Path=/`,
-          });
-          res.end("retry: 2\ndata: opened\n\n");
-        } else if (state === "opened") {
-          reconnectState.set(id, "reconnected");
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream",
-            "Set-Cookie": `${cookieName}=reconnected; Path=/`,
-          });
-          res.end("data: reconnected\n\n");
-        } else {
-          reconnectState.delete(id);
-          res.writeHead(204, {
-            "Set-Cookie": `${cookieName}=; Max-Age=0; Path=/`,
-          });
+        if (abortKey !== undefined && stashStore.has(abortKey)) {
+          stashStore.delete(abortKey);
+          clearInterval(timer);
+          activeIntervals.delete(timer);
+          if (stateKey !== undefined) stashStore.set(stateKey, "closed");
           res.end();
+          return;
         }
-        return;
-      }
+        res.write(".");
+      }, 10);
+      timer.unref();
+      activeIntervals.add(timer);
+      req.on("close", () => {
+        clearInterval(timer);
+        activeIntervals.delete(timer);
+        if (stateKey !== undefined) stashStore.set(stateKey, "closed");
+      });
+      return;
+    }
 
-      if (pathname === "/eventsource/resources/cors.py") {
-        const origin = query.firstString(
-          "origin",
-          typeof req.headers.origin === "string" ? req.headers.origin : "*",
-        )!;
-        const credentials = query.firstString("credentials", "true")!;
-        const corsHeaders: Record<string, string> = {};
-        if (origin !== "none")
-          corsHeaders["Access-Control-Allow-Origin"] = origin;
-        if (credentials !== "none") {
-          corsHeaders["Access-Control-Allow-Credentials"] = credentials;
+    if (pathname === "/fetch/api/resources/huge-response.py") {
+      const totalSize = 8 * 1024 * 1024 * 1024;
+      const chunk = Buffer.alloc(65536);
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Content-Length": String(totalSize),
+        "Cache-Control": "max-age=86400",
+      });
+      let closed = false;
+      req.on("close", () => {
+        closed = true;
+      });
+      const pump = (): void => {
+        if (closed || res.writableEnded || res.destroyed) return;
+        while (!closed && !res.writableEnded && !res.destroyed) {
+          if (!res.write(chunk)) {
+            res.once("drain", pump);
+            return;
+          }
         }
-        const run = query.firstString("run");
-        if (run === "message") {
-          handleMessagePy(query, res, corsHeaders);
-          return;
-        }
-        if (run === "status-reconnect") {
-          handleStatusReconnectPy(req, query, res, corsHeaders);
-          return;
-        }
-        if (run === "redirect") {
-          handleRedirectPy(req, query, res, corsHeaders);
-          return;
-        }
-        if (run === "cache-control") {
-          const tplPath = resolve(
-            wptRoot,
-            "eventsource/resources/cache-control.event_stream",
-          );
-          const raw = existsSync(tplPath)
-            ? readFileSync(tplPath, "utf8")
-            : "data: {{headers[cache-control]}}\n\n";
-          res.writeHead(200, {
-            ...corsHeaders,
-            "Content-Type": "text/event-stream",
-          });
-          res.end(expandWptSubTemplate(raw, info, req.headers));
-          return;
-        }
-        res.writeHead(200, corsHeaders);
+      };
+      pump();
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/bad-chunk-encoding.py") {
+      const delayMs = Math.max(
+        0,
+        Number.parseFloat(query.firstString("ms", "1000")!) || 0,
+      );
+      const count =
+        Number.parseInt(query.firstString("count", "50")!, 10) || 50;
+      const sock = res.socket;
+      if (sock === null) {
         res.end();
         return;
       }
+      trackTimeout(() => {
+        if (sock.destroyed) return;
+        sock.write(
+          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n",
+        );
+        let sent = 0;
+        const step = (): void => {
+          if (sock.destroyed) return;
+          if (sent < count) {
+            sent++;
+            sock.write("a\r\nTEST_CHUNK\r\n");
+            trackTimeout(step, delayMs);
+          } else {
+            sock.write("garbage");
+            sock.end();
+          }
+        };
+        trackTimeout(step, delayMs);
+      }, delayMs);
+      return;
+    }
 
-      // Static WPT file serving with optional `?pipe=sub` template substitution.
-      const rel = pathname.replace(/^\/+/, "");
-      const candidate = resolve(wptRoot, rel);
-      if (
-        (candidate === wptRoot || candidate.startsWith(wptRoot + sep)) &&
-        existsSync(candidate) &&
-        statSync(candidate).isFile()
-      ) {
-        const pipe = query.firstString("pipe") ?? "";
-        const mime = contentTypeForExt(candidate);
-        if (pipe.split("|").some((p) => p.trim() === "sub")) {
-          const text = readFileSync(candidate, "utf8");
-          const substituted = expandWptSubTemplate(text, info, req.headers);
-          res.writeHead(200, { "Content-Type": mime });
-          res.end(substituted);
-        } else {
-          res.writeHead(200, { "Content-Type": mime });
-          res.end(readFileSync(candidate));
-        }
+    if (pathname === "/fetch/api/resources/stash-put.py") {
+      const key = query.firstString("key");
+      const val = query.firstString("value", "")!;
+      if (key !== undefined) stashStore.set(key, val);
+      res.writeHead(200, {
+        "Content-Type": "text/plain",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end("ok");
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/stash-take.py") {
+      const key = query.firstString("key");
+      const val = key !== undefined ? (stashStore.get(key) ?? null) : null;
+      if (key !== undefined) stashStore.delete(key);
+      res.writeHead(200, {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*",
+      });
+      res.end(JSON.stringify(val));
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/clean-stash.py") {
+      const token = query.firstString("token");
+      const data =
+        token !== undefined ? redirectStashStore.get(token) : undefined;
+      if (token !== undefined) redirectStashStore.delete(token);
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(data ? data.preflight : "0");
+      return;
+    }
+
+    if (pathname === "/fetch/api/resources/authentication.py") {
+      const auth = req.headers.authorization;
+      const expected =
+        "Basic " + Buffer.from("user:password").toString("base64");
+      if (auth === expected) {
+        res.writeHead(200, { "Content-Type": "text/plain" });
+        res.end("Authentication done");
         return;
       }
+      const realm = query.firstString("realm", "test")!;
+      res.writeHead(401, "Unauthorized", {
+        "WWW-Authenticate": `Basic realm="${realm}"`,
+        "Content-Type": "text/plain",
+      });
+      res.end("Please login with credentials 'user' and 'password'");
+      return;
+    }
 
-      res.writeHead(404, { "Content-Type": "text/plain" });
-      res.end("Not Found");
-    },
-  );
+    if (pathname === "/fetch/api/resources/dump-authorization-header.py") {
+      const headers: Record<string, string> = {
+        "Content-Type": "text/html",
+        "Cache-Control": "no-cache",
+        "Access-Control-Allow-Origin":
+          typeof req.headers.origin === "string" ? req.headers.origin : "*",
+        "Access-Control-Allow-Headers": "Authorization",
+      };
+      if (typeof req.headers.origin === "string") {
+        headers["Access-Control-Allow-Credentials"] = "true";
+      }
+      const auth = req.headers.authorization;
+      res.writeHead(200, headers);
+      res.end(typeof auth === "string" ? auth : "none");
+      return;
+    }
+
+    if (pathname === "/xhr/resources/parse-headers.py") {
+      const sock = res.socket;
+      if (sock === null) {
+        res.end();
+        return;
+      }
+      const val = query.firstBytes("my-custom-header", Buffer.from("x\0x"))!;
+      const head = Buffer.concat([
+        Buffer.from("HTTP/1.1 200 OK\r\nmy-custom-header: "),
+        val,
+        Buffer.from("\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+      ]);
+      sock.end(head);
+      return;
+    }
+
+    if (pathname === "/xhr/resources/echo-headers.py") {
+      const lines: string[] = [];
+      for (let i = 0; i < req.rawHeaders.length; i += 2) {
+        lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+      }
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(lines.join("\n"));
+      return;
+    }
+
+    if (pathname === "/xhr/resources/content-in-chunks.py") {
+      const mime = query.firstString("type", "text/plain")!;
+      const chunks = query.allStrings("chunk");
+      res.writeHead(200, { "Content-Type": mime });
+      let idx = 0;
+      const sendNext = (): void => {
+        if (res.writableEnded || res.destroyed) return;
+        if (idx >= chunks.length) {
+          res.end();
+          return;
+        }
+        const hex = chunks[idx++]!;
+        res.write(Buffer.from(hex, "hex"));
+        trackTimeout(sendNext, 10);
+      };
+      sendNext();
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/message.py") {
+      handleMessagePy(query, res);
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/message2.py") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+      });
+      const payload =
+        "data:msg\ndata: msg\n\n:\nfalsefield:msg\n\nfalsefield:msg\nData:data\n\ndata\n\ndata:end\n\n";
+      res.write(payload);
+      const timer = setInterval(() => {
+        if (res.writableEnded || res.destroyed) {
+          clearInterval(timer);
+          activeIntervals.delete(timer);
+          return;
+        }
+        res.write(payload);
+      }, 2000);
+      timer.unref();
+      activeIntervals.add(timer);
+      req.on("close", () => {
+        clearInterval(timer);
+        activeIntervals.delete(timer);
+      });
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/last-event-id.py") {
+      const lastEventId = req.headers["last-event-id"];
+      const lastStr = Array.isArray(lastEventId)
+        ? lastEventId.join(", ")
+        : (lastEventId ?? "");
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (lastStr.length > 0) {
+        res.end(
+          Buffer.concat([
+            Buffer.from("data: "),
+            Buffer.from(lastStr, "latin1"),
+            Buffer.from("\n\n"),
+          ]),
+        );
+      } else {
+        const idVal = query.firstBytes(
+          "idvalue",
+          Buffer.from("\u2026", "utf8"),
+        )!;
+        res.end(
+          Buffer.concat([
+            Buffer.from("id: "),
+            idVal,
+            Buffer.from("\nretry: 200\ndata: hello\n\n"),
+          ]),
+        );
+      }
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/last-event-id2.py") {
+      const type = query.firstString("type", "1")!;
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (type === "1") {
+        res.end("id: 1\ndata: 1\n\ndata: 2\n\nid: 2\ndata:3\n\ndata:4\n\n");
+      } else if (type === "2") {
+        res.end("id: 1\ndata: 1\n\nid:\ndata:2\n\ndata:3\n\n");
+      } else {
+        res.end("id: 1\ndata: 1\n\nid\ndata:2\n\ndata:3\n\n");
+      }
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/status-error.py") {
+      const status =
+        Number.parseInt(query.firstString("status", "404")!, 10) || 404;
+      res.writeHead(status, { "Content-Type": "text/event-stream" });
+      res.end(status === 204 || status === 205 ? "" : "data: data\n\n");
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/status-reconnect.py") {
+      handleStatusReconnectPy(req, query, res);
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/reconnect-fail.py") {
+      const id = query.firstString("id", "default")!;
+      const cookieName = `recon_fail_${id}`;
+      const cookies = parseCookies(req.headers.cookie);
+      const state = cookies.get(cookieName) ?? reconnectState.get(id);
+      if (state === undefined) {
+        reconnectState.set(id, "opened");
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Set-Cookie": `${cookieName}=opened; Path=/`,
+        });
+        res.end("retry: 2\ndata: opened\n\n");
+      } else if (state === "opened") {
+        reconnectState.set(id, "reconnected");
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Set-Cookie": `${cookieName}=reconnected; Path=/`,
+        });
+        res.end("data: reconnected\n\n");
+      } else {
+        reconnectState.delete(id);
+        res.writeHead(204, {
+          "Set-Cookie": `${cookieName}=; Max-Age=0; Path=/`,
+        });
+        res.end();
+      }
+      return;
+    }
+
+    if (pathname === "/eventsource/resources/cors.py") {
+      const origin = query.firstString(
+        "origin",
+        typeof req.headers.origin === "string" ? req.headers.origin : "*",
+      )!;
+      const credentials = query.firstString("credentials", "true")!;
+      const corsHeaders: Record<string, string> = {};
+      if (origin !== "none")
+        corsHeaders["Access-Control-Allow-Origin"] = origin;
+      if (credentials !== "none") {
+        corsHeaders["Access-Control-Allow-Credentials"] = credentials;
+      }
+      const run = query.firstString("run");
+      if (run === "message") {
+        handleMessagePy(query, res, corsHeaders);
+        return;
+      }
+      if (run === "status-reconnect") {
+        handleStatusReconnectPy(req, query, res, corsHeaders);
+        return;
+      }
+      if (run === "redirect") {
+        handleRedirectPy(req, query, res, corsHeaders);
+        return;
+      }
+      if (run === "cache-control") {
+        const tplPath = resolve(
+          wptRoot,
+          "eventsource/resources/cache-control.event_stream",
+        );
+        const raw = existsSync(tplPath)
+          ? readFileSync(tplPath, "utf8")
+          : "data: {{headers[cache-control]}}\n\n";
+        res.writeHead(200, {
+          ...corsHeaders,
+          "Content-Type": "text/event-stream",
+        });
+        res.end(expandWptSubTemplate(raw, info, req.headers));
+        return;
+      }
+      res.writeHead(200, corsHeaders);
+      res.end();
+      return;
+    }
+
+    // Static WPT file serving with optional `?pipe=sub` template substitution.
+    const rel = pathname.replace(/^\/+/, "");
+    const candidate = resolve(wptRoot, rel);
+    if (
+      (candidate === wptRoot || candidate.startsWith(wptRoot + sep)) &&
+      existsSync(candidate) &&
+      statSync(candidate).isFile()
+    ) {
+      const pipe = query.firstString("pipe") ?? "";
+      const mime = contentTypeForExt(candidate);
+      if (pipe.split("|").some((p) => p.trim() === "sub")) {
+        const text = readFileSync(candidate, "utf8");
+        const substituted = expandWptSubTemplate(text, info, req.headers);
+        res.writeHead(200, { "Content-Type": mime });
+        res.end(substituted);
+      } else {
+        res.writeHead(200, { "Content-Type": mime });
+        res.end(readFileSync(candidate));
+      }
+      return;
+    }
+
+    res.writeHead(404, { "Content-Type": "text/plain" });
+    res.end("Not Found");
+  }
 
   server.keepAliveTimeout = 60_000;
   server.headersTimeout = 65_000;
@@ -1170,6 +1609,8 @@ if (
   process.argv[1] !== undefined &&
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
+  process.on("uncaughtException", () => {});
+  process.on("unhandledRejection", () => {});
   const serveIdx = process.argv.indexOf("--serve");
   const wptRoot =
     serveIdx >= 0 && process.argv[serveIdx + 1]

@@ -1,5 +1,9 @@
 import { joinIndexedProperties } from "./join-indexed-properties.ts";
-import { requireTypedArray, typedArrayWindow } from "./typed-array-data.ts";
+import {
+  readTypedArrayElement,
+  requireTypedArray,
+  typedArrayWindow,
+} from "./typed-array-data.ts";
 import { viewObjectValue } from "./values.ts";
 import { stringValue } from "./coercion.ts";
 import { getOwnProperty, type ObjectHooks } from "./operations.ts";
@@ -10,6 +14,9 @@ import {
   rejectUnsupportedExecution,
   type ErrorRealm,
 } from "./errors.ts";
+const uint8ByteStrings: string[] = [];
+for (let i = 0; i < 256; i++) uint8ByteStrings.push(String(i));
+
 export function installTypedArrayText(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
@@ -32,19 +39,43 @@ export function installTypedArrayText(
         const data = requireTypedArray(receiver, realm),
           window = typedArrayWindow(data);
         if (window === undefined) throw createRuntimeError(realm, "type");
-        const object = viewObjectValue(receiver, realm.objectPrototype);
-        if (object === undefined) throw "TYPED_ARRAY_JOIN_INVARIANT";
         const length = window.length,
           separator = args[0] === undefined ? "," : text(args[0]);
-        return joinIndexedProperties(
-          object,
-          length,
-          separator,
-          undefined,
-          [],
-          realm,
-          hooks,
-        );
+        if (length === 0) return "";
+        const postWindow = typedArrayWindow(data, "read", "unordered");
+        const activeLen =
+          postWindow === undefined ? 0 : Math.min(length, postWindow.length);
+        const rawBytes =
+          postWindow !== undefined &&
+          (data.kind === "Uint8" || data.kind === "Uint8Clamped")
+            ? postWindow.bytes
+            : undefined;
+        const chunks: string[] = [];
+        const chunkParts: string[] = [];
+        const chunkSize = 2048;
+        for (let index = 0; index < length; index++) {
+          if (index > 0 && separator.length > 0) chunkParts.push(separator);
+          if (index < activeLen && postWindow !== undefined) {
+            if (rawBytes !== undefined) {
+              const byte = rawBytes[data.byteOffset + index];
+              if (byte !== undefined) {
+                const s = uint8ByteStrings[byte];
+                if (s !== undefined) chunkParts.push(s);
+              }
+            } else {
+              const element = readTypedArrayElement(data, index, postWindow);
+              if (element !== undefined && element !== null) {
+                chunkParts.push(text(element));
+              }
+            }
+          }
+          if (chunkParts.length >= chunkSize) {
+            chunks.push(chunkParts.join(""));
+            chunkParts.length = 0;
+          }
+        }
+        if (chunkParts.length > 0) chunks.push(chunkParts.join(""));
+        return chunks.join("");
       },
       hooks,
     ),
