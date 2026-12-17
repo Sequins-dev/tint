@@ -611,15 +611,21 @@ export async function run(mode: string): Promise<number> {
         return fail(60, "uid/gid opt=" + JSON.stringify(opt) + " got " + caught?.code);
       }
     }
-    // 'ipc' in stdio throws ERR_INVALID_ARG_VALUE instead of being silently ignored
-    let ipcErr: any;
-    try {
-      spawn("/bin/sh", ["-c", "exit 0"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
-    } catch (e) {
-      ipcErr = e;
+    // 'ipc' in stdio creates an IPC channel and exposes send/disconnect
+    const ipcChild = spawn("/bin/sh", ["-c", "exit 0"], {
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    if (
+      typeof ipcChild.send !== "function" ||
+      typeof ipcChild.disconnect !== "function"
+    ) {
+      return fail(61, "ipc stdio missing send/disconnect");
     }
-    if (!(ipcErr instanceof TypeError) || ipcErr?.code !== "ERR_INVALID_ARG_VALUE") {
-      return fail(61, "ipc stdio got " + ipcErr?.name + " " + ipcErr?.code);
+    const ipcExit = await new Promise<number | null>((resolve) => {
+      ipcChild.once("exit", (code) => resolve(code));
+    });
+    if (ipcExit !== 0) {
+      return fail(61, "ipc stdio child exited " + String(ipcExit));
     }
     return 42;
   }
