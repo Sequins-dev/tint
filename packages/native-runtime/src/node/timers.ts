@@ -1,4 +1,5 @@
 import { schedulingFunction } from "./scheduling.ts";
+import promises from "./timers-promises.ts";
 
 const timeout = setTimeout;
 const interval = setInterval;
@@ -9,6 +10,7 @@ export {
   interval as setInterval,
   cancelTimeout as clearTimeout,
   cancelInterval as clearInterval,
+  promises,
 };
 export const setImmediate = schedulingFunction("setImmediate");
 export const clearImmediate = schedulingFunction("clearImmediate");
@@ -20,4 +22,5 @@ export default {
   clearInterval: cancelInterval,
   setImmediate,
   clearImmediate,
+  promises,
 };

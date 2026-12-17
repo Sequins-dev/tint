@@ -253,6 +253,25 @@ declare module "node:fs/promises" {
     path: PathLike,
     options?: WatchOptions,
   ): AsyncIterableIterator<WatchEvent>;
+  export interface GlobOptions {
+    readonly cwd?: PathLike;
+    readonly exclude?:
+      ((entry: string | Dirent) => boolean) | readonly string[];
+    readonly withFileTypes?: boolean;
+  }
+  export interface AsyncDisposableTempDir {
+    readonly path: string;
+    remove(): Promise<void>;
+    [Symbol.asyncDispose](): Promise<void>;
+  }
+  export function glob(
+    pattern: string | readonly string[],
+    options?: GlobOptions,
+  ): AsyncIterableIterator<string | Dirent>;
+  export function mkdtempDisposable(
+    prefix: PathLike,
+    options?: string | { readonly encoding?: string | null },
+  ): Promise<AsyncDisposableTempDir>;
   const promises: Omit<
     typeof import("node:fs/promises"),
     "default" | "FileHandle"

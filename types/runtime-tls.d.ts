@@ -110,13 +110,22 @@ declare module "node:tls" {
     callback?: () => void,
   ): TLSSocket;
   export function getCiphers(): string[];
+  export function getCACertificates(
+    type?: "default" | "system" | "bundled" | "extra",
+  ): string[];
+  export function setDefaultCACertificates(
+    certs: Iterable<string | ArrayBufferView>,
+  ): void;
   export function checkServerIdentity(
     hostname: string,
     certificate: PeerCertificate,
   ): Error | undefined;
+  export const DEFAULT_CIPHERS: string;
   export const DEFAULT_MIN_VERSION: SecureVersion;
   export const DEFAULT_MAX_VERSION: SecureVersion;
   export const DEFAULT_ECDH_CURVE: string;
+  export const CLIENT_RENEG_LIMIT: number;
+  export const CLIENT_RENEG_WINDOW: number;
   export const rootCertificates: readonly string[];
   const tls: Omit<typeof import("node:tls"), "default">;
   export default tls;

@@ -2550,7 +2550,7 @@ export async function run(): Promise<number> {
     expect(builtinModules.every(name => name.startsWith("node:")), true);
     expect(isBuiltin("querystring"), false);
     expect(isBuiltin("node:querystring"), true);
-    expect(mod.createRequire, undefined);
+    expect(typeof mod.createRequire, "function");
     try { mod.register("file:///async-loader.mjs", { data: {} }); return 7; }
     catch (error) { expect(error.code, "ERR_METHOD_NOT_IMPLEMENTED"); }
   }

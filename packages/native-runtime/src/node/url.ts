@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { codedError, invalidArgument } from "./coded-errors.ts";
 import { posix, win32 } from "./path-variants.ts";
 import { platform } from "./process.ts";
@@ -763,6 +764,13 @@ export function format(
   return formatLegacyObject(input);
 }
 
+export function fileURLToPathBuffer(
+  path: string | URL,
+  options?: { readonly windows?: boolean },
+): Buffer {
+  return Buffer.from(fileURLToPath(path, options), "utf8");
+}
+
 export default {
   URL: URLConstructor,
   URLSearchParams: ParamsConstructor,
@@ -771,6 +779,7 @@ export default {
   domainToASCII,
   domainToUnicode,
   fileURLToPath,
+  fileURLToPathBuffer,
   pathToFileURL,
   urlToHttpOptions,
   format,

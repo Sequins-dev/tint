@@ -221,6 +221,37 @@ declare module "node:buffer" {
   }
 
   export const Buffer: BufferConstructor;
+  export function SlowBuffer(size: number): Buffer<ArrayBuffer>;
+  export function atob(data: string): string;
+  export function btoa(data: string): string;
+  export interface BufferBlobLike {
+    readonly size: number;
+    readonly type: string;
+    text(): Promise<string>;
+    bytes(): Promise<Uint8Array>;
+    arrayBuffer(): Promise<ArrayBuffer>;
+  }
+  export const Blob: {
+    new (
+      parts?: Iterable<unknown>,
+      options?: { type?: string; endings?: "transparent" | "native" },
+    ): BufferBlobLike;
+  };
+  export const File: {
+    new (
+      parts: Iterable<unknown>,
+      name: string,
+      options?: {
+        type?: string;
+        endings?: "transparent" | "native";
+        lastModified?: number;
+      },
+    ): BufferBlobLike & {
+      readonly name: string;
+      readonly lastModified: number;
+    };
+  };
+  export function resolveObjectURL(id: string): BufferBlobLike | undefined;
   export const kMaxLength: number;
   export const kStringMaxLength: number;
   export const INSPECT_MAX_BYTES: number;
@@ -238,6 +269,12 @@ declare module "node:buffer" {
 
   const bufferModule: {
     Buffer: BufferConstructor;
+    SlowBuffer: typeof SlowBuffer;
+    atob: typeof atob;
+    btoa: typeof btoa;
+    Blob: typeof Blob;
+    File: typeof File;
+    resolveObjectURL: typeof resolveObjectURL;
     constants: typeof constants;
     kMaxLength: number;
     kStringMaxLength: number;

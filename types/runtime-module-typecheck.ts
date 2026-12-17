@@ -48,10 +48,10 @@ void [
   module.enableCompileCache("/tmp/cache"),
   module.getCompileCacheDir(),
   module.flushCompileCache(),
+  module.createRequire("/index.js"),
+  module.findPackageJSON("./index.js"),
 ];
 // @ts-expect-error hooks return synchronously
 registerHooks({ resolve: async (specifier) => ({ url: specifier }) });
 // @ts-expect-error Node module names are strings
 isBuiltin(42);
-// @ts-expect-error CommonJS loading is not available
-module.createRequire;

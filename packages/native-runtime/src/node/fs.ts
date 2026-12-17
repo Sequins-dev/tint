@@ -3,6 +3,12 @@ import callbacks from "./fs-callbacks.ts";
 import promises from "./fs-promises.ts";
 import streams from "./fs-streams.ts";
 import watchers from "./fs-watch.ts";
+import {
+  glob,
+  globSync,
+  mkdtempDisposableSync,
+  openAsBlob,
+} from "./fs-extras.ts";
 
 export {
   constants,
@@ -56,7 +62,9 @@ export {
 export * from "./fs-callbacks.ts";
 export {
   ReadStream,
+  ReadStream as FileReadStream,
   WriteStream,
+  WriteStream as FileWriteStream,
   createReadStream,
   createWriteStream,
 } from "./fs-streams.ts";
@@ -67,5 +75,17 @@ export {
   watchFile,
   unwatchFile,
 } from "./fs-watch.ts";
-export { promises };
-export default { ...sync, ...callbacks, ...streams, ...watchers, promises };
+export { glob, globSync, mkdtempDisposableSync, openAsBlob, promises };
+export default {
+  ...sync,
+  ...callbacks,
+  ...streams,
+  FileReadStream: streams.ReadStream,
+  FileWriteStream: streams.WriteStream,
+  ...watchers,
+  glob,
+  globSync,
+  mkdtempDisposableSync,
+  openAsBlob,
+  promises,
+};

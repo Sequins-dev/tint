@@ -69,6 +69,10 @@ declare module "node:url" {
     input: string | URL,
     options?: FileURLOptions,
   ): string;
+  export function fileURLToPathBuffer(
+    input: string | URL,
+    options?: FileURLOptions,
+  ): import("node:buffer").Buffer;
   export function pathToFileURL(input: string, options?: FileURLOptions): URL;
   export function urlToHttpOptions(input: URL): HttpOptions;
   export function domainToASCII(domain: string): string;
@@ -92,6 +96,7 @@ declare module "node:url" {
     URLSearchParams: typeof URLSearchParams;
     Url: typeof Url;
     fileURLToPath: typeof fileURLToPath;
+    fileURLToPathBuffer: typeof fileURLToPathBuffer;
     pathToFileURL: typeof pathToFileURL;
     urlToHttpOptions: typeof urlToHttpOptions;
     domainToASCII: typeof domainToASCII;

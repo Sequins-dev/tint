@@ -25,7 +25,7 @@ import {
   watch,
   type Watch,
 } from "./net-readiness.ts";
-import { codedError, invalidArgument } from "./coded-errors.ts";
+import { codedError, invalidArgument, outOfRange } from "./coded-errors.ts";
 import {
   netTurn,
   findAddresses,
@@ -1620,7 +1620,261 @@ export class SocketAddress {
   }
 }
 
+function parseIPv4ToBigInt(address: string): bigint | undefined {
+  const parts = address.split(".");
+  if (parts.length !== 4) return undefined;
+  let value = 0n;
+  for (let i = 0; i < 4; i++) {
+    const part = parts[i];
+    if (part === undefined || !/^\d+$/.test(part)) return undefined;
+    if (part.length > 1 && part[0] === "0") return undefined;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return undefined;
+    value = (value << 8n) | BigInt(octet);
+  }
+  return value;
+}
+
+function parseIPv6ToBigInt(address: string): bigint | undefined {
+  let input = address;
+  const zoneIdx = input.indexOf("%");
+  if (zoneIdx >= 0) input = input.slice(0, zoneIdx);
+  // Handle embedded IPv4 suffix (e.g. ::ffff:192.0.2.128)
+  const lastColon = input.lastIndexOf(":");
+  if (lastColon >= 0 && input.indexOf(".", lastColon) >= 0) {
+    const v4 = parseIPv4ToBigInt(input.slice(lastColon + 1));
+    if (v4 === undefined) return undefined;
+    const hi = Number((v4 >> 16n) & 0xffffn).toString(16);
+    const lo = Number(v4 & 0xffffn).toString(16);
+    input = input.slice(0, lastColon + 1) + hi + ":" + lo;
+  }
+  const halves = input.split("::");
+  if (halves.length > 2) return undefined;
+  const left =
+    halves[0] !== undefined && halves[0].length > 0 ? halves[0].split(":") : [];
+  const right =
+    halves.length === 2 && halves[1] !== undefined && halves[1].length > 0
+      ? halves[1].split(":")
+      : [];
+  if (halves.length === 1 && left.length !== 8) return undefined;
+  if (halves.length === 2 && left.length + right.length >= 8) return undefined;
+  const missing = 8 - left.length - right.length;
+  const groups: string[] = [];
+  for (let i = 0; i < left.length; i++) {
+    const g = left[i];
+    if (g !== undefined) groups.push(g);
+  }
+  for (let i = 0; i < missing; i++) groups.push("0");
+  for (let i = 0; i < right.length; i++) {
+    const g = right[i];
+    if (g !== undefined) groups.push(g);
+  }
+  if (groups.length !== 8) return undefined;
+  let value = 0n;
+  for (let i = 0; i < 8; i++) {
+    const g = groups[i];
+    if (g === undefined || !/^[0-9a-fA-F]{1,4}$/.test(g)) return undefined;
+    value = (value << 16n) | BigInt(Number.parseInt(g, 16));
+  }
+  return value;
+}
+
+interface ParsedBlockAddress {
+  readonly family: "ipv4" | "ipv6";
+  readonly value: bigint;
+  readonly raw: string;
+}
+
+function parseBlockAddress(
+  address: string | SocketAddress,
+  type?: string,
+): ParsedBlockAddress {
+  let raw: string;
+  let family: "ipv4" | "ipv6";
+  if (address instanceof SocketAddress) {
+    raw = address.address;
+    family = address.family === "ipv6" ? "ipv6" : "ipv4";
+  } else if (typeof address === "string") {
+    raw = address;
+    const requestedType = type === undefined ? "ipv4" : type.toLowerCase();
+    if (requestedType !== "ipv4" && requestedType !== "ipv6") {
+      throw invalidArgument("type", "'ipv4' or 'ipv6'", type);
+    }
+    family = requestedType === "ipv6" ? "ipv6" : "ipv4";
+  } else {
+    throw invalidArgument(
+      "address",
+      "of type string or an instance of SocketAddress",
+      address,
+    );
+  }
+  const value =
+    family === "ipv4" ? parseIPv4ToBigInt(raw) : parseIPv6ToBigInt(raw);
+  if (value === undefined) {
+    throw invalidArgument("address", "a valid " + family + " address", raw);
+  }
+  return { family, value, raw };
+}
+
+interface BlockListRule {
+  readonly family: "ipv4" | "ipv6";
+  readonly start: bigint;
+  readonly end: bigint;
+  readonly label: string;
+}
+
+export class BlockList {
+  #rules: BlockListRule[] = [];
+
+  static isBlockList(value: unknown): value is BlockList {
+    return value instanceof BlockList;
+  }
+
+  addAddress(
+    address: string | SocketAddress,
+    type: "ipv4" | "ipv6" = "ipv4",
+  ): void {
+    const parsed = parseBlockAddress(address, type);
+    const familyLabel = parsed.family === "ipv4" ? "IPv4" : "IPv6";
+    this.#rules.push({
+      family: parsed.family,
+      start: parsed.value,
+      end: parsed.value,
+      label: "Address: " + familyLabel + " " + parsed.raw,
+    });
+  }
+
+  addRange(
+    start: string | SocketAddress,
+    end: string | SocketAddress,
+    type: "ipv4" | "ipv6" = "ipv4",
+  ): void {
+    const startParsed = parseBlockAddress(start, type);
+    const endParsed = parseBlockAddress(end, startParsed.family);
+    if (startParsed.family !== endParsed.family) {
+      throw invalidArgument("end", "same address family as start", end);
+    }
+    if (startParsed.value > endParsed.value) {
+      throw codedError(
+        new RangeError(
+          "Start address must be less than or equal to end address",
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
+    const familyLabel = startParsed.family === "ipv4" ? "IPv4" : "IPv6";
+    this.#rules.push({
+      family: startParsed.family,
+      start: startParsed.value,
+      end: endParsed.value,
+      label:
+        "Range: " + familyLabel + " " + startParsed.raw + "-" + endParsed.raw,
+    });
+  }
+
+  addSubnet(
+    network: string | SocketAddress,
+    prefix: number,
+    type: "ipv4" | "ipv6" = "ipv4",
+  ): void {
+    const parsed = parseBlockAddress(network, type);
+    const bits = parsed.family === "ipv4" ? 32 : 128;
+    if (
+      typeof prefix !== "number" ||
+      !Number.isInteger(prefix) ||
+      prefix < 0 ||
+      prefix > bits
+    ) {
+      throw outOfRange("prefix", ">= 0 && <= " + String(bits), prefix);
+    }
+    const shift = BigInt(bits - prefix);
+    const allOnes = (1n << BigInt(bits)) - 1n;
+    const hostMask = shift === 0n ? 0n : (1n << shift) - 1n;
+    const netMask = allOnes ^ hostMask;
+    const start = parsed.value & netMask;
+    const end = start | hostMask;
+    const familyLabel = parsed.family === "ipv4" ? "IPv4" : "IPv6";
+    this.#rules.push({
+      family: parsed.family,
+      start,
+      end,
+      label: "Subnet: " + familyLabel + " " + parsed.raw + "/" + String(prefix),
+    });
+  }
+
+  check(
+    address: string | SocketAddress,
+    type: "ipv4" | "ipv6" = "ipv4",
+  ): boolean {
+    const parsed = parseBlockAddress(address, type);
+    for (let i = 0; i < this.#rules.length; i++) {
+      const rule = this.#rules[i];
+      if (rule === undefined) continue;
+      if (rule.family === parsed.family) {
+        if (parsed.value >= rule.start && parsed.value <= rule.end) return true;
+      } else if (parsed.family === "ipv6" && rule.family === "ipv4") {
+        // Match IPv4-mapped IPv6 (::ffff:0:0/96) against IPv4 rules
+        const prefix96 = parsed.value >> 32n;
+        if (prefix96 === 0xffffn) {
+          const v4 = parsed.value & 0xffffffffn;
+          if (v4 >= rule.start && v4 <= rule.end) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  get rules(): string[] {
+    const out: string[] = [];
+    for (let i = 0; i < this.#rules.length; i++) {
+      const rule = this.#rules[i];
+      if (rule !== undefined) out.push(rule.label);
+    }
+    return out;
+  }
+
+  toJSON(): string[] {
+    return this.rules;
+  }
+
+  fromJSON(data: string | readonly string[]): void {
+    const list: unknown = typeof data === "string" ? JSON.parse(data) : data;
+    if (!Array.isArray(list)) {
+      throw invalidArgument("data", "a JSON array of BlockList rules", data);
+    }
+    for (let i = 0; i < list.length; i++) {
+      const item: unknown = list[i];
+      if (typeof item !== "string") continue;
+      const addrMatch = /^Address: (IPv4|IPv6) (.+)$/.exec(item);
+      if (addrMatch !== null) {
+        const fam = addrMatch[1] === "IPv6" ? "ipv6" : "ipv4";
+        const addr = addrMatch[2];
+        if (addr !== undefined) this.addAddress(addr, fam);
+        continue;
+      }
+      const rangeMatch = /^Range: (IPv4|IPv6) (.+)-(.+)$/.exec(item);
+      if (rangeMatch !== null) {
+        const fam = rangeMatch[1] === "IPv6" ? "ipv6" : "ipv4";
+        const s = rangeMatch[2];
+        const e = rangeMatch[3];
+        if (s !== undefined && e !== undefined) this.addRange(s, e, fam);
+        continue;
+      }
+      const subnetMatch = /^Subnet: (IPv4|IPv6) (.+)\/(\d+)$/.exec(item);
+      if (subnetMatch !== null) {
+        const fam = subnetMatch[1] === "IPv6" ? "ipv6" : "ipv4";
+        const netAddr = subnetMatch[2];
+        const prefixStr = subnetMatch[3];
+        if (netAddr !== undefined && prefixStr !== undefined) {
+          this.addSubnet(netAddr, Number(prefixStr), fam);
+        }
+      }
+    }
+  }
+}
+
 const net = {
+  BlockList,
   Socket,
   Server,
   SocketAddress,

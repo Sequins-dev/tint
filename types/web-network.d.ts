@@ -267,3 +267,11 @@ declare class EventSource extends EventTarget<EventSourceEvents> {
     ((this: EventSource, event: MessageEvent<string>) => unknown) | null;
   close(): void;
 }
+declare class Navigator {
+  readonly hardwareConcurrency: number;
+  readonly userAgent: string;
+  readonly language: string;
+  readonly languages: readonly string[];
+  readonly platform: string;
+}
+declare const navigator: Navigator;
