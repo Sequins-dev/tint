@@ -194,6 +194,8 @@ declare module "node:util" {
     | "isBooleanObject"
     | "isGeneratorFunction"
     | "isGeneratorObject"
+    | "isCryptoKey"
+    | "isKeyObject"
     | "isMapIterator"
     | "isModuleNamespaceObject"
     | "isNumberObject"

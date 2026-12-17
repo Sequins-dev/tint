@@ -28,6 +28,7 @@ import {
   createCodedRuntimeError,
   createBigIntValue,
   callObjectValueOrThrow,
+  constructObjectValueOrThrow,
   viewBigIntValue,
   createArrayFromList,
   createDataProperty,
@@ -43,6 +44,7 @@ import {
   installProgramArrayIntrinsics,
   isArrayValue,
   isCallableObject,
+  registeredSymbol,
   scriptBoolean,
   typedArrayElementWidth,
   wellKnownSymbol,
@@ -2052,6 +2054,132 @@ export const transcode: unknown = bufferExport(
   },
 );
 
+export const SlowBuffer: unknown = ((): RealmObject => {
+  const core = programRealmCore();
+  const makeSlow = (args: readonly unknown[]): unknown => {
+    const c = programRealmCore();
+    const bufObj = viewObjectValue(Buffer, c.object);
+    if (bufObj === undefined) throw "BUFFER_SLOW_INVARIANT";
+    const fn = getProperty<ScriptPropertyKey, unknown>(
+      bufObj,
+      "allocUnsafeSlow",
+      bufObj,
+      c.hooks,
+    );
+    return callObjectValueOrThrow(fn, Buffer, [args[0]], c.object, c.realm);
+  };
+  const ctor = createConstructorObject<ScriptPropertyKey, unknown>(
+    core.realm.functionPrototype,
+    (_receiver, args): unknown => makeSlow(args),
+    (args, _target): unknown => makeSlow(args),
+    core.realm.executionContext,
+  );
+  builtinFunctionMetadata(ctor, "SlowBuffer", 1, core.hooks);
+  return ctor;
+})();
+
+export const atob: unknown = bufferExport(
+  "atob",
+  1,
+  (_receiver, args): unknown => {
+    const core = programRealmCore();
+    const fn = getProperty<ScriptPropertyKey, unknown>(
+      core.object,
+      "atob",
+      core.object,
+      core.hooks,
+    );
+    return callObjectValueOrThrow(
+      fn,
+      undefined,
+      [args[0]],
+      core.object,
+      core.realm,
+    );
+  },
+);
+
+export const btoa: unknown = bufferExport(
+  "btoa",
+  1,
+  (_receiver, args): unknown => {
+    const core = programRealmCore();
+    const fn = getProperty<ScriptPropertyKey, unknown>(
+      core.object,
+      "btoa",
+      core.object,
+      core.hooks,
+    );
+    return callObjectValueOrThrow(
+      fn,
+      undefined,
+      [args[0]],
+      core.object,
+      core.realm,
+    );
+  },
+);
+
+function lazyGlobalConstructor(name: string, length: number): RealmObject {
+  const core = programRealmCore();
+  const ctor = createConstructorObject<ScriptPropertyKey, unknown>(
+    core.realm.functionPrototype,
+    (_receiver, args): unknown => {
+      const c = programRealmCore();
+      const target = getProperty<ScriptPropertyKey, unknown>(
+        c.object,
+        name,
+        c.object,
+        c.hooks,
+      );
+      return callObjectValueOrThrow(target, undefined, args, c.object, c.realm);
+    },
+    (args, _target): unknown => {
+      const c = programRealmCore();
+      const target = getProperty<ScriptPropertyKey, unknown>(
+        c.object,
+        name,
+        c.object,
+        c.hooks,
+      );
+      return constructObjectValueOrThrow(c.realm, target, args, c.object);
+    },
+    core.realm.executionContext,
+  );
+  builtinFunctionMetadata(ctor, name, length, core.hooks);
+  return ctor;
+}
+
+export const Blob: unknown = lazyGlobalConstructor("Blob", 0);
+
+export const File: unknown = lazyGlobalConstructor("File", 2);
+
+export const resolveObjectURL: unknown = bufferExport(
+  "resolveObjectURL",
+  1,
+  (_receiver, args): unknown => {
+    const core = programRealmCore();
+    const sym = registeredSymbol(
+      core.realm.symbolRegistry,
+      "tint.web.resolveBlobURL",
+    );
+    const resolver = getProperty<ScriptPropertyKey, unknown>(
+      core.object,
+      sym,
+      core.object,
+      core.hooks,
+    );
+    if (resolver === undefined) return undefined;
+    return callObjectValueOrThrow(
+      resolver,
+      undefined,
+      [args[0]],
+      core.object,
+      core.realm,
+    );
+  },
+);
+
 const bufferModule = createObject<ScriptPropertyKey, unknown>(
   programRealmCore().realm.objectPrototype,
 );
@@ -2060,6 +2188,42 @@ createDataProperty<ScriptPropertyKey, unknown>(
   bufferModule,
   "Buffer",
   Buffer,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "SlowBuffer",
+  SlowBuffer,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "atob",
+  atob,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "btoa",
+  btoa,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "Blob",
+  Blob,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "File",
+  File,
+  moduleHooks,
+);
+createDataProperty<ScriptPropertyKey, unknown>(
+  bufferModule,
+  "resolveObjectURL",
+  resolveObjectURL,
   moduleHooks,
 );
 createDataProperty<ScriptPropertyKey, unknown>(

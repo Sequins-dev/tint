@@ -43,6 +43,7 @@ declare module "node:timers" {
   export const clearInterval: typeof globalThis.clearInterval;
   export const setImmediate: typeof globalThis.setImmediate;
   export const clearImmediate: typeof globalThis.clearImmediate;
+  export const promises: typeof import("node:timers/promises");
   const timers: {
     setTimeout: typeof setTimeout;
     setInterval: typeof setInterval;
@@ -50,6 +51,7 @@ declare module "node:timers" {
     clearInterval: typeof clearInterval;
     setImmediate: typeof setImmediate;
     clearImmediate: typeof clearImmediate;
+    promises: typeof promises;
   };
   export default timers;
 }

@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { Socket, Server as NetServer, connect as tcp, isIP } from "./net.ts";
 import { EventEmitter, addAbortListener } from "./events.ts";
 import type { Completion, WritevChunk } from "./stream.ts";
-import { abortError, invalidArgument } from "./coded-errors.ts";
+import { abortError, codedError, invalidArgument } from "./coded-errors.ts";
 import {
   SecureContext,
   NativeTLS,
@@ -881,6 +881,55 @@ export function connect(
     throw failure;
   }
 }
+export const DEFAULT_CIPHERS =
+  "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
+export const CLIENT_RENEG_LIMIT = 3;
+export const CLIENT_RENEG_WINDOW = 600;
+
+let defaultCACertificates: string[] = [...rootCertificates];
+
+export function getCACertificates(
+  type: "default" | "system" | "bundled" | "extra" = "default",
+): string[] {
+  if (type === "default") return [...defaultCACertificates];
+  if (type === "bundled" || type === "system") return [...rootCertificates];
+  if (type === "extra") return [];
+  throw codedError(
+    new TypeError(
+      'The argument "type" must be one of "default", "system", "bundled", or "extra". Received ' +
+        String(type),
+    ),
+    "ERR_INVALID_ARG_VALUE",
+  );
+}
+
+export function setDefaultCACertificates(
+  certs: Iterable<string | ArrayBufferView>,
+): void {
+  if (certs === null || certs === undefined || typeof certs !== "object") {
+    throw invalidArgument("certs", "an iterable of strings or Buffers", certs);
+  }
+  const next: string[] = [];
+  for (const cert of certs) {
+    if (typeof cert === "string") {
+      next.push(cert);
+    } else if (ArrayBuffer.isView(cert)) {
+      next.push(
+        Buffer.from(cert.buffer, cert.byteOffset, cert.byteLength).toString(
+          "utf8",
+        ),
+      );
+    } else {
+      throw invalidArgument(
+        "certs",
+        "an iterable of strings or ArrayBufferViews",
+        cert,
+      );
+    }
+  }
+  defaultCACertificates = next;
+}
+
 export default {
   TLSSocket,
   Server,
@@ -890,8 +939,13 @@ export default {
   createSecureContext,
   checkServerIdentity,
   getCiphers,
+  getCACertificates,
+  setDefaultCACertificates,
+  DEFAULT_CIPHERS,
   DEFAULT_MIN_VERSION,
   DEFAULT_MAX_VERSION,
   DEFAULT_ECDH_CURVE,
+  CLIENT_RENEG_LIMIT,
+  CLIENT_RENEG_WINDOW,
   rootCertificates,
 };

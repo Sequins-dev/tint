@@ -88,6 +88,7 @@ export const nodeBuiltins: {
   readonly assertStrict: SourceNodeBuiltin;
   readonly buffer: SourceNodeBuiltin;
   readonly console: SourceNodeBuiltin;
+  readonly constants: SourceNodeBuiltin;
   readonly childProcess: SourceNodeBuiltin;
   readonly tty: SourceNodeBuiltin;
 
@@ -121,6 +122,7 @@ export const nodeBuiltins: {
   readonly streamPromises: SourceNodeBuiltin;
   readonly streamWeb: SourceNodeBuiltin;
   readonly stringDecoder: SourceNodeBuiltin;
+  readonly sys: SourceNodeBuiltin;
   readonly timers: SourceNodeBuiltin;
   readonly test: SourceNodeBuiltin;
   readonly timersPromises: SourceNodeBuiltin;
@@ -156,6 +158,12 @@ export const nodeBuiltins: {
     realmExports: [
       "default",
       "Buffer",
+      "SlowBuffer",
+      "atob",
+      "btoa",
+      "Blob",
+      "File",
+      "resolveObjectURL",
       "constants",
       "kMaxLength",
       "kStringMaxLength",
@@ -168,6 +176,10 @@ export const nodeBuiltins: {
   console: {
     specifier: "node:console",
     source: "packages/native-runtime/src/node/console.ts",
+  },
+  constants: {
+    specifier: "node:constants",
+    source: "packages/native-runtime/src/node/constants.ts",
   },
   crypto: {
     specifier: "node:crypto",
@@ -331,6 +343,10 @@ export const nodeBuiltins: {
     specifier: "node:string_decoder",
     source: "packages/native-runtime/src/node/string-decoder.ts",
   },
+  sys: {
+    specifier: "node:sys",
+    source: "packages/native-runtime/src/node/sys.ts",
+  },
   test: {
     specifier: "node:test",
     source: "packages/native-runtime/src/node/test.ts",
@@ -396,6 +412,8 @@ export const nodeBuiltins: {
       "isUint32Array",
       "isWeakMap",
       "isWeakSet",
+      "isKeyObject",
+      "isCryptoKey",
     ],
   },
   workers: { specifier: "node:worker_threads" },
@@ -409,6 +427,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.assertStrict,
   nodeBuiltins.buffer,
   nodeBuiltins.console,
+  nodeBuiltins.constants,
   nodeBuiltins.crypto,
   nodeBuiltins.events,
   nodeBuiltins.ffi,
@@ -442,6 +461,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.streamPromises,
   nodeBuiltins.streamWeb,
   nodeBuiltins.stringDecoder,
+  nodeBuiltins.sys,
   nodeBuiltins.test,
   nodeBuiltins.timers,
   nodeBuiltins.timersPromises,

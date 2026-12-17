@@ -60,6 +60,8 @@ export const networkGlobals: readonly string[] = [
   "FileReader",
   "FormData",
   "URLPattern",
+  "Navigator",
+  "navigator",
   "CloseEvent",
 ];
 

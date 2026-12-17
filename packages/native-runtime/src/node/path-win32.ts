@@ -14,3 +14,4 @@ export const basename = win32.basename;
 export const extname = win32.extname;
 export const format = win32.format;
 export const parse = win32.parse;
+export const matchesGlob = win32.matchesGlob;

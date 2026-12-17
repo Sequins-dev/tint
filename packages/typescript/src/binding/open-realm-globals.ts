@@ -405,6 +405,22 @@ export const openRealmGlobals: readonly OpenRealmGlobal[] = [
     prelude: "network",
   },
   {
+    name: "Navigator",
+    kind: "callable",
+    installer: "",
+    typeName: true,
+    eventLoop: true,
+    prelude: "network",
+  },
+  {
+    name: "navigator",
+    kind: "value",
+    installer: "",
+    typeName: false,
+    eventLoop: true,
+    prelude: "network",
+  },
+  {
     name: "CloseEvent",
     kind: "callable",
     installer: "",

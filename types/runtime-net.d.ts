@@ -184,6 +184,24 @@ declare module "node:net" {
     readonly flowlabel: number;
     static parse(input: string): SocketAddress | undefined;
   }
+  export class BlockList {
+    static isBlockList(value: unknown): value is BlockList;
+    addAddress(address: string | SocketAddress, type?: "ipv4" | "ipv6"): void;
+    addRange(
+      start: string | SocketAddress,
+      end: string | SocketAddress,
+      type?: "ipv4" | "ipv6",
+    ): void;
+    addSubnet(
+      network: string | SocketAddress,
+      prefix: number,
+      type?: "ipv4" | "ipv6",
+    ): void;
+    check(address: string | SocketAddress, type?: "ipv4" | "ipv6"): boolean;
+    readonly rules: string[];
+    toJSON(): string[];
+    fromJSON(data: string | readonly string[]): void;
+  }
   const net: Omit<typeof import("node:net"), "default">;
   export default net;
 }

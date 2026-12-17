@@ -14,3 +14,4 @@ export const basename = posix.basename;
 export const extname = posix.extname;
 export const format = posix.format;
 export const parse = posix.parse;
+export const matchesGlob = posix.matchesGlob;

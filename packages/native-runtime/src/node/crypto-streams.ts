@@ -5854,6 +5854,26 @@ Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, {
   enumerable: false,
   configurable: true,
 });
+Object.defineProperty(
+  CryptoKey.prototype,
+  Symbol.for("tint.crypto.CryptoKey"),
+  {
+    value: true,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  },
+);
+Object.defineProperty(
+  KeyObject.prototype,
+  Symbol.for("tint.crypto.KeyObject"),
+  {
+    value: true,
+    writable: false,
+    enumerable: false,
+    configurable: true,
+  },
+);
 Object.defineProperty(SubtleCrypto.prototype, Symbol.toStringTag, {
   value: "SubtleCrypto",
   writable: false,

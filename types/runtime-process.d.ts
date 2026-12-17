@@ -94,6 +94,30 @@ declare module "node:process" {
   export function getgroups(): number[];
   export function abort(): never;
   export function exit(code?: number | string | null): never;
+  export function reallyExit(code?: number | string | null): never;
+  export function loadEnvFile(path?: string | URL | Uint8Array): void;
+  export function getBuiltinModule(id: string): unknown;
+  export function setUncaughtExceptionCaptureCallback(
+    fn: ((err: unknown) => void) | null,
+  ): void;
+  export function hasUncaughtExceptionCaptureCallback(): boolean;
+  export function setSourceMapsEnabled(val: boolean): void;
+  export function getActiveResourcesInfo(): string[];
+  export function constrainedMemory(): number;
+  export function availableMemory(): number;
+  export const features: Readonly<{
+    inspector: boolean;
+    debug: boolean;
+    uv: boolean;
+    ipv6: boolean;
+    tls_alpn: boolean;
+    tls_sni: boolean;
+    tls_ocsp: boolean;
+    tls: boolean;
+    cached_builtins: boolean;
+    require_module: boolean;
+    typescript: string;
+  }>;
   export function uptime(): number;
   export const hrtime: HrtimeFn;
   export const memoryUsage: MemoryUsageFn;
@@ -173,6 +197,17 @@ declare module "node:process" {
     getgroups: typeof getgroups;
     abort: typeof abort;
     exit: typeof exit;
+    reallyExit: typeof reallyExit;
+    loadEnvFile: typeof loadEnvFile;
+    getBuiltinModule: typeof getBuiltinModule;
+    setUncaughtExceptionCaptureCallback: typeof setUncaughtExceptionCaptureCallback;
+    hasUncaughtExceptionCaptureCallback: typeof hasUncaughtExceptionCaptureCallback;
+    readonly sourceMapsEnabled: boolean;
+    setSourceMapsEnabled: typeof setSourceMapsEnabled;
+    getActiveResourcesInfo: typeof getActiveResourcesInfo;
+    constrainedMemory: typeof constrainedMemory;
+    availableMemory: typeof availableMemory;
+    features: typeof features;
     uptime: typeof uptime;
     hrtime: typeof hrtime;
     memoryUsage: typeof memoryUsage;

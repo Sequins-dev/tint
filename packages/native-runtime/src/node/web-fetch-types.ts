@@ -2141,6 +2141,45 @@ if (typeof URL === "function") {
     });
   }
 }
+Object.defineProperty(globalThis, Symbol.for("tint.web.resolveBlobURL"), {
+  value(url: unknown): Blob | undefined {
+    return typeof url === "string" ? resolveBlobURL(url) : undefined;
+  },
+  writable: true,
+  enumerable: false,
+  configurable: true,
+});
+
+// ---------------------------------------------------------------------------
+// Navigator (WinterTC / Node.js v21+ global)
+// ---------------------------------------------------------------------------
+let navigatorConstructAllowed = false;
+export class Navigator {
+  constructor() {
+    if (!navigatorConstructAllowed) {
+      throw new TypeError("Illegal constructor");
+    }
+  }
+  get hardwareConcurrency(): number {
+    return 4;
+  }
+  get userAgent(): string {
+    return "Node.js/26";
+  }
+  get language(): string {
+    return "en-US";
+  }
+  get languages(): readonly string[] {
+    return Object.freeze(["en-US"]);
+  }
+  get platform(): string {
+    return "MacIntel";
+  }
+}
+defineStringTag(Navigator, "Navigator");
+navigatorConstructAllowed = true;
+export const navigator: Navigator = new Navigator();
+navigatorConstructAllowed = false;
 
 // ---------------------------------------------------------------------------
 // FileReader (W3C File API)

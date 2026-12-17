@@ -2,6 +2,12 @@ import { Buffer } from "node:buffer";
 import { abortError } from "./coded-errors.ts";
 import { EventEmitter } from "./events.ts";
 import {
+  globAsync as glob,
+  mkdtempDisposable,
+  type AsyncDisposableTempDir,
+  type GlobOptions,
+} from "./fs-extras.ts";
+import {
   constants as fsConstants,
   fsInvalidArgType,
   integer,
@@ -861,6 +867,12 @@ export function open(
 }
 
 export const constants = sync.constants;
+export {
+  glob,
+  mkdtempDisposable,
+  type AsyncDisposableTempDir,
+  type GlobOptions,
+};
 
 export default {
   constants,
@@ -875,6 +887,8 @@ export default {
   access,
   mkdir,
   mkdtemp,
+  mkdtempDisposable,
+  glob,
   opendir,
   readdir,
   rmdir,

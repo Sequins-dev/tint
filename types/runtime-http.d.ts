@@ -254,6 +254,10 @@ declare module "node:http" {
   export const STATUS_CODES: Record<number, string | undefined>;
   export const maxHeaderSize: number;
   export const globalAgent: Agent;
+  export function setMaxIdleHTTPParsers(max: number): void;
+  export const WebSocket: unknown;
+  export const CloseEvent: unknown;
+  export const MessageEvent: unknown;
   const http: Omit<typeof import("node:http"), "default">;
   export default http;
 }

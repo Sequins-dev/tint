@@ -112,6 +112,51 @@ declare module "node:module" {
   ): EnableCompileCacheResult;
   export function getCompileCacheDir(): string | undefined;
   export function flushCompileCache(): void;
+  export function syncBuiltinESMExports(): void;
+  export const globalPaths: string[];
+  export function findPackageJSON(
+    specifier: string | URL,
+    base?: string | URL,
+  ): string | undefined;
+  export interface NodeRequireResolve {
+    (id: string, options?: { paths?: string[] }): string;
+    paths(request: string): string[] | null;
+  }
+  export interface NodeRequire {
+    (id: string): unknown;
+    resolve: NodeRequireResolve;
+    cache: Record<string, unknown>;
+    extensions: Record<string, unknown>;
+    main: unknown;
+  }
+  export function createRequire(filename: string | URL): NodeRequire;
+  export class Module {
+    id: string;
+    path: string;
+    exports: Record<string, unknown>;
+    filename: string | null;
+    loaded: boolean;
+    children: Module[];
+    paths: string[];
+    constructor(id?: string, parent?: Module | null);
+    static builtinModules: typeof builtinModules;
+    static isBuiltin: typeof isBuiltin;
+    static registerHooks: typeof registerHooks;
+    static register: typeof register;
+    static SourceMap: typeof SourceMap;
+    static findSourceMap: typeof findSourceMap;
+    static constants: typeof constants;
+    static enableCompileCache: typeof enableCompileCache;
+    static getCompileCacheDir: typeof getCompileCacheDir;
+    static flushCompileCache: typeof flushCompileCache;
+    static getSourceMapsSupport: typeof getSourceMapsSupport;
+    static setSourceMapsSupport: typeof setSourceMapsSupport;
+    static syncBuiltinESMExports: typeof syncBuiltinESMExports;
+    static findPackageJSON: typeof findPackageJSON;
+    static createRequire: typeof createRequire;
+    static globalPaths: typeof globalPaths;
+    static Module: typeof Module;
+  }
   export const constants: Readonly<{
     compileCacheStatus: Readonly<{
       FAILED: 0;
@@ -121,6 +166,7 @@ declare module "node:module" {
     }>;
   }>;
   const module: {
+    Module: typeof Module;
     builtinModules: typeof builtinModules;
     isBuiltin: typeof isBuiltin;
     registerHooks: typeof registerHooks;
@@ -132,6 +178,10 @@ declare module "node:module" {
     enableCompileCache: typeof enableCompileCache;
     getCompileCacheDir: typeof getCompileCacheDir;
     flushCompileCache: typeof flushCompileCache;
+    syncBuiltinESMExports: typeof syncBuiltinESMExports;
+    findPackageJSON: typeof findPackageJSON;
+    createRequire: typeof createRequire;
+    globalPaths: typeof globalPaths;
     constants: typeof constants;
   };
   export default module;

@@ -13,9 +13,11 @@ export {
   FileReader,
   FormData,
   Headers,
+  Navigator,
   Request,
   Response,
   URLPattern,
+  navigator,
 } from "./web-fetch-types.ts";
 export { fetch } from "./web-fetch.ts";
 export { WebSocket } from "./web-socket.ts";

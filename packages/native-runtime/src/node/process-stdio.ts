@@ -56,6 +56,8 @@ import {
 } from "./scheduling.ts";
 import { isatty, ReadStream, WriteStream } from "./tty.ts";
 import { monotonicMilliseconds } from "../intrinsics/clock.ts";
+import { readFileSync } from "./fs-sync.ts";
+import type { PathLike } from "./fs-common.ts";
 
 export interface EmitWarningOptions {
   readonly type?: string;
@@ -598,6 +600,211 @@ export function abort(): never {
   throw new Error("unreachable after abort");
 }
 
+export function reallyExit(code?: number | string | null): never {
+  const validated =
+    code === undefined ? getStoredExitCode() : validateExitCode(code);
+  const exitStatus = validated === undefined ? 0 : validated;
+  terminateProcess(exitStatus);
+  throw new Error("unreachable after reallyExit");
+}
+
+function parseDotEnvContent(content: string): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
+  const text = content.charCodeAt(0) === 0xfeff ? content.slice(1) : content;
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    // Skip leading whitespace and blank lines
+    while (
+      pos < len &&
+      (text[pos] === " " ||
+        text[pos] === "\t" ||
+        text[pos] === "\r" ||
+        text[pos] === "\n")
+    ) {
+      pos++;
+    }
+    if (pos >= len) break;
+    // Comment line
+    if (text[pos] === "#") {
+      while (pos < len && text[pos] !== "\n") pos++;
+      continue;
+    }
+    // Find end of line for key
+    const lineStart = pos;
+    let eqPos = -1;
+    let nlPos = pos;
+    while (nlPos < len && text[nlPos] !== "\n" && text[nlPos] !== "\r") {
+      if (eqPos < 0 && text[nlPos] === "=") eqPos = nlPos;
+      nlPos++;
+    }
+    if (eqPos < 0) {
+      pos = nlPos + 1;
+      continue;
+    }
+    let key = text.slice(lineStart, eqPos).trim();
+    if (key.startsWith("export ") || key.startsWith("export\t")) {
+      key = key.slice(7).trim();
+    }
+    if (key.length === 0) {
+      pos = nlPos + 1;
+      continue;
+    }
+    let valPos = eqPos + 1;
+    while (valPos < len && (text[valPos] === " " || text[valPos] === "\t")) {
+      valPos++;
+    }
+    const quote = valPos < len ? text[valPos] : "";
+    let value = "";
+    if (quote === '"' || quote === "'" || quote === "`") {
+      valPos++;
+      let out = "";
+      while (valPos < len && text[valPos] !== quote) {
+        if (quote === '"' && text[valPos] === "\\" && valPos + 1 < len) {
+          const next = text[valPos + 1];
+          if (next === "n") out += "\n";
+          else if (next === "r") out += "\r";
+          else if (next === "t") out += "\t";
+          else if (next === '"') out += '"';
+          else if (next === "\\") out += "\\";
+          else out += "\\" + next;
+          valPos += 2;
+        } else {
+          out += text[valPos];
+          valPos++;
+        }
+      }
+      if (valPos < len && text[valPos] === quote) valPos++;
+      // Advance to end of line after closing quote
+      while (valPos < len && text[valPos] !== "\n") valPos++;
+      pos = valPos + 1;
+      value = out;
+    } else {
+      let raw = text.slice(valPos, nlPos);
+      // Strip inline comment preceded by whitespace or at start
+      const hashIdx = raw.indexOf("#");
+      if (hashIdx === 0) {
+        raw = "";
+      } else if (hashIdx > 0) {
+        for (let i = 0; i < raw.length; i++) {
+          if (
+            raw[i] === "#" &&
+            (i === 0 || raw[i - 1] === " " || raw[i - 1] === "\t")
+          ) {
+            raw = raw.slice(0, i);
+            break;
+          }
+        }
+      }
+      value = raw.trim();
+      pos = nlPos + 1;
+    }
+    entries.push([key, value]);
+  }
+  return entries;
+}
+
+export function loadEnvFile(path: PathLike = ".env"): void {
+  const raw = readFileSync(path, "utf8");
+  const text = typeof raw === "string" ? raw : String(raw);
+  const pairs = parseDotEnvContent(text);
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    if (pair === undefined) continue;
+    const key = pair[0];
+    const value = pair[1];
+    if (env[key] === undefined) {
+      env[key] = value;
+    }
+  }
+}
+
+let uncaughtExceptionCaptureCallback: ((err: unknown) => void) | null = null;
+
+export function setUncaughtExceptionCaptureCallback(
+  fn: ((err: unknown) => void) | null,
+): void {
+  if (fn === null) {
+    uncaughtExceptionCaptureCallback = null;
+    return;
+  }
+  if (typeof fn !== "function") {
+    throw invalidArgument("fn", "a function or null", fn);
+  }
+  if (uncaughtExceptionCaptureCallback !== null) {
+    throw codedError(
+      new Error(
+        "process.setUncaughtExceptionCaptureCallback() was called while a capture callback was already set",
+      ),
+      "ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET",
+    );
+  }
+  uncaughtExceptionCaptureCallback = fn;
+}
+
+export function hasUncaughtExceptionCaptureCallback(): boolean {
+  return uncaughtExceptionCaptureCallback !== null;
+}
+
+let sourceMapsEnabledFlag = false;
+
+export function setSourceMapsEnabled(val: boolean): void {
+  if (typeof val !== "boolean") {
+    throw invalidArgument("val", "of type boolean", val);
+  }
+  sourceMapsEnabledFlag = val;
+}
+
+export function getActiveResourcesInfo(): string[] {
+  const resources: string[] = [];
+  if (activeSignalWatches.size > 0) {
+    for (let i = 0; i < activeSignalWatches.size; i++) {
+      resources.push("SignalWrap");
+    }
+  }
+  return resources;
+}
+
+export function constrainedMemory(): number {
+  return 0;
+}
+
+export function availableMemory(): number {
+  const rss = residentMemoryBytes();
+  return rss > 0 ? rss : 0;
+}
+
+export const features = Object.freeze({
+  inspector: false,
+  debug: false,
+  uv: false,
+  ipv6: true,
+  tls_alpn: true,
+  tls_sni: true,
+  tls_ocsp: false,
+  tls: true,
+  cached_builtins: true,
+  require_module: true,
+  typescript: "strip",
+});
+
+export function getBuiltinModule(id: string): unknown {
+  if (typeof id !== "string") return undefined;
+  const bare = id.startsWith("node:") ? id.slice(5) : id;
+  if (bare === "process") return processWithStdio;
+  const reg: unknown = Reflect.get(
+    globalThis,
+    Symbol.for("tint.node.builtinRegistry"),
+  );
+  if (reg instanceof Map) {
+    if (reg.has(id)) return reg.get(id);
+    if (reg.has(bare)) return reg.get(bare);
+    const prefixed = "node:" + bare;
+    if (reg.has(prefixed)) return reg.get(prefixed);
+  }
+  return undefined;
+}
+
 export function emitWarning(
   warning: string | Error,
   typeOrOptions?: string | EmitWarningOptions,
@@ -697,6 +904,14 @@ Object.defineProperty(process, "exitCode", {
   },
 });
 
+Object.defineProperty(process, "sourceMapsEnabled", {
+  enumerable: true,
+  configurable: true,
+  get(): boolean {
+    return sourceMapsEnabledFlag;
+  },
+});
+
 const processWithStdio = Object.assign(process, {
   env,
   stdin,
@@ -715,6 +930,16 @@ const processWithStdio = Object.assign(process, {
   getegid,
   getgroups,
   abort,
+  reallyExit,
+  loadEnvFile,
+  getBuiltinModule,
+  setUncaughtExceptionCaptureCallback,
+  hasUncaughtExceptionCaptureCallback,
+  setSourceMapsEnabled,
+  getActiveResourcesInfo,
+  constrainedMemory,
+  availableMemory,
+  features,
   emitWarning,
 });
 setProcessWarningEmitter(

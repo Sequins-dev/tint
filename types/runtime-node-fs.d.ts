@@ -878,6 +878,39 @@ declare module "node:fs" {
     path: PathLike,
     listener?: StatListener | BigIntStatListener,
   ): void;
+  export interface GlobOptions {
+    readonly cwd?: PathLike;
+    readonly exclude?:
+      ((entry: string | Dirent) => boolean) | readonly string[];
+    readonly withFileTypes?: boolean;
+  }
+  export interface DisposableTempDir {
+    readonly path: string;
+    remove(): void;
+    [Symbol.dispose](): void;
+  }
+  export function globSync(
+    pattern: string | readonly string[],
+    options?: GlobOptions,
+  ): (string | Dirent)[];
+  export function glob(
+    pattern: string | readonly string[],
+    callback: (err: Error | null, matches: (string | Dirent)[]) => void,
+  ): void;
+  export function glob(
+    pattern: string | readonly string[],
+    options: GlobOptions,
+    callback: (err: Error | null, matches: (string | Dirent)[]) => void,
+  ): void;
+  export function mkdtempDisposableSync(
+    prefix: PathLike,
+    options?: string | { readonly encoding?: string | null },
+  ): DisposableTempDir;
+  export function openAsBlob(
+    path: PathLike,
+    options?: { readonly type?: string },
+  ): Promise<Blob>;
+  export { ReadStream as FileReadStream, WriteStream as FileWriteStream };
   export const promises: typeof import("node:fs/promises").default;
   const fs: Omit<typeof import("node:fs"), "default">;
   export default fs;

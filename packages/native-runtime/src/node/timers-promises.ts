@@ -1,13 +1,13 @@
 import { abortError, invalidArgument } from "./coded-errors.ts";
 import { addAbortListener } from "./events.ts";
-import {
-  setTimeout as startTimeout,
-  clearTimeout as stopTimeout,
-  setInterval as startInterval,
-  clearInterval as stopInterval,
-  setImmediate as startImmediate,
-  clearImmediate as stopImmediate,
-} from "./timers.ts";
+import { schedulingFunction } from "./scheduling.ts";
+
+const startTimeout = globalThis.setTimeout;
+const stopTimeout = globalThis.clearTimeout;
+const startInterval = globalThis.setInterval;
+const stopInterval = globalThis.clearInterval;
+const startImmediate = schedulingFunction("setImmediate");
+const stopImmediate = schedulingFunction("clearImmediate");
 
 export interface TimerOptions {
   readonly signal?: AbortSignal;

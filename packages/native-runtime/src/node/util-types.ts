@@ -5,6 +5,7 @@ import {
   createArrayFromList,
   createObject,
   exoticSlots,
+  getProperty,
   hasPrototype,
   objectFlagExtensible,
   programRealmCore,
@@ -312,6 +313,37 @@ export const isUint32Array: unknown = typedArrayPredicate(
 export const isWeakMap: unknown = weakCollectionPredicate("isWeakMap", "map");
 export const isWeakSet: unknown = weakCollectionPredicate("isWeakSet", "set");
 
+const keyObjectBrandSymbol = registeredSymbol(
+  programRealmCore().realm.symbolRegistry,
+  "tint.crypto.KeyObject",
+);
+const cryptoKeyBrandSymbol = registeredSymbol(
+  programRealmCore().realm.symbolRegistry,
+  "tint.crypto.CryptoKey",
+);
+export const isKeyObject: unknown = predicate("isKeyObject", (object) => {
+  const c = programRealmCore();
+  return (
+    getProperty<ScriptPropertyKey, unknown>(
+      object,
+      keyObjectBrandSymbol,
+      object,
+      c.hooks,
+    ) === true
+  );
+});
+export const isCryptoKey: unknown = predicate("isCryptoKey", (object) => {
+  const c = programRealmCore();
+  return (
+    getProperty<ScriptPropertyKey, unknown>(
+      object,
+      cryptoKeyBrandSymbol,
+      object,
+      c.hooks,
+    ) === true
+  );
+});
+
 const core = programRealmCore();
 const typesModule = createObject<ScriptPropertyKey, unknown>(
   core.realm.objectPrototype,
@@ -360,6 +392,8 @@ publish("isUint16Array", isUint16Array);
 publish("isUint32Array", isUint32Array);
 publish("isWeakMap", isWeakMap);
 publish("isWeakSet", isWeakSet);
+publish("isKeyObject", isKeyObject);
+publish("isCryptoKey", isCryptoKey);
 
 const previewModule = createObject<ScriptPropertyKey, unknown>(
   core.realm.objectPrototype,
