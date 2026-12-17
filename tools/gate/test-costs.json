@@ -131,6 +131,7 @@
   "tools/node-http-tls-perf.test.ts": 5,
   "tools/node-http.test.ts": 7,
   "tools/node-http2.test.ts": 1213,
+  "tools/node-modern-additions.test.ts": 300,
   "tools/node-module-runtime.test.ts": 61,
   "tools/node-network.test.ts": 5,
   "tools/node-observability.test.ts": 1,

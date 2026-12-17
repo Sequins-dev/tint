@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { runNativeSuiteCase } from "./native-suite-runner.ts";
 
 const runtime = "packages/native-runtime/src/node/";
 
 const modernAdditionsSource = `
-import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import crypto, {
   getCipherInfo,
@@ -26,21 +25,46 @@ import v8, {
   startupSnapshot,
 } from "node:v8";
 
+function eq(actual: unknown, expected: unknown, label?: string): void {
+  if (!Object.is(actual, expected)) {
+    throw new Error(
+      (label ? label + ": " : "") +
+        "expected " +
+        String(expected) +
+        ", got " +
+        String(actual),
+    );
+  }
+}
+
+function ok(value: unknown, label?: string): void {
+  if (!value) {
+    throw new Error("expected truthy" + (label ? ": " + label : ""));
+  }
+}
+
+function arrayEq(actual: readonly unknown[], expected: readonly unknown[]): void {
+  eq(actual.length, expected.length, "array length");
+  for (let i = 0; i < expected.length; i += 1) {
+    eq(actual[i], expected[i], "array[" + String(i) + "]");
+  }
+}
+
 export async function run(): Promise<number> {
   // 1. node:crypto getCipherInfo, generateKeySync, generateKey
   const aesInfo = getCipherInfo("aes-256-gcm");
-  assert.ok(aesInfo !== undefined);
-  assert.ok(aesInfo.name.includes("aes") && aesInfo.name.includes("gcm"));
-  assert.equal(aesInfo.keyLength, 32);
-  assert.equal(aesInfo.ivLength, 12);
-  assert.equal(aesInfo.mode, "gcm");
-  assert.equal(getCipherInfo("aes-256-gcm", { keyLength: 16 }), undefined);
-  assert.equal(getCipherInfo("not-a-real-cipher"), undefined);
-  assert.equal(crypto.getCipherInfo, getCipherInfo);
+  ok(aesInfo !== undefined);
+  ok(aesInfo.name.includes("aes") && aesInfo.name.includes("gcm"));
+  eq(aesInfo.keyLength, 32);
+  eq(aesInfo.ivLength, 12);
+  eq(aesInfo.mode, "gcm");
+  eq(getCipherInfo("aes-256-gcm", { keyLength: 16 }), undefined);
+  eq(getCipherInfo("not-a-real-cipher"), undefined);
+  eq(crypto.getCipherInfo, getCipherInfo);
 
   const aesKey = generateKeySync("aes", { length: 256 });
-  assert.equal(aesKey.type, "secret");
-  assert.equal(aesKey.symmetricKeySize, 32);
+  eq(aesKey.type, "secret");
+  eq(aesKey.symmetricKeySize, 32);
   const hmacKey = await new Promise<ReturnType<typeof generateKeySync>>(
     (resolve, reject) => {
       generateKey("hmac", { length: 128 }, (err, key) => {
@@ -49,8 +73,8 @@ export async function run(): Promise<number> {
       });
     },
   );
-  assert.equal(hmacKey.type, "secret");
-  assert.equal(hmacKey.symmetricKeySize, 16);
+  eq(hmacKey.type, "secret");
+  eq(hmacKey.symmetricKeySize, 16);
 
   // 2. node:v8 serialize / deserialize (including circular refs, Map, Set, Date, RegExp, BigInt)
   const original: Record<string, unknown> = {
@@ -70,22 +94,22 @@ export async function run(): Promise<number> {
   original.self = original;
 
   const encoded = serialize(original);
-  assert.equal(Buffer.isBuffer(encoded), true);
+  eq(Buffer.isBuffer(encoded), true);
   const decoded = deserialize(encoded) as Record<string, unknown>;
-  assert.equal(decoded.num, 42.5);
-  assert.equal(decoded.big, 12345678901234567890n);
-  assert.equal(decoded.str, "tint-v8");
-  assert.equal(decoded.bool, true);
-  assert.equal(decoded.nil, null);
-  assert.equal(decoded.undef, undefined);
-  assert.equal((decoded.date as Date).toISOString(), "2026-01-02T03:04:05.000Z");
-  assert.equal((decoded.re as RegExp).source, "hello\\\\d+");
-  assert.equal((decoded.re as RegExp).flags, "gi");
-  assert.deepEqual(decoded.arr, [1, "two", false]);
-  assert.equal((decoded.map as Map<string, number>).get("b"), 2);
-  assert.equal((decoded.set as Set<string>).has("y"), true);
-  assert.deepEqual(Array.from(decoded.bytes as Uint8Array), [1, 2, 3, 4]);
-  assert.equal(decoded.self, decoded);
+  eq(decoded.num, 42.5);
+  eq(decoded.big, 12345678901234567890n);
+  eq(decoded.str, "tint-v8");
+  eq(decoded.bool, true);
+  eq(decoded.nil, null);
+  eq(decoded.undef, undefined);
+  eq((decoded.date as Date).toISOString(), "2026-01-02T03:04:05.000Z");
+  eq((decoded.re as RegExp).source, "hello\\\\d+");
+  eq((decoded.re as RegExp).flags, "gi");
+  arrayEq(decoded.arr as unknown[], [1, "two", false]);
+  eq((decoded.map as Map<string, number>).get("b"), 2);
+  eq((decoded.set as Set<string>).has("y"), true);
+  arrayEq(Array.from(decoded.bytes as Uint8Array), [1, 2, 3, 4]);
+  eq(decoded.self, decoded);
 
   // Serializer / Deserializer low-level primitives
   const s = new Serializer();
@@ -94,35 +118,35 @@ export async function run(): Promise<number> {
   s.writeDouble(3.14159);
   const raw = s.releaseBuffer();
   const d = new Deserializer(raw);
-  assert.equal(d.readHeader(), true);
-  assert.equal(d.readUint32(), 0x12345678);
-  assert.equal(d.readDouble(), 3.14159);
+  eq(d.readHeader(), true);
+  eq(d.readUint32(), 0x12345678);
+  eq(d.readDouble(), 3.14159);
 
   // Heap stats & metadata
   const heap = getHeapStatistics();
-  assert.equal(typeof heap.used_heap_size, "number");
-  assert.equal(Array.isArray(getHeapSpaceStatistics()), true);
-  assert.equal(typeof getHeapCodeStatistics().code_and_metadata_size, "number");
-  assert.equal(typeof cachedDataVersionTag(), "number");
-  assert.equal(Boolean(startupSnapshot.isBuildingSnapshot()), false);
-  assert.equal(v8.serialize, serialize);
+  eq(typeof heap.used_heap_size, "number");
+  eq(Array.isArray(getHeapSpaceStatistics()), true);
+  eq(typeof getHeapCodeStatistics().code_and_metadata_size, "number");
+  eq(typeof cachedDataVersionTag(), "number");
+  eq(Boolean(startupSnapshot.isBuildingSnapshot()), false);
+  eq(v8.serialize, serialize);
 
   // 3. Web Storage (Storage, sessionStorage)
   if (typeof sessionStorage !== "undefined") {
-    assert.equal(typeof Storage, "function");
+    eq(typeof Storage, "function");
     sessionStorage.clear();
-    assert.equal(sessionStorage.length, 0);
+    eq(sessionStorage.length, 0);
     sessionStorage.setItem("k1", "v1");
     sessionStorage.setItem("k2", "v2");
-    assert.equal(sessionStorage.length, 2);
-    assert.equal(sessionStorage.getItem("k1"), "v1");
-    assert.equal(sessionStorage.key(0), "k1");
-    assert.equal(sessionStorage.key(99), null);
+    eq(sessionStorage.length, 2);
+    eq(sessionStorage.getItem("k1"), "v1");
+    eq(sessionStorage.key(0), "k1");
+    eq(sessionStorage.key(99), null);
     sessionStorage.removeItem("k1");
-    assert.equal(sessionStorage.getItem("k1"), null);
-    assert.equal(sessionStorage.length, 1);
+    eq(sessionStorage.getItem("k1"), null);
+    eq(sessionStorage.length, 1);
     sessionStorage.clear();
-    assert.equal(sessionStorage.length, 0);
+    eq(sessionStorage.length, 0);
   }
 
   return 42;
@@ -138,27 +162,31 @@ test("node modern additions match Node.js", async () => {
 });
 
 test("node modern additions run natively under LLDB", () => {
-  const binary = prepareHostedFixture(
-    modernAdditionsSource,
+  const binary = sharedFixtureImage(
     "node-modern-additions",
-    [
-      ["node:assert/strict", runtime + "assert-strict.ts"],
-      ["node:buffer", runtime + "buffer.ts"],
-      ["node:crypto", runtime + "crypto-streams.ts"],
-      ["node:v8", runtime + "v8.ts"],
-    ],
-    [],
-    [],
-    [],
-    {
-      nodeEventLoop: true,
-      optimization: "none",
-      managedBytes: 134217728,
-      allocationCapacity: 1048576,
-    },
+    [modernAdditionsSource],
+    () =>
+      prepareHostedFixture(
+        modernAdditionsSource,
+        "node-modern-additions",
+        [
+          ["node:buffer", runtime + "buffer.ts"],
+          ["node:crypto", runtime + "crypto-streams.ts"],
+          ["node:v8", runtime + "v8.ts"],
+        ],
+        [],
+        [],
+        [],
+        {
+          nodeEventLoop: true,
+          optimization: "none",
+          managedBytes: 134217728,
+          allocationCapacity: 1048576,
+        },
+      ),
   );
   runNativeSuiteCase(binary, [], {
-    cleanup: true,
+    cleanup: false,
     expectedStatus: 42,
   });
 });
