@@ -90,6 +90,7 @@ export const nodeBuiltins: {
   readonly console: SourceNodeBuiltin;
   readonly constants: SourceNodeBuiltin;
   readonly childProcess: SourceNodeBuiltin;
+  readonly cluster: SourceNodeBuiltin;
   readonly tty: SourceNodeBuiltin;
 
   readonly crypto: SourceNodeBuiltin;
@@ -103,6 +104,7 @@ export const nodeBuiltins: {
   readonly pathPosix: SourceNodeBuiltin;
   readonly pathWin32: SourceNodeBuiltin;
   readonly process: SourceNodeBuiltin;
+  readonly punycode: SourceNodeBuiltin;
   readonly querystring: SourceNodeBuiltin;
   readonly readline: SourceNodeBuiltin;
   readonly readlinePromises: SourceNodeBuiltin;
@@ -125,6 +127,7 @@ export const nodeBuiltins: {
   readonly sys: SourceNodeBuiltin;
   readonly timers: SourceNodeBuiltin;
   readonly test: SourceNodeBuiltin;
+  readonly testReporters: SourceNodeBuiltin;
   readonly timersPromises: SourceNodeBuiltin;
   readonly url: SourceNodeBuiltin;
   readonly util: SourceNodeBuiltin;
@@ -180,6 +183,18 @@ export const nodeBuiltins: {
   constants: {
     specifier: "node:constants",
     source: "packages/native-runtime/src/node/constants.ts",
+  },
+  cluster: {
+    specifier: "node:cluster",
+    source: "packages/native-runtime/src/node/cluster.ts",
+  },
+  punycode: {
+    specifier: "node:punycode",
+    source: "packages/native-runtime/src/node/punycode.ts",
+  },
+  testReporters: {
+    specifier: "node:test/reporters",
+    source: "packages/native-runtime/src/node/test-reporters.ts",
   },
   crypto: {
     specifier: "node:crypto",
@@ -439,8 +454,10 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.pathPosix,
   nodeBuiltins.pathWin32,
   nodeBuiltins.process,
+  nodeBuiltins.punycode,
   nodeBuiltins.querystring,
   nodeBuiltins.childProcess,
+  nodeBuiltins.cluster,
   nodeBuiltins.tty,
 
   nodeBuiltins.readline,
@@ -463,6 +480,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.stringDecoder,
   nodeBuiltins.sys,
   nodeBuiltins.test,
+  nodeBuiltins.testReporters,
   nodeBuiltins.timers,
   nodeBuiltins.timersPromises,
   nodeBuiltins.url,

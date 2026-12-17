@@ -3363,6 +3363,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/cluster.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/coded-errors.ts",
       packageId: "native-runtime",
     },
@@ -3627,6 +3631,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/punycode.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/querystring.ts",
       packageId: "native-runtime",
     },
@@ -3696,6 +3704,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/node/test-mock.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/node/test-reporters.ts",
       packageId: "native-runtime",
     },
     {

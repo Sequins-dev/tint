@@ -250,6 +250,8 @@ declare module "node:test" {
     suite: WithFlags<SuiteFn>;
     assert: TestAssert;
     mock: MockTracker;
+    run: typeof run;
+    snapshot: typeof snapshot;
     before: TestHook;
     after: TestHook;
     beforeEach: TestHook;
@@ -270,6 +272,56 @@ declare module "node:test" {
   export const todo: Register<TestFn>;
   export const only: Register<TestFn>;
   export const expectFailure: Register<TestFn>;
+  export type SnapshotSerializer = (value: unknown) => string;
+  export const snapshot: {
+    setDefaultSnapshotSerializers(
+      serializers: readonly SnapshotSerializer[],
+    ): void;
+    setResolveSnapshotPath(fn: (path?: string) => string): void;
+  };
+  export interface RunOptions {
+    readonly concurrency?: number | boolean;
+    readonly cwd?: string;
+    readonly files?: readonly string[];
+    readonly globPatterns?: readonly string[];
+    readonly inspectPort?: number | (() => number);
+    readonly isolation?: "process" | "none";
+    readonly only?: boolean;
+    readonly setup?: (
+      reporter: import("node:stream").Readable,
+    ) => void | Promise<void>;
+    readonly shard?: { readonly index: number; readonly total: number };
+    readonly signal?: AbortSignal;
+    readonly testNamePatterns?: string | RegExp | readonly (string | RegExp)[];
+    readonly testSkipPatterns?: string | RegExp | readonly (string | RegExp)[];
+    readonly timeout?: number;
+    readonly watch?: boolean;
+  }
+  export function run(options?: RunOptions): import("node:stream").Readable;
   export const mock: MockTracker;
   export default test;
+}
+
+declare module "node:test/reporters" {
+  export interface TestReporterEvent {
+    readonly type: string;
+    readonly data?: Record<string, unknown>;
+  }
+  export function tap(
+    source: AsyncIterable<TestReporterEvent>,
+  ): AsyncGenerator<string, void, undefined>;
+  export function spec(
+    source: AsyncIterable<TestReporterEvent>,
+  ): AsyncGenerator<string, void, undefined>;
+  export function dot(
+    source: AsyncIterable<TestReporterEvent>,
+  ): AsyncGenerator<string, void, undefined>;
+  export function junit(
+    source: AsyncIterable<TestReporterEvent>,
+  ): AsyncGenerator<string, void, undefined>;
+  export function lcov(
+    source: AsyncIterable<TestReporterEvent>,
+  ): AsyncGenerator<string, void, undefined>;
+  const reporters: Omit<typeof import("node:test/reporters"), "default">;
+  export default reporters;
 }

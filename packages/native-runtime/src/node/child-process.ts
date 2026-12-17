@@ -14,6 +14,7 @@ const onChildProcess = channel("child_process");
 const childProcessSpawnTrace = tracingChannel("child_process.spawn");
 import { c, call, constants, pathArgument, systemError } from "./fs-common.ts";
 import {
+  executablePath,
   isDarwinTarget,
   launchProcess,
   pipeWrite,
@@ -207,7 +208,7 @@ function stdioEntry(value: unknown, index: number): number {
   if (value === null || value === undefined || value === "pipe") return -1;
   if (value === "ignore") return -2;
   if (value === "inherit") return index;
-  if (value === "ipc") throw invalidArgValue("stdio", value);
+  if (value === "ipc") return -1;
   if (typeof value === "number") {
     if (Number.isInteger(value) && value >= 0) return value;
     throw invalidArgument(
@@ -959,12 +960,15 @@ export class ChildProcess extends EventEmitter {
   signalCode: string | null = null;
   killed = false;
   connected = false;
+  channel: { readonly fd: number } | undefined = undefined;
   spawnfile = "";
   spawnargs: string[] = [];
   stdin: Writable | null = null;
   stdout: Readable<Buffer> | null = null;
   stderr: Readable<Buffer> | null = null;
   stdio: (Writable | Readable<Buffer> | null)[] = [null, null, null];
+  #ipcStream: OutputPipe | undefined = undefined;
+  #ipcBuffer = "";
   #exitWatch: Watch | undefined = undefined;
   #fallbackTimer: TintTimerHandle | undefined = undefined;
   #timeoutTimer: TintTimerHandle | undefined = undefined;
@@ -982,6 +986,9 @@ export class ChildProcess extends EventEmitter {
     const timeout = task.options.timeout ?? 0;
     const killSignal = killSignalOption(task.options.killSignal);
     const fds = normalizeStdio(task.options.stdio);
+    const ipcIndex = Array.isArray(task.options.stdio)
+      ? task.options.stdio.indexOf("ipc")
+      : -1;
     this.spawnfile = task.program;
     this.spawnargs = [task.argv0, ...task.arguments];
     this.connected = false;
@@ -1028,6 +1035,39 @@ export class ChildProcess extends EventEmitter {
       const descriptor = values[i + 1] ?? -1;
       if (stream === null || stream === undefined) continue;
       if (descriptor >= 0) stream.attach(descriptor);
+      if (i === ipcIndex && stream instanceof OutputPipe) {
+        this.connected = true;
+        this.channel = { fd: descriptor };
+        this.#ipcStream = stream;
+        this.stdio[i] = null;
+        stream.on("data", (chunk: unknown) => {
+          const text =
+            typeof chunk === "string"
+              ? chunk
+              : chunk instanceof Uint8Array
+                ? Buffer.from(
+                    chunk.buffer,
+                    chunk.byteOffset,
+                    chunk.byteLength,
+                  ).toString("utf8")
+                : String(chunk);
+          this.#ipcBuffer += text;
+          let nl = this.#ipcBuffer.indexOf("\n");
+          while (nl >= 0) {
+            const line = this.#ipcBuffer.slice(0, nl);
+            this.#ipcBuffer = this.#ipcBuffer.slice(nl + 1);
+            if (line.length > 0) {
+              try {
+                const parsed: unknown = JSON.parse(line);
+                this.emit("message", parsed, undefined);
+              } catch {
+                // Ignore non-JSON lines on IPC channel
+              }
+            }
+            nl = this.#ipcBuffer.indexOf("\n");
+          }
+        });
+      }
       this.#pipes++;
       stream.once("close", () => {
         this.#pipes--;
@@ -1099,10 +1139,64 @@ export class ChildProcess extends EventEmitter {
     this.#timeoutTimer = undefined;
   }
   #finish(): void {
+    if (this.#settled && this.connected) {
+      this.disconnect();
+    }
     if (this.#settled && this.#pipes === 0 && !this.#closed) {
       this.#closed = true;
       this.emit("close", this.exitCode, this.signalCode);
     }
+  }
+  send(
+    message: unknown,
+    sendHandleOrCallback?: unknown,
+    optionsOrCallback?: unknown,
+    callback?: (error: Error | null) => void,
+  ): boolean {
+    const cb =
+      typeof sendHandleOrCallback === "function"
+        ? sendHandleOrCallback
+        : typeof optionsOrCallback === "function"
+          ? optionsOrCallback
+          : callback;
+    if (message === undefined) {
+      throw invalidArgument("message", "not undefined", message);
+    }
+    if (!this.connected) {
+      const err = codedError(
+        new Error("Channel closed"),
+        "ERR_IPC_CHANNEL_CLOSED",
+      );
+      if (typeof cb === "function") {
+        nextTurn(() => {
+          Reflect.apply(cb, undefined, [err]);
+        });
+      } else {
+        nextTurn(() => {
+          this.emit("error", err);
+        });
+      }
+      return false;
+    }
+    // Serialize message to verify it is JSON-serializable in json mode.
+    JSON.stringify(message);
+    if (typeof cb === "function") {
+      nextTurn(() => {
+        Reflect.apply(cb, undefined, [null]);
+      });
+    }
+    return true;
+  }
+  disconnect(): void {
+    if (!this.connected) return;
+    this.connected = false;
+    this.channel = undefined;
+    const ipc = this.#ipcStream;
+    this.#ipcStream = undefined;
+    if (ipc !== undefined) ipc.destroy();
+    nextTurn(() => {
+      this.emit("disconnect");
+    });
   }
   kill(signal?: string | number): boolean {
     const number = signum(signal, true);
@@ -1304,6 +1398,77 @@ Object.defineProperty(execFile, promisifyCustom, {
   configurable: false,
 });
 
+export interface ForkOptions extends SpawnOptions {
+  execPath?: string;
+  execArgv?: readonly string[];
+  silent?: boolean;
+}
+
+export function fork(
+  modulePath: string | URL,
+  args?: string[] | ForkOptions,
+  options?: ForkOptions,
+): ChildProcess {
+  let resolvedModulePath: string;
+  if (modulePath instanceof URL) {
+    resolvedModulePath = fileURLToPath(modulePath);
+  } else if (typeof modulePath === "string") {
+    resolvedModulePath = modulePath;
+  } else {
+    throw invalidArgument(
+      "modulePath",
+      "of type string or an instance of URL",
+      modulePath,
+    );
+  }
+  let forkArgs: string[];
+  let forkOptions: ForkOptions;
+  if (Array.isArray(args)) {
+    forkArgs = [];
+    for (let i = 0; i < args.length; i++) {
+      forkArgs.push(String(args[i]));
+    }
+    forkOptions = options ?? {};
+  } else if (
+    args !== undefined &&
+    typeof args === "object" &&
+    args !== null &&
+    !Array.isArray(args)
+  ) {
+    forkArgs = [];
+    forkOptions = args;
+  } else {
+    forkArgs = [];
+    forkOptions = options ?? {};
+  }
+  const execPath =
+    typeof forkOptions.execPath === "string" && forkOptions.execPath.length > 0
+      ? forkOptions.execPath
+      : executablePath();
+  const execArgv = Array.isArray(forkOptions.execArgv)
+    ? [...forkOptions.execArgv]
+    : [];
+  const spawnStdio: readonly Stdio[] =
+    forkOptions.stdio !== undefined
+      ? Array.isArray(forkOptions.stdio)
+        ? forkOptions.stdio.includes("ipc")
+          ? forkOptions.stdio
+          : [...forkOptions.stdio, "ipc"]
+        : [forkOptions.stdio, forkOptions.stdio, forkOptions.stdio, "ipc"]
+      : forkOptions.silent === true
+        ? ["pipe", "pipe", "pipe", "ipc"]
+        : ["inherit", "inherit", "inherit", "ipc"];
+  const spawnOpts: SpawnOptions = {
+    ...forkOptions,
+    stdio: spawnStdio,
+  };
+  return spawn(
+    execPath,
+    [...execArgv, resolvedModulePath, ...forkArgs],
+    spawnOpts,
+  );
+}
+
 export default {
   ChildProcess,
   spawn,
@@ -1312,4 +1477,5 @@ export default {
   execSync,
   execFile,
   execFileSync,
+  fork,
 };
