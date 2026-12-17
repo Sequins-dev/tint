@@ -62,6 +62,9 @@ export const networkGlobals: readonly string[] = [
   "URLPattern",
   "Navigator",
   "navigator",
+  "Storage",
+  "localStorage",
+  "sessionStorage",
   "CloseEvent",
 ];
 

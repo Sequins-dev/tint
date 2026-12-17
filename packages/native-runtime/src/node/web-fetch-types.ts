@@ -2457,3 +2457,105 @@ markUncloneablePlatform(FormData);
 markUncloneablePlatform(Request);
 markUncloneablePlatform(Response);
 markUncloneablePlatform(FileReader);
+
+const storageSymbol = Symbol("tint.web.storage");
+
+export class Storage {
+  #map = new Map<string, string>();
+
+  constructor(token?: symbol) {
+    if (token !== storageSymbol) {
+      throw new TypeError("Illegal constructor");
+    }
+  }
+
+  get length(): number {
+    return this.#map.size;
+  }
+
+  key(index: number): string | null {
+    const idx = Math.trunc(Number(index));
+    if (!Number.isFinite(idx) || idx < 0 || idx >= this.#map.size) return null;
+    let i = 0;
+    for (const k of this.#map.keys()) {
+      if (i === idx) return k;
+      i++;
+    }
+    return null;
+  }
+
+  getItem(keyName: string): string | null {
+    const key = String(keyName);
+    const value = this.#map.get(key);
+    return value === undefined ? null : value;
+  }
+
+  setItem(keyName: string, keyValue: string): void {
+    this.#map.set(String(keyName), String(keyValue));
+  }
+
+  removeItem(keyName: string): void {
+    this.#map.delete(String(keyName));
+  }
+
+  clear(): void {
+    this.#map.clear();
+  }
+}
+defineStringTag(Storage, "Storage");
+markUncloneablePlatform(Storage);
+
+function createStorageProxy(): Storage {
+  const target = new Storage(storageSymbol);
+  return new Proxy(target, {
+    get(obj, prop, receiver): unknown {
+      if (typeof prop === "symbol" || prop in obj) {
+        const val: unknown = Reflect.get(obj, prop, obj);
+        return typeof val === "function" ? val.bind(obj) : val;
+      }
+      const item = obj.getItem(prop);
+      return item === null ? undefined : item;
+    },
+    set(obj, prop, value): boolean {
+      if (typeof prop === "symbol") return Reflect.set(obj, prop, value);
+      if (prop in obj) return false;
+      obj.setItem(prop, String(value));
+      return true;
+    },
+    deleteProperty(obj, prop): boolean {
+      if (typeof prop === "symbol") return Reflect.deleteProperty(obj, prop);
+      if (prop in obj) return true;
+      obj.removeItem(prop);
+      return true;
+    },
+    has(obj, prop): boolean {
+      if (typeof prop === "symbol" || prop in obj)
+        return Reflect.has(obj, prop);
+      return obj.getItem(prop) !== null;
+    },
+    ownKeys(obj): (string | symbol)[] {
+      const keys: string[] = [];
+      for (let i = 0; i < obj.length; i++) {
+        const k = obj.key(i);
+        if (k !== null) keys.push(k);
+      }
+      return keys;
+    },
+    getOwnPropertyDescriptor(obj, prop): PropertyDescriptor | undefined {
+      if (typeof prop === "symbol") {
+        return Reflect.getOwnPropertyDescriptor(obj, prop);
+      }
+      const val = obj.getItem(prop);
+      if (val === null) return undefined;
+      return {
+        value: val,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+  });
+}
+
+export const localStorage: Storage = createStorageProxy();
+export const sessionStorage: Storage = createStorageProxy();

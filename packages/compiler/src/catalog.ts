@@ -3779,6 +3779,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "native-runtime",
     },
     {
+      id: "packages/native-runtime/src/node/v8.ts",
+      packageId: "native-runtime",
+    },
+    {
       id: "packages/native-runtime/src/node/value-comparison.ts",
       packageId: "native-runtime",
     },

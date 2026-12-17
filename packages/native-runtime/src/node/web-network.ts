@@ -16,8 +16,11 @@ export {
   Navigator,
   Request,
   Response,
+  Storage,
   URLPattern,
+  localStorage,
   navigator,
+  sessionStorage,
 } from "./web-fetch-types.ts";
 export { fetch } from "./web-fetch.ts";
 export { WebSocket } from "./web-socket.ts";

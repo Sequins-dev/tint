@@ -275,3 +275,14 @@ declare class Navigator {
   readonly platform: string;
 }
 declare const navigator: Navigator;
+declare class Storage {
+  readonly length: number;
+  key(index: number): string | null;
+  getItem(keyName: string): string | null;
+  setItem(keyName: string, keyValue: string): void;
+  removeItem(keyName: string): void;
+  clear(): void;
+  [name: string]: unknown;
+}
+declare const localStorage: Storage;
+declare const sessionStorage: Storage;

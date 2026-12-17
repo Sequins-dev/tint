@@ -132,6 +132,7 @@ export const nodeBuiltins: {
   readonly url: SourceNodeBuiltin;
   readonly util: SourceNodeBuiltin;
   readonly utilTypes: SourceNodeBuiltin;
+  readonly v8: SourceNodeBuiltin;
   readonly vm: NodeBuiltin;
   readonly workers: NodeBuiltin;
 } = {
@@ -195,6 +196,10 @@ export const nodeBuiltins: {
   testReporters: {
     specifier: "node:test/reporters",
     source: "packages/native-runtime/src/node/test-reporters.ts",
+  },
+  v8: {
+    specifier: "node:v8",
+    source: "packages/native-runtime/src/node/v8.ts",
   },
   crypto: {
     specifier: "node:crypto",
@@ -486,6 +491,7 @@ export const registeredNodeBuiltins: readonly NodeBuiltin[] = [
   nodeBuiltins.url,
   nodeBuiltins.util,
   nodeBuiltins.utilTypes,
+  nodeBuiltins.v8,
   nodeBuiltins.vm,
   nodeBuiltins.workers,
 ];

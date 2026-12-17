@@ -394,6 +394,31 @@ declare module "node:crypto" {
   ): void;
   export function getHashes(): string[];
   export function getCiphers(): string[];
+  export interface CipherInfo {
+    readonly name: string;
+    readonly nid: number;
+    readonly blockSize?: number;
+    readonly ivLength?: number;
+    readonly keyLength: number;
+    readonly mode: string;
+  }
+  export interface CipherInfoOptions {
+    readonly keyLength?: number;
+    readonly ivLength?: number;
+  }
+  export function getCipherInfo(
+    nameOrNid: string | number,
+    options?: CipherInfoOptions,
+  ): CipherInfo | undefined;
+  export function generateKeySync(
+    type: "hmac" | "aes",
+    options: { readonly length: number },
+  ): KeyObject;
+  export function generateKey(
+    type: "hmac" | "aes",
+    options: { readonly length: number },
+    callback: (err: Error | null, key?: KeyObject) => void,
+  ): void;
   export function getCurves(): string[];
   export interface GeneratePrimeOptions {
     add?: ArrayBuffer | ArrayBufferView | bigint;
