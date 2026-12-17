@@ -2,13 +2,10 @@ import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
+import { osModule } from "./native-os-fixtures.ts";
 import { runNativeSuiteCase } from "./native-suite-runner.ts";
 
 const runtime = "packages/native-runtime/src/node/";
-const osModule =
-  process.platform === "darwin"
-    ? runtime + "os-darwin.ts"
-    : runtime + "os-linux.ts";
 
 const inlineAssert = `
 function eq(a: unknown, b: unknown, label = ""): void {
