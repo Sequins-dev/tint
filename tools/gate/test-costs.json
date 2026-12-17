@@ -140,6 +140,7 @@
   "tools/node-secure-network.test.ts": 3,
   "tools/node-sqlite-runtime.test.ts": 2,
   "tools/node-sqlite-surface.test.ts": 2,
+  "tools/node-stdlib-gap-closure.test.ts": 450,
   "tools/node-stream-coverage-parity.test.ts": 5,
   "tools/node-streams-events-parity.test.ts": 3,
   "tools/node-streams.test.ts": 2,
