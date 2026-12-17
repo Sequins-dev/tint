@@ -93,6 +93,9 @@ const networkFetchTypeGlobals = [
   "URLPattern",
   "Navigator",
   "navigator",
+  "Storage",
+  "localStorage",
+  "sessionStorage",
 ];
 const networkFetchGlobals = ["fetch"];
 const networkWebSocketGlobals = ["WebSocket"];

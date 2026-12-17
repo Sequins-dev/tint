@@ -1894,6 +1894,391 @@ export function getCiphers(): string[] {
   return toStringArray(supportedCiphers());
 }
 
+export interface CipherInfo {
+  readonly name: string;
+  readonly nid: number;
+  readonly blockSize?: number;
+  readonly ivLength?: number;
+  readonly keyLength: number;
+  readonly mode: string;
+}
+
+export interface CipherInfoOptions {
+  readonly keyLength?: number;
+  readonly ivLength?: number;
+}
+
+const cipherInfoTable: readonly CipherInfo[] = [
+  {
+    name: "aes-128-cbc",
+    nid: 419,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 16,
+    mode: "cbc",
+  },
+  {
+    name: "aes-192-cbc",
+    nid: 423,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 24,
+    mode: "cbc",
+  },
+  {
+    name: "aes-256-cbc",
+    nid: 427,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "cbc",
+  },
+  {
+    name: "aes-128-ctr",
+    nid: 904,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 16,
+    mode: "ctr",
+  },
+  {
+    name: "aes-192-ctr",
+    nid: 905,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 24,
+    mode: "ctr",
+  },
+  {
+    name: "aes-256-ctr",
+    nid: 906,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "ctr",
+  },
+  {
+    name: "aes-128-gcm",
+    nid: 895,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 16,
+    mode: "gcm",
+  },
+  {
+    name: "aes-192-gcm",
+    nid: 898,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 24,
+    mode: "gcm",
+  },
+  {
+    name: "aes-256-gcm",
+    nid: 901,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 32,
+    mode: "gcm",
+  },
+  { name: "aes-128-ecb", nid: 418, blockSize: 16, keyLength: 16, mode: "ecb" },
+  { name: "aes-192-ecb", nid: 422, blockSize: 16, keyLength: 24, mode: "ecb" },
+  { name: "aes-256-ecb", nid: 426, blockSize: 16, keyLength: 32, mode: "ecb" },
+  {
+    name: "aes-128-cfb",
+    nid: 421,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 16,
+    mode: "cfb",
+  },
+  {
+    name: "aes-192-cfb",
+    nid: 425,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 24,
+    mode: "cfb",
+  },
+  {
+    name: "aes-256-cfb",
+    nid: 429,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "cfb",
+  },
+  {
+    name: "aes-128-ofb",
+    nid: 420,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 16,
+    mode: "ofb",
+  },
+  {
+    name: "aes-192-ofb",
+    nid: 424,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 24,
+    mode: "ofb",
+  },
+  {
+    name: "aes-256-ofb",
+    nid: 428,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "ofb",
+  },
+  {
+    name: "aes-128-ccm",
+    nid: 896,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 16,
+    mode: "ccm",
+  },
+  {
+    name: "aes-192-ccm",
+    nid: 899,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 24,
+    mode: "ccm",
+  },
+  {
+    name: "aes-256-ccm",
+    nid: 902,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 32,
+    mode: "ccm",
+  },
+  {
+    name: "aes-128-ocb",
+    nid: 958,
+    blockSize: 16,
+    ivLength: 12,
+    keyLength: 16,
+    mode: "ocb",
+  },
+  {
+    name: "aes-192-ocb",
+    nid: 959,
+    blockSize: 16,
+    ivLength: 12,
+    keyLength: 24,
+    mode: "ocb",
+  },
+  {
+    name: "aes-256-ocb",
+    nid: 960,
+    blockSize: 16,
+    ivLength: 12,
+    keyLength: 32,
+    mode: "ocb",
+  },
+  {
+    name: "aes-128-xts",
+    nid: 913,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "xts",
+  },
+  {
+    name: "aes-256-xts",
+    nid: 914,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 64,
+    mode: "xts",
+  },
+  {
+    name: "chacha20-poly1305",
+    nid: 1018,
+    blockSize: 1,
+    ivLength: 12,
+    keyLength: 32,
+    mode: "stream",
+  },
+  {
+    name: "chacha20",
+    nid: 1019,
+    blockSize: 1,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "stream",
+  },
+  {
+    name: "des-ede3-cbc",
+    nid: 44,
+    blockSize: 8,
+    ivLength: 8,
+    keyLength: 24,
+    mode: "cbc",
+  },
+  { name: "des-ede3", nid: 33, blockSize: 8, keyLength: 24, mode: "ecb" },
+  {
+    name: "camellia-128-cbc",
+    nid: 751,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 16,
+    mode: "cbc",
+  },
+  {
+    name: "camellia-192-cbc",
+    nid: 752,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 24,
+    mode: "cbc",
+  },
+  {
+    name: "camellia-256-cbc",
+    nid: 753,
+    blockSize: 16,
+    ivLength: 16,
+    keyLength: 32,
+    mode: "cbc",
+  },
+];
+
+export function getCipherInfo(
+  nameOrNid: string | number,
+  options?: CipherInfoOptions,
+): CipherInfo | undefined {
+  if (typeof nameOrNid !== "string" && typeof nameOrNid !== "number") {
+    throw invalidArg("nameOrNid", "of type string or number", nameOrNid);
+  }
+  if (
+    options !== undefined &&
+    (options === null || typeof options !== "object" || Array.isArray(options))
+  ) {
+    throw invalidArg("options", "of type object", options);
+  }
+  let found: CipherInfo | undefined = undefined;
+  if (typeof nameOrNid === "string") {
+    const lower = nameOrNid.toLowerCase();
+    for (let i = 0; i < cipherInfoTable.length; i++) {
+      const entry = cipherInfoTable[i];
+      if (entry !== undefined && entry.name === lower) {
+        found = entry;
+        break;
+      }
+    }
+  } else {
+    for (let i = 0; i < cipherInfoTable.length; i++) {
+      const entry = cipherInfoTable[i];
+      if (entry !== undefined && entry.nid === nameOrNid) {
+        found = entry;
+        break;
+      }
+    }
+  }
+  if (found === undefined) return undefined;
+  if (options !== undefined) {
+    if (options.keyLength !== undefined) {
+      if (
+        typeof options.keyLength !== "number" ||
+        !Number.isInteger(options.keyLength)
+      ) {
+        throw invalidArg("options.keyLength", "an integer", options.keyLength);
+      }
+      if (options.keyLength !== found.keyLength) return undefined;
+    }
+    if (options.ivLength !== undefined) {
+      if (
+        typeof options.ivLength !== "number" ||
+        !Number.isInteger(options.ivLength)
+      ) {
+        throw invalidArg("options.ivLength", "an integer", options.ivLength);
+      }
+      const expectedIv = found.ivLength ?? 0;
+      if (
+        found.mode === "gcm" ||
+        found.mode === "ccm" ||
+        found.mode === "ocb"
+      ) {
+        if (options.ivLength < 1) return undefined;
+      } else if (options.ivLength !== expectedIv) {
+        return undefined;
+      }
+    }
+  }
+  return { ...found };
+}
+
+export function generateKeySync(
+  type: "hmac" | "aes",
+  options: { readonly length: number },
+): KeyObject {
+  if (type !== "hmac" && type !== "aes") {
+    throw cryptoCodedError(
+      new TypeError(
+        'The argument "type" must be "hmac" or "aes". Received ' + String(type),
+      ),
+      "ERR_INVALID_ARG_VALUE",
+    );
+  }
+  if (
+    options === null ||
+    options === undefined ||
+    typeof options !== "object"
+  ) {
+    throw invalidArg("options", "of type object", options);
+  }
+  const length = options.length;
+  if (typeof length !== "number" || !Number.isInteger(length)) {
+    throw invalidArg("options.length", "an integer", length);
+  }
+  if (type === "aes") {
+    if (length !== 128 && length !== 192 && length !== 256) {
+      throw cryptoCodedError(
+        new RangeError(
+          'The property "options.length" must be 128, 192, or 256. Received ' +
+            String(length),
+        ),
+        "ERR_INVALID_ARG_VALUE",
+      );
+    }
+    const bytes = randomBytes(length / 8);
+    if (bytes === undefined)
+      throw new Error("Failed to generate AES key bytes");
+    return createSecretKey(bytes);
+  }
+  if (length < 8 || length > 2147483647) {
+    throw cryptoCodedError(
+      new RangeError(
+        'The property "options.length" must be >= 8 and <= 2147483647. Received ' +
+          String(length),
+      ),
+      "ERR_OUT_OF_RANGE",
+    );
+  }
+  const bytes = randomBytes(Math.ceil(length / 8));
+  if (bytes === undefined) throw new Error("Failed to generate HMAC key bytes");
+  return createSecretKey(bytes);
+}
+
+export function generateKey(
+  type: "hmac" | "aes",
+  options: { readonly length: number },
+  callback: (err: Error | null, key?: KeyObject) => void,
+): void {
+  if (typeof callback !== "function") {
+    throw invalidArg("callback", "of type function", callback);
+  }
+  // Validate synchronously, matching Node.js
+  const key = generateKeySync(type, options);
+  void Promise.resolve().then(() => {
+    callback(null, key);
+  });
+}
+
 const defaultCipherListValue =
   "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:DHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384:DHE-RSA-AES256-SHA384:ECDHE-RSA-AES256-SHA256:DHE-RSA-AES256-SHA256:HIGH:!aNULL:!eNULL:!EXPORT:!DES:!RC4:!MD5:!PSK:!SRP:!CAMELLIA";
 
@@ -5929,6 +6314,8 @@ export default {
   createSecretKey,
   createPublicKey,
   createPrivateKey,
+  generateKey,
+  generateKeySync,
   generateKeyPair,
   generateKeyPairSync,
   sign,
@@ -5960,6 +6347,7 @@ export default {
   hkdfSync,
   getHashes,
   getCiphers,
+  getCipherInfo,
   getCurves,
   constants,
   webcrypto,
