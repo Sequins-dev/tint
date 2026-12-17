@@ -56,19 +56,19 @@ NODE_OPTIONS=--max-old-space-size=16384 node tools/wpt-wintertc.ts \
 
 Total: **14,876 / 14,877 subtests passed (99.993%)**, **109 / 111 runnable files passed (98.2%)**, **9 / 11 slices at strict 100.0%** (up from 14,317 / 14,877 / 96.2% in v1).
 
-| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
-| --- | --- | --- | --- | --- |
-| `abort` | 4 / 4 | 4 / 4 | 35 / 35 (100.0%) | Clean pass |
-| `atob` | 1 / 1 | 1 / 1 | 380 / 380 (100.0%) | Clean pass |
-| `console` | 6 / 7 | 6 / 6 | 23 / 23 (100.0%) | Clean pass (including 10M-element `console-log-large-array`) |
-| `encoding` | 33 / 38 | 33 / 33 | 11,644 / 11,644 (100.0%) | Clean pass |
-| `events` | 9 / 9 | 9 / 9 | 41 / 41 (100.0%) | Clean pass |
-| `hr-time` | 2 / 3 | 2 / 2 | 7 / 7 (100.0%) | Clean pass |
-| `microtask` | 2 / 2 | 2 / 2 | 6 / 6 (100.0%) | Clean pass |
-| `timers` | 9 / 10 | 9 / 9 | 12 / 12 (100.0%) | Clean in v3 snapshot; `main` retains Node.js's 1ms minimum clamp (`zero-settimeout.any.js` conflicts with Node `setTimeout(fn, 0)` parity tested by `m1p6-process-timers-console`) |
-| `url` | 22 / 25 | 22 / 22 | 2,304 / 2,304 (100.0%) | Clean pass |
-| `compression` | 17 / 20 | 16 / 17 | 301 / 301 (100.0%) | Only `compression-with-detach.any.js` exits 70 |
-| `es-exceptions` | 6 / 6 | 5 / 6 | 123 / 124 (99.2%) | 1 upstream WPT subtest conflicts with ECMA-262 & Test262 `SetterThatIgnoresPrototypeProperties` throwing `TypeError` on `Error.prototype` |
+| Slice           | Runnable / Discovered | Files Passed | Subtests Passed          | Notes                                                                                                                                                                              |
+| --------------- | --------------------- | ------------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `abort`         | 4 / 4                 | 4 / 4        | 35 / 35 (100.0%)         | Clean pass                                                                                                                                                                         |
+| `atob`          | 1 / 1                 | 1 / 1        | 380 / 380 (100.0%)       | Clean pass                                                                                                                                                                         |
+| `console`       | 6 / 7                 | 6 / 6        | 23 / 23 (100.0%)         | Clean pass (including 10M-element `console-log-large-array`)                                                                                                                       |
+| `encoding`      | 33 / 38               | 33 / 33      | 11,644 / 11,644 (100.0%) | Clean pass                                                                                                                                                                         |
+| `events`        | 9 / 9                 | 9 / 9        | 41 / 41 (100.0%)         | Clean pass                                                                                                                                                                         |
+| `hr-time`       | 2 / 3                 | 2 / 2        | 7 / 7 (100.0%)           | Clean pass                                                                                                                                                                         |
+| `microtask`     | 2 / 2                 | 2 / 2        | 6 / 6 (100.0%)           | Clean pass                                                                                                                                                                         |
+| `timers`        | 9 / 10                | 9 / 9        | 12 / 12 (100.0%)         | Clean in v3 snapshot; `main` retains Node.js's 1ms minimum clamp (`zero-settimeout.any.js` conflicts with Node `setTimeout(fn, 0)` parity tested by `m1p6-process-timers-console`) |
+| `url`           | 22 / 25               | 22 / 22      | 2,304 / 2,304 (100.0%)   | Clean pass                                                                                                                                                                         |
+| `compression`   | 17 / 20               | 16 / 17      | 301 / 301 (100.0%)       | Only `compression-with-detach.any.js` exits 70                                                                                                                                     |
+| `es-exceptions` | 6 / 6                 | 5 / 6        | 123 / 124 (99.2%)        | 1 upstream WPT subtest conflicts with ECMA-262 & Test262 `SetterThatIgnoresPrototypeProperties` throwing `TypeError` on `Error.prototype`                                          |
 
 ### Extended WinterTC Summary (v2 — Remaining 7 ECMA-429 Groups, 403 Runnable / 423 Discovered Files)
 
@@ -78,15 +78,15 @@ Together with the 11 core slices above, all **18 / 18 ECMA-429 WinterTC groups**
 
 Total (remaining 7 slices): **15,601 / 26,868 subtests passed (58.1%)**, **196 / 403 runnable files passed (48.6%)** (up from 12,692 / 24,878 subtests and 83 / 318 files in v1).
 
-| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
-| --- | --- | --- | --- | --- |
-| `fileapi` | 33 / 36 | 33 / 33 | 457 / 457 (100.0%) | Clean pass (`Blob`, `File`, `FileReader`, `URL.createObjectURL`, `blob:` fetch, BYOB `Blob.stream()`, `Blob.textStream()`) |
-| `urlpattern` | 7 / 7 | 7 / 7 | 815 / 815 (100.0%) | Clean pass (full WHATWG `URLPattern`, `hasRegExpGroups`, `compareComponent`, `generate`) |
-| `webmessaging` | 25 / 28 | 24 / 25 | 65 / 66 (98.5%) | All non-tentative tests pass; only browser-only `user-activation.tentative.any.js` fails |
-| `structured-clone` | 1 / 1 | 0 / 1 | 134 / 137 (97.8%) | All transferable/uncloneable platform object tests pass (`MessagePort`, `ReadableStream`, `Response`); remaining 3 are `OffscreenCanvas`/`ImageBitmap` (2) and upstream WPT SAB `instanceof ArrayBuffer` check (1) |
-| `streams` | 72 / 73 | 39 / 72 | 975 / 1,060 (92.0%) | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB, `pipeTo`/`pipeThrough`, async iteration |
-| `fetch` | 133 / 143 | 47 / 133 | 1,000 / 1,847 (54.1%) | `body` 37/37 (100%), `headers` 217/223 (97.3%), `response` 218/224 (97.3%); enabling `localServer` unlocked 84 additional CORS/redirect/server `.py` tests |
-| `webcrypto` | 132 / 135 | 46 / 132 | 12,155 / 22,486 (54.1%) | All 14/14 core `serialization` files pass; remaining gaps concentrated in 39 `modern-algos` Level-2 files (ChaCha20-Poly1305, AES-OCB, ML-KEM, ML-DSA, Argon2, KMAC, SHA3) |
+| Slice              | Runnable / Discovered | Files Passed | Subtests Passed         | Notes                                                                                                                                                                                                              |
+| ------------------ | --------------------- | ------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fileapi`          | 33 / 36               | 33 / 33      | 457 / 457 (100.0%)      | Clean pass (`Blob`, `File`, `FileReader`, `URL.createObjectURL`, `blob:` fetch, BYOB `Blob.stream()`, `Blob.textStream()`)                                                                                         |
+| `urlpattern`       | 7 / 7                 | 7 / 7        | 815 / 815 (100.0%)      | Clean pass (full WHATWG `URLPattern`, `hasRegExpGroups`, `compareComponent`, `generate`)                                                                                                                           |
+| `webmessaging`     | 25 / 28               | 24 / 25      | 65 / 66 (98.5%)         | All non-tentative tests pass; only browser-only `user-activation.tentative.any.js` fails                                                                                                                           |
+| `structured-clone` | 1 / 1                 | 0 / 1        | 134 / 137 (97.8%)       | All transferable/uncloneable platform object tests pass (`MessagePort`, `ReadableStream`, `Response`); remaining 3 are `OffscreenCanvas`/`ImageBitmap` (2) and upstream WPT SAB `instanceof ArrayBuffer` check (1) |
+| `streams`          | 72 / 73               | 39 / 72      | 975 / 1,060 (92.0%)     | `ReadableStream`, `WritableStream`, `TransformStream`, BYOB, `pipeTo`/`pipeThrough`, async iteration                                                                                                               |
+| `fetch`            | 133 / 143             | 47 / 133     | 1,000 / 1,847 (54.1%)   | `body` 37/37 (100%), `headers` 217/223 (97.3%), `response` 218/224 (97.3%); enabling `localServer` unlocked 84 additional CORS/redirect/server `.py` tests                                                         |
+| `webcrypto`        | 132 / 135             | 46 / 132     | 12,155 / 22,486 (54.1%) | All 14/14 core `serialization` files pass; remaining gaps concentrated in 39 `modern-algos` Level-2 files (ChaCha20-Poly1305, AES-OCB, ML-KEM, ML-DSA, Argon2, KMAC, SHA3)                                         |
 
 ---
 
@@ -115,12 +115,12 @@ NODE_OPTIONS=--max-old-space-size=16384 node tools/wpt-wintertc.ts \
 
 Total: **245 / 247 subtests passed (99.2%)**, **139 / 141 runnable files passed (98.6%)**, **3 / 4 slices at strict 100.0%** (up from 107 / 147 subtests, 27 / 48 runnable files in v1).
 
-| Slice | Runnable / Discovered | Files Passed | Subtests Passed | Notes |
-| --- | --- | --- | --- | --- |
-| `user-timing` | 20 / 21 | 20 / 20 | 81 / 81 (100.0%) | Clean pass (`PerformanceMark`, `PerformanceMeasure`); 1 skipped (`idlharness`) |
-| `performance-timeline` | 18 / 21 | 18 / 18 | 36 / 36 (100.0%) | Clean pass (`PerformanceEntry`, `PerformanceObserver`); 3 skipped (`idlharness`, browser Resource Timing, window-only) |
-| `websockets` | 65 / 80 | 65 / 65 | 87 / 87 (100.0%) | Clean pass against local RFC 6455 WS server; 15 skipped (9 tentative `WebSocketStream`, `idlharness`, PAC proxy, `.https`, sync XHR, `new Worker`, `targetAddressSpace` PNA) |
-| `eventsource` | 38 / 38 | 36 / 38 | 41 / 43 (95.3%) | All semantic SSE tests pass (BOM, UTF-8 `Last-Event-ID`, redirects, MIME, `isTrusted`); 2 wall-clock `±25%` 3s retry-timer tests (`format-field-retry*`) sensitive to stop-the-world GC under LLDB |
+| Slice                  | Runnable / Discovered | Files Passed | Subtests Passed  | Notes                                                                                                                                                                                              |
+| ---------------------- | --------------------- | ------------ | ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `user-timing`          | 20 / 21               | 20 / 20      | 81 / 81 (100.0%) | Clean pass (`PerformanceMark`, `PerformanceMeasure`); 1 skipped (`idlharness`)                                                                                                                     |
+| `performance-timeline` | 18 / 21               | 18 / 18      | 36 / 36 (100.0%) | Clean pass (`PerformanceEntry`, `PerformanceObserver`); 3 skipped (`idlharness`, browser Resource Timing, window-only)                                                                             |
+| `websockets`           | 65 / 80               | 65 / 65      | 87 / 87 (100.0%) | Clean pass against local RFC 6455 WS server; 15 skipped (9 tentative `WebSocketStream`, `idlharness`, PAC proxy, `.https`, sync XHR, `new Worker`, `targetAddressSpace` PNA)                       |
+| `eventsource`          | 38 / 38               | 36 / 38      | 41 / 43 (95.3%)  | All semantic SSE tests pass (BOM, UTF-8 `Last-Event-ID`, redirects, MIME, `isTrusted`); 2 wall-clock `±25%` 3s retry-timer tests (`format-field-retry*`) sensitive to stop-the-world GC under LLDB |
 
 ---
 
@@ -145,14 +145,14 @@ NODE_OPTIONS=--max-old-space-size=16384 node tools/citgm-runner.ts --pkg semver
 
 Total: **73 / 73 files passed (100.0%)**, **23,497 / 23,497 assertions passed (100.0%)** (up from 67 / 73 files, 91.8% in v1).
 
-| Package | Adapter | Files Passed | Cases Passed | Notes |
-| --- | --- | --- | --- | --- |
-| `inherits` | `tap` | 3 / 3 | 39 / 39 (100.0%) | Clean pass |
-| `isarray` | `tape` | 1 / 1 | 28 / 28 (100.0%) | Clean pass |
-| `minimist` | `tape` | 16 / 16 | 171 / 171 (100.0%) | Clean pass |
-| `on-finished` | `mocha` | 1 / 1 | 41 / 41 (100.0%) | Clean pass (HTTP pipelining, `upgrade`, `httpAllowHalfOpen`, streaming chunk-size errors) |
-| `end-of-stream` | `tape` | 1 / 1 | 18 / 18 (100.0%) | Clean pass (`_readableState`/`_writableState` live views) |
-| `semver` | `tap` | 51 / 51 | 23,200 / 23,200 (100.0%) | Clean pass (including 500k-char `whitespace.js` via RegExp pre-scans & fast `splitRegExp`) |
+| Package         | Adapter | Files Passed | Cases Passed             | Notes                                                                                      |
+| --------------- | ------- | ------------ | ------------------------ | ------------------------------------------------------------------------------------------ |
+| `inherits`      | `tap`   | 3 / 3        | 39 / 39 (100.0%)         | Clean pass                                                                                 |
+| `isarray`       | `tape`  | 1 / 1        | 28 / 28 (100.0%)         | Clean pass                                                                                 |
+| `minimist`      | `tape`  | 16 / 16      | 171 / 171 (100.0%)       | Clean pass                                                                                 |
+| `on-finished`   | `mocha` | 1 / 1        | 41 / 41 (100.0%)         | Clean pass (HTTP pipelining, `upgrade`, `httpAllowHalfOpen`, streaming chunk-size errors)  |
+| `end-of-stream` | `tape`  | 1 / 1        | 18 / 18 (100.0%)         | Clean pass (`_readableState`/`_writableState` live views)                                  |
+| `semver`        | `tap`   | 51 / 51      | 23,200 / 23,200 (100.0%) | Clean pass (including 500k-char `whitespace.js` via RegExp pre-scans & fast `splitRegExp`) |
 
 ### Full Upstream CITGM (All 76 / 76 Packages, Zero Exclusions)
 
@@ -188,13 +188,23 @@ node tools/citgm-full.ts --shard 1/4 --report .tint-bootstrap/citgm-full-shard-1
 - **Manifest:** [node-core-manifest.json](../tools/node-core-manifest.json) (pinned `nodejs/node` `v24.12.0` / `70f6b58ac655234435a99d72b857dd7b316d34bf`)
 - **Latest baseline:** [node-core-baseline-v1.json](results/node-core-baseline-v1.json)
 
-To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies `test/parallel/` files into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`, `excluded-esm-common-mjs`), retaining every discovered file in the report denominator. `test/common/index.js`, `test/common/tmpdir.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified.
+To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies `test/parallel/` and `test/es-module/` files across all **41 configured categories** into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`, `excluded-esm-common-mjs`), retaining every discovered file in the report denominator. `test/common/index.js`, `test/common/index.mjs`, `test/common/tmpdir.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified. In [daily.yml](../.github/workflows/daily.yml), `node-core` runs sharded 4 ways (`--shard 1/4`..`4/4`) and merges all category reports via `tools/compat-ci-summary.ts --kind node-core --merge-dir ...`.
+
+In addition to upstream tests, PR CI runs dedicated Node.js-oracle vs native-LLDB differential parity tests for:
+
+- **Error codes & negative paths:** [node-error-codes-parity.test.ts](../tools/node-error-codes-parity.test.ts) (`(err.name, err.code)` parity across `fs`, `fs/promises`, `url`, `buffer`, `path`, `events`, `util`, `stream`, `zlib`, `v8`, `net`, `http`)
+- **Event loop phase ordering & `AsyncLocalStorage`:** [node-event-loop-als-parity.test.ts](../tools/node-event-loop-als-parity.test.ts) (`process.nextTick` vs microtasks vs timers, `setImmediate` before `setTimeout(0)` inside I/O, nested `setImmediate`, `ref`/`unref`, and concurrent `AsyncLocalStorage` propagation across async boundaries + `snapshot()` + `enterWith()`)
 
 ### Usage
 
 ```sh
-# Inspect discovered vs runnable counts across all 17 configured categories
+# Inspect discovered vs runnable counts across all 41 configured categories
 node tools/node-core-suite-runner.ts --list
+
+# Run shard 1 of 4 natively under LLDB
+NODE_OPTIONS=--max-old-space-size=16384 node tools/node-core-suite-runner.ts \
+  --batch 80 --shard 1/4 \
+  --report .tint-bootstrap/node-core-shard-1.json
 
 # Run selected categories natively under LLDB
 NODE_OPTIONS=--max-old-space-size=16384 node tools/node-core-suite-runner.ts \
@@ -206,19 +216,19 @@ NODE_OPTIONS=--max-old-space-size=16384 node tools/node-core-suite-runner.ts \
 
 Total: **71 / 185 runnable files passed (38.4%)**, 62 mechanically excluded, 3 isolated `compile-error` (`node:worker_threads`), 7 crashes, 2 timeouts, 100 assertion failures.
 
-| Category | Passed / Runnable | Excluded / Total | Primary Failure Themes |
-| --- | --- | --- | --- |
-| `path` | 12 / 15 (80.0%) | 2 / 17 | `win32.join` device-name edge case; `ERR_INVALID_ARG_TYPE` message wording |
-| `assert` | 9 / 13 (69.2%) | 6 / 19 | `assert.CallTracker` constructor missing (3 files); `test-assert-async` diff wording |
-| `url` | 8 / 12 (66.7%) | 2 / 14 | `ERR_MISSING_ARGS` on `URL.revokeObjectURL()`; `urlToHttpOptions`; legacy `url.resolve` |
-| `querystring` | 2 / 3 (66.7%) | 1 / 4 | Surrogate `URIError` code `ERR_INVALID_URI` |
-| `string-decoder` | 2 / 3 (66.7%) | 0 / 3 | `test-string-decoder.js` `TypeError` |
-| `async-local-storage` | 5 / 8 (62.5%) | 1 / 9 | Async HTTP settle window (2 files); `AsyncLocalStorage.snapshot()` store loss |
-| `console` | 9 / 21 (42.9%) | 1 / 22 | `console.count`, `console.group`, bound method `.name`, `diagnostics_channel` |
-| `buffer` | 18 / 51 (35.3%) | 15 / 66 | Error message wording diffs (codes match), `.buffer` view checks, 4GB heap cap test |
-| `util` | 3 / 11 (27.3%) | 15 / 26 | `ERR_INVALID_ARG_TYPE` message wording, getter inspect formatting, `isDeepStrictEqual` |
-| `events` | 1 / 4 (25.0%) | 5 / 9 | `getMaxListeners` default on EventTarget/EventEmitter, listener count edge case |
-| `timers` | 2 / 44 (4.5%) | 14 / 58 | Global `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval` not injected into CJS without explicit import |
+| Category              | Passed / Runnable | Excluded / Total | Primary Failure Themes                                                                                         |
+| --------------------- | ----------------- | ---------------- | -------------------------------------------------------------------------------------------------------------- |
+| `path`                | 12 / 15 (80.0%)   | 2 / 17           | `win32.join` device-name edge case; `ERR_INVALID_ARG_TYPE` message wording                                     |
+| `assert`              | 9 / 13 (69.2%)    | 6 / 19           | `assert.CallTracker` constructor missing (3 files); `test-assert-async` diff wording                           |
+| `url`                 | 8 / 12 (66.7%)    | 2 / 14           | `ERR_MISSING_ARGS` on `URL.revokeObjectURL()`; `urlToHttpOptions`; legacy `url.resolve`                        |
+| `querystring`         | 2 / 3 (66.7%)     | 1 / 4            | Surrogate `URIError` code `ERR_INVALID_URI`                                                                    |
+| `string-decoder`      | 2 / 3 (66.7%)     | 0 / 3            | `test-string-decoder.js` `TypeError`                                                                           |
+| `async-local-storage` | 5 / 8 (62.5%)     | 1 / 9            | Async HTTP settle window (2 files); `AsyncLocalStorage.snapshot()` store loss                                  |
+| `console`             | 9 / 21 (42.9%)    | 1 / 22           | `console.count`, `console.group`, bound method `.name`, `diagnostics_channel`                                  |
+| `buffer`              | 18 / 51 (35.3%)   | 15 / 66          | Error message wording diffs (codes match), `.buffer` view checks, 4GB heap cap test                            |
+| `util`                | 3 / 11 (27.3%)    | 15 / 26          | `ERR_INVALID_ARG_TYPE` message wording, getter inspect formatting, `isDeepStrictEqual`                         |
+| `events`              | 1 / 4 (25.0%)     | 5 / 9            | `getMaxListeners` default on EventTarget/EventEmitter, listener count edge case                                |
+| `timers`              | 2 / 44 (4.5%)     | 14 / 58          | Global `setTimeout`/`clearTimeout`/`setInterval`/`clearInterval` not injected into CJS without explicit import |
 
 ---
 

@@ -1026,6 +1026,8 @@
     "tools/node-process-timers-console.test.ts",
     "tools/node-stdlib-gap-closure.test.ts",
     "tools/node-ecosystem-unblockers.test.ts",
+    "tools/node-error-codes-parity.test.ts",
+    "tools/node-event-loop-als-parity.test.ts",
     "tools/node-modern-additions.test.ts",
     "tools/node-streams.test.ts",
     "tools/node-streams-events-parity.test.ts",

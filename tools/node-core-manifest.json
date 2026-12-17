@@ -26,8 +26,71 @@
     "stream": { "prefix": "test-stream", "nodeEventLoop": true },
     "zlib": { "prefix": "test-zlib", "nodeEventLoop": true },
     "http": { "prefix": "test-http", "nodeEventLoop": true },
+    "https": { "prefix": "test-https", "nodeEventLoop": true },
+    "http2": { "prefix": "test-http2", "nodeEventLoop": true },
     "net": { "prefix": "test-net", "nodeEventLoop": true },
+    "tls": { "prefix": "test-tls", "nodeEventLoop": true },
+    "dns": { "prefix": "test-dns", "nodeEventLoop": true },
+    "dgram": { "prefix": "test-dgram", "nodeEventLoop": true },
     "fs": { "prefix": "test-fs", "nodeEventLoop": true },
-    "crypto": { "prefix": "test-crypto", "nodeEventLoop": true }
+    "crypto": { "prefix": "test-crypto", "nodeEventLoop": true },
+    "os": { "prefix": "test-os", "nodeEventLoop": false },
+    "process": { "prefix": "test-process", "nodeEventLoop": true },
+    "module": { "prefix": "test-module", "nodeEventLoop": false },
+    "punycode": { "prefix": "test-punycode", "nodeEventLoop": false },
+    "readline": { "prefix": "test-readline", "nodeEventLoop": true },
+    "diagnostics-channel": {
+      "prefix": "test-diagnostics-channel",
+      "nodeEventLoop": true
+    },
+    "performance": { "prefix": "test-performance", "nodeEventLoop": true },
+    "whatwg-encoding": {
+      "prefix": "test-whatwg-encoding",
+      "nodeEventLoop": false
+    },
+    "whatwg-url": { "prefix": "test-whatwg-url", "nodeEventLoop": false },
+    "whatwg-webstreams": {
+      "prefix": "test-whatwg-webstreams",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "webstorage": { "prefix": "test-webstorage", "nodeEventLoop": false },
+    "sqlite": {
+      "prefix": "test-sqlite",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "test-runner": {
+      "prefix": "test-runner",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "v8": {
+      "prefix": "test-v8",
+      "nodeEventLoop": true,
+      "allowV8OrVm": true
+    },
+    "vm": {
+      "prefix": "test-vm",
+      "nodeEventLoop": true,
+      "allowV8OrVm": true
+    },
+    "child-process": {
+      "prefix": "test-child-process",
+      "nodeEventLoop": true,
+      "allowChildProcess": true
+    },
+    "cluster": {
+      "prefix": "test-cluster",
+      "nodeEventLoop": true,
+      "allowChildProcess": true
+    },
+    "worker": { "prefix": "test-worker", "nodeEventLoop": true },
+    "es-module": {
+      "dir": "test/es-module",
+      "prefix": "test-esm",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    }
   }
 }
