@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
-import { prepareHostedFixture } from "./hosted-fixture.ts";
+import { prepareHostedFixture, sharedFixtureImage } from "./hosted-fixture.ts";
 import { runNativeSuiteCase } from "./native-suite-runner.ts";
 
 const runtime = "packages/native-runtime/src/node/";
 
 const ecosystemUnblockersSource = `
-import assert from "node:assert/strict";
 import punycode, {
   encode,
   decode,
@@ -30,6 +29,31 @@ import cluster, {
   setupMaster,
   disconnect as clusterDisconnect,
 } from "node:cluster";
+
+function eq(actual: unknown, expected: unknown, label?: string): void {
+  if (!Object.is(actual, expected)) {
+    throw new Error(
+      (label ? label + ": " : "") +
+        "expected " +
+        String(expected) +
+        ", got " +
+        String(actual),
+    );
+  }
+}
+
+function ok(value: unknown, label?: string): void {
+  if (!value) {
+    throw new Error("expected truthy" + (label ? ": " + label : ""));
+  }
+}
+
+function arrayEq(actual: readonly number[], expected: readonly number[]): void {
+  eq(actual.length, expected.length, "array length");
+  for (let i = 0; i < expected.length; i += 1) {
+    eq(actual[i], expected[i], "array[" + String(i) + "]");
+  }
+}
 
 async function collect(gen: AsyncIterable<string>): Promise<string> {
   let out = "";
@@ -54,46 +78,46 @@ async function* sampleEvents() {
 
 export async function run(): Promise<number> {
   // 1. node:punycode (RFC 3492)
-  assert.equal(typeof punycodeVersion, "string");
-  assert.equal(punycode.encode, encode);
-  assert.equal(decode("maana-pta"), "ma\\u00f1ana");
-  assert.equal(encode("ma\\u00f1ana"), "maana-pta");
-  assert.equal(decode("--dqo34k"), "\\u2603-\\u2318");
-  assert.equal(encode("\\u2603-\\u2318"), "--dqo34k");
-  assert.equal(toASCII("ma\\u00f1ana.com"), "xn--maana-pta.com");
-  assert.equal(toUnicode("xn--maana-pta.com"), "ma\\u00f1ana.com");
-  assert.equal(toASCII("user@ma\\u00f1ana.com"), "user@xn--maana-pta.com");
-  assert.equal(toUnicode("user@xn--maana-pta.com"), "user@ma\\u00f1ana.com");
-  assert.deepEqual(ucs2.decode("abc"), [0x61, 0x62, 0x63]);
-  assert.equal(ucs2.encode([0x61, 0x62, 0x63]), "abc");
-  assert.deepEqual(ucs2.decode("\\uD834\\uDF06"), [0x1d306]);
-  assert.equal(ucs2.encode([0x1d306]), "\\uD834\\uDF06");
+  eq(typeof punycodeVersion, "string");
+  eq(punycode.encode, encode);
+  eq(decode("maana-pta"), "ma\\u00f1ana");
+  eq(encode("ma\\u00f1ana"), "maana-pta");
+  eq(decode("--dqo34k"), "\\u2603-\\u2318");
+  eq(encode("\\u2603-\\u2318"), "--dqo34k");
+  eq(toASCII("ma\\u00f1ana.com"), "xn--maana-pta.com");
+  eq(toUnicode("xn--maana-pta.com"), "ma\\u00f1ana.com");
+  eq(toASCII("user@ma\\u00f1ana.com"), "user@xn--maana-pta.com");
+  eq(toUnicode("user@xn--maana-pta.com"), "user@ma\\u00f1ana.com");
+  arrayEq(ucs2.decode("abc"), [0x61, 0x62, 0x63]);
+  eq(ucs2.encode([0x61, 0x62, 0x63]), "abc");
+  arrayEq(ucs2.decode("\\uD834\\uDF06"), [0x1d306]);
+  eq(ucs2.encode([0x1d306]), "\\uD834\\uDF06");
 
   // 2. node:test/reporters
-  assert.equal(reporters.tap, tap);
-  assert.equal(reporters.spec, spec);
-  assert.equal(reporters.dot, dot);
-  assert.equal(reporters.junit, junit);
-  assert.equal(reporters.lcov, lcov);
+  eq(reporters.tap, tap);
+  eq(reporters.spec, spec);
+  eq(reporters.dot, dot);
+  eq(reporters.junit, junit);
+  eq(reporters.lcov, lcov);
 
   const tapOut = await collect(tap(sampleEvents()));
-  assert.ok(tapOut.includes("TAP version 13"));
-  assert.ok(tapOut.includes("ok 1 - math"));
-  assert.ok(tapOut.includes("not ok 2 - oops"));
+  ok(tapOut.includes("TAP version 13"));
+  ok(tapOut.includes("ok 1 - math"));
+  ok(tapOut.includes("not ok 2 - oops"));
 
   const dotOut = await collect(dot(sampleEvents()));
-  assert.ok(dotOut.startsWith(".X\\n"));
+  ok(dotOut.startsWith(".X\\n"));
 
   const junitOut = await collect(junit(sampleEvents()));
-  assert.ok(junitOut.includes("<testsuites>"));
-  assert.ok(junitOut.includes('name="math"'));
-  assert.ok(junitOut.includes('name="oops"'));
+  ok(junitOut.includes("<testsuites>"));
+  ok(junitOut.includes('name="math"'));
+  ok(junitOut.includes('name="oops"'));
 
   // 3. node:test run() and snapshot
-  assert.equal(typeof runTests, "function");
-  assert.equal(testMod.run, runTests);
-  assert.equal(typeof snapshot.setDefaultSnapshotSerializers, "function");
-  assert.equal(typeof snapshot.setResolveSnapshotPath, "function");
+  eq(typeof runTests, "function");
+  eq(testMod.run, runTests);
+  eq(typeof snapshot.setDefaultSnapshotSerializers, "function");
+  eq(typeof snapshot.setResolveSnapshotPath, "function");
   snapshot.setDefaultSnapshotSerializers([(v) => String(v)]);
   snapshot.setResolveSnapshotPath((p) => (p ?? "test") + ".snap");
   const stream = runTests({ files: [] });
@@ -103,11 +127,11 @@ export async function run(): Promise<number> {
       events.push(String(Reflect.get(ev, "type")));
     }
   }
-  assert.ok(events.includes("test:summary"));
+  ok(events.includes("test:summary"));
 
   // 4. child_process.fork()
-  assert.equal(typeof fork, "function");
-  assert.equal(childProcess.fork, fork);
+  eq(typeof fork, "function");
+  eq(childProcess.fork, fork);
   const child = fork("exit 0", [], {
     execPath: "/bin/sh",
     execArgv: ["-c"],
@@ -116,24 +140,24 @@ export async function run(): Promise<number> {
   const exitCode = await new Promise<number | null>((resolve) => {
     child.once("exit", (code) => resolve(code));
   });
-  assert.equal(exitCode, 0);
+  eq(exitCode, 0);
 
   // 5. node:cluster
-  assert.equal(SCHED_NONE, 1);
-  assert.equal(SCHED_RR, 2);
-  assert.equal(isPrimary, true);
-  assert.equal(isMaster, true);
-  assert.equal(isWorker, false);
-  assert.equal(typeof Worker, "function");
-  assert.equal(cluster.Worker, Worker);
+  eq(SCHED_NONE, 1);
+  eq(SCHED_RR, 2);
+  eq(isPrimary, true);
+  eq(isMaster, true);
+  eq(isWorker, false);
+  eq(typeof Worker, "function");
+  eq(cluster.Worker, Worker);
   const setupSeen = new Promise<boolean>((resolve) => {
     cluster.once("setup", () => {
       resolve(true);
     });
   });
   setupPrimary({ exec: "/bin/sh", args: ["-c", "exit 0"], silent: true });
-  assert.equal(await setupSeen, true);
-  assert.equal(typeof setupMaster, "function");
+  eq(await setupSeen, true);
+  eq(typeof setupMaster, "function");
   await new Promise<void>((resolve) => clusterDisconnect(resolve));
 
   return 42;
@@ -149,29 +173,33 @@ test("node ecosystem unblockers match Node.js", async () => {
 });
 
 test("node ecosystem unblockers run natively under LLDB", () => {
-  const binary = prepareHostedFixture(
-    ecosystemUnblockersSource,
+  const binary = sharedFixtureImage(
     "node-ecosystem-unblockers",
-    [
-      ["node:assert/strict", runtime + "assert-strict.ts"],
-      ["node:punycode", runtime + "punycode.ts"],
-      ["node:test/reporters", runtime + "test-reporters.ts"],
-      ["node:test", runtime + "test.ts"],
-      ["node:child_process", runtime + "child-process.ts"],
-      ["node:cluster", runtime + "cluster.ts"],
-    ],
-    [],
-    [],
-    [],
-    {
-      nodeEventLoop: true,
-      optimization: "none",
-      managedBytes: 134217728,
-      allocationCapacity: 1048576,
-    },
+    [ecosystemUnblockersSource],
+    () =>
+      prepareHostedFixture(
+        ecosystemUnblockersSource,
+        "node-ecosystem-unblockers",
+        [
+          ["node:punycode", runtime + "punycode.ts"],
+          ["node:test/reporters", runtime + "test-reporters.ts"],
+          ["node:test", runtime + "test.ts"],
+          ["node:child_process", runtime + "child-process.ts"],
+          ["node:cluster", runtime + "cluster.ts"],
+        ],
+        [],
+        [],
+        [],
+        {
+          nodeEventLoop: true,
+          optimization: "none",
+          managedBytes: 134217728,
+          allocationCapacity: 1048576,
+        },
+      ),
   );
   runNativeSuiteCase(binary, [], {
-    cleanup: true,
+    cleanup: false,
     expectedStatus: 42,
   });
 });

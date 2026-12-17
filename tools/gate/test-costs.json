@@ -122,6 +122,7 @@
   "tools/node-child-process-parity.test.ts": 3,
   "tools/node-compression-streams.test.ts": 479,
   "tools/node-crypto-zlib-parity.test.ts": 3,
+  "tools/node-ecosystem-unblockers.test.ts": 250,
   "tools/node-events.test.ts": 1198,
   "tools/node-ffi.test.ts": 459,
   "tools/node-fs-async.test.ts": 5,
