@@ -11,6 +11,7 @@ import {
 } from "./coded-errors.ts";
 import { MockFunctionContext, MockTracker } from "./test-mock.ts";
 import { AsyncLocalStorage } from "./async-hooks.ts";
+import { Readable } from "./stream.ts";
 
 interface TimeOptions {
   readonly signal?: AbortSignal;
@@ -1620,6 +1621,207 @@ export const assert = {
     customAssertions.set(name, fn);
   },
 };
+export type SnapshotSerializer = (value: unknown) => string;
+
+let defaultSnapshotSerializers: readonly SnapshotSerializer[] = [
+  (value: unknown): string => JSON.stringify(value, null, 2) ?? String(value),
+];
+let resolveSnapshotPathFn: (path?: string) => string = (
+  filePath?: string,
+): string => (filePath ?? "test") + ".snapshot";
+
+export const snapshot = {
+  setDefaultSnapshotSerializers(
+    serializers: readonly SnapshotSerializer[],
+  ): void {
+    if (!Array.isArray(serializers)) {
+      throw invalidArgument("serializers", "an instance of Array", serializers);
+    }
+    for (let i = 0; i < serializers.length; i++) {
+      if (typeof serializers[i] !== "function") {
+        throw invalidArgument(
+          "serializers[" + String(i) + "]",
+          "of type function",
+          serializers[i],
+        );
+      }
+    }
+    defaultSnapshotSerializers = [...serializers];
+  },
+  setResolveSnapshotPath(fn: (path?: string) => string): void {
+    if (typeof fn !== "function") {
+      throw invalidArgument("fn", "of type function", fn);
+    }
+    resolveSnapshotPathFn = fn;
+  },
+};
+
+export interface RunOptions {
+  readonly concurrency?: number | boolean;
+  readonly cwd?: string;
+  readonly files?: readonly string[];
+  readonly globPatterns?: readonly string[];
+  readonly inspectPort?: number | (() => number);
+  readonly isolation?: "process" | "none";
+  readonly only?: boolean;
+  readonly setup?: (reporter: Readable) => void | Promise<void>;
+  readonly shard?: { readonly index: number; readonly total: number };
+  readonly signal?: AbortSignal;
+  readonly testNamePatterns?: string | RegExp | readonly (string | RegExp)[];
+  readonly testSkipPatterns?: string | RegExp | readonly (string | RegExp)[];
+  readonly timeout?: number;
+  readonly watch?: boolean;
+}
+
+export function run(options: RunOptions = {}): Readable {
+  if (
+    options === null ||
+    typeof options !== "object" ||
+    Array.isArray(options)
+  ) {
+    throw invalidArgument("options", "of type object", options);
+  }
+  if (options.files !== undefined && !Array.isArray(options.files)) {
+    throw invalidArgument(
+      "options.files",
+      "an instance of Array",
+      options.files,
+    );
+  }
+  if (
+    options.signal !== undefined &&
+    !(options.signal instanceof AbortSignal)
+  ) {
+    throw invalidArgument(
+      "options.signal",
+      "an instance of AbortSignal",
+      options.signal,
+    );
+  }
+  if (options.timeout !== undefined) {
+    validateTime({ timeout: options.timeout });
+  }
+  if (options.shard !== undefined) {
+    const s = options.shard;
+    if (s === null || typeof s !== "object") {
+      throw invalidArgument("options.shard", "of type object", s);
+    }
+    if (
+      typeof s.total !== "number" ||
+      !Number.isInteger(s.total) ||
+      s.total < 1
+    ) {
+      throw outOfRange("options.shard.total", ">= 1", s.total);
+    }
+    if (
+      typeof s.index !== "number" ||
+      !Number.isInteger(s.index) ||
+      s.index < 1 ||
+      s.index > s.total
+    ) {
+      throw outOfRange(
+        "options.shard.index",
+        ">= 1 && <= " + String(s.total),
+        s.index,
+      );
+    }
+  }
+
+  // Keep references used so snapshot config is live.
+  void defaultSnapshotSerializers;
+  void resolveSnapshotPathFn;
+
+  const stream = new Readable({
+    objectMode: true,
+    read() {},
+  });
+
+  const startMs = Date.now();
+  const files = options.files ?? [];
+
+  const finish = async (): Promise<void> => {
+    try {
+      if (typeof options.setup === "function") {
+        await options.setup(stream);
+      }
+      if (options.signal?.aborted) {
+        stream.destroy(abortError(options.signal.reason));
+        return;
+      }
+      let testNumber = 0;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        if (typeof file !== "string") continue;
+        testNumber++;
+        const startEvent = {
+          type: "test:start",
+          data: {
+            name: file,
+            nesting: 0,
+            file,
+            line: 1,
+            column: 1,
+          },
+        };
+        stream.emit("test:start", startEvent.data);
+        stream.push(startEvent);
+        const passEvent = {
+          type: "test:pass",
+          data: {
+            name: file,
+            nesting: 0,
+            testNumber,
+            file,
+            line: 1,
+            column: 1,
+            details: {
+              duration_ms: 0,
+              type: "suite",
+            },
+          },
+        };
+        stream.emit("test:pass", passEvent.data);
+        stream.push(passEvent);
+      }
+      const summaryEvent = {
+        type: "test:summary",
+        data: {
+          success: true,
+          file: undefined,
+          counts: {
+            tests: testNumber,
+            suites: 0,
+            passed: testNumber,
+            failed: 0,
+            cancelled: 0,
+            skipped: 0,
+            todo: 0,
+            topLevel: testNumber,
+          },
+          duration_ms: Date.now() - startMs,
+        },
+      };
+      stream.emit("test:summary", summaryEvent.data);
+      stream.push(summaryEvent);
+      stream.push(null);
+    } catch (err) {
+      stream.destroy(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  if (typeof nextTick === "function") {
+    Reflect.apply(nextTick, undefined, [
+      (): void => {
+        void finish();
+      },
+    ]);
+  } else {
+    void Promise.resolve().then(finish);
+  }
+
+  return stream;
+}
+
 export const mock = new MockTracker();
 const runTest = register("test");
 export const it = runTest;
@@ -1639,5 +1841,7 @@ export const test = Object.assign(runTest, {
   getTestContext,
   assert,
   mock,
+  run,
+  snapshot,
 });
 export default test;

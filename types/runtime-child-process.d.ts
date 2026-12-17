@@ -38,6 +38,8 @@ declare module "node:child_process" {
     spawn: [];
     exit: [code: number | null, signal: string | null];
     close: [code: number | null, signal: string | null];
+    disconnect: [];
+    message: [message: unknown, sendHandle: unknown];
     error: [error: Error];
   }
   export class ChildProcess extends EventEmitter<ChildEvents> {
@@ -47,6 +49,7 @@ declare module "node:child_process" {
     readonly signalCode: string | null;
     readonly killed: boolean;
     readonly connected: boolean;
+    readonly channel: { readonly fd: number } | undefined;
     readonly spawnfile: string;
     readonly spawnargs: string[];
     readonly stdin: Writable | null;
@@ -59,6 +62,13 @@ declare module "node:child_process" {
       ...(Writable | Readable<Buffer> | null)[],
     ];
     kill(signal?: number | string): boolean;
+    send(
+      message: unknown,
+      sendHandleOrCallback?: unknown,
+      optionsOrCallback?: unknown,
+      callback?: (error: Error | null) => void,
+    ): boolean;
+    disconnect(): void;
     ref(): this;
     unref(): this;
     [Symbol.dispose](): void;
@@ -171,6 +181,16 @@ declare module "node:child_process" {
     args: readonly string[],
     options: SpawnOptions & { encoding: string },
   ): string;
+  export interface ForkOptions extends SpawnOptions {
+    execPath?: string;
+    execArgv?: readonly string[];
+    silent?: boolean;
+  }
+  export function fork(
+    modulePath: string | URL,
+    args?: readonly string[] | ForkOptions,
+    options?: ForkOptions,
+  ): ChildProcess;
   const childProcess: Omit<typeof import("node:child_process"), "default">;
   export default childProcess;
 }
