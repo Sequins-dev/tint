@@ -13,7 +13,7 @@ test("process lifecycle and stdio parity matches Node.js oracle", async () => {
 });
 
 test("process lifecycle and stdio parity runs natively under LLDB", () => {
-  const [result] = runNodeCoreSuiteCase("m1p8-process-lifecycle-parity", [], {
+  const [result] = runNodeCoreSuiteCase("m3p6-process-lifecycle-parity", [], {
     expectedStatus: 42,
     runs: 1,
   });
