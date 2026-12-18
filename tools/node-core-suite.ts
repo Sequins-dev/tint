@@ -24,6 +24,8 @@ import type { NativeResult } from "./native-target-runner.ts";
 import { m1p5AssertConsoleTextOsParitySource } from "./node-assert-console-text-os-parity-fixture.ts";
 import { m3p3ChildProcessParitySource } from "./node-child-process-parity-fixture.ts";
 import { m3p5CryptoZlibParitySource } from "./node-crypto-zlib-parity-fixture.ts";
+import { m1p8ErrorCodesParitySource } from "./node-error-codes-parity-fixture.ts";
+import { m1p8EventLoopAlsParitySource } from "./node-event-loop-als-parity-fixture.ts";
 import { m3p2FsBlockingPoolSource } from "./node-fs-blocking-pool-fixture.ts";
 import { m3p6FsParitySource } from "./node-fs-parity-fixture.ts";
 import { m3p4SqliteSurfaceSource } from "./node-sqlite-surface-fixture.ts";
@@ -4387,6 +4389,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p8-streams"
   | "m1p8-stream-coverage-parity"
   | "m1p8-streams-events-parity"
+  | "m1p8-event-loop-als-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
   | "m2p1-node-test-parent-finished"
@@ -4418,6 +4421,7 @@ export type NodeCoreSuiteCaseName =
   | "m3p5-crypto"
   | "m3p5-crypto-typed"
   | "m3p6-buffer-large-general-300m"
+  | "m3p6-error-codes-parity"
   | "m3p6-node-fs-parity";
 
 const typedEventsHelperId = "fixture:typed-events-helper";
@@ -4581,6 +4585,19 @@ const coreCases: readonly {
       ["node:http", runtime + "http.ts"],
       ["node:path", runtime + "path.ts"],
       ["node:os", osModule],
+    ],
+  },
+  {
+    name: "m1p8-event-loop-als-parity",
+    specifier: "./m1p8-event-loop-als-parity.ts",
+    id: "fixture:m1p8-event-loop-als-parity",
+    text: m1p8EventLoopAlsParitySource,
+    deps: [
+      ["node:async_hooks", runtime + "async-hooks.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:fs/promises", runtime + "fs-promises.ts"],
+      ["node:process", nodeProcessModule],
     ],
   },
   {
@@ -4909,6 +4926,26 @@ const coreCases: readonly {
     deps: [
       ["node:buffer", runtime + "buffer.ts"],
       ["node:fs", runtime + "fs.ts"],
+    ],
+  },
+  {
+    name: "m3p6-error-codes-parity",
+    specifier: "./m3p6-error-codes-parity.ts",
+    id: "fixture:m3p6-error-codes-parity",
+    text: m1p8ErrorCodesParitySource,
+    deps: [
+      ["node:buffer", runtime + "buffer.ts"],
+      ["node:events", runtime + "events.ts"],
+      ["node:fs", runtime + "fs.ts"],
+      ["node:fs/promises", runtime + "fs-promises.ts"],
+      ["node:http", runtime + "http.ts"],
+      ["node:net", runtime + "net.ts"],
+      ["node:path", runtime + "path.ts"],
+      ["node:stream", runtime + "stream.ts"],
+      ["node:url", runtime + "url.ts"],
+      ["node:util", runtime + "util.ts"],
+      ["node:v8", runtime + "v8.ts"],
+      ["node:zlib", runtime + "zlib-public.ts"],
     ],
   },
   {

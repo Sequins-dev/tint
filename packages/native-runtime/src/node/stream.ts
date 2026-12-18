@@ -1060,11 +1060,7 @@ class WritableBase extends Stream {
       );
       turn(() => {
         cb?.(error);
-        if (!this.destroyed) {
-          this.destroy(error);
-        } else {
-          this.emit("error", error);
-        }
+        if (!this.destroyed) this.destroy(error);
       });
       return false;
     }
