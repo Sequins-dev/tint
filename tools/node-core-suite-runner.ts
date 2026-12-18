@@ -136,21 +136,9 @@ export function discoverNodeCoreCategoryFiles(
       skipReason = "excluded-internals";
     } else if (/^\/\/\s*Flags:\s*\S/m.test(source)) {
       skipReason = "excluded-node-flags";
-    } else if (
-      spec.allowChildProcess
-        ? /process\.execPath/.test(source)
-        : /process\.execPath|spawnSync|execFileSync|\bfork\s*\(|child_process/.test(
-            source,
-          )
-    ) {
+    } else if (/process\.execPath/.test(source)) {
       skipReason = "excluded-cli-spawn";
-    } else if (
-      spec.allowV8OrVm
-        ? /inspector|\bgc\s*\(/.test(source)
-        : /require\(["'](?:node:)?(?:v8|vm)["']\)|from\s+["'](?:node:)?(?:v8|vm)["']|inspector|\bgc\s*\(/.test(
-            source,
-          )
-    ) {
+    } else if (/inspector|\bgc\s*\(/.test(source)) {
       skipReason = "excluded-v8-or-vm";
     } else if (
       /require\(["'](?:node:)?domain["']\)|from\s+["'](?:node:)?domain["']/.test(
@@ -164,9 +152,6 @@ export function discoverNodeCoreCategoryFiles(
       )
     ) {
       skipReason = "excluded-common-helper-or-fixture";
-    } else if (file.endsWith(".mjs") && !spec.allowEsm) {
-      // `.mjs` tests import `../common/index.mjs` directly; only enabled on categories opting into ESM.
-      skipReason = "excluded-esm-common-mjs";
     }
     out.push({
       file,
@@ -370,6 +355,14 @@ export const invalidArgTypeHelper = common.invalidArgTypeHelper;
 export default common;
 `;
 
+const nodeCommonTmpdirEsmShimSource = `import tmpdir from './tmpdir.js';
+export const path = tmpdir.path;
+export const refresh = tmpdir.refresh;
+export const resolve = tmpdir.resolve;
+export const hasEnoughSpace = tmpdir.hasEnoughSpace;
+export default tmpdir;
+`;
+
 function makeCommonFixturesShimSource(fixturesDir: string): string {
   return `'use strict';
 const fs = require('node:fs');
@@ -444,6 +437,7 @@ function createShimmedNodeTestHost(
   const commonIndex = resolve(realRoot, "test/common/index.js");
   const commonIndexMjs = resolve(realRoot, "test/common/index.mjs");
   const commonTmpdir = resolve(realRoot, "test/common/tmpdir.js");
+  const commonTmpdirMjs = resolve(realRoot, "test/common/tmpdir.mjs");
   const commonFixtures = resolve(realRoot, "test/common/fixtures.js");
   const commonFixturesMjs = resolve(realRoot, "test/common/fixtures.mjs");
   const commonTls = resolve(realRoot, "test/common/tls.js");
@@ -451,6 +445,7 @@ function createShimmedNodeTestHost(
   overrides.set(commonIndex, enc.encode(nodeCommonShimSource));
   overrides.set(commonIndexMjs, enc.encode(nodeCommonEsmShimSource));
   overrides.set(commonTmpdir, enc.encode(nodeCommonTmpdirShimSource));
+  overrides.set(commonTmpdirMjs, enc.encode(nodeCommonTmpdirEsmShimSource));
   overrides.set(
     commonFixtures,
     enc.encode(

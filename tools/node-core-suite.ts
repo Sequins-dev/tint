@@ -26,6 +26,7 @@ import { m3p3ChildProcessParitySource } from "./node-child-process-parity-fixtur
 import { m3p5CryptoZlibParitySource } from "./node-crypto-zlib-parity-fixture.ts";
 import { m1p8ErrorCodesParitySource } from "./node-error-codes-parity-fixture.ts";
 import { m1p8EventLoopAlsParitySource } from "./node-event-loop-als-parity-fixture.ts";
+import { m1p8ProcessLifecycleParitySource } from "./node-process-lifecycle-parity-fixture.ts";
 import { m3p2FsBlockingPoolSource } from "./node-fs-blocking-pool-fixture.ts";
 import { m3p6FsParitySource } from "./node-fs-parity-fixture.ts";
 import { m3p4SqliteSurfaceSource } from "./node-sqlite-surface-fixture.ts";
@@ -4390,6 +4391,7 @@ export type NodeCoreSuiteCaseName =
   | "m1p8-stream-coverage-parity"
   | "m1p8-streams-events-parity"
   | "m1p8-event-loop-als-parity"
+  | "m1p8-process-lifecycle-parity"
   | "m1p8-streams-readable"
   | "m2p1-node-test"
   | "m2p1-node-test-parent-finished"
@@ -4599,6 +4601,13 @@ const coreCases: readonly {
       ["node:fs/promises", runtime + "fs-promises.ts"],
       ["node:process", nodeProcessModule],
     ],
+  },
+  {
+    name: "m1p8-process-lifecycle-parity",
+    specifier: "./m1p8-process-lifecycle-parity.ts",
+    id: "fixture:m1p8-process-lifecycle-parity",
+    text: m1p8ProcessLifecycleParitySource,
+    deps: [["node:process", nodeProcessModule]],
   },
   {
     name: "m1p8-streams-readable",

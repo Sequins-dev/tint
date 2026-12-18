@@ -138,6 +138,7 @@
   "tools/node-network.test.ts": 5,
   "tools/node-observability.test.ts": 1,
   "tools/node-path-url.test.ts": 1,
+  "tools/node-process-lifecycle-parity.test.ts": 2,
   "tools/node-process-timers-console.test.ts": 1,
   "tools/node-process-tty-runtime.test.ts": 2,
   "tools/node-readline-runtime.test.ts": 24,

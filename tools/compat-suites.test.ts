@@ -166,6 +166,10 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
       "const vm = require('node:vm');\nvm.runInNewContext('1 + 1');\n",
     );
     writeFileSync(
+      join(parallel, "test-demo-inspector.js"),
+      "const inspector = require('node:inspector');\ninspector.url();\n",
+    );
+    writeFileSync(
       join(parallel, "test-demo-domain.js"),
       "const domain = require('domain');\ndomain.create();\n",
     );
@@ -188,7 +192,7 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
     });
     assert.equal(
       results.length,
-      9,
+      10,
       "every discovered file stays in the denominator",
     );
 
@@ -198,6 +202,16 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
       byFile.get("test-demo-fixture.js")?.runnable,
       true,
       "common/fixtures is now shimmed and runnable",
+    );
+    assert.equal(
+      byFile.get("test-demo-vm.js")?.runnable,
+      true,
+      "node:vm is now runnable by default",
+    );
+    assert.equal(
+      byFile.get("test-demo-esm.mjs")?.runnable,
+      true,
+      "ESM .mjs tests are now runnable by default",
     );
     assert.equal(
       byFile.get("test-demo-internals.js")?.skipReason,
@@ -212,7 +226,7 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
       "excluded-cli-spawn",
     );
     assert.equal(
-      byFile.get("test-demo-vm.js")?.skipReason,
+      byFile.get("test-demo-inspector.js")?.skipReason,
       "excluded-v8-or-vm",
     );
     assert.equal(
@@ -222,10 +236,6 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
     assert.equal(
       byFile.get("test-demo-internet.js")?.skipReason,
       "excluded-common-helper-or-fixture",
-    );
-    assert.equal(
-      byFile.get("test-demo-esm.mjs")?.skipReason,
-      "excluded-esm-common-mjs",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -752,8 +762,8 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
   const manifest = loadNodeCoreManifest();
   const names = Object.keys(manifest.categories);
   assert.ok(
-    names.length >= 60,
-    `expected >= 60 node-core categories, got ${names.length}`,
+    names.length >= 80,
+    `expected >= 80 node-core categories, got ${names.length}`,
   );
   for (const expected of [
     "stream",
