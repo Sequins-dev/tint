@@ -95,7 +95,10 @@ test("Tint native API surface aligns with Node.js across 34 core built-in module
     expectedStatus: 42,
     runs: 1,
   });
-  assert.ok(result !== undefined, "expected native result");
+  if (result === undefined) {
+    assert.equal(process.env.TINT_BUILD_ONLY, "1", "expected native result");
+    return;
+  }
   const line = result.stdout
     .split(/\r?\n/)
     .find((l) => l.startsWith("SURFACE_JSON:"));
