@@ -4,7 +4,15 @@
   "tag": "v24.12.0",
   "commit": "70f6b58ac655234435a99d72b857dd7b316d34bf",
   "defaultCheckoutDir": ".tint-bootstrap/node-tests",
-  "sparsePaths": ["/test/common", "/test/parallel", "/test/es-module"],
+  "sparsePaths": [
+    "/test/common",
+    "/test/fixtures",
+    "/test/parallel",
+    "/test/es-module",
+    "/test/sequential",
+    "/test/async-hooks",
+    "/test/module-hooks"
+  ],
   "categories": {
     "querystring": { "prefix": "test-querystring", "nodeEventLoop": false },
     "string-decoder": {
@@ -89,6 +97,62 @@
     "es-module": {
       "dir": "test/es-module",
       "prefix": "test-esm",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "event-emitter": { "prefix": "test-event-emitter", "nodeEventLoop": true },
+    "async-hooks": { "prefix": "test-async-hooks", "nodeEventLoop": true },
+    "perf-hooks": { "prefix": "test-perf-hooks", "nodeEventLoop": true },
+    "next-tick": { "prefix": "test-next-tick", "nodeEventLoop": true },
+    "webcrypto": {
+      "prefix": "test-webcrypto",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "stream2": { "prefix": "test-stream2", "nodeEventLoop": true },
+    "stream3": { "prefix": "test-stream3", "nodeEventLoop": true },
+    "whatwg-events": { "prefix": "test-whatwg-events", "nodeEventLoop": true },
+    "webstreams": {
+      "prefix": "test-webstreams",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "abortcontroller": {
+      "prefix": "test-abortcontroller",
+      "nodeEventLoop": true
+    },
+    "blob": { "prefix": "test-blob", "nodeEventLoop": true },
+    "broadcastchannel": {
+      "prefix": "test-broadcastchannel",
+      "nodeEventLoop": true
+    },
+    "compression": { "prefix": "test-compression", "nodeEventLoop": true },
+    "eventtarget": { "prefix": "test-eventtarget", "nodeEventLoop": true },
+    "fetch": { "prefix": "test-fetch", "nodeEventLoop": true },
+    "structuredclone": {
+      "prefix": "test-structuredclone",
+      "nodeEventLoop": false
+    },
+    "errors": { "prefix": "test-errors", "nodeEventLoop": true },
+    "promise-unhandled": {
+      "prefix": "test-promise-unhandled",
+      "nodeEventLoop": true
+    },
+    "tty": { "prefix": "test-tty", "nodeEventLoop": true },
+    "repl": { "prefix": "test-repl", "nodeEventLoop": true },
+    "sequential": {
+      "dir": "test/sequential",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "async-hooks-suite": {
+      "dir": "test/async-hooks",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "module-hooks": {
+      "dir": "test/module-hooks",
+      "prefix": "test",
       "nodeEventLoop": true,
       "allowEsm": true
     }

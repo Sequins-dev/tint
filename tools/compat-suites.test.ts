@@ -174,6 +174,10 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
       "const fixtures = require('../common/fixtures');\nfixtures.path('a');\n",
     );
     writeFileSync(
+      join(parallel, "test-demo-internet.js"),
+      "const internet = require('../common/internet');\ninternet.addresses;\n",
+    );
+    writeFileSync(
       join(parallel, "test-demo-esm.mjs"),
       "import '../common/index.mjs';\n",
     );
@@ -184,12 +188,17 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
     });
     assert.equal(
       results.length,
-      8,
+      9,
       "every discovered file stays in the denominator",
     );
 
     const byFile = new Map(results.map((r) => [r.file, r]));
     assert.equal(byFile.get("test-demo-public.js")?.runnable, true);
+    assert.equal(
+      byFile.get("test-demo-fixture.js")?.runnable,
+      true,
+      "common/fixtures is now shimmed and runnable",
+    );
     assert.equal(
       byFile.get("test-demo-internals.js")?.skipReason,
       "excluded-internals",
@@ -211,7 +220,7 @@ test("discoverNodeCoreCategoryFiles separates public-API tests from internal/CLI
       "excluded-deprecated-domain",
     );
     assert.equal(
-      byFile.get("test-demo-fixture.js")?.skipReason,
+      byFile.get("test-demo-internet.js")?.skipReason,
       "excluded-common-helper-or-fixture",
     );
     assert.equal(
@@ -743,8 +752,8 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
   const manifest = loadNodeCoreManifest();
   const names = Object.keys(manifest.categories);
   assert.ok(
-    names.length >= 40,
-    `expected >= 40 node-core categories, got ${names.length}`,
+    names.length >= 60,
+    `expected >= 60 node-core categories, got ${names.length}`,
   );
   for (const expected of [
     "stream",
@@ -763,6 +772,13 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
     "sqlite",
     "test-runner",
     "es-module",
+    "event-emitter",
+    "async-hooks",
+    "perf-hooks",
+    "webcrypto",
+    "sequential",
+    "async-hooks-suite",
+    "module-hooks",
   ]) {
     assert.ok(
       manifest.categories[expected] !== undefined,
