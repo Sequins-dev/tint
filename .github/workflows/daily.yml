@@ -368,10 +368,14 @@ jobs:
           retention-days: 30
 
   node-core:
-    name: Node.js Core Public-API Suite
+    name: Node.js Core Public-API Suite (${{ matrix.shard }}/4)
     if: github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'node-core'
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -389,38 +393,58 @@ jobs:
           key: daily-node-tests-v1-${{ hashFiles('tools/node-core-manifest.json') }}
       - name: Build workspace
         run: pnpm build
-      - name: Run Node.js core public-API categories natively
+      - name: Run Node.js core public-API categories natively (shard ${{ matrix.shard }}/4)
         run: |
           mkdir -p .tint-bootstrap/daily-reports
           node tools/node-core-suite-runner.ts \
-            --batch 100 \
-            --category querystring \
-            --category string-decoder \
-            --category path \
-            --category events \
-            --category url \
-            --category assert \
-            --category buffer \
-            --category util \
-            --category async-local-storage \
-            --category timers \
-            --category console \
-            --report .tint-bootstrap/daily-reports/node-core.json
+            --batch 80 \
+            --shard "${{ matrix.shard }}/4" \
+            --report ".tint-bootstrap/daily-reports/node-core-shard-${{ matrix.shard }}.json"
       - name: Save sparse Node.js test checkout cache
-        if: steps.node-tests-cache.outputs.cache-hit != 'true'
+        if: matrix.shard == 1 && steps.node-tests-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: .tint-bootstrap/node-tests
           key: daily-node-tests-v1-${{ hashFiles('tools/node-core-manifest.json') }}
-      - name: Summarize Node.js core results and check floor
+      - name: Upload Node.js core shard report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: daily-node-core-shard-${{ matrix.shard }}
+          path: .tint-bootstrap/daily-reports/node-core-shard-${{ matrix.shard }}.json
+          if-no-files-found: warn
+          retention-days: 30
+
+  node-core-summary:
+    name: Node.js Core Public-API Summary
+    if: always() && (github.event_name != 'workflow_dispatch' || inputs.suite == 'all' || inputs.suite == 'node-core')
+    needs: [node-core]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "24"
+      - name: Download Node.js core shard reports
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          pattern: daily-node-core-shard-*
+          merge-multiple: true
+          path: .tint-bootstrap/node-core-shards
+      - name: Merge and summarize all Node.js core categories
         run: |
+          mkdir -p .tint-bootstrap/daily-reports
           node tools/compat-ci-summary.ts \
             --kind node-core \
-            --report .tint-bootstrap/daily-reports/node-core.json \
+            --merge-dir .tint-bootstrap/node-core-shards \
+            --out-report .tint-bootstrap/daily-reports/node-core.json \
             --baseline docs/results/node-core-baseline-v1.json \
             --min-passed 65
-      - name: Upload Node.js core report
+      - name: Upload merged Node.js core report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

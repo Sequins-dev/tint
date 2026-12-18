@@ -20,6 +20,10 @@ import { createNodeFileHost } from "./node-file-host.ts";
 export interface NodeCoreCategorySpec {
   readonly prefix: string;
   readonly nodeEventLoop: boolean;
+  readonly dir?: string;
+  readonly allowV8OrVm?: boolean;
+  readonly allowChildProcess?: boolean;
+  readonly allowEsm?: boolean;
 }
 
 export interface NodeCoreManifest {
@@ -35,6 +39,7 @@ export interface NodeCoreManifest {
 export interface NodeCoreFileClassification {
   readonly file: string;
   readonly category: string;
+  readonly dir?: string;
   readonly runnable: boolean;
   readonly skipReason?: string;
 }
@@ -78,17 +83,38 @@ export function loadNodeCoreManifest(
   return JSON.parse(readFileSync(manifestPath, "utf8")) as NodeCoreManifest;
 }
 
-/** Mechanically classify Node.js `test/parallel/` tests to separate public-API
- * tests from internal/CLI/V8-specific tests while keeping every file in the
- * inventory denominator. */
+/** Deterministically select a balanced shard of categories (1-based index). */
+export function selectNodeCoreShard(
+  categories: readonly string[],
+  shardIndex: number,
+  shardTotal: number,
+): string[] {
+  if (
+    !Number.isInteger(shardIndex) ||
+    !Number.isInteger(shardTotal) ||
+    shardTotal < 1 ||
+    shardIndex < 1 ||
+    shardIndex > shardTotal
+  ) {
+    throw new Error(
+      `Invalid shard ${shardIndex}/${shardTotal}; expected 1 <= index <= total`,
+    );
+  }
+  return categories.filter((_, i) => i % shardTotal === shardIndex - 1);
+}
+
+/** Mechanically classify Node.js `test/parallel/` and `test/es-module/` tests
+ * to separate public-API tests from internal/CLI/V8-specific tests while
+ * keeping every file in the inventory denominator. */
 export function discoverNodeCoreCategoryFiles(
   nodeTestsRoot: string,
   category: string,
   spec: NodeCoreCategorySpec,
 ): NodeCoreFileClassification[] {
-  const parallelDir = resolve(nodeTestsRoot, "test/parallel");
-  if (!existsSync(parallelDir)) return [];
-  const files = readdirSync(parallelDir)
+  const relDir = spec.dir ?? "test/parallel";
+  const testDir = resolve(nodeTestsRoot, relDir);
+  if (!existsSync(testDir)) return [];
+  const files = readdirSync(testDir)
     .filter(
       (f) =>
         (f.startsWith(spec.prefix + "-") ||
@@ -100,7 +126,7 @@ export function discoverNodeCoreCategoryFiles(
 
   const out: NodeCoreFileClassification[] = [];
   for (const file of files) {
-    const source = readFileSync(resolve(parallelDir, file), "utf8");
+    const source = readFileSync(resolve(testDir, file), "utf8");
     let skipReason: string | undefined;
     if (
       /--expose-internals|require\(["']internal\/|from\s+["']internal\/|process\.binding|internalBinding/.test(
@@ -111,15 +137,19 @@ export function discoverNodeCoreCategoryFiles(
     } else if (/^\/\/\s*Flags:\s*\S/m.test(source)) {
       skipReason = "excluded-node-flags";
     } else if (
-      /process\.execPath|spawnSync|execFileSync|\bfork\s*\(|child_process/.test(
-        source,
-      )
+      spec.allowChildProcess
+        ? /process\.execPath/.test(source)
+        : /process\.execPath|spawnSync|execFileSync|\bfork\s*\(|child_process/.test(
+            source,
+          )
     ) {
       skipReason = "excluded-cli-spawn";
     } else if (
-      /require\(["'](?:node:)?(?:v8|vm)["']\)|from\s+["'](?:node:)?(?:v8|vm)["']|inspector|\bgc\s*\(/.test(
-        source,
-      )
+      spec.allowV8OrVm
+        ? /inspector|\bgc\s*\(/.test(source)
+        : /require\(["'](?:node:)?(?:v8|vm)["']\)|from\s+["'](?:node:)?(?:v8|vm)["']|inspector|\bgc\s*\(/.test(
+            source,
+          )
     ) {
       skipReason = "excluded-v8-or-vm";
     } else if (
@@ -134,13 +164,14 @@ export function discoverNodeCoreCategoryFiles(
       )
     ) {
       skipReason = "excluded-common-helper-or-fixture";
-    } else if (file.endsWith(".mjs")) {
-      // `.mjs` tests import `../common/index.mjs` directly; keep focus on standard CJS parallel tests in v1.
+    } else if (file.endsWith(".mjs") && !spec.allowEsm) {
+      // `.mjs` tests import `../common/index.mjs` directly; only enabled on categories opting into ESM.
       skipReason = "excluded-esm-common-mjs";
     }
     out.push({
       file,
       category,
+      ...(relDir === "test/parallel" ? {} : { dir: relDir }),
       runnable: skipReason === undefined,
       ...(skipReason === undefined ? {} : { skipReason }),
     });
@@ -305,9 +336,43 @@ module.exports = {
 };
 `;
 
-/** Wrap a FileHost so `test/common/index.js` and `test/common/tmpdir.js`
- * resolve transparently to our in-memory shim bytes without touching a single
- * byte of the checked-out upstream `nodejs/node` files. */
+const nodeCommonEsmShimSource = `import common from './index.js';
+export const mustCall = common.mustCall;
+export const mustCallAtLeast = common.mustCallAtLeast;
+export const mustNotCall = common.mustNotCall;
+export const mustSucceed = common.mustSucceed;
+export const expectsError = common.expectsError;
+export const mustNotMutateObjectDeep = common.mustNotMutateObjectDeep;
+export const hasCrypto = common.hasCrypto;
+export const hasIntl = common.hasIntl;
+export const hasIPv6 = common.hasIPv6;
+export const hasMultiLocalhost = common.hasMultiLocalhost;
+export const isWindows = common.isWindows;
+export const isMacOS = common.isMacOS;
+export const isOSX = common.isOSX;
+export const isLinux = common.isLinux;
+export const isAIX = common.isAIX;
+export const isIBMi = common.isIBMi;
+export const isSunOS = common.isSunOS;
+export const isFreeBSD = common.isFreeBSD;
+export const isOpenBSD = common.isOpenBSD;
+export const isDumbTerminal = common.isDumbTerminal;
+export const localhostIPv4 = common.localhostIPv4;
+export const localhostIPv6 = common.localhostIPv6;
+export const PORT = common.PORT;
+export const PIPE = common.PIPE;
+export const platformTimeout = common.platformTimeout;
+export const allowGlobals = common.allowGlobals;
+export const expectWarning = common.expectWarning;
+export const printSkipMessage = common.printSkipMessage;
+export const skip = common.skip;
+export const invalidArgTypeHelper = common.invalidArgTypeHelper;
+export default common;
+`;
+
+/** Wrap a FileHost so `test/common/index.js`, `test/common/index.mjs`, and
+ * `test/common/tmpdir.js` resolve transparently to our in-memory shim bytes
+ * without touching a single byte of the checked-out upstream `nodejs/node` files. */
 function createShimmedNodeTestHost(
   baseHost: FileHost<number>,
   nodeTestsRoot: string,
@@ -316,9 +381,11 @@ function createShimmedNodeTestHost(
   const overrides = new Map<string, Uint8Array>();
   const enc = new TextEncoder();
   const commonIndex = resolve(realRoot, "test/common/index.js");
+  const commonIndexMjs = resolve(realRoot, "test/common/index.mjs");
   const commonTmpdir = resolve(realRoot, "test/common/tmpdir.js");
   const rootPkgJson = resolve(realRoot, "package.json");
   overrides.set(commonIndex, enc.encode(nodeCommonShimSource));
+  overrides.set(commonIndexMjs, enc.encode(nodeCommonEsmShimSource));
   overrides.set(commonTmpdir, enc.encode(nodeCommonTmpdirShimSource));
   // Prevent module-format detection from walking up into Tint's root package.json
   // (`"type": "module"`) when sparse checkout omits upstream nodejs/node's package.json.
@@ -374,11 +441,13 @@ export function runNodeCoreBatchNative(options: {
   readonly label: string;
   readonly files: readonly NodeCoreFileClassification[];
   readonly nodeEventLoop: boolean;
+  readonly relDir?: string;
   readonly timeoutMs?: number;
 }): { readonly buildMs: number; readonly outcomes: NodeCoreFileOutcome[] } {
-  const parallelDir = resolve(options.nodeTestsRoot, "test/parallel");
+  const relDir = options.relDir ?? options.files[0]?.dir ?? "test/parallel";
+  const testDir = resolve(options.nodeTestsRoot, relDir);
   const tempEntryPath = resolve(
-    parallelDir,
+    testDir,
     `.tint-node-core-batch-${options.label.replace(/[^a-zA-Z0-9_-]/g, "-")}.cjs`,
   );
 
@@ -395,7 +464,7 @@ export function runNodeCoreBatchNative(options: {
   for (const item of options.files) {
     const probe = loadEntrySourceGraph(
       shimmedHost,
-      resolve(parallelDir, item.file),
+      resolve(testDir, item.file),
       { target, mappings: [] },
     );
     if (!probe.ok) {
@@ -426,7 +495,7 @@ export function runNodeCoreBatchNative(options: {
     const entriesCode = activeLoadable
       .map(
         (item, i) =>
-          `  { index: ${i}, file: ${JSON.stringify(item.file)}, category: ${JSON.stringify(item.category)}, run: function() { return require(${JSON.stringify("./" + item.file)}); } },`,
+          `  { index: ${i}, file: ${JSON.stringify(item.file)}, category: ${JSON.stringify(item.category)}, run: function() { return ${item.file.endsWith(".mjs") ? `import(${JSON.stringify("./" + item.file)})` : `require(${JSON.stringify("./" + item.file)})`}; } },`,
       )
       .join("\n");
 
@@ -539,7 +608,7 @@ runAll().catch((err) => {
             return false;
           };
           culprits = activeLoadable.filter((item) => {
-            const abs = resolve(parallelDir, item.file);
+            const abs = resolve(testDir, item.file);
             return reachesBad(abs) || reachesBad(`$cjs-factory:${abs}`);
           });
         }
@@ -662,6 +731,7 @@ function main(): void {
   let limit: number | undefined;
   let batchSize = 80;
   let listOnly = false;
+  let shardSpec: { readonly index: number; readonly total: number } | undefined;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -672,7 +742,15 @@ function main(): void {
       reportPath = resolve(args[++i]!);
     else if (arg === "--limit" && args[i + 1]) limit = Number(args[++i]!);
     else if (arg === "--batch" && args[i + 1]) batchSize = Number(args[++i]!);
-    else if (arg === "--list") listOnly = true;
+    else if (arg === "--shard" && args[i + 1]) {
+      const m = /^(\d+)\/(\d+)$/.exec(args[++i]!);
+      if (!m) {
+        throw new Error(
+          "--shard must be formatted as <index>/<total> (1-based)",
+        );
+      }
+      shardSpec = { index: Number(m[1]), total: Number(m[2]) };
+    } else if (arg === "--list") listOnly = true;
   }
 
   ensureSparseCheckout({
@@ -682,10 +760,14 @@ function main(): void {
     sparsePaths: manifest.sparsePaths,
   });
 
-  const catNames =
+  const baseCatNames =
     selectedCats.length === 0 || selectedCats.includes("all")
       ? Object.keys(manifest.categories)
       : selectedCats;
+  const catNames =
+    shardSpec !== undefined
+      ? selectNodeCoreShard(baseCatNames, shardSpec.index, shardSpec.total)
+      : baseCatNames;
 
   if (listOnly) {
     for (const name of catNames) {
@@ -708,7 +790,7 @@ function main(): void {
       readonly skipped: readonly NodeCoreFileClassification[];
     }
   >();
-  const combinedRunnable: NodeCoreFileClassification[] = [];
+  const runnableByDir = new Map<string, NodeCoreFileClassification[]>();
   let anyEventLoop = false;
 
   for (const name of catNames) {
@@ -719,29 +801,38 @@ function main(): void {
     let runnable = all.filter((i) => i.runnable);
     if (limit !== undefined) runnable = runnable.slice(0, limit);
     infoByCat.set(name, { all, runnable, skipped });
-    combinedRunnable.push(...runnable);
+    const relDir = spec.dir ?? "test/parallel";
+    let bucket = runnableByDir.get(relDir);
+    if (bucket === undefined) {
+      bucket = [];
+      runnableByDir.set(relDir, bucket);
+    }
+    bucket.push(...runnable);
     if (spec.nodeEventLoop) anyEventLoop = true;
   }
 
-  const outcomeByFile = new Map<string, NodeCoreFileOutcome>();
+  const outcomeByKey = new Map<string, NodeCoreFileOutcome>();
   let totalBuildMs = 0;
-  for (let i = 0; i < combinedRunnable.length; i += batchSize) {
-    const chunk = combinedRunnable.slice(i, i + batchSize);
-    const label =
-      catNames.length === 1
-        ? catNames[0]!
-        : `combined-${Math.floor(i / batchSize) + 1}`;
-    console.log(
-      `\n=== Compiling Node core batch "${label}" (${chunk.length} files) ===`,
-    );
-    const { buildMs, outcomes } = runNodeCoreBatchNative({
-      nodeTestsRoot,
-      label,
-      files: chunk,
-      nodeEventLoop: anyEventLoop,
-    });
-    totalBuildMs += buildMs;
-    for (const o of outcomes) outcomeByFile.set(o.file, o);
+  let batchIndex = 0;
+  for (const [relDir, dirRunnable] of runnableByDir) {
+    for (let i = 0; i < dirRunnable.length; i += batchSize) {
+      batchIndex += 1;
+      const chunk = dirRunnable.slice(i, i + batchSize);
+      const label =
+        catNames.length === 1 ? catNames[0]! : `combined-${batchIndex}`;
+      console.log(
+        `\n=== Compiling Node core batch "${label}" (${chunk.length} files, ${relDir}) ===`,
+      );
+      const { buildMs, outcomes } = runNodeCoreBatchNative({
+        nodeTestsRoot,
+        label,
+        files: chunk,
+        relDir,
+        nodeEventLoop: anyEventLoop,
+      });
+      totalBuildMs += buildMs;
+      for (const o of outcomes) outcomeByKey.set(`${o.category}:${o.file}`, o);
+    }
   }
 
   const reports: NodeCoreCategoryReport[] = [];
@@ -759,7 +850,7 @@ function main(): void {
       };
     });
     for (const item of info.runnable) {
-      const found = outcomeByFile.get(item.file);
+      const found = outcomeByKey.get(`${name}:${item.file}`);
       if (found !== undefined) outcomes.push(found);
     }
     let passed = 0;

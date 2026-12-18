@@ -54,16 +54,54 @@ interface CitgmReportJson {
   }[];
 }
 
-interface NodeCoreReportJson {
+export interface NodeCoreCategoryJson {
+  readonly category: string;
+  readonly totalDiscovered: number;
+  readonly runnable: number;
+  readonly skipped: number;
+  readonly passed: number;
+  readonly failed: number;
+  readonly skipBreakdown?: Readonly<Record<string, number>>;
+  readonly buildMs?: number;
+  readonly outcomes?: readonly unknown[];
+}
+
+export interface NodeCoreReportJson {
+  readonly source?: string;
   readonly nodeTag?: string;
-  readonly categories: readonly {
-    readonly category: string;
-    readonly totalDiscovered: number;
-    readonly runnable: number;
-    readonly skipped: number;
-    readonly passed: number;
-    readonly failed: number;
-  }[];
+  readonly nodeCommit?: string;
+  readonly generatedAt?: string;
+  readonly categories: readonly NodeCoreCategoryJson[];
+}
+
+export function mergeNodeCoreReports(
+  reports: readonly NodeCoreReportJson[],
+): NodeCoreReportJson {
+  if (reports.length === 0) {
+    throw new Error("Cannot merge empty list of Node core reports");
+  }
+  const byCategory = new Map<string, NodeCoreCategoryJson>();
+  let source = reports[0]!.source ?? "nodejs/node";
+  let nodeTag = reports[0]!.nodeTag;
+  let nodeCommit = reports[0]!.nodeCommit;
+  for (const r of reports) {
+    if (r.source) source = r.source;
+    if (r.nodeTag) nodeTag = r.nodeTag;
+    if (r.nodeCommit) nodeCommit = r.nodeCommit;
+    for (const c of r.categories) {
+      byCategory.set(c.category, c);
+    }
+  }
+  const categories = [...byCategory.values()].sort((a, b) =>
+    a.category.localeCompare(b.category),
+  );
+  return {
+    source,
+    ...(nodeTag === undefined ? {} : { nodeTag }),
+    ...(nodeCommit === undefined ? {} : { nodeCommit }),
+    generatedAt: new Date().toISOString(),
+    categories,
+  };
 }
 
 export type FullCitgmStatusJson =
@@ -295,6 +333,91 @@ export function summarizeCompatReport(
     };
   }
 
+  if (options.kind === "node-core") {
+    let report: NodeCoreReportJson;
+    if (options.mergeDir !== undefined) {
+      const files = collectJsonFiles(options.mergeDir);
+      if (files.length === 0) {
+        throw new Error(
+          `No Node core shard JSON reports found in ${options.mergeDir}`,
+        );
+      }
+      const shards = files.map(
+        (f) => JSON.parse(readFileSync(f, "utf8")) as NodeCoreReportJson,
+      );
+      report = mergeNodeCoreReports(shards);
+      if (options.outReportPath !== undefined) {
+        mkdirSync(dirname(options.outReportPath), { recursive: true });
+        writeFileSync(
+          options.outReportPath,
+          JSON.stringify(report, null, 2) + "\n",
+          "utf8",
+        );
+      }
+    } else if (options.reportPath !== undefined) {
+      report = JSON.parse(
+        readFileSync(options.reportPath, "utf8"),
+      ) as NodeCoreReportJson;
+    } else {
+      throw new Error("node-core summary requires reportPath or mergeDir");
+    }
+    const baseline = baselineRaw as NodeCoreReportJson | undefined;
+    const baseByCat = new Map(
+      (baseline?.categories ?? []).map((c) => [c.category, c]),
+    );
+    let totalPassed = 0;
+    let totalRunnable = 0;
+    let totalDiscovered = 0;
+    const rows: string[] = [];
+
+    for (const c of report.categories) {
+      totalPassed += c.passed;
+      totalRunnable += c.runnable;
+      totalDiscovered += c.totalDiscovered;
+      const base = baseByCat.get(c.category);
+      rows.push(
+        `| \`${c.category}\` | ${c.passed}/${c.runnable} (${formatPercent(c.passed, c.runnable)}) | ${c.skipped}/${c.totalDiscovered} | ${formatDelta(c.passed, base?.passed)} |`,
+      );
+      if (assertPassing.has(c.category)) {
+        if (c.runnable === 0 || c.failed > 0) {
+          errors.push(
+            `Node core category "${c.category}" regressed: ${c.passed}/${c.runnable} passed`,
+          );
+        }
+      }
+    }
+    for (const req of assertPassing) {
+      if (!report.categories.some((c) => c.category === req)) {
+        errors.push(`Node core category "${req}" missing from report`);
+      }
+    }
+    if (options.minPassed !== undefined && totalPassed < options.minPassed) {
+      errors.push(
+        `Node core passed files (${totalPassed}) fell below minimum (${options.minPassed})`,
+      );
+    }
+    if (report.categories.length === 0 || totalRunnable === 0) {
+      errors.push("Node core report contains zero runnable tests");
+    }
+
+    const markdown = [
+      `## Node.js Core Public-API Compatibility (${report.nodeTag ?? "pinned"})`,
+      "",
+      `Total: **${totalPassed}/${totalRunnable} runnable files passed (${formatPercent(totalPassed, totalRunnable)})** (${totalDiscovered - totalRunnable} excluded / ${totalDiscovered} discovered).`,
+      "",
+      "| Category | Passed / Runnable | Excluded / Total | Delta vs Baseline |",
+      "| --- | --- | --- | --- |",
+      ...rows,
+      "",
+    ].join("\n");
+    return {
+      markdown,
+      passedCount: totalPassed,
+      totalCount: totalRunnable,
+      errors,
+    };
+  }
+
   if (options.reportPath === undefined) {
     throw new Error(`Summary kind "${options.kind}" requires reportPath`);
   }
@@ -435,62 +558,7 @@ export function summarizeCompatReport(
     };
   }
 
-  const report = reportRaw as NodeCoreReportJson;
-  const baseline = baselineRaw as NodeCoreReportJson | undefined;
-  const baseByCat = new Map(
-    (baseline?.categories ?? []).map((c) => [c.category, c]),
-  );
-  let totalPassed = 0;
-  let totalRunnable = 0;
-  let totalDiscovered = 0;
-  const rows: string[] = [];
-
-  for (const c of report.categories) {
-    totalPassed += c.passed;
-    totalRunnable += c.runnable;
-    totalDiscovered += c.totalDiscovered;
-    const base = baseByCat.get(c.category);
-    rows.push(
-      `| \`${c.category}\` | ${c.passed}/${c.runnable} (${formatPercent(c.passed, c.runnable)}) | ${c.skipped}/${c.totalDiscovered} | ${formatDelta(c.passed, base?.passed)} |`,
-    );
-    if (assertPassing.has(c.category)) {
-      if (c.runnable === 0 || c.failed > 0) {
-        errors.push(
-          `Node core category "${c.category}" regressed: ${c.passed}/${c.runnable} passed`,
-        );
-      }
-    }
-  }
-  for (const req of assertPassing) {
-    if (!report.categories.some((c) => c.category === req)) {
-      errors.push(`Node core category "${req}" missing from report`);
-    }
-  }
-  if (options.minPassed !== undefined && totalPassed < options.minPassed) {
-    errors.push(
-      `Node core passed files (${totalPassed}) fell below minimum (${options.minPassed})`,
-    );
-  }
-  if (report.categories.length === 0 || totalRunnable === 0) {
-    errors.push("Node core report contains zero runnable tests");
-  }
-
-  const markdown = [
-    `## Node.js Core Public-API Compatibility (${report.nodeTag ?? "pinned"})`,
-    "",
-    `Total: **${totalPassed}/${totalRunnable} runnable files passed (${formatPercent(totalPassed, totalRunnable)})** (${totalDiscovered - totalRunnable} excluded / ${totalDiscovered} discovered).`,
-    "",
-    "| Category | Passed / Runnable | Excluded / Total | Delta vs Baseline |",
-    "| --- | --- | --- | --- |",
-    ...rows,
-    "",
-  ].join("\n");
-  return {
-    markdown,
-    passedCount: totalPassed,
-    totalCount: totalRunnable,
-    errors,
-  };
+  throw new Error(`Unsupported summary kind: ${String(options.kind)}`);
 }
 
 function main(): void {

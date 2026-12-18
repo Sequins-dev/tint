@@ -15,8 +15,10 @@ import { selectCitgmShard } from "./citgm-full.ts";
 import { loadCitgmManifest } from "./citgm-runner.ts";
 import {
   mergeFullCitgmReports,
+  mergeNodeCoreReports,
   summarizeCompatReport,
   type FullCitgmReportJson,
+  type NodeCoreReportJson,
 } from "./compat-ci-summary.ts";
 import { wrapScriptAsEsmModule } from "./compat-harness-helpers.ts";
 import {
@@ -30,6 +32,7 @@ import {
 import {
   discoverNodeCoreCategoryFiles,
   loadNodeCoreManifest,
+  selectNodeCoreShard,
 } from "./node-core-suite-runner.ts";
 import { parseNodeCliArgs } from "./tint-node-shim.ts";
 import {
@@ -733,5 +736,116 @@ test("comparative benchmark suite uses only public APIs, merges canonically, and
       /@[0-9a-f]{40}$/,
       `weekly-bench.yml action ${ref} must be SHA-pinned`,
     );
+  }
+});
+
+test("node-core manifest covers expanded categories, sharding partitions cleanly, and shard reports merge", () => {
+  const manifest = loadNodeCoreManifest();
+  const names = Object.keys(manifest.categories);
+  assert.ok(
+    names.length >= 40,
+    `expected >= 40 node-core categories, got ${names.length}`,
+  );
+  for (const expected of [
+    "stream",
+    "zlib",
+    "http",
+    "https",
+    "http2",
+    "net",
+    "tls",
+    "fs",
+    "crypto",
+    "child-process",
+    "cluster",
+    "v8",
+    "vm",
+    "sqlite",
+    "test-runner",
+    "es-module",
+  ]) {
+    assert.ok(
+      manifest.categories[expected] !== undefined,
+      `missing node-core category ${expected}`,
+    );
+  }
+
+  const seen = new Set<string>();
+  for (let s = 1; s <= 4; s++) {
+    const shard = selectNodeCoreShard(names, s, 4);
+    assert.ok(shard.length > 0);
+    for (const c of shard) {
+      assert.equal(seen.has(c), false, `duplicate category ${c} across shards`);
+      seen.add(c);
+    }
+  }
+  assert.equal(seen.size, names.length);
+
+  const dir = mkdtempSync(join(tmpdir(), "tint-node-core-merge-"));
+  try {
+    const s1: NodeCoreReportJson = {
+      source: "nodejs/node",
+      nodeTag: "v24.12.0",
+      categories: [
+        {
+          category: "v8",
+          totalDiscovered: 12,
+          runnable: 10,
+          skipped: 2,
+          passed: 8,
+          failed: 2,
+        },
+      ],
+    };
+    const s2: NodeCoreReportJson = {
+      source: "nodejs/node",
+      nodeTag: "v24.12.0",
+      categories: [
+        {
+          category: "es-module",
+          totalDiscovered: 50,
+          runnable: 20,
+          skipped: 30,
+          passed: 15,
+          failed: 5,
+        },
+      ],
+    };
+    const merged = mergeNodeCoreReports([s1, s2]);
+    assert.deepEqual(
+      merged.categories.map((c) => c.category),
+      ["es-module", "v8"],
+    );
+    writeFileSync(join(dir, "s1.json"), JSON.stringify(s1));
+    writeFileSync(join(dir, "s2.json"), JSON.stringify(s2));
+    const summary = summarizeCompatReport({
+      kind: "node-core",
+      mergeDir: dir,
+      minPassed: 20,
+    });
+    assert.equal(summary.passedCount, 23);
+    assert.equal(summary.totalCount, 30);
+    assert.deepEqual(summary.errors, []);
+    assert.ok(summary.markdown.includes("`es-module`"));
+    assert.ok(summary.markdown.includes("`v8`"));
+
+    // Verify allowV8OrVm / allowChildProcess / allowEsm / custom dir discovery
+    const esmDir = join(dir, "test/es-module");
+    mkdirSync(esmDir, { recursive: true });
+    writeFileSync(
+      join(esmDir, "test-esm-ok.mjs"),
+      "import '../common/index.mjs';\n",
+    );
+    const esmDiscovered = discoverNodeCoreCategoryFiles(dir, "es-module", {
+      dir: "test/es-module",
+      prefix: "test-esm",
+      nodeEventLoop: true,
+      allowEsm: true,
+    });
+    assert.equal(esmDiscovered.length, 1);
+    assert.equal(esmDiscovered[0]?.runnable, true);
+    assert.equal(esmDiscovered[0]?.dir, "test/es-module");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
