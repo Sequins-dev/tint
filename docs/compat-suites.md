@@ -188,22 +188,23 @@ node tools/citgm-full.ts --shard 1/4 --report .tint-bootstrap/citgm-full-shard-1
 - **Manifest:** [node-core-manifest.json](../tools/node-core-manifest.json) (pinned `nodejs/node` `v24.12.0` / `70f6b58ac655234435a99d72b857dd7b316d34bf`)
 - **Latest baseline:** [node-core-baseline-v1.json](results/node-core-baseline-v1.json)
 
-To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies `test/parallel/` and `test/es-module/` files across all **41 configured categories** into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`, `excluded-esm-common-mjs`), retaining every discovered file in the report denominator. `test/common/index.js`, `test/common/index.mjs`, `test/common/tmpdir.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified. In [daily.yml](../.github/workflows/daily.yml), `node-core` runs sharded 4 ways (`--shard 1/4`..`4/4`) and merges all category reports via `tools/compat-ci-summary.ts --kind node-core --merge-dir ...`.
+To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies `test/parallel/`, `test/es-module/`, `test/sequential/`, `test/async-hooks/`, and `test/module-hooks/` files across all **64 configured categories** into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`, `excluded-esm-common-mjs`), retaining every discovered file in the report denominator. `test/common/index.js`, `test/common/index.mjs`, `test/common/tmpdir.js`, `test/common/fixtures.{js,mjs}` (backed by sparse-checked-out `/test/fixtures`), `test/common/tls.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified. In [daily.yml](../.github/workflows/daily.yml), `node-core` runs sharded 6 ways (`--shard 1/6`..`6/6`) and merges all category reports via `tools/compat-ci-summary.ts --kind node-core --merge-dir ...`.
 
 In addition to upstream tests, PR CI runs dedicated Node.js-oracle vs native-LLDB differential parity tests for:
 
+- **API surface reflection diff:** [node-surface-diff.test.ts](../tools/node-surface-diff.test.ts) (reflects over 34 core `node:*` modules, `globalThis` Web/Node globals, and prototype inheritance chains in both Node.js and native Tint)
 - **Error codes & negative paths:** [node-error-codes-parity.test.ts](../tools/node-error-codes-parity.test.ts) (`(err.name, err.code)` parity across `fs`, `fs/promises`, `url`, `buffer`, `path`, `events`, `util`, `stream`, `zlib`, `v8`, `net`, `http`)
 - **Event loop phase ordering & `AsyncLocalStorage`:** [node-event-loop-als-parity.test.ts](../tools/node-event-loop-als-parity.test.ts) (`process.nextTick` vs microtasks vs timers, `setImmediate` before `setTimeout(0)` inside I/O, nested `setImmediate`, `ref`/`unref`, and concurrent `AsyncLocalStorage` propagation across async boundaries + `snapshot()` + `enterWith()`)
 
 ### Usage
 
 ```sh
-# Inspect discovered vs runnable counts across all 41 configured categories
+# Inspect discovered vs runnable counts across all 64 configured categories
 node tools/node-core-suite-runner.ts --list
 
-# Run shard 1 of 4 natively under LLDB
+# Run shard 1 of 6 natively under LLDB
 NODE_OPTIONS=--max-old-space-size=16384 node tools/node-core-suite-runner.ts \
-  --batch 80 --shard 1/4 \
+  --batch 80 --shard 1/6 \
   --report .tint-bootstrap/node-core-shard-1.json
 
 # Run selected categories natively under LLDB

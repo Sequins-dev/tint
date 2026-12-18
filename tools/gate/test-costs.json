@@ -148,6 +148,7 @@
   "tools/node-stream-coverage-parity.test.ts": 5,
   "tools/node-streams-events-parity.test.ts": 3,
   "tools/node-streams.test.ts": 2,
+  "tools/node-surface-diff.test.ts": 250,
   "tools/node-test-runtime.test.ts": 1,
   "tools/node-url-path-util-parity.test.ts": 2,
   "tools/node-util-assert-codecs.test.ts": 8,

@@ -159,7 +159,7 @@ export function discoverNodeCoreCategoryFiles(
     ) {
       skipReason = "excluded-deprecated-domain";
     } else if (
-      /common\/fixtures|common\/wpt|common\/internet|common\/tls|common\/dns|common\/shared-lib-util|common\/benchmark|common\/inspector/.test(
+      /common\/wpt|common\/internet|common\/dns|common\/shared-lib-util|common\/benchmark|common\/inspector/.test(
         source,
       )
     ) {
@@ -370,8 +370,69 @@ export const invalidArgTypeHelper = common.invalidArgTypeHelper;
 export default common;
 `;
 
-/** Wrap a FileHost so `test/common/index.js`, `test/common/index.mjs`, and
- * `test/common/tmpdir.js` resolve transparently to our in-memory shim bytes
+function makeCommonFixturesShimSource(fixturesDir: string): string {
+  return `'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+
+const fixturesDir = ${JSON.stringify(fixturesDir)};
+
+function fixturesPath() {
+  const parts = [fixturesDir];
+  for (let i = 0; i < arguments.length; i++) parts.push(arguments[i]);
+  return path.join.apply(path, parts);
+}
+
+function fileURL() {
+  return pathToFileURL(fixturesPath.apply(null, arguments));
+}
+
+function readSync(args, enc) {
+  const p = Array.isArray(args) ? fixturesPath.apply(null, args) : fixturesPath(args);
+  return fs.readFileSync(p, enc);
+}
+
+function readKey(key, enc) {
+  return readSync(['keys', key], enc);
+}
+
+module.exports = {
+  fixturesDir,
+  path: fixturesPath,
+  fileURL,
+  readSync,
+  readKey,
+};
+`;
+}
+
+const nodeCommonFixturesEsmShimSource = `import fixtures from './fixtures.js';
+export const fixturesDir = fixtures.fixturesDir;
+export const path = fixtures.path;
+export const fileURL = fixtures.fileURL;
+export const readSync = fixtures.readSync;
+export const readKey = fixtures.readKey;
+export default fixtures;
+`;
+
+const nodeCommonTlsShimSource = `'use strict';
+const fixtures = require('./fixtures');
+module.exports = {
+  readKey: fixtures.readKey,
+  keys: {
+    agent1: {
+      key: fixtures.readKey('agent1-key.pem'),
+      cert: fixtures.readKey('agent1-cert.pem'),
+      ca: fixtures.readKey('ca1-cert.pem'),
+    },
+  },
+};
+`;
+
+/** Wrap a FileHost so `test/common/index.js`, `test/common/index.mjs`,
+ * `test/common/tmpdir.js`, `test/common/fixtures.{js,mjs}`, and
+ * `test/common/tls.js` resolve transparently to our in-memory shim bytes
  * without touching a single byte of the checked-out upstream `nodejs/node` files. */
 function createShimmedNodeTestHost(
   baseHost: FileHost<number>,
@@ -383,10 +444,21 @@ function createShimmedNodeTestHost(
   const commonIndex = resolve(realRoot, "test/common/index.js");
   const commonIndexMjs = resolve(realRoot, "test/common/index.mjs");
   const commonTmpdir = resolve(realRoot, "test/common/tmpdir.js");
+  const commonFixtures = resolve(realRoot, "test/common/fixtures.js");
+  const commonFixturesMjs = resolve(realRoot, "test/common/fixtures.mjs");
+  const commonTls = resolve(realRoot, "test/common/tls.js");
   const rootPkgJson = resolve(realRoot, "package.json");
   overrides.set(commonIndex, enc.encode(nodeCommonShimSource));
   overrides.set(commonIndexMjs, enc.encode(nodeCommonEsmShimSource));
   overrides.set(commonTmpdir, enc.encode(nodeCommonTmpdirShimSource));
+  overrides.set(
+    commonFixtures,
+    enc.encode(
+      makeCommonFixturesShimSource(resolve(realRoot, "test/fixtures")),
+    ),
+  );
+  overrides.set(commonFixturesMjs, enc.encode(nodeCommonFixturesEsmShimSource));
+  overrides.set(commonTls, enc.encode(nodeCommonTlsShimSource));
   // Prevent module-format detection from walking up into Tint's root package.json
   // (`"type": "module"`) when sparse checkout omits upstream nodejs/node's package.json.
   overrides.set(rootPkgJson, enc.encode('{"type":"commonjs"}\n'));

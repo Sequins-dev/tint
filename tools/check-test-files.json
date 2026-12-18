@@ -1032,6 +1032,7 @@
     "tools/node-streams.test.ts",
     "tools/node-streams-events-parity.test.ts",
     "tools/node-stream-coverage-parity.test.ts",
+    "tools/node-surface-diff.test.ts",
     "tools/node-test-runtime.test.ts",
     "tools/node-observability.test.ts",
     "tools/node-module-runtime.test.ts",
