@@ -24,6 +24,8 @@ export interface NodeCoreCategorySpec {
   readonly allowV8OrVm?: boolean;
   readonly allowChildProcess?: boolean;
   readonly allowEsm?: boolean;
+  /** When true, exclude files already matched by sibling categories in the same `dir`. */
+  readonly excludeCovered?: boolean;
 }
 
 export interface NodeCoreManifest {
@@ -103,24 +105,41 @@ export function selectNodeCoreShard(
   return categories.filter((_, i) => i % shardTotal === shardIndex - 1);
 }
 
-/** Mechanically classify Node.js `test/parallel/` and `test/es-module/` tests
+function matchesNodeCoreCategoryFile(file: string, prefix: string): boolean {
+  return (
+    (file.startsWith(prefix + "-") ||
+      file === prefix + ".js" ||
+      file === prefix + ".mjs" ||
+      file === prefix + ".cjs") &&
+    (file.endsWith(".js") || file.endsWith(".mjs") || file.endsWith(".cjs"))
+  );
+}
+
+/** Mechanically classify Node.js `test/*` tests
  * to separate public-API tests from internal/CLI/V8-specific tests while
  * keeping every file in the inventory denominator. */
 export function discoverNodeCoreCategoryFiles(
   nodeTestsRoot: string,
   category: string,
   spec: NodeCoreCategorySpec,
+  manifest?: NodeCoreManifest,
 ): NodeCoreFileClassification[] {
   const relDir = spec.dir ?? "test/parallel";
   const testDir = resolve(nodeTestsRoot, relDir);
   if (!existsSync(testDir)) return [];
+  const siblingPrefixes: string[] = [];
+  if (spec.excludeCovered && manifest !== undefined) {
+    for (const [otherName, otherSpec] of Object.entries(manifest.categories)) {
+      if (otherName === category || otherSpec.excludeCovered) continue;
+      if ((otherSpec.dir ?? "test/parallel") !== relDir) continue;
+      siblingPrefixes.push(otherSpec.prefix);
+    }
+  }
   const files = readdirSync(testDir)
     .filter(
       (f) =>
-        (f.startsWith(spec.prefix + "-") ||
-          f === spec.prefix + ".js" ||
-          f === spec.prefix + ".mjs") &&
-        (f.endsWith(".js") || f.endsWith(".mjs") || f.endsWith(".cjs")),
+        matchesNodeCoreCategoryFile(f, spec.prefix) &&
+        !siblingPrefixes.some((p) => matchesNodeCoreCategoryFile(f, p)),
     )
     .sort((a, b) => a.localeCompare(b));
 
@@ -840,7 +859,12 @@ function main(): void {
     for (const name of catNames) {
       const spec = manifest.categories[name];
       if (!spec) throw new Error(`Unknown Node core category: ${name}`);
-      const items = discoverNodeCoreCategoryFiles(nodeTestsRoot, name, spec);
+      const items = discoverNodeCoreCategoryFiles(
+        nodeTestsRoot,
+        name,
+        spec,
+        manifest,
+      );
       const runnable = items.filter((i) => i.runnable).length;
       console.log(
         `${name.padEnd(20)} total=${String(items.length).padEnd(4)} runnable=${String(runnable).padEnd(4)} skipped=${items.length - runnable}`,
@@ -863,7 +887,12 @@ function main(): void {
   for (const name of catNames) {
     const spec = manifest.categories[name];
     if (!spec) throw new Error(`Unknown Node core category: ${name}`);
-    const all = discoverNodeCoreCategoryFiles(nodeTestsRoot, name, spec);
+    const all = discoverNodeCoreCategoryFiles(
+      nodeTestsRoot,
+      name,
+      spec,
+      manifest,
+    );
     const skipped = all.filter((i) => !i.runnable);
     let runnable = all.filter((i) => i.runnable);
     if (limit !== undefined) runnable = runnable.slice(0, limit);
