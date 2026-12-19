@@ -53,31 +53,37 @@ export function createPath(
   currentDirectory: () => string,
 ): PathAPI {
   const sep = windows ? "\\" : "/";
-  function separator(char: string): boolean {
-    return char === "/" || (windows && char === "\\");
+  function isSepCode(code: number): boolean {
+    return code === 47 || (windows && code === 92);
   }
   function root(path: string): Root {
-    if (separator(path.charAt(0))) {
-      if (windows && separator(path.charAt(1))) {
+    const len = path.length;
+    if (len > 0 && isSepCode(path.charCodeAt(0))) {
+      if (windows && len > 1 && isSepCode(path.charCodeAt(1))) {
         let end = 2;
-        while (end < path.length && !separator(path.charAt(end))) end++;
+        while (end < len && !isSepCode(path.charCodeAt(end))) end++;
         const server = path.slice(2, end);
-        while (separator(path.charAt(end))) end++;
+        while (end < len && isSepCode(path.charCodeAt(end))) end++;
         const start = end;
-        while (end < path.length && !separator(path.charAt(end))) end++;
+        while (end < len && !isSepCode(path.charCodeAt(end))) end++;
         if (server !== "" && end !== start) {
           const device = "\\\\" + server + "\\" + path.slice(start, end);
           return {
             device,
-            end: separator(path.charAt(end)) ? end + 1 : end,
+            end: end < len && isSepCode(path.charCodeAt(end)) ? end + 1 : end,
             absolute: true,
           };
         }
       }
       return { device: "", end: 1, absolute: true };
     }
-    if (windows && letter(path.charCodeAt(0)) && path.charAt(1) === ":") {
-      const absolute = separator(path.charAt(2));
+    if (
+      windows &&
+      len >= 2 &&
+      letter(path.charCodeAt(0)) &&
+      path.charCodeAt(1) === 58
+    ) {
+      const absolute = len > 2 && isSepCode(path.charCodeAt(2));
       return { device: path.slice(0, 2), end: absolute ? 3 : 2, absolute };
     }
     return { device: "", end: 0, absolute: false };
@@ -85,16 +91,50 @@ export function createPath(
 
   function reduce(path: string, absolute: boolean): string {
     const parts: string[] = [];
+    const len = path.length;
     let start = 0;
-    for (let end = 0; end <= path.length; end++) {
-      if (end !== path.length && !separator(path.charAt(end))) continue;
-      const part = path.slice(start, end);
+    if (!windows) {
+      while (start <= len) {
+        const slash = path.indexOf("/", start);
+        const end = slash === -1 ? len : slash;
+        const segLen = end - start;
+        if (segLen === 0) {
+          // skip empty segment
+        } else if (segLen === 1 && path.charCodeAt(start) === 46) {
+          // skip "."
+        } else if (
+          segLen === 2 &&
+          path.charCodeAt(start) === 46 &&
+          path.charCodeAt(start + 1) === 46
+        ) {
+          if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+          else if (!absolute) parts.push("..");
+        } else {
+          parts.push(path.slice(start, end));
+        }
+        if (slash === -1) break;
+        start = slash + 1;
+      }
+      return parts.join("/");
+    }
+    for (let end = 0; end <= len; end++) {
+      if (end !== len && !isSepCode(path.charCodeAt(end))) continue;
+      const segLen = end - start;
+      if (segLen === 0) {
+        // skip empty
+      } else if (segLen === 1 && path.charCodeAt(start) === 46) {
+        // skip "."
+      } else if (
+        segLen === 2 &&
+        path.charCodeAt(start) === 46 &&
+        path.charCodeAt(start + 1) === 46
+      ) {
+        if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+        else if (!absolute) parts.push("..");
+      } else {
+        parts.push(path.slice(start, end));
+      }
       start = end + 1;
-      if (part === "" || part === ".") continue;
-      if (part !== "..") parts.push(part);
-      else if (parts.length > 0 && parts[parts.length - 1] !== "..")
-        parts.pop();
-      else if (!absolute) parts.push("..");
     }
     return parts.join(sep);
   }
@@ -135,14 +175,25 @@ export function createPath(
   }
 
   function normalizeRoot(path: string): Root {
-    if (windows && separator(path.charAt(0)) && separator(path.charAt(1))) {
+    const len = path.length;
+    if (
+      windows &&
+      len >= 2 &&
+      isSepCode(path.charCodeAt(0)) &&
+      isSepCode(path.charCodeAt(1))
+    ) {
       let end = 2;
-      while (end < path.length && !separator(path.charAt(end))) end++;
+      while (end < len && !isSepCode(path.charCodeAt(end))) end++;
       const server = path.slice(2, end);
-      if ((server === "?" || server === ".") && separator(path.charAt(end))) {
+      if (
+        (server === "?" || server === ".") &&
+        end < len &&
+        isSepCode(path.charCodeAt(end))
+      ) {
         let afterSep = end;
-        while (separator(path.charAt(afterSep))) afterSep++;
-        if (afterSep < path.length) {
+        while (afterSep < len && isSepCode(path.charCodeAt(afterSep)))
+          afterSep++;
+        if (afterSep < len) {
           return {
             device: "\\\\" + server,
             end: afterSep,
@@ -156,13 +207,19 @@ export function createPath(
 
   function normalize(path: string): string {
     path = check(path, "path");
+    const len = path.length;
+    if (len === 0) return ".";
     const parsed = normalizeRoot(path);
-    let body = reduce(path.slice(parsed.end), parsed.absolute);
+    const trailingSep = isSepCode(path.charCodeAt(len - 1));
+    let body = reduce(
+      parsed.end === 0 ? path : path.slice(parsed.end),
+      parsed.absolute,
+    );
     if (body === "" && !parsed.absolute) body = ".";
-    if (body !== "" && separator(path.charAt(path.length - 1))) body += sep;
+    if (body !== "" && trailingSep) body += sep;
     if (
       body === "" &&
-      !separator(path.charAt(path.length - 1)) &&
+      !trailingSep &&
       (parsed.device.startsWith("\\\\?\\") ||
         parsed.device.startsWith("\\\\.\\"))
     )
@@ -190,16 +247,18 @@ export function createPath(
     }
     if (
       windows &&
-      separator(joined.charAt(0)) &&
-      separator(joined.charAt(1)) &&
+      joined.length >= 2 &&
+      isSepCode(joined.charCodeAt(0)) &&
+      isSepCode(joined.charCodeAt(1)) &&
       !(
-        separator(first.charAt(1)) &&
         first.length > 2 &&
-        !separator(first.charAt(2))
+        isSepCode(first.charCodeAt(1)) &&
+        !isSepCode(first.charCodeAt(2))
       )
     ) {
       let start = 1;
-      while (separator(joined.charAt(start))) start++;
+      while (start < joined.length && isSepCode(joined.charCodeAt(start)))
+        start++;
       joined = sep + joined.slice(start);
     }
     return normalize(joined);
@@ -244,7 +303,8 @@ export function createPath(
 
   function relativeParts(path: string): string[] {
     let start = 0;
-    while (separator(path.charAt(start))) start++;
+    const len = path.length;
+    while (start < len && isSepCode(path.charCodeAt(start))) start++;
     const parts = path.slice(start).split(sep);
     if (parts[parts.length - 1] === "") parts.pop();
     return parts;
@@ -252,9 +312,15 @@ export function createPath(
 
   function scan(path: string, minimum: number): { start: number; end: number } {
     let end = path.length;
-    while (end > minimum && separator(path.charAt(end - 1))) end--;
+    while (end > minimum && isSepCode(path.charCodeAt(end - 1))) end--;
+    if (!windows) {
+      if (end <= minimum) return { start: end, end };
+      const slash = path.lastIndexOf("/", end - 1);
+      const start = slash >= minimum ? slash + 1 : minimum;
+      return { start, end };
+    }
     let start = end;
-    while (start > minimum && !separator(path.charAt(start - 1))) start--;
+    while (start > minimum && !isSepCode(path.charCodeAt(start - 1))) start--;
     return { start, end };
   }
 
@@ -501,7 +567,7 @@ export function createPath(
         let extIdx = suffix.length - 1;
         let firstNonSlashEnd = -1;
         for (let i = path.length - 1; i >= start; --i) {
-          const isSep = separator(path.charAt(i));
+          const isSep = isSepCode(path.charCodeAt(i));
           if (isSep) {
             if (!matchedSlash) {
               start = i + 1;
@@ -527,7 +593,7 @@ export function createPath(
         return path.slice(start, end);
       }
       for (let i = path.length - 1; i >= start; --i) {
-        if (separator(path.charAt(i))) {
+        if (isSepCode(path.charCodeAt(i))) {
           if (!matchedSlash) {
             start = i + 1;
             break;

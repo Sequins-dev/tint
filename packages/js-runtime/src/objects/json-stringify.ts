@@ -42,7 +42,7 @@ import {
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type ScriptShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
 
-const jsonBufCapacity = 4096;
+const jsonBufCapacity = 65536;
 let jsonBufScratch: Uint8Array | undefined = undefined;
 let jsonBufInUse = false;
 const jsonHexBytes = [
@@ -353,58 +353,55 @@ export function stringifyJSON(
   let useBuf = ownsScratch;
 
   function flushBuf(): void {
-    if (!useBuf) return;
-    useBuf = false;
-    if (bufLen > 0 && buf !== undefined) {
+    if (bufLen > 0) {
       out.push(latin1Text(buf, 0, bufLen));
       bufLen = 0;
     }
   }
 
   function emitByte(byte: number): void {
-    if (useBuf && buf !== undefined) {
-      if (bufLen < jsonBufCapacity) {
-        buf[bufLen++] = byte;
-        return;
-      }
-      flushBuf();
+    if (useBuf) {
+      if (bufLen >= jsonBufCapacity) flushBuf();
+      buf[bufLen++] = byte;
+      return;
     }
     out.push(String.fromCharCode(byte));
   }
 
   function emitAscii(text: string): void {
     const len = text.length;
-    if (useBuf && buf !== undefined) {
-      if (bufLen + len <= jsonBufCapacity) {
+    if (useBuf) {
+      if (bufLen + len > jsonBufCapacity) flushBuf();
+      if (len <= jsonBufCapacity) {
         let p = bufLen;
         for (let i = 0; i < len; i++) buf[p++] = text.charCodeAt(i);
         bufLen = p;
         return;
       }
-      flushBuf();
     }
     out.push(text);
   }
 
   function emitText(text: string): void {
     const len = text.length;
-    if (useBuf && buf !== undefined && bufLen + len <= jsonBufCapacity) {
-      let p = bufLen;
-      let ok = true;
-      for (let i = 0; i < len; i++) {
-        const c = text.charCodeAt(i);
-        if (c > 0xff) {
-          ok = false;
-          break;
+    if (useBuf) {
+      if (bufLen + len > jsonBufCapacity) flushBuf();
+      if (len <= jsonBufCapacity) {
+        let p = bufLen;
+        let ok = true;
+        for (let i = 0; i < len; i++) {
+          const c = text.charCodeAt(i);
+          if (c > 0xff) {
+            ok = false;
+            break;
+          }
+          buf[p++] = c;
         }
-        buf[p++] = c;
+        if (ok) {
+          bufLen = p;
+          return;
+        }
       }
-      if (ok) {
-        bufLen = p;
-        return;
-      }
-      flushBuf();
-    } else if (useBuf) {
       flushBuf();
     }
     out.push(text);
@@ -412,61 +409,59 @@ export function stringifyJSON(
 
   function emitQuoted(text: string): void {
     const len = text.length;
-    if (
-      useBuf &&
-      buf !== undefined &&
-      bufLen + len * 6 + 2 <= jsonBufCapacity
-    ) {
-      const startPos = bufLen;
-      let p = startPos;
-      buf[p++] = 34;
-      let ok = true;
-      for (let i = 0; i < len; i++) {
-        const u = text.charCodeAt(i);
-        if (u > 0xff) {
-          ok = false;
-          break;
-        }
-        if (u >= 32 && u !== 34 && u !== 92) {
-          buf[p++] = u;
-        } else if (u === 34) {
-          buf[p++] = 92;
-          buf[p++] = 34;
-        } else if (u === 92) {
-          buf[p++] = 92;
-          buf[p++] = 92;
-        } else if (u === 8) {
-          buf[p++] = 92;
-          buf[p++] = 98;
-        } else if (u === 9) {
-          buf[p++] = 92;
-          buf[p++] = 116;
-        } else if (u === 10) {
-          buf[p++] = 92;
-          buf[p++] = 110;
-        } else if (u === 12) {
-          buf[p++] = 92;
-          buf[p++] = 102;
-        } else if (u === 13) {
-          buf[p++] = 92;
-          buf[p++] = 114;
-        } else {
-          buf[p++] = 92;
-          buf[p++] = 117;
-          buf[p++] = 48;
-          buf[p++] = 48;
-          buf[p++] = jsonHexBytes[(u >>> 4) & 15] ?? 48;
-          buf[p++] = jsonHexBytes[u & 15] ?? 48;
-        }
-      }
-      if (ok) {
+    if (useBuf) {
+      const worst = len * 6 + 2;
+      if (bufLen + worst > jsonBufCapacity) flushBuf();
+      if (worst <= jsonBufCapacity) {
+        const startPos = bufLen;
+        let p = startPos;
         buf[p++] = 34;
-        bufLen = p;
-        return;
+        let ok = true;
+        for (let i = 0; i < len; i++) {
+          const u = text.charCodeAt(i);
+          if (u > 0xff) {
+            ok = false;
+            break;
+          }
+          if (u >= 32 && u !== 34 && u !== 92) {
+            buf[p++] = u;
+          } else if (u === 34) {
+            buf[p++] = 92;
+            buf[p++] = 34;
+          } else if (u === 92) {
+            buf[p++] = 92;
+            buf[p++] = 92;
+          } else if (u === 8) {
+            buf[p++] = 92;
+            buf[p++] = 98;
+          } else if (u === 9) {
+            buf[p++] = 92;
+            buf[p++] = 116;
+          } else if (u === 10) {
+            buf[p++] = 92;
+            buf[p++] = 110;
+          } else if (u === 12) {
+            buf[p++] = 92;
+            buf[p++] = 102;
+          } else if (u === 13) {
+            buf[p++] = 92;
+            buf[p++] = 114;
+          } else {
+            buf[p++] = 92;
+            buf[p++] = 117;
+            buf[p++] = 48;
+            buf[p++] = 48;
+            buf[p++] = jsonHexBytes[(u >>> 4) & 15] ?? 48;
+            buf[p++] = jsonHexBytes[u & 15] ?? 48;
+          }
+        }
+        if (ok) {
+          buf[p++] = 34;
+          bufLen = p;
+          return;
+        }
+        bufLen = startPos;
       }
-      bufLen = startPos;
-      flushBuf();
-    } else if (useBuf) {
       flushBuf();
     }
     pushQuotedJSONString(out, text);
@@ -474,12 +469,8 @@ export function stringifyJSON(
 
   function emitNumber(n: number): void {
     const intVal = n | 0;
-    if (
-      intVal === n &&
-      useBuf &&
-      buf !== undefined &&
-      bufLen + 12 <= jsonBufCapacity
-    ) {
+    if (intVal === n && useBuf) {
+      if (bufLen + 12 > jsonBufCapacity) flushBuf();
       if (intVal === 0) {
         buf[bufLen++] = 48;
         return;
@@ -880,22 +871,19 @@ export function stringifyJSON(
       appendPrimitive(propValue);
       return true;
     }
-    const wasBuf = useBuf;
-    const mark = wasBuf ? bufLen : out.length;
+    const markOut = out.length;
+    const markBuf = bufLen;
     emitPropertyKey(key, written, nested);
     if (!serializeValue(key, propValue, object, nested)) {
-      if (useBuf) {
-        bufLen = mark;
-      } else if (wasBuf) {
-        const first = out[0];
-        if (first !== undefined && first.length > mark) {
-          out[0] = first.slice(0, mark);
-          out.length = 1;
-        } else if (mark === 0) {
-          out.length = 0;
-        }
+      if (out.length === markOut) {
+        bufLen = markBuf;
       } else {
-        while (out.length > mark) out.pop();
+        const flushed = out[markOut];
+        out.length = markOut;
+        bufLen = 0;
+        if (markBuf > 0 && flushed !== undefined) {
+          out.push(flushed.slice(0, markBuf));
+        }
       }
       return written;
     }
@@ -1177,7 +1165,8 @@ export function stringifyJSON(
       rootValue = getPropertyChecked(holder, "", realm, hooks);
     }
     if (!serializeValue("", rootValue, holder, "")) return undefined;
-    if (useBuf && buf !== undefined) return latin1Text(buf, 0, bufLen);
+    if (useBuf && out.length === 0) return latin1Text(buf, 0, bufLen);
+    flushBuf();
     return out.join("");
   } finally {
     if (ownsScratch) jsonBufInUse = false;

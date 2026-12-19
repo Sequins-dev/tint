@@ -4,7 +4,22 @@ import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 export { URLPattern } from "./url-pattern.ts";
 
-const token = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const tokenChars =
+  "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const tokenTable = new Uint8Array(128);
+for (let i = 0; i < tokenChars.length; i++) {
+  tokenTable[tokenChars.charCodeAt(i)] = 1;
+}
+function isTokenString(raw: string): boolean {
+  const len = raw.length;
+  if (len === 0) return false;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 128 || tokenTable[code] !== 1) return false;
+  }
+  return true;
+}
+const token = { test: isTokenString };
 const cloneExportSymbol = Symbol.for("tint.web.cloneExport");
 const cloneBlobSymbol = Symbol.for("tint.web.cloneBlob");
 const cloneFileSymbol = Symbol.for("tint.web.cloneFile");
@@ -89,20 +104,55 @@ function toClampedLongLong(input: unknown): number {
   if (frac > 0.5) return floor + 1;
   return floor % 2 === 0 ? floor : floor + 1;
 }
+function throwByteStringError(index: number, code: number): never {
+  throw new TypeError(
+    "Cannot convert argument to a ByteString because the character at index " +
+      String(index) +
+      " has a value of " +
+      String(code) +
+      " which is greater than 255.",
+  );
+}
 function nameOf(input: unknown): string {
-  const raw = toByteString(input);
-  if (!token.test(raw)) throw new TypeError("Invalid header name");
-  return raw.toLowerCase();
+  const raw = typeof input === "string" ? input : String(input);
+  const len = raw.length;
+  if (len === 0) throw new TypeError("Invalid header name");
+  let hasUpper = false;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code > 255) throwByteStringError(i, code);
+    if (code >= 128 || tokenTable[code] !== 1) {
+      throw new TypeError("Invalid header name");
+    }
+    if (code >= 65 && code <= 90) hasUpper = true;
+  }
+  return hasUpper ? raw.toLowerCase() : raw;
 }
 function valueOf(input: unknown): string {
-  const raw = toByteString(input);
-  const value = raw.replace(/^[\t\r\n ]+|[\t\r\n ]+$/g, "");
-  for (let i = 0; i < value.length; i++) {
-    const byte = value.charCodeAt(i);
+  const raw = typeof input === "string" ? input : String(input);
+  const len = raw.length;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code > 255) throwByteStringError(i, code);
+  }
+  let start = 0;
+  while (start < len) {
+    const c = raw.charCodeAt(start);
+    if (c === 32 || c === 9 || c === 10 || c === 13) start++;
+    else break;
+  }
+  let end = len;
+  while (end > start) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 32 || c === 9 || c === 10 || c === 13) end--;
+    else break;
+  }
+  for (let i = start; i < end; i++) {
+    const byte = raw.charCodeAt(i);
     if (byte === 0 || byte === 10 || byte === 13)
       throw new TypeError("Invalid header value");
   }
-  return value;
+  return start === 0 && end === len ? raw : raw.slice(start, end);
 }
 function statusTextOf(input: unknown): string {
   const value = String(input);
@@ -236,6 +286,24 @@ export class Headers implements Iterable<Entry> {
       throw new TypeError(
         "Headers constructor: Argument 1 cannot be converted to a sequence or record.",
       );
+    if (Array.isArray(init)) {
+      for (let i = 0; i < init.length; i++) {
+        const pair: unknown = init[i];
+        if (Array.isArray(pair)) {
+          if (pair.length !== 2)
+            throw new TypeError("Expected a header name and value");
+          this.append(String(pair[0]), String(pair[1]));
+        } else {
+          if (!isIterableObject(pair))
+            throw new TypeError("Expected a header name and value");
+          const items = Array.from(pair);
+          if (items.length !== 2)
+            throw new TypeError("Expected a header name and value");
+          this.append(String(items[0]), String(items[1]));
+        }
+      }
+      return;
+    }
     const iterMethod: unknown = Reflect.get(init, Symbol.iterator);
     if (typeof iterMethod === "function") {
       const iterator: unknown = Reflect.apply(iterMethod, init, []);
