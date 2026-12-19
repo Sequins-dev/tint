@@ -49,6 +49,77 @@ function readNamedCapture(
   return undefined;
 }
 
+type CompiledReplacementPart =
+  | { readonly kind: "literal"; readonly text: string }
+  | { readonly kind: "match" }
+  | { readonly kind: "before" }
+  | { readonly kind: "after" }
+  | { readonly kind: "capture"; readonly index: number }
+  | { readonly kind: "named"; readonly name: string };
+
+function compileReplacementTemplate(
+  template: string,
+  captureCount: number,
+  hasNamed: boolean,
+): readonly CompiledReplacementPart[] {
+  const parts: CompiledReplacementPart[] = [];
+  let literal = 0;
+  let i = 0;
+  while (i < template.length) {
+    if (template.charCodeAt(i) !== 36 /* $ */ || i + 1 === template.length) {
+      i++;
+      continue;
+    }
+    const next = template.charCodeAt(i + 1);
+    let part: CompiledReplacementPart | undefined;
+    let consumed = 2;
+    if (next === 36 /* $ */) part = { kind: "literal", text: "$" };
+    else if (next === 38 /* & */) part = { kind: "match" };
+    else if (next === 96 /* ` */) part = { kind: "before" };
+    else if (next === 39 /* ' */) part = { kind: "after" };
+    else if (next === 60 /* < */ && hasNamed) {
+      const end = template.indexOf(">", i + 2);
+      if (end >= 0) {
+        if (literal < i)
+          parts.push({ kind: "literal", text: template.slice(literal, i) });
+        parts.push({ kind: "named", name: template.slice(i + 2, end) });
+        i = end + 1;
+        literal = i;
+        continue;
+      }
+    } else {
+      let capture = next - 48;
+      if (capture >= 0 && capture <= 9) {
+        const second =
+          i + 2 < template.length ? template.charCodeAt(i + 2) - 48 : -1;
+        if (
+          second >= 0 &&
+          second <= 9 &&
+          capture * 10 + second > 0 &&
+          capture * 10 + second <= captureCount
+        ) {
+          capture = capture * 10 + second;
+          consumed = 3;
+        }
+        if (capture !== 0 && capture <= captureCount)
+          part = { kind: "capture", index: capture };
+      }
+    }
+    if (part === undefined) {
+      i++;
+      continue;
+    }
+    if (literal < i)
+      parts.push({ kind: "literal", text: template.slice(literal, i) });
+    parts.push(part);
+    i += consumed;
+    literal = i;
+  }
+  if (literal < template.length)
+    parts.push({ kind: "literal", text: template.slice(literal) });
+  return parts;
+}
+
 /** Fast path for unmodified built-in RegExp + string template: executes the
  * matcher directly without materializing per-match Array objects and joins the
  * output pieces once in O(n). */
@@ -82,6 +153,9 @@ function tryFastReplaceRegExp(
   }
   const hasDollar = template.indexOf("$") >= 0;
   const hasNamed = program.names.length > 0;
+  const templateParts = hasDollar
+    ? compileReplacementTemplate(template, program.captures, hasNamed)
+    : undefined;
   let pieces: string[] | undefined = undefined;
   let next = 0;
   let lastMatch: RegExpMatch | undefined = undefined;
@@ -104,34 +178,35 @@ function tryFastReplaceRegExp(
     const end = match.end;
     if (pieces === undefined) pieces = [];
     if (position > next) pieces.push(input.slice(next, position));
-    if (!hasDollar) {
+    if (templateParts === undefined) {
       if (template.length > 0) pieces.push(template);
     } else {
-      const matched = input.slice(position, end);
-      const captures: (string | undefined)[] = [];
-      for (let i = 1; i < match.captures.length; i++) {
-        const range = match.captures[i];
-        captures.push(
-          range === undefined ? undefined : input.slice(range.start, range.end),
-        );
+      const matchCaptures = match.captures;
+      for (let i = 0; i < templateParts.length; i++) {
+        const part = templateParts[i];
+        if (part === undefined) continue;
+        if (part.kind === "literal") {
+          pieces.push(part.text);
+        } else if (part.kind === "capture") {
+          const range = matchCaptures[part.index];
+          if (range !== undefined && range.end > range.start)
+            pieces.push(input.slice(range.start, range.end));
+        } else if (part.kind === "match") {
+          if (end > position) pieces.push(input.slice(position, end));
+        } else if (part.kind === "before") {
+          if (position > 0) pieces.push(input.slice(0, position));
+        } else if (part.kind === "after") {
+          if (end < input.length) pieces.push(input.slice(end));
+        } else {
+          const named = readNamedCapture(
+            program.names,
+            matchCaptures,
+            input,
+            part.name,
+          );
+          if (named !== undefined && named.length > 0) pieces.push(named);
+        }
       }
-      let readNamed: ((name: string) => string | undefined) | undefined =
-        undefined;
-      if (hasNamed) {
-        const names = program.names;
-        const matchCaptures = match.captures;
-        readNamed = (name): string | undefined =>
-          readNamedCapture(names, matchCaptures, input, name);
-      }
-      const replacement = substituteMatch(
-        matched,
-        input,
-        position,
-        captures,
-        readNamed,
-        template,
-      );
-      if (replacement.length > 0) pieces.push(replacement);
     }
     next = end;
     if (!global) break;

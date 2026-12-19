@@ -21,6 +21,57 @@ const asciiCompMarks = 13;
 const asciiCompTable =
   "\u00c0\u00c1\u00c2\u00c3\u0100\u0000\u0102\u0226\u00c4\u1ea2\u00c5\u0000\u01cd\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e02\u0000\u0000\u0000\u0000\u0000\u0000\u0106\u0108\u0000\u0000\u0000\u0000\u010a\u0000\u0000\u0000\u0000\u010c\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e0a\u0000\u0000\u0000\u0000\u010e\u00c8\u00c9\u00ca\u1ebc\u0112\u0000\u0114\u0116\u00cb\u1eba\u0000\u0000\u011a\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e1e\u0000\u0000\u0000\u0000\u0000\u0000\u01f4\u011c\u0000\u1e20\u0000\u011e\u0120\u0000\u0000\u0000\u0000\u01e6\u0000\u0000\u0124\u0000\u0000\u0000\u0000\u1e22\u1e26\u0000\u0000\u0000\u021e\u00cc\u00cd\u00ce\u0128\u012a\u0000\u012c\u0130\u00cf\u1ec8\u0000\u0000\u01cf\u0000\u0000\u0134\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e30\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u01e8\u0000\u0139\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u013d\u0000\u1e3e\u0000\u0000\u0000\u0000\u0000\u1e40\u0000\u0000\u0000\u0000\u0000\u01f8\u0143\u0000\u00d1\u0000\u0000\u0000\u1e44\u0000\u0000\u0000\u0000\u0147\u00d2\u00d3\u00d4\u00d5\u014c\u0000\u014e\u022e\u00d6\u1ece\u0000\u0150\u01d1\u0000\u1e54\u0000\u0000\u0000\u0000\u0000\u1e56\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0154\u0000\u0000\u0000\u0000\u0000\u1e58\u0000\u0000\u0000\u0000\u0158\u0000\u015a\u015c\u0000\u0000\u0000\u0000\u1e60\u0000\u0000\u0000\u0000\u0160\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e6a\u0000\u0000\u0000\u0000\u0164\u00d9\u00da\u00db\u0168\u016a\u0000\u016c\u0000\u00dc\u1ee6\u016e\u0170\u01d3\u0000\u0000\u0000\u1e7c\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e80\u1e82\u0174\u0000\u0000\u0000\u0000\u1e86\u1e84\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e8a\u1e8c\u0000\u0000\u0000\u0000\u1ef2\u00dd\u0176\u1ef8\u0232\u0000\u0000\u1e8e\u0178\u1ef6\u0000\u0000\u0000\u0000\u0179\u1e90\u0000\u0000\u0000\u0000\u017b\u0000\u0000\u0000\u0000\u017d\u00e0\u00e1\u00e2\u00e3\u0101\u0000\u0103\u0227\u00e4\u1ea3\u00e5\u0000\u01ce\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e03\u0000\u0000\u0000\u0000\u0000\u0000\u0107\u0109\u0000\u0000\u0000\u0000\u010b\u0000\u0000\u0000\u0000\u010d\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e0b\u0000\u0000\u0000\u0000\u010f\u00e8\u00e9\u00ea\u1ebd\u0113\u0000\u0115\u0117\u00eb\u1ebb\u0000\u0000\u011b\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e1f\u0000\u0000\u0000\u0000\u0000\u0000\u01f5\u011d\u0000\u1e21\u0000\u011f\u0121\u0000\u0000\u0000\u0000\u01e7\u0000\u0000\u0125\u0000\u0000\u0000\u0000\u1e23\u1e27\u0000\u0000\u0000\u021f\u00ec\u00ed\u00ee\u0129\u012b\u0000\u012d\u0000\u00ef\u1ec9\u0000\u0000\u01d0\u0000\u0000\u0135\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u01f0\u0000\u1e31\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u01e9\u0000\u013a\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u013e\u0000\u1e3f\u0000\u0000\u0000\u0000\u0000\u1e41\u0000\u0000\u0000\u0000\u0000\u01f9\u0144\u0000\u00f1\u0000\u0000\u0000\u1e45\u0000\u0000\u0000\u0000\u0148\u00f2\u00f3\u00f4\u00f5\u014d\u0000\u014f\u022f\u00f6\u1ecf\u0000\u0151\u01d2\u0000\u1e55\u0000\u0000\u0000\u0000\u0000\u1e57\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0155\u0000\u0000\u0000\u0000\u0000\u1e59\u0000\u0000\u0000\u0000\u0159\u0000\u015b\u015d\u0000\u0000\u0000\u0000\u1e61\u0000\u0000\u0000\u0000\u0161\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e6b\u1e97\u0000\u0000\u0000\u0165\u00f9\u00fa\u00fb\u0169\u016b\u0000\u016d\u0000\u00fc\u1ee7\u016f\u0171\u01d4\u0000\u0000\u0000\u1e7d\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e81\u1e83\u0175\u0000\u0000\u0000\u0000\u1e87\u1e85\u0000\u1e98\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u1e8b\u1e8d\u0000\u0000\u0000\u0000\u1ef3\u00fd\u0177\u1ef9\u0233\u0000\u0000\u1e8f\u00ff\u1ef7\u1e99\u0000\u0000\u0000\u017a\u1e91\u0000\u0000\u0000\u0000\u017c\u0000\u0000\u0000\u0000\u017e";
 
+/** Lazy 8 KB BMP bitset: bit c is 1 if BMP code unit c is NOT trivially
+ * NFC-safe (surrogate, combining mark, Hangul V/T jamo, composition RHS,
+ * or non-primary canonical decomposition). Bit 0 guarantees NFC_QC=Yes & ccc=0. */
+let cachedNfcNotSafeBmp: Uint8Array | undefined = undefined;
+function setBit(bits: Uint8Array, code: number): void {
+  bits[code >>> 3] = (bits[code >>> 3] ?? 0) | (1 << (code & 7));
+}
+function getNfcNotSafeBmp(): Uint8Array {
+  if (cachedNfcNotSafeBmp !== undefined) return cachedNfcNotSafeBmp;
+  const bits = new Uint8Array(8192);
+  // Surrogates (0xd800..0xdfff) require code-point decoding.
+  for (let c = 0xd800; c <= 0xdfff; c++) setBit(bits, c);
+  // Hangul V (0x1161..0x1175) and T (0x11a8..0x11c2) jamo can compose with a preceding L/LV.
+  for (let c = 0x1161; c <= 0x1175; c++) setBit(bits, c);
+  for (let c = 0x11a8; c <= 0x11c2; c++) setBit(bits, c);
+  // Non-zero canonical combining class.
+  const combiningCount = combiningPoints.length >>> 1;
+  for (let i = 0; i < combiningCount; i++) {
+    const point = word(combiningPoints, i);
+    if (point < 0x10000 && combiningClasses.charCodeAt(i) !== 0)
+      setBit(bits, point);
+  }
+  // Composition right-hand sides and primary composites.
+  const primaryComposites = new Uint8Array(8192);
+  const compCount = (compositionKeys.length / 3) | 0;
+  for (let i = 0; i < compCount; i++) {
+    const at = i * 3;
+    const key =
+      compositionKeys.charCodeAt(at) +
+      compositionKeys.charCodeAt(at + 1) * 65536 +
+      compositionKeys.charCodeAt(at + 2) * 4294967296;
+    const right = key % 0x110000;
+    if (right < 0x10000) setBit(bits, right);
+    const composed = word(compositionValues, i);
+    if (composed < 0x10000) setBit(primaryComposites, composed);
+  }
+  // Canonical decompositions that are NOT primary composites (composition exclusions / singletons).
+  const decompCount = decompositionPoints.length >>> 1;
+  for (let i = 0; i < decompCount; i++) {
+    const point = word(decompositionPoints, i);
+    if (point >= 0x10000) break;
+    if ((word(decompositionInfo, i) & 1) === 0) {
+      if (((primaryComposites[point >>> 3] ?? 0) & (1 << (point & 7))) === 0) {
+        setBit(bits, point);
+      }
+    }
+  }
+  cachedNfcNotSafeBmp = bits;
+  return bits;
+}
+
 function word(text: string, index: number): number {
   const offset = index << 1;
   return text.charCodeAt(offset) | (text.charCodeAt(offset + 1) << 16);
@@ -497,18 +548,36 @@ export function normalizeUnicode(
   // - NFD/NFKD: already normalized iff no code point decomposes and ccc is non-decreasing.
   let prefixEnd = firstNonAscii > 0 ? firstNonAscii - 1 : 0;
   if (composed) {
-    const quickLimit = compatibility ? 0x00a0 : 0x0300;
-    let quickDone = true;
-    let failAt = length;
-    for (let i = firstNonAscii; i < length; i++) {
-      if (text.charCodeAt(i) >= quickLimit) {
-        quickDone = false;
-        failAt = i;
-        break;
+    if (!compatibility) {
+      let quickDone = true;
+      let failAt = length;
+      let notSafe: Uint8Array | undefined = undefined;
+      for (let i = firstNonAscii; i < length; i++) {
+        const code = text.charCodeAt(i);
+        if (code >= 0x0300) {
+          if (notSafe === undefined) notSafe = getNfcNotSafeBmp();
+          if (((notSafe[code >>> 3] ?? 0) & (1 << (code & 7))) !== 0) {
+            quickDone = false;
+            failAt = i;
+            break;
+          }
+        }
       }
+      if (quickDone) return text;
+      if (failAt > 0 && failAt - 1 > prefixEnd) prefixEnd = failAt - 1;
+    } else {
+      let quickDone = true;
+      let failAt = length;
+      for (let i = firstNonAscii; i < length; i++) {
+        if (text.charCodeAt(i) >= 0x00a0) {
+          quickDone = false;
+          failAt = i;
+          break;
+        }
+      }
+      if (quickDone) return text;
+      if (failAt > 0 && failAt - 1 > prefixEnd) prefixEnd = failAt - 1;
     }
-    if (quickDone) return text;
-    if (failAt > 0 && failAt - 1 > prefixEnd) prefixEnd = failAt - 1;
   } else {
     let quickDone = true;
     let prevCcc = 0;

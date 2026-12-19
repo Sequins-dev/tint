@@ -1,5 +1,6 @@
 import { stringPropertyNames } from "./string-property-data.ts";
 import { unicodePropertyRanges } from "../../unicode/properties/index.ts";
+import { entryMatches } from "./characters.ts";
 import {
   parseRegExp,
   type PatternNode,
@@ -72,6 +73,28 @@ function singleCharacter(node: PatternNode): boolean {
   }
   return false;
 }
+function buildAsciiClassBitmap(
+  entries: readonly CompiledClassEntry[],
+  ignoreCase: boolean,
+  unicode: boolean,
+  unicodeSets: boolean,
+  inverted: boolean,
+): Uint8Array {
+  const bitmap = new Uint8Array(128);
+  for (let code = 0; code < 128; code++) {
+    let matches = false;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (entry === undefined) throw "REGEXP_CLASS_INVARIANT";
+      if (entryMatches(entry, code, ignoreCase, unicode, unicodeSets)) {
+        matches = true;
+        break;
+      }
+    }
+    bitmap[code] = (inverted ? !matches : matches) ? 1 : 0;
+  }
+  return bitmap;
+}
 export function compileRegExp(
   pattern: string,
   flags: string,
@@ -79,7 +102,9 @@ export function compileRegExp(
   const parsed = parseRegExp(pattern, flags);
   if (!parsed.ok) return parsed;
   const syntax = parsed.value,
-    instructions: Instruction[] = [];
+    instructions: Instruction[] = [],
+    unicode = syntax.flags.unicode || syntax.flags.unicodeSets,
+    unicodeSets = syntax.flags.unicodeSets;
   let repeats = 0,
     unsupported = "";
   const abort = {};
@@ -181,6 +206,13 @@ export function compileRegExp(
         ignoreCase: options.ignoreCase,
         entries,
         inverted: node.inverted,
+        ascii: buildAsciiClassBitmap(
+          entries,
+          options.ignoreCase,
+          unicode,
+          unicodeSets,
+          node.inverted,
+        ),
         next,
       });
     }
