@@ -1,4 +1,4 @@
-import { latin1Text } from "@tint/foundation/text/latin1";
+import { copyLatin1, latin1Text } from "@tint/foundation/text/latin1";
 import { createArrayFromList } from "./array-like.ts";
 import { isCallableObject } from "./call.ts";
 import {
@@ -629,6 +629,13 @@ export function installWebEventIntrinsics(
     const input = text(args[0]);
     const len = input.length;
     if (len === 0) return "";
+    const src = new Uint8Array(len);
+    if (copyLatin1(input, 0, len, src, 0) !== len) {
+      throw domException(
+        "The string to be encoded contains characters outside of the Latin1 range.",
+        "InvalidCharacterError",
+      );
+    }
     const fullGroups = Math.floor(len / 3);
     const rem = len - fullGroups * 3;
     const outLen = fullGroups * 4 + (rem === 0 ? 0 : 4);
@@ -637,15 +644,9 @@ export function installWebEventIntrinsics(
     let di = 0;
     const fullEnd = fullGroups * 3;
     while (si < fullEnd) {
-      const b0 = input.charCodeAt(si++);
-      const b1 = input.charCodeAt(si++);
-      const b2 = input.charCodeAt(si++);
-      if ((b0 | b1 | b2) > 0xff) {
-        throw domException(
-          "The string to be encoded contains characters outside of the Latin1 range.",
-          "InvalidCharacterError",
-        );
-      }
+      const b0 = src[si++] ?? 0;
+      const b1 = src[si++] ?? 0;
+      const b2 = src[si++] ?? 0;
       const triple = (b0 << 16) | (b1 << 8) | b2;
       out[di++] = base64EncodeTable[(triple >>> 18) & 63] ?? 0;
       out[di++] = base64EncodeTable[(triple >>> 12) & 63] ?? 0;
@@ -653,26 +654,14 @@ export function installWebEventIntrinsics(
       out[di++] = base64EncodeTable[triple & 63] ?? 0;
     }
     if (rem === 1) {
-      const b0 = input.charCodeAt(si);
-      if (b0 > 0xff) {
-        throw domException(
-          "The string to be encoded contains characters outside of the Latin1 range.",
-          "InvalidCharacterError",
-        );
-      }
+      const b0 = src[si] ?? 0;
       out[di++] = base64EncodeTable[b0 >>> 2] ?? 0;
       out[di++] = base64EncodeTable[(b0 & 3) << 4] ?? 0;
       out[di++] = 61;
       out[di++] = 61;
     } else if (rem === 2) {
-      const b0 = input.charCodeAt(si);
-      const b1 = input.charCodeAt(si + 1);
-      if ((b0 | b1) > 0xff) {
-        throw domException(
-          "The string to be encoded contains characters outside of the Latin1 range.",
-          "InvalidCharacterError",
-        );
-      }
+      const b0 = src[si] ?? 0;
+      const b1 = src[si + 1] ?? 0;
       out[di++] = base64EncodeTable[b0 >>> 2] ?? 0;
       out[di++] = base64EncodeTable[((b0 & 3) << 4) | (b1 >>> 4)] ?? 0;
       out[di++] = base64EncodeTable[(b1 & 15) << 2] ?? 0;
@@ -685,14 +674,41 @@ export function installWebEventIntrinsics(
     const raw = text(args[0]);
     const rawLen = raw.length;
     if (rawLen === 0) return "";
+    const src = new Uint8Array(rawLen);
+    if (copyLatin1(raw, 0, rawLen, src, 0) !== rawLen) {
+      throw domException(
+        "The string to be decoded is not correctly encoded.",
+        "InvalidCharacterError",
+      );
+    }
     const out = new Uint8Array(((rawLen + 3) >>> 2) * 3);
     let outIdx = 0;
+    let i = 0;
+    let nonWs = 0;
+    const fastEnd = rawLen - 3;
+    while (i < fastEnd) {
+      const c0 = src[i] ?? 255;
+      const c1 = src[i + 1] ?? 255;
+      const c2 = src[i + 2] ?? 255;
+      const c3 = src[i + 3] ?? 255;
+      if ((c0 | c1 | c2 | c3) > 127) break;
+      const v0 = base64DecodeTable[c0] ?? 255;
+      const v1 = base64DecodeTable[c1] ?? 255;
+      const v2 = base64DecodeTable[c2] ?? 255;
+      const v3 = base64DecodeTable[c3] ?? 255;
+      if ((v0 | v1 | v2 | v3) >= 64) break;
+      const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+      out[outIdx++] = (triple >>> 16) & 0xff;
+      out[outIdx++] = (triple >>> 8) & 0xff;
+      out[outIdx++] = triple & 0xff;
+      i += 4;
+      nonWs += 4;
+    }
     let buffer = 0;
     let bits = 0;
-    let nonWs = 0;
     let padCount = 0;
-    for (let i = 0; i < rawLen; i++) {
-      const code = raw.charCodeAt(i);
+    for (; i < rawLen; i++) {
+      const code = src[i] ?? 255;
       if (code > 127) {
         throw domException(
           "The string to be decoded is not correctly encoded.",

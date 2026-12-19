@@ -631,7 +631,7 @@ export function defineClassMethod(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
   source?: string,
-): void {
+): OrdinaryObject<ScriptPropertyKey, unknown> {
   const method = createClassMethod(
     target,
     propertyFunctionName(name),
@@ -642,6 +642,7 @@ export function defineClassMethod(
     source,
   );
   defineClassMethodValue(target, name, method, realm, hooks);
+  return method;
 }
 
 /** Install an already-created method, including generator/async functions,

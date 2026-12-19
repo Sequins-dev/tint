@@ -1596,6 +1596,11 @@ interface AssignmentReference extends Span {
     readonly keyIndex: number;
     readonly writable: boolean;
   };
+  readonly hoistedTypedArray?: {
+    readonly f64: Expression;
+    readonly u8: Expression;
+    readonly i32: Expression;
+  };
 }
 
 /** Lower a parsed strict Script to the shared typed native pipeline. Unsupported
@@ -4048,6 +4053,14 @@ function lowerScriptEntry(
     }
   >();
   let loopAtomicsViews = new Map<string, Expression>();
+  let loopTypedArrayViews = new Map<
+    string,
+    {
+      readonly f64: Expression;
+      readonly u8: Expression;
+      readonly i32: Expression;
+    }
+  >();
   function copyIdentifier(expr: Expression, span: Span): Expression {
     if (expr.kind !== "identifier") throw "SCRIPT_IDENTIFIER_INVARIANT";
     return id(expr.name, span);
@@ -6323,6 +6336,11 @@ function lowerScriptEntry(
     key: Expression,
     value: Expression,
     span: Span,
+    hoistedTyped?: {
+      readonly f64: Expression;
+      readonly u8: Expression;
+      readonly i32: Expression;
+    },
   ): void {
     usesElementAccess = true;
     usesIndexedWrites = true;
@@ -6355,25 +6373,124 @@ function lowerScriptEntry(
         },
       });
     });
+    const arrayWrite = nestedStatements(() => {
+      statements.push({
+        ...at(span),
+        kind: "if",
+        test: runtimeCall(
+          "storePackedNumberElement",
+          [id("$errors"), { ...base }, { ...index }, { ...value }],
+          span,
+        ),
+        consequent: block([], span),
+        alternate: block(generalWrite, span),
+      });
+    });
+    if (hoistedTyped !== undefined) {
+      const valIdent =
+        value.kind === "identifier" ? value : temporary(value, true);
+      const uint = temporary(
+        scalarBinary(">>>", { ...index }, scalarNumber(0, span), span),
+      );
+      const isUint = scalarBinary("===", { ...index }, { ...uint }, span);
+      const isNumVal = scalarBinary(
+        "===",
+        {
+          ...at(span),
+          kind: "unary",
+          operator: "typeof",
+          operand: { ...valIdent },
+        },
+        text("number", span),
+        span,
+      );
+      const emitTypedStore = (
+        view: Expression,
+        rhs: Expression,
+        fallback: Statement[],
+      ): Statement => ({
+        ...at(span),
+        kind: "if",
+        test: scalarBinary(
+          "!==",
+          copyIdentifier(view, span),
+          id("undefined", span),
+          span,
+        ),
+        consequent: block(
+          [
+            {
+              ...at(span),
+              kind: "if",
+              test: scalarBinary(
+                "<",
+                { ...uint },
+                member(copyIdentifier(view, span), "length", span),
+                span,
+              ),
+              consequent: block(
+                [
+                  {
+                    ...at(span),
+                    kind: "expression",
+                    expression: {
+                      ...at(span),
+                      kind: "assignment",
+                      target: {
+                        ...at(span),
+                        kind: "index",
+                        object: copyIdentifier(view, span),
+                        index: { ...uint },
+                      },
+                      value: rhs,
+                    },
+                  },
+                ],
+                span,
+              ),
+              alternate: undefined,
+            },
+          ],
+          span,
+        ),
+        alternate: block(fallback, span),
+      });
+      const i32Check = emitTypedStore(
+        hoistedTyped.i32,
+        scalarBinary(">>>", { ...valIdent }, scalarNumber(0, span), span),
+        arrayWrite,
+      );
+      const u8Check = emitTypedStore(
+        hoistedTyped.u8,
+        scalarBinary("|", { ...valIdent }, scalarNumber(0, span), span),
+        [i32Check],
+      );
+      const f64Check = emitTypedStore(hoistedTyped.f64, { ...valIdent }, [
+        u8Check,
+      ]);
+      statements.push({
+        ...at(span),
+        kind: "if",
+        test: scalarBinary("&&", isUint, isNumVal, span),
+        consequent: block([f64Check], span),
+        alternate: block(arrayWrite, span),
+      });
+      return;
+    }
     // The store's own result selects the branch, so a miss jumps straight to
     // the general path natively (as for cached property stores).
-    statements.push({
-      ...at(span),
-      kind: "if",
-      test: runtimeCall(
-        "storePackedNumberElement",
-        [id("$errors"), base, index, value],
-        span,
-      ),
-      consequent: block([], span),
-      alternate: block(generalWrite, span),
-    });
+    for (const st of arrayWrite) statements.push(st);
   }
   function readComputedProperty(
     base: Expression,
     key: Expression,
     span: Span,
     preferGeneral: boolean = false,
+    hoistedTyped?: {
+      readonly f64: Expression;
+      readonly u8: Expression;
+      readonly i32: Expression;
+    },
   ): Expression {
     const slow = (): Expression =>
       runtimeCall(
@@ -6390,6 +6507,84 @@ function lowerScriptEntry(
     const result = temporary(id("undefined", span), true, true);
     if (result.kind !== "identifier") throw "element read temporary invariant";
     const name = result.name;
+    if (hoistedTyped !== undefined) {
+      const index = temporary(elementIndex(key, span));
+      const uint = temporary(
+        scalarBinary(">>>", { ...index }, scalarNumber(0, span), span),
+      );
+      const isUint = scalarBinary("===", { ...index }, { ...uint }, span);
+      const slowPath = nestedStatements(() => {
+        statements.push(assignTo(name, slow(), span));
+      });
+      const emitTypedRead = (
+        view: Expression,
+        fallback: Statement[],
+        signed32: boolean = false,
+      ): Statement => {
+        const elemExpr: Expression = {
+          ...at(span),
+          kind: "index",
+          object: copyIdentifier(view, span),
+          index: { ...uint },
+        };
+        const valueExpr = signed32
+          ? scalarBinary(
+              "|",
+              {
+                ...at(span),
+                kind: "binary",
+                operator: "??",
+                left: elemExpr,
+                right: scalarNumber(0, span),
+              },
+              scalarNumber(0, span),
+              span,
+            )
+          : elemExpr;
+        return {
+          ...at(span),
+          kind: "if",
+          test: scalarBinary(
+            "!==",
+            copyIdentifier(view, span),
+            id("undefined", span),
+            span,
+          ),
+          consequent: block(
+            [
+              assignTo(
+                name,
+                scalarBranch(
+                  scalarBinary(
+                    "<",
+                    { ...uint },
+                    member(copyIdentifier(view, span), "length", span),
+                    span,
+                  ),
+                  valueExpr,
+                  id("undefined", span),
+                  span,
+                ),
+                span,
+              ),
+            ],
+            span,
+          ),
+          alternate: block(fallback, span),
+        };
+      };
+      const i32Read = emitTypedRead(hoistedTyped.i32, slowPath, true);
+      const u8Read = emitTypedRead(hoistedTyped.u8, [i32Read]);
+      const f64Read = emitTypedRead(hoistedTyped.f64, [u8Read]);
+      statements.push({
+        ...at(span),
+        kind: "if",
+        test: isUint,
+        consequent: block([f64Read], span),
+        alternate: block(slowPath, span),
+      });
+      return id(name, span);
+    }
     const emitNonPackedFallback = (index: Expression): void => {
       const text = base.kind === "identifier" ? base : temporary(base, true);
       const uint = temporary(
@@ -6641,6 +6836,23 @@ function lowerScriptEntry(
           }
         }
       }
+      let hoistedTypedArray:
+        | {
+            readonly f64: Expression;
+            readonly u8: Expression;
+            readonly i32: Expression;
+          }
+        | undefined = undefined;
+      if (target.kind === "index") {
+        const rawObj = ungroup(target.object);
+        if (rawObj.kind === "identifier") {
+          const b = localBindingReferences.get(rawObj.start);
+          const slot = b !== undefined ? localSlots.get(b) : undefined;
+          if (slot !== undefined && slot.kind === "identifier") {
+            hoistedTypedArray = loopTypedArrayViews.get(slot.name);
+          }
+        }
+      }
       const ref = propertyReference(
         temporary(
           target.kind === "member"
@@ -6652,7 +6864,13 @@ function lowerScriptEntry(
         readModifyWrite,
         preferGeneralElement,
       );
-      return shapeGroup === undefined ? ref : { ...ref, shapeGroup };
+      if (shapeGroup === undefined && hoistedTypedArray === undefined)
+        return ref;
+      return {
+        ...ref,
+        ...(shapeGroup === undefined ? {} : { shapeGroup }),
+        ...(hoistedTypedArray === undefined ? {} : { hoistedTypedArray }),
+      };
     }
     if (target.kind === "call") {
       // Annex B.3.9 evaluates the call, then throws before evaluating the RHS.
@@ -6903,6 +7121,7 @@ function lowerScriptEntry(
         property,
         target,
         target.preferGeneralElement === true,
+        target.hoistedTypedArray,
       );
     if (
       superReceiver === undefined &&
@@ -7173,7 +7392,13 @@ function lowerScriptEntry(
       property.kind !== "string" &&
       !compactResults
     ) {
-      writeElement(target.base, property, temporary(assigned, true), target);
+      writeElement(
+        target.base,
+        property,
+        temporary(assigned, true),
+        target,
+        target.hoistedTypedArray,
+      );
       return;
     }
     const key = referenceKey(target, property, target, false);
@@ -13567,6 +13792,7 @@ function lowerScriptEntry(
     const outerLoopIntrinsicFields = loopIntrinsicFields;
     const outerLoopCollections = loopCollections;
     const outerLoopAtomicsViews = loopAtomicsViews;
+    const outerLoopTypedArrayViews = loopTypedArrayViews;
     loopIntrinsics = undefined;
     loopIntrinsicFields = new Map<string, Expression>();
     loopCollections = new Map<
@@ -13577,6 +13803,14 @@ function lowerScriptEntry(
       }
     >();
     loopAtomicsViews = new Map<string, Expression>();
+    loopTypedArrayViews = new Map<
+      string,
+      {
+        readonly f64: Expression;
+        readonly u8: Expression;
+        readonly i32: Expression;
+      }
+    >();
     const receiverName = "$receiver" + serial++,
       argsName = "$args" + serial++,
       calleeName = "$callee" + serial++,
@@ -15252,6 +15486,7 @@ function lowerScriptEntry(
     loopIntrinsicFields = outerLoopIntrinsicFields;
     loopCollections = outerLoopCollections;
     loopAtomicsViews = outerLoopAtomicsViews;
+    loopTypedArrayViews = outerLoopTypedArrayViews;
     functionDepth--;
     suspensionInput = outerSuspensionInput;
     asyncGeneratorBody = outerAsyncGeneratorBody;
@@ -16453,15 +16688,30 @@ function lowerScriptEntry(
         ];
         if (element.kind !== "method") methodArgs.push(lengthValue);
         methodArgs.push(retainedSource(methodSpan));
-        expression(
-          runtimeCall(
-            element.kind === "method"
-              ? "defineClassMethod"
-              : "defineClassAccessor",
-            methodArgs,
-            element,
-          ),
+        const inlineClassMethod =
+          element.kind === "method" && !element.static && !decorated
+            ? inlineCandidatePlan?.bySpan.get(element.start)
+            : undefined;
+        const defineCall = runtimeCall(
+          element.kind === "method"
+            ? "defineClassMethod"
+            : "defineClassAccessor",
+          methodArgs,
+          element,
         );
+        if (
+          inlineClassMethod !== undefined &&
+          inlineClassMethod.slotIndex >= 0
+        ) {
+          expression({
+            ...at(element),
+            kind: "assignment",
+            target: slotField("$fc", inlineClassMethod.slotIndex, element),
+            value: defineCall,
+          });
+        } else {
+          expression(defineCall);
+        }
       } else {
         const implementation = callable(
           [],
@@ -20151,6 +20401,7 @@ function lowerScriptEntry(
       const outerLoopIntrinsicFields = loopIntrinsicFields;
       const outerLoopCollections = loopCollections;
       const outerLoopAtomicsViews = loopAtomicsViews;
+      const outerLoopTypedArrayViews = loopTypedArrayViews;
       if (
         functionDepth > 0 &&
         withDepth === 0 &&
@@ -20161,12 +20412,14 @@ function lowerScriptEntry(
       ) {
         const neededIntrinsicFields = new Set<string>();
         let bailCollections = false;
+        let hasLoopEffect = false;
         const writtenBindings = new Set<number>();
         const collectionUses = new Map<
           number,
           { needMap: boolean; needSet: boolean }
         >();
         const atomicsUses = new Set<number>();
+        const indexedUses = new Set<number>();
         function scanExpr(expr: Expression | undefined): void {
           if (expr === undefined) return;
           switch (expr.kind) {
@@ -20175,6 +20428,7 @@ function lowerScriptEntry(
             case "class-expression":
               return;
             case "call": {
+              hasLoopEffect = true;
               const callee = expr.callee;
               if (callee.kind === "identifier" && callee.name === "Number") {
                 neededIntrinsicFields.add("number");
@@ -20324,6 +20578,7 @@ function lowerScriptEntry(
             case "satisfies":
             case "await":
             case "yield":
+              hasLoopEffect = true;
               scanExpr(expr.expression);
               return;
             case "unary":
@@ -20342,13 +20597,20 @@ function lowerScriptEntry(
               scanExpr(expr.alternate);
               return;
             case "member":
+              hasLoopEffect = true;
               scanExpr(expr.object);
               return;
-            case "index":
+            case "index": {
+              if (expr.object.kind === "identifier") {
+                const binding = localBindingReferences.get(expr.object.start);
+                if (binding !== undefined) indexedUses.add(binding);
+              }
               scanExpr(expr.object);
               scanExpr(expr.index);
               return;
+            }
             case "new": {
+              hasLoopEffect = true;
               const callee = expr.callee;
               if (
                 callee.kind === "identifier" &&
@@ -20379,6 +20641,7 @@ function lowerScriptEntry(
               for (const item of expr.substitutions) scanExpr(item);
               return;
             case "tagged-template":
+              hasLoopEffect = true;
               scanExpr(expr.tag);
               for (const item of expr.template.substitutions) scanExpr(item);
               return;
@@ -20386,6 +20649,7 @@ function lowerScriptEntry(
               scanExpr(expr.object);
               return;
             case "import-call":
+              hasLoopEffect = true;
               scanExpr(expr.specifier);
               scanExpr(expr.options);
               return;
@@ -20606,6 +20870,68 @@ function lowerScriptEntry(
           }
           if (nextViews !== undefined) loopAtomicsViews = nextViews;
         }
+        if (!bailCollections && !hasLoopEffect && indexedUses.size > 0) {
+          let nextTypedViews:
+            | Map<
+                string,
+                {
+                  readonly f64: Expression;
+                  readonly u8: Expression;
+                  readonly i32: Expression;
+                }
+              >
+            | undefined;
+          let addedTyped = 0;
+          for (const binding of indexedUses) {
+            if (addedTyped >= 4) break;
+            if (writtenBindings.has(binding)) continue;
+            const slot = localSlots.get(binding);
+            if (slot === undefined || slot.kind !== "identifier") continue;
+            if (loopTypedArrayViews.has(slot.name)) continue;
+            usesIntrinsicCalls = true;
+            const f64Temp = temporary(
+              runtimeCall(
+                "scriptFastFloat64View",
+                [copyIdentifier(slot, node), id("$errors")],
+                node,
+              ),
+            );
+            const u8Temp = temporary(
+              runtimeCall(
+                "scriptFastUint8View",
+                [copyIdentifier(slot, node), id("$errors")],
+                node,
+              ),
+            );
+            const i32Temp = temporary(
+              runtimeCall(
+                "scriptFastInt32View",
+                [copyIdentifier(slot, node), id("$errors")],
+                node,
+              ),
+            );
+            if (nextTypedViews === undefined) {
+              nextTypedViews = new Map<
+                string,
+                {
+                  readonly f64: Expression;
+                  readonly u8: Expression;
+                  readonly i32: Expression;
+                }
+              >();
+              for (const [k, v] of loopTypedArrayViews)
+                nextTypedViews.set(k, v);
+            }
+            nextTypedViews.set(slot.name, {
+              f64: f64Temp,
+              u8: u8Temp,
+              i32: i32Temp,
+            });
+            addedTyped++;
+          }
+          if (nextTypedViews !== undefined)
+            loopTypedArrayViews = nextTypedViews;
+        }
       }
       const first = directLoop
         ? undefined
@@ -20717,6 +21043,7 @@ function lowerScriptEntry(
       loopIntrinsicFields = outerLoopIntrinsicFields;
       loopCollections = outerLoopCollections;
       loopAtomicsViews = outerLoopAtomicsViews;
+      loopTypedArrayViews = outerLoopTypedArrayViews;
       const body: BlockStatement = {
         ...at(node),
         kind: "block",

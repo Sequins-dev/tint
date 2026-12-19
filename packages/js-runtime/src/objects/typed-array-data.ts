@@ -14,6 +14,7 @@ import {
 } from "./typed-array-storage.ts";
 import type { Endian } from "@tint/foundation/binary/bytes";
 import {
+  clampUint8,
   numericElementWidth,
   readNumericElement,
   writeNumericElement,
@@ -51,6 +52,11 @@ export interface TypedArrayData {
   /** Lazily cached native Uint32Array over a fixed-length little-endian
    * Int32/Uint32 view of a SharedBlockStorage, for inline Atomics fast paths. */
   nativeWords?: Uint32Array | undefined;
+  /** Lazily cached backing Uint8Array identity for ordinary native typed views. */
+  cachedBytes?: Uint8Array | undefined;
+  nativeUint8?: Uint8Array | undefined;
+  nativeFloat64?: Float64Array | undefined;
+  nativeUint32?: Uint32Array | undefined;
 }
 export function requireTypedArray(
   value: unknown,
@@ -121,6 +127,26 @@ function decodeTypedArrayElement(
     ? readBigIntBytes(bytes, position, data.endian, kind === "BigInt64")
     : readNumericElement(bytes, position, kind, data.endian);
 }
+function ensureOrdinaryNativeView(
+  data: TypedArrayData,
+  bytes: Uint8Array,
+  length: number,
+  width: number,
+): boolean {
+  if (data.endian !== "little") return false;
+  if (data.cachedBytes === bytes) return true;
+  const totalOffset = bytes.byteOffset + data.byteOffset;
+  if ((totalOffset & (width - 1)) !== 0) return false;
+  const kind = data.kind;
+  if (kind === "Float64")
+    data.nativeFloat64 = new Float64Array(bytes.buffer, totalOffset, length);
+  else if (kind === "Int32" || kind === "Uint32")
+    data.nativeUint32 = new Uint32Array(bytes.buffer, totalOffset, length);
+  else return false;
+  data.cachedBytes = bytes;
+  return true;
+}
+
 /** [[Get]] of a canonical numeric index: the element when the index is a
  * valid integer index of the current window, otherwise undefined. */
 export function typedArrayElementAt(
@@ -133,19 +159,39 @@ export function typedArrayElementAt(
   if (storage.kind === "ordinary") {
     const bytes = byteStorageData(storage);
     if (bytes === undefined) return undefined;
-    const width = typedArrayElementWidth(data.kind);
+    const kind = data.kind;
+    const width = typedArrayElementWidth(kind);
     const length = data.length;
     if (length !== undefined && index >= length) return undefined;
     const end =
       data.byteOffset + (length === undefined ? index + 1 : length) * width;
     if (end > bytes.length) return undefined;
-    const offset = data.byteOffset + index * width;
     if (width === 1) {
-      const byte = bytes[offset];
+      const byte = bytes[data.byteOffset + index];
       if (byte === undefined) throw "TYPED_ARRAY_READ_BOUNDS_INVARIANT";
-      return data.kind === "Int8" && byte >= 128 ? byte - 256 : byte;
+      return kind === "Int8" && byte >= 128 ? byte - 256 : byte;
     }
-    return decodeTypedArrayElement(data, bytes, offset);
+    if (
+      length !== undefined &&
+      (kind === "Float64" || kind === "Int32" || kind === "Uint32") &&
+      ensureOrdinaryNativeView(data, bytes, length, width)
+    ) {
+      if (kind === "Float64") {
+        const view = data.nativeFloat64;
+        if (view !== undefined) return view[index];
+      } else {
+        const view = data.nativeUint32;
+        if (view !== undefined) {
+          const word = view[index];
+          if (word !== undefined) return kind === "Int32" ? word | 0 : word;
+        }
+      }
+    }
+    return decodeTypedArrayElement(
+      data,
+      bytes,
+      data.byteOffset + index * width,
+    );
   }
   const window = typedArrayWindow(data, "read", "unordered");
   if (window === undefined || index >= window.length) return undefined;
@@ -208,15 +254,63 @@ export function setTypedArrayElement(
       writeTypedArrayBytes(data, index, bytes, window);
     return;
   }
-  const converted = numberValue(value, hooks, realm);
-  if (converted.error === "unsupported")
-    return rejectUnsupportedExecution(realm);
-  if (converted.error !== "none") throw createRuntimeError(realm, "type");
+  let numValue: number;
+  if (typeof value === "number") {
+    numValue = value;
+  } else {
+    const converted = numberValue(value, hooks, realm);
+    if (converted.error === "unsupported")
+      return rejectUnsupportedExecution(realm);
+    if (converted.error !== "none") throw createRuntimeError(realm, "type");
+    numValue = converted.value;
+  }
   if (!Number.isInteger(index) || index < 0 || (index === 0 && 1 / index < 0))
     return;
+  const storage = data.storage;
+  if (storage.kind === "ordinary") {
+    const bytes = byteStorageData(storage);
+    if (bytes === undefined) return;
+    const length = data.length;
+    if (length !== undefined && index >= length) return;
+    const end =
+      data.byteOffset + (length === undefined ? index + 1 : length) * width;
+    if (end > bytes.length) return;
+    if (width === 1) {
+      bytes[data.byteOffset + index] =
+        kind === "Uint8Clamped" ? clampUint8(numValue) : numValue | 0;
+      return;
+    }
+    if (
+      length !== undefined &&
+      (kind === "Float64" || kind === "Int32" || kind === "Uint32") &&
+      ensureOrdinaryNativeView(data, bytes, length, width)
+    ) {
+      if (kind === "Float64") {
+        const view = data.nativeFloat64;
+        if (view !== undefined) {
+          view[index] = numValue;
+          return;
+        }
+      } else {
+        const view = data.nativeUint32;
+        if (view !== undefined) {
+          view[index] = numValue >>> 0;
+          return;
+        }
+      }
+    }
+    writeNumericElement(
+      bytes,
+      data.byteOffset + index * width,
+      kind,
+      numValue,
+      data.endian,
+    );
+    return;
+  }
   const window = typedArrayWindow(data, "write", "unordered");
   if (window === undefined || index >= window.length) return;
-  writeTypedArrayNumber(data, index, converted.value, window);
+  writeTypedArrayNumber(data, index, numValue, window);
 }
 /** Internal creation after constructor validation; no observable property reads. */
 function integerIndexedMethods(
@@ -279,4 +373,85 @@ export function createTypedArrayView(
   slots.internalTypedArrayData = data;
   slots.internalArrayBufferView = true;
   return object;
+}
+
+function fastOrdinaryTypedArrayData(
+  target: unknown,
+  realm: ErrorRealm,
+  expectedKind: TypedArrayElementKind,
+):
+  | {
+      readonly data: TypedArrayData;
+      readonly bytes: Uint8Array;
+      readonly length: number;
+    }
+  | undefined {
+  const object = viewObjectValue(target, realm.objectPrototype);
+  if (object === undefined) return undefined;
+  const exotic = object.internalRareSlots?.internalExoticSlots;
+  if (exotic === undefined) return undefined;
+  const data = exotic.internalTypedArrayData;
+  if (data === undefined || data.kind !== expectedKind) return undefined;
+  const storage = data.storage;
+  const length = data.length;
+  if (
+    storage.kind !== "ordinary" ||
+    length === undefined ||
+    bufferStorageImmutable(storage) ||
+    bufferStorageResizable(storage)
+  )
+    return undefined;
+  const bytes = byteStorageData(storage);
+  if (bytes === undefined) return undefined;
+  const width = typedArrayElementWidth(expectedKind);
+  if (data.byteOffset + length * width > bytes.length) return undefined;
+  return { data, bytes, length };
+}
+
+/** Returns a cached native Float64Array view for a fixed-length, non-resizable,
+ * mutable, little-endian ordinary Float64Array, for loop-hoisted inline indexing. */
+export function scriptFastFloat64View(
+  target: unknown,
+  realm: ErrorRealm,
+): Float64Array | undefined {
+  const info = fastOrdinaryTypedArrayData(target, realm, "Float64");
+  if (info === undefined) return undefined;
+  if (!ensureOrdinaryNativeView(info.data, info.bytes, info.length, 8))
+    return undefined;
+  return info.data.nativeFloat64;
+}
+
+/** Returns a cached native Uint8Array view for a fixed-length, non-resizable,
+ * mutable ordinary Uint8Array, for loop-hoisted inline indexing. */
+export function scriptFastUint8View(
+  target: unknown,
+  realm: ErrorRealm,
+): Uint8Array | undefined {
+  const info = fastOrdinaryTypedArrayData(target, realm, "Uint8");
+  if (info === undefined) return undefined;
+  const { data, bytes, length } = info;
+  if (data.byteOffset === 0 && length === bytes.length) return bytes;
+  if (data.cachedBytes === bytes && data.nativeUint8 !== undefined)
+    return data.nativeUint8;
+  const view = new Uint8Array(
+    bytes.buffer,
+    bytes.byteOffset + data.byteOffset,
+    length,
+  );
+  data.cachedBytes = bytes;
+  data.nativeUint8 = view;
+  return view;
+}
+
+/** Returns a cached native Uint32Array view for a fixed-length, non-resizable,
+ * mutable, little-endian ordinary Int32Array, for loop-hoisted inline indexing. */
+export function scriptFastInt32View(
+  target: unknown,
+  realm: ErrorRealm,
+): Uint32Array | undefined {
+  const info = fastOrdinaryTypedArrayData(target, realm, "Int32");
+  if (info === undefined) return undefined;
+  if (!ensureOrdinaryNativeView(info.data, info.bytes, info.length, 4))
+    return undefined;
+  return info.data.nativeUint32;
 }
