@@ -74,6 +74,11 @@ export {
   scriptAtomicsLoadFast,
   scriptAtomicsStoreFast,
 } from "./atomics-access.ts";
+export {
+  scriptFastFloat64View,
+  scriptFastInt32View,
+  scriptFastUint8View,
+} from "./typed-array-data.ts";
 export { createModuleSourceObject } from "./module-source.ts";
 export {
   installFinalizationRegistryIntrinsics,

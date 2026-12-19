@@ -2301,6 +2301,36 @@ export function collectInlineCandidates(
         } else {
           const elBody = el.body;
           if (elBody !== undefined) {
+            if (
+              el.kind === "method" &&
+              !el.static &&
+              !el.computed &&
+              !el.private &&
+              (el.decorators === undefined || el.decorators.length === 0) &&
+              el.key.kind === "string" &&
+              el.key.value !== "constructor"
+            ) {
+              if (defName !== undefined && defName !== "")
+                methodOwnerBySpan.set(el.start, defName);
+              const cand = tryRegisterFunction(
+                el.start,
+                el.parameters,
+                elBody,
+                true,
+                el.async,
+                el.generator,
+                classLocals,
+              );
+              if (cand !== undefined) {
+                addUnique(byProperty, el.key.value, cand);
+                if (defName !== undefined && defName !== "")
+                  addUnique(
+                    byQualifiedProperty,
+                    defName + "." + el.key.value,
+                    cand,
+                  );
+              }
+            }
             const nextLocals = cloneStringSet(classLocals);
             for (const p of el.parameters) {
               if (p === undefined) continue;

@@ -379,6 +379,9 @@ export function scriptRuntimeImports(
               "scriptAtomicsInt32View",
               "scriptAtomicsLoadFast",
               "scriptAtomicsStoreFast",
+              "scriptFastFloat64View",
+              "scriptFastInt32View",
+              "scriptFastUint8View",
             ]
           : []),
         ...(usesObjectLiterals || declarations === "all"
