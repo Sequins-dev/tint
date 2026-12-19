@@ -760,7 +760,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   const bind = { module: "fixture-host", name: "bindScript" };
   const previous = createScriptRuntimeRequest(bind, true, old),
     current = createScriptRuntimeRequest(bind, true, snapshot);
-  assert.equal(previous.values.length, 137);
+  assert.equal(previous.values.length, 140);
   // The inline property caches import two value readers (own and
   // inherited), their miss test and the cached store where they imported
   // one slot reader; native script entries add six helpers; step 5a adds
@@ -784,8 +784,9 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // createCallDispatchSite, probeCallDispatch, warmCallDispatch,
   // readCallCallee and readCallEntry; watched global constant folding adds
   // createGlobalConstantEpoch and watchGlobalConstant; empty-literal size
-  // classes add createLiteralObject0.
-  assert.equal(current.values.length, 235);
+  // classes add createLiteralObject0; typed-array loop-hoisted view fast paths
+  // add scriptFastFloat64View, scriptFastUint8View and scriptFastInt32View.
+  assert.equal(current.values.length, 238);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(
