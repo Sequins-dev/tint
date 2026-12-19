@@ -2306,29 +2306,30 @@ export function collectInlineCandidates(
               !el.static &&
               !el.computed &&
               !el.private &&
-              (el.decorators === undefined || el.decorators.length === 0) &&
-              el.key.kind === "string" &&
-              el.key.value !== "constructor"
+              (el.decorators === undefined || el.decorators.length === 0)
             ) {
-              if (defName !== undefined && defName !== "")
-                methodOwnerBySpan.set(el.start, defName);
-              const cand = tryRegisterFunction(
-                el.start,
-                el.parameters,
-                elBody,
-                true,
-                el.async,
-                el.generator,
-                classLocals,
-              );
-              if (cand !== undefined) {
-                addUnique(byProperty, el.key.value, cand);
+              const elKey = el.key;
+              if (elKey.kind === "string" && elKey.value !== "constructor") {
                 if (defName !== undefined && defName !== "")
-                  addUnique(
-                    byQualifiedProperty,
-                    defName + "." + el.key.value,
-                    cand,
-                  );
+                  methodOwnerBySpan.set(el.start, defName);
+                const cand = tryRegisterFunction(
+                  el.start,
+                  el.parameters,
+                  elBody,
+                  true,
+                  el.async,
+                  el.generator,
+                  classLocals,
+                );
+                if (cand !== undefined) {
+                  addUnique(byProperty, elKey.value, cand);
+                  if (defName !== undefined && defName !== "")
+                    addUnique(
+                      byQualifiedProperty,
+                      defName + "." + elKey.value,
+                      cand,
+                    );
+                }
               }
             }
             const nextLocals = cloneStringSet(classLocals);
