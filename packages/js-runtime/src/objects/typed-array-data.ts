@@ -56,11 +56,7 @@ export interface TypedArrayData {
   cachedBytes?: Uint8Array | undefined;
   nativeUint8?: Uint8Array | undefined;
   nativeFloat64?: Float64Array | undefined;
-  nativeFloat32?: Float32Array | undefined;
-  nativeInt32?: Int32Array | undefined;
   nativeUint32?: Uint32Array | undefined;
-  nativeInt16?: Int16Array | undefined;
-  nativeUint16?: Uint16Array | undefined;
 }
 export function requireTypedArray(
   value: unknown,
@@ -144,16 +140,8 @@ function ensureOrdinaryNativeView(
   const kind = data.kind;
   if (kind === "Float64")
     data.nativeFloat64 = new Float64Array(bytes.buffer, totalOffset, length);
-  else if (kind === "Float32")
-    data.nativeFloat32 = new Float32Array(bytes.buffer, totalOffset, length);
-  else if (kind === "Int32")
-    data.nativeInt32 = new Int32Array(bytes.buffer, totalOffset, length);
-  else if (kind === "Uint32")
+  else if (kind === "Int32" || kind === "Uint32")
     data.nativeUint32 = new Uint32Array(bytes.buffer, totalOffset, length);
-  else if (kind === "Int16")
-    data.nativeInt16 = new Int16Array(bytes.buffer, totalOffset, length);
-  else if (kind === "Uint16")
-    data.nativeUint16 = new Uint16Array(bytes.buffer, totalOffset, length);
   else return false;
   data.cachedBytes = bytes;
   return true;
@@ -185,29 +173,18 @@ export function typedArrayElementAt(
     }
     if (
       length !== undefined &&
-      kind !== "Float16" &&
-      kind !== "BigInt64" &&
-      kind !== "BigUint64" &&
+      (kind === "Float64" || kind === "Int32" || kind === "Uint32") &&
       ensureOrdinaryNativeView(data, bytes, length, width)
     ) {
       if (kind === "Float64") {
         const view = data.nativeFloat64;
         if (view !== undefined) return view[index];
-      } else if (kind === "Float32") {
-        const view = data.nativeFloat32;
-        if (view !== undefined) return view[index];
-      } else if (kind === "Int32") {
-        const view = data.nativeInt32;
-        if (view !== undefined) return view[index];
-      } else if (kind === "Uint32") {
+      } else {
         const view = data.nativeUint32;
-        if (view !== undefined) return view[index];
-      } else if (kind === "Int16") {
-        const view = data.nativeInt16;
-        if (view !== undefined) return view[index];
-      } else if (kind === "Uint16") {
-        const view = data.nativeUint16;
-        if (view !== undefined) return view[index];
+        if (view !== undefined) {
+          const word = view[index];
+          if (word !== undefined) return kind === "Int32" ? word | 0 : word;
+        }
       }
     }
     return decodeTypedArrayElement(
@@ -305,7 +282,7 @@ export function setTypedArrayElement(
     }
     if (
       length !== undefined &&
-      kind !== "Float16" &&
+      (kind === "Float64" || kind === "Int32" || kind === "Uint32") &&
       ensureOrdinaryNativeView(data, bytes, length, width)
     ) {
       if (kind === "Float64") {
@@ -314,34 +291,10 @@ export function setTypedArrayElement(
           view[index] = numValue;
           return;
         }
-      } else if (kind === "Float32") {
-        const view = data.nativeFloat32;
-        if (view !== undefined) {
-          view[index] = numValue;
-          return;
-        }
-      } else if (kind === "Int32") {
-        const view = data.nativeInt32;
-        if (view !== undefined) {
-          view[index] = numValue;
-          return;
-        }
-      } else if (kind === "Uint32") {
+      } else {
         const view = data.nativeUint32;
         if (view !== undefined) {
-          view[index] = numValue;
-          return;
-        }
-      } else if (kind === "Int16") {
-        const view = data.nativeInt16;
-        if (view !== undefined) {
-          view[index] = numValue;
-          return;
-        }
-      } else if (kind === "Uint16") {
-        const view = data.nativeUint16;
-        if (view !== undefined) {
-          view[index] = numValue;
+          view[index] = numValue >>> 0;
           return;
         }
       }
@@ -490,15 +443,15 @@ export function scriptFastUint8View(
   return view;
 }
 
-/** Returns a cached native Int32Array view for a fixed-length, non-resizable,
+/** Returns a cached native Uint32Array view for a fixed-length, non-resizable,
  * mutable, little-endian ordinary Int32Array, for loop-hoisted inline indexing. */
 export function scriptFastInt32View(
   target: unknown,
   realm: ErrorRealm,
-): Int32Array | undefined {
+): Uint32Array | undefined {
   const info = fastOrdinaryTypedArrayData(target, realm, "Int32");
   if (info === undefined) return undefined;
   if (!ensureOrdinaryNativeView(info.data, info.bytes, info.length, 4))
     return undefined;
-  return info.data.nativeInt32;
+  return info.data.nativeUint32;
 }

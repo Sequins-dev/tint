@@ -6457,7 +6457,7 @@ function lowerScriptEntry(
       });
       const i32Check = emitTypedStore(
         hoistedTyped.i32,
-        scalarBinary("|", { ...valIdent }, scalarNumber(0, span), span),
+        scalarBinary(">>>", { ...valIdent }, scalarNumber(0, span), span),
         arrayWrite,
       );
       const u8Check = emitTypedStore(
@@ -6519,43 +6519,50 @@ function lowerScriptEntry(
       const emitTypedRead = (
         view: Expression,
         fallback: Statement[],
-      ): Statement => ({
-        ...at(span),
-        kind: "if",
-        test: scalarBinary(
-          "!==",
-          copyIdentifier(view, span),
-          id("undefined", span),
-          span,
-        ),
-        consequent: block(
-          [
-            assignTo(
-              name,
-              scalarBranch(
-                scalarBinary(
-                  "<",
-                  { ...uint },
-                  member(copyIdentifier(view, span), "length", span),
+        signed32: boolean = false,
+      ): Statement => {
+        const elemExpr: Expression = {
+          ...at(span),
+          kind: "index",
+          object: copyIdentifier(view, span),
+          index: { ...uint },
+        };
+        const valueExpr = signed32
+          ? scalarBinary("|", elemExpr, scalarNumber(0, span), span)
+          : elemExpr;
+        return {
+          ...at(span),
+          kind: "if",
+          test: scalarBinary(
+            "!==",
+            copyIdentifier(view, span),
+            id("undefined", span),
+            span,
+          ),
+          consequent: block(
+            [
+              assignTo(
+                name,
+                scalarBranch(
+                  scalarBinary(
+                    "<",
+                    { ...uint },
+                    member(copyIdentifier(view, span), "length", span),
+                    span,
+                  ),
+                  valueExpr,
+                  id("undefined", span),
                   span,
                 ),
-                {
-                  ...at(span),
-                  kind: "index",
-                  object: copyIdentifier(view, span),
-                  index: { ...uint },
-                },
-                id("undefined", span),
                 span,
               ),
-              span,
-            ),
-          ],
-          span,
-        ),
-        alternate: block(fallback, span),
-      });
-      const i32Read = emitTypedRead(hoistedTyped.i32, slowPath);
+            ],
+            span,
+          ),
+          alternate: block(fallback, span),
+        };
+      };
+      const i32Read = emitTypedRead(hoistedTyped.i32, slowPath, true);
       const u8Read = emitTypedRead(hoistedTyped.u8, [i32Read]);
       const f64Read = emitTypedRead(hoistedTyped.f64, [u8Read]);
       statements.push({
