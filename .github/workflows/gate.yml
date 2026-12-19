@@ -721,8 +721,8 @@ jobs:
     env:
       NODE_OPTIONS: --max-old-space-size=6144
       TINT_NATIVE_TARGET: ${{ inputs.target }}
-      TINT_GATE_MEMORY_SLOTS: 3
-      TINT_GATE_NATIVE_CONCURRENCY: 4
+      TINT_GATE_MEMORY_SLOTS: 2
+      TINT_GATE_NATIVE_CONCURRENCY: 2
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

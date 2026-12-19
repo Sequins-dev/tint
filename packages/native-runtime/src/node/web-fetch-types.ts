@@ -104,6 +104,15 @@ function toClampedLongLong(input: unknown): number {
   if (frac > 0.5) return floor + 1;
   return floor % 2 === 0 ? floor : floor + 1;
 }
+function throwByteStringError(index: number, code: number): never {
+  throw new TypeError(
+    "Cannot convert argument to a ByteString because the character at index " +
+      String(index) +
+      " has a value of " +
+      String(code) +
+      " which is greater than 255.",
+  );
+}
 function nameOf(input: unknown): string {
   const raw = typeof input === "string" ? input : String(input);
   const len = raw.length;
@@ -111,15 +120,7 @@ function nameOf(input: unknown): string {
   let hasUpper = false;
   for (let i = 0; i < len; i++) {
     const code = raw.charCodeAt(i);
-    if (code > 255) {
-      throw new TypeError(
-        "Cannot convert argument to a ByteString because the character at index " +
-          String(i) +
-          " has a value of " +
-          String(code) +
-          " which is greater than 255.",
-      );
-    }
+    if (code > 255) throwByteStringError(i, code);
     if (code >= 128 || tokenTable[code] !== 1) {
       throw new TypeError("Invalid header name");
     }
@@ -132,15 +133,7 @@ function valueOf(input: unknown): string {
   const len = raw.length;
   for (let i = 0; i < len; i++) {
     const code = raw.charCodeAt(i);
-    if (code > 255) {
-      throw new TypeError(
-        "Cannot convert argument to a ByteString because the character at index " +
-          String(i) +
-          " has a value of " +
-          String(code) +
-          " which is greater than 255.",
-      );
-    }
+    if (code > 255) throwByteStringError(i, code);
   }
   let start = 0;
   while (start < len) {
