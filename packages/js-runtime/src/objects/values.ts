@@ -140,16 +140,27 @@ export function checkPrimitiveContract(
   value: unknown,
   allowed: number,
 ): unknown {
-  if (!acceptsPrimitiveContract(value, allowed))
-    throw createRuntimeError(
-      realm,
-      "type",
-      "Cannot assign " +
-        describePrimitiveContractValueType(value, realm) +
-        " to contracted " +
-        describePrimitiveContractMask(allowed),
-    );
-  return value;
+  if (typeof value === "number") {
+    if ((allowed & 8) !== 0) return value;
+  } else if (typeof value === "string") {
+    if ((allowed & 16) !== 0) return value;
+  } else if (typeof value === "boolean") {
+    if ((allowed & 4) !== 0) return value;
+  } else if (value === undefined) {
+    if ((allowed & 1) !== 0) return value;
+  } else if (value === null) {
+    if ((allowed & 2) !== 0) return value;
+  } else if (acceptsPrimitiveContract(value, allowed)) {
+    return value;
+  }
+  throw createRuntimeError(
+    realm,
+    "type",
+    "Cannot assign " +
+      describePrimitiveContractValueType(value, realm) +
+      " to contracted " +
+      describePrimitiveContractMask(allowed),
+  );
 }
 
 export function acceptsPrimitiveContract(
@@ -1847,15 +1858,26 @@ export function callRegisterObjectValue(
   const entry = object.internalRegisterCall;
   const invoke = entry?.invoke;
   const active = realm.agent.activeContext;
-  if (
-    entry !== undefined &&
-    invoke !== undefined &&
-    (object.internalRareSlots?.internalExecutionContext === undefined ||
+  if (entry !== undefined && invoke !== undefined) {
+    if (
+      object.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
-        active.scriptOrModule === entry.context.scriptOrModule))
-  )
-    return invoke(value, receiver, undefined, count, first, second);
+        active.scriptOrModule === entry.context.scriptOrModule)
+    )
+      return invoke(value, receiver, undefined, count, first, second);
+    const agent = entry.context.realm.agent;
+    const previous = agent.activeContext;
+    const depth = agent.executionContextDepth;
+    agent.executionContextDepth = depth + 1;
+    agent.activeContext = entry.context;
+    try {
+      return invoke(value, receiver, undefined, count, first, second);
+    } finally {
+      agent.executionContextDepth = depth;
+      agent.activeContext = previous;
+    }
+  }
   const args: readonly unknown[] =
     count === 0 ? [] : count === 1 ? [first] : [first, second];
   const result = callObject<ScriptPropertyKey, unknown>(
@@ -1895,15 +1917,15 @@ export function callWideRegisterObjectValue(
       describeRuntimeValue(value) + " is not a function",
     );
   const entry = object.internalRegisterCall;
+  const invoke = entry?.invokeWide;
   const active = realm.agent.activeContext;
-  if (
-    entry !== undefined &&
-    active !== undefined &&
-    active.realm === entry.context.realm &&
-    active.scriptOrModule === entry.context.scriptOrModule
-  ) {
-    const invoke = entry.invokeWide;
-    if (invoke !== undefined)
+  if (entry !== undefined && invoke !== undefined) {
+    if (
+      object.internalRareSlots?.internalExecutionContext === undefined ||
+      (active !== undefined &&
+        active.realm === entry.context.realm &&
+        active.scriptOrModule === entry.context.scriptOrModule)
+    ) {
       return invoke(
         value,
         receiver,
@@ -1916,6 +1938,29 @@ export function callWideRegisterObjectValue(
         fifth,
         sixth,
       );
+    }
+    const agent = entry.context.realm.agent;
+    const previous = agent.activeContext;
+    const depth = agent.executionContextDepth;
+    agent.executionContextDepth = depth + 1;
+    agent.activeContext = entry.context;
+    try {
+      return invoke(
+        value,
+        receiver,
+        undefined,
+        count,
+        first,
+        second,
+        third,
+        fourth,
+        fifth,
+        sixth,
+      );
+    } finally {
+      agent.executionContextDepth = depth;
+      agent.activeContext = previous;
+    }
   }
   const args: readonly unknown[] =
     count === 3

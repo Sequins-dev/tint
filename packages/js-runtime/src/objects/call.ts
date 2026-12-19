@@ -38,10 +38,15 @@ export function callObjectCore<Key, Value>(
     const context = target.internalRareSlots?.internalExecutionContext;
     const callReceiver = currentReceiver;
     const callArguments = currentArguments;
+    const contextCall = context === undefined ? undefined : context.call;
     const value =
       context === undefined
         ? implementation(callReceiver, callArguments)
-        : context.run((): Value => implementation(callReceiver, callArguments));
+        : contextCall !== undefined
+          ? contextCall(implementation, callReceiver, callArguments)
+          : context.run((): Value =>
+              implementation(callReceiver, callArguments),
+            );
     return { error: "none", value };
   }
 }

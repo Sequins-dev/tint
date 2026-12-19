@@ -491,6 +491,12 @@ export interface ObjectExecutionContext<Value> {
   /** Script contexts expose their realm without entering it or invoking code. */
   readonly getRealm?: () => ErrorRealm;
   readonly run: (action: () => Value) => Value;
+  /** Zero-closure fast path for `callObjectCore` / `callObjectValueOrThrow`. */
+  readonly call?: (
+    implementation: ObjectCall<Value>,
+    receiver: Value,
+    arguments_: readonly Value[],
+  ) => Value;
 }
 export type ObjectConstruct<Value> = (
   arguments_: readonly Value[],

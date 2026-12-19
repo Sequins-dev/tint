@@ -1462,6 +1462,7 @@ function serializeWorkerGraph(
       const set = existingExotic.internalSetData;
       if (map !== undefined || set !== undefined) {
         if (map !== undefined && map.numDirty) syncScriptMapNumbers(map);
+        if (set !== undefined && set.numDirty) syncScriptMapNumbers(set);
         let head = map === undefined ? set?.head : map.head;
         const keys: unknown[] = [];
         const values: unknown[] = [];

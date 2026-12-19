@@ -447,6 +447,26 @@ export function createErrorRealm(
         action,
       );
     },
+    call: (implementation, receiver, args): unknown => {
+      const active = agent.activeContext;
+      const next =
+        active !== undefined && active.realm === realm
+          ? active
+          : {
+              realm,
+              scriptOrModule:
+                active === undefined ? undefined : active.scriptOrModule,
+            };
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = next;
+      try {
+        return implementation(receiver, args);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = active;
+      }
+    },
   };
   const functionPrototype = createCallableObject<ScriptPropertyKey, unknown>(
     objectPrototype,

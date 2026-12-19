@@ -4110,6 +4110,7 @@ function lowerScriptEntry(
   let moduleContinuation: BlockStatement | undefined;
   let asyncGeneratorBody = false;
   let yieldContract = 0;
+  let activeResultContract = 0;
   let disposalScope: Expression | undefined;
   let usesDirectEval = false;
   let usesImportCall = false;
@@ -13609,8 +13610,18 @@ function lowerScriptEntry(
       !suspending && resultContract === 0
         ? buildValueContractSchema(options.resultType, span, true)
         : undefined;
+    const inlineResultContract =
+      !suspending &&
+      !(options.raw ?? false) &&
+      !derived &&
+      !(options.packed ?? false) &&
+      resultContract !== 0 &&
+      resultSchema === undefined;
     const hasResultContract =
-      resultContract !== 0 || resultSchema !== undefined;
+      resultSchema !== undefined ||
+      (resultContract !== 0 && !inlineResultContract);
+    const outerResultContract = activeResultContract;
+    activeResultContract = inlineResultContract ? resultContract : 0;
     const outerSuspensionInput = suspensionInput;
     const outerAsyncGeneratorBody = asyncGeneratorBody;
     const outerDisposalScope = disposalScope;
@@ -13659,7 +13670,13 @@ function lowerScriptEntry(
     const addedInlineSpan = !activeInlineSpans.has(span.start);
     if (addedInlineSpan) activeInlineSpans.add(span.start);
     const localTailEnds = new Map<number, number>();
-    if (!raw && !suspending && !hasResultContract && !options.baseConstructor)
+    if (
+      !raw &&
+      !suspending &&
+      resultContract === 0 &&
+      resultSchema === undefined &&
+      !options.baseConstructor
+    )
       for (const candidate of collectTailCalls(body, { strict: codeStrict })) {
         if (candidate === undefined) throw "TAIL_POSITION_CALL_INVARIANT";
         if (numericCallAt(candidate) === undefined)
@@ -14368,7 +14385,13 @@ function lowerScriptEntry(
       parameters.every(
         (parameter) =>
           parameter !== undefined &&
-          parameter.type === undefined &&
+          (parameter.type === undefined ||
+            (parameter.kind !== "pattern-parameter" &&
+              !parameter.rest &&
+              contract(parameter.type) !== 0 &&
+              !writtenSlots.has(
+                localBindingDeclarations.get(parameter.start) ?? -1,
+              ))) &&
           parameterIdentifiers(parameter).every(
             (identifier) =>
               identifier !== undefined &&
@@ -14836,11 +14859,25 @@ function lowerScriptEntry(
       );
       if (directSimpleParameters) {
         if (binding === undefined) throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
+        const rawMask =
+          parameter.kind !== "pattern-parameter" && parameter.type !== undefined
+            ? contract(parameter.type)
+            : 0;
+        const mask =
+          rawMask !== 0 &&
+          parameter.kind !== "pattern-parameter" &&
+          parameter.optional
+            ? rawMask | primitiveContractBit("undefined")
+            : rawMask;
+        const checkedArgument =
+          mask !== 0
+            ? temporary(checkedContract(argument, mask, parameter), true)
+            : argument;
         localSlots.set(
           binding,
           writtenSlots.has(binding)
-            ? temporary(argument, true, true)
-            : argument,
+            ? temporary(checkedArgument, true, true)
+            : checkedArgument,
         );
         parameterSlots.push(binding);
         continue;
@@ -14873,8 +14910,18 @@ function lowerScriptEntry(
       if (directParameters) {
         if (parameter.kind === "pattern-parameter")
           initializePattern(parameter.pattern, initialized, "let", false);
-        else if (!initializeLexicalSlot(initialized, parameter))
-          throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
+        else {
+          const rawMask =
+            parameter.type !== undefined ? contract(parameter.type) : 0;
+          const mask =
+            rawMask !== 0 && parameter.optional
+              ? rawMask | primitiveContractBit("undefined")
+              : rawMask;
+          if (mask !== 0)
+            initialized = checkedContract(initialized, mask, parameter);
+          if (!initializeLexicalSlot(initialized, parameter))
+            throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
+        }
         for (const identifier of parameterIdentifiers(parameter)) {
           if (identifier === undefined) throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
           const cell = frameLexicalBinding(identifier);
@@ -15319,12 +15366,22 @@ function lowerScriptEntry(
       statements.push({
         ...at(body),
         kind: "return",
-        expression: id("undefined"),
+        expression:
+          activeResultContract !== 0 && (activeResultContract & 1) === 0
+            ? checkedContract(id("undefined"), activeResultContract, body)
+            : id("undefined"),
       });
       finishResources(resources, body);
     } else {
       const result = value(body, inferredName);
-      statements.push({ ...at(body), kind: "return", expression: result });
+      statements.push({
+        ...at(body),
+        kind: "return",
+        expression:
+          activeResultContract !== 0
+            ? checkedContract(result, activeResultContract, body)
+            : result,
+      });
     }
     releaseLocalSlots(parameterSlots);
     releaseLocalSlots(hoistedSlots);
@@ -15491,6 +15548,7 @@ function lowerScriptEntry(
     suspensionInput = outerSuspensionInput;
     asyncGeneratorBody = outerAsyncGeneratorBody;
     yieldContract = outerYieldContract;
+    activeResultContract = outerResultContract;
     disposalScope = outerDisposalScope;
     annexVariableRecord = outerAnnexVariableRecord;
     const callbackParameters: Parameter[] = [
@@ -15839,11 +15897,13 @@ function lowerScriptEntry(
       homeObject ?? id("undefined"),
       callerPolicy,
     ];
-    if (resultContract !== 0)
-      functionArguments.push(contractValue(resultContract, span));
-    else if (resultSchema !== undefined) {
-      functionArguments.push(contractValue(0, span));
-      functionArguments.push(resultSchema);
+    if (hasResultContract) {
+      if (resultContract !== 0)
+        functionArguments.push(contractValue(resultContract, span));
+      else if (resultSchema !== undefined) {
+        functionArguments.push(contractValue(0, span));
+        functionArguments.push(resultSchema);
+      }
     }
     return retainSource(
       {
@@ -21519,12 +21579,16 @@ function lowerScriptEntry(
     if (node.kind === "return") {
       if (functionDepth === 0) fail(node, "return outside function");
       const operand = node.expression;
-      const returned =
+      const rawReturned =
         operand === undefined
           ? id("undefined", node)
           : asyncGeneratorBody
             ? value({ ...at(node), kind: "await", expression: operand })
             : value(operand);
+      const returned =
+        activeResultContract !== 0
+          ? checkedContract(rawReturned, activeResultContract, node)
+          : rawReturned;
       statements.push({ ...at(node), kind: "return", expression: returned });
       return;
     }

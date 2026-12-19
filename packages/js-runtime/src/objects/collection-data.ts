@@ -116,6 +116,18 @@ export interface ScriptMap {
   numVals: Float64Array;
   numKind: Uint8Array;
   numDirty: boolean;
+  /** Flat open-addressed numeric mode: active by default for collections that
+   * only hold non-NaN number keys and number values without an active cursor,
+   * avoiding per-entry heap object allocations and pointer-bucket tracing.
+   * Materializes into `head`/`tail`/`buckets` on demand via
+   * `materializeFlatNumericMap`. */
+  flatMode: boolean;
+  flatKeys: Float64Array;
+  flatVals: Float64Array;
+  flatTable: Uint32Array;
+  flatMask: number;
+  flatLen: number;
+  flatUsed: number;
   head: ScriptMapEntry | undefined;
   tail: ScriptMapEntry | undefined;
   size: number;
@@ -127,9 +139,11 @@ export interface ScriptMap {
 }
 
 const linearLimit = 2;
+const flatTombstone = 0xffffffff;
 const noNumKeys = new Float64Array(0);
 const noNumVals = new Float64Array(0);
 const noNumKind = new Uint8Array(0);
+const noFlatTable = new Uint32Array(0);
 
 function bucketOf(hash: number, mask: number): number {
   return (Math.imul(hash, 0x9e3779b1) >>> 0) & mask;
@@ -143,6 +157,13 @@ export function createScriptMap(): ScriptMap {
     numVals: noNumVals,
     numKind: noNumKind,
     numDirty: false,
+    flatMode: true,
+    flatKeys: noNumKeys,
+    flatVals: noNumVals,
+    flatTable: noFlatTable,
+    flatMask: 0,
+    flatLen: 0,
+    flatUsed: 0,
     head: undefined,
     tail: undefined,
     size: 0,
@@ -152,6 +173,165 @@ export function createScriptMap(): ScriptMap {
     observedTarget: undefined,
     observedEpochCell: undefined,
   };
+}
+
+function growFlatNumericMap(map: ScriptMap): void {
+  const oldKeys = map.flatKeys;
+  const oldVals = map.flatVals;
+  const oldLen = map.flatLen;
+  const live = map.size;
+  let denseCap = oldKeys.length < 8 ? 8 : oldKeys.length;
+  if (live * 2 >= denseCap) denseCap = denseCap * 2;
+  const nextKeys = new Float64Array(denseCap);
+  const nextVals = new Float64Array(denseCap);
+  let tableCap = 16;
+  while (tableCap < denseCap * 2) tableCap = tableCap * 2;
+  const nextTable = new Uint32Array(tableCap);
+  const nextMask = tableCap - 1;
+  let write = 0;
+  for (let i = 0; i < oldLen; i++) {
+    const k = oldKeys[i] ?? Number.NaN;
+    if (k !== k) continue;
+    nextKeys[write] = k;
+    nextVals[write] = oldVals[i] ?? 0;
+    let slot = (Math.imul(k >>> 0, 0x9e3779b1) >>> 0) & nextMask;
+    while ((nextTable[slot] ?? 0) !== 0) slot = (slot + 1) & nextMask;
+    nextTable[slot] = write + 1;
+    write++;
+  }
+  map.flatKeys = nextKeys;
+  map.flatVals = nextVals;
+  map.flatTable = nextTable;
+  map.flatMask = nextMask;
+  map.flatLen = write;
+  map.flatUsed = write;
+}
+
+function materializeFlatNumericMap(map: ScriptMap): void {
+  if (!map.flatMode) return;
+  const keys = map.flatKeys;
+  const vals = map.flatVals;
+  const len = map.flatLen;
+  map.flatMode = false;
+  map.flatKeys = noNumKeys;
+  map.flatVals = noNumVals;
+  map.flatTable = noFlatTable;
+  map.flatMask = 0;
+  map.flatLen = 0;
+  map.flatUsed = 0;
+  map.size = 0;
+  map.numDirty = false;
+  let head: ScriptMapEntry | undefined = undefined;
+  let tail: ScriptMapEntry | undefined = undefined;
+  let order = map.order;
+  let count = 0;
+  for (let i = 0; i < len; i++) {
+    const k = keys[i] ?? Number.NaN;
+    if (k !== k) continue;
+    order++;
+    const entry: ScriptMapEntry = {
+      key: k,
+      numberKey: k,
+      hash: k >>> 0,
+      value: vals[i] ?? 0,
+      next: undefined,
+      previous: tail,
+      chain: undefined,
+      order,
+    };
+    if (tail === undefined) head = entry;
+    else tail.next = entry;
+    tail = entry;
+    count++;
+  }
+  map.head = head;
+  map.tail = tail;
+  map.order = order;
+  map.size = count;
+  if (count > linearLimit) rebuild(map, count);
+}
+
+function setFlatNumericMap(
+  map: ScriptMap,
+  key: number,
+  value: number,
+): boolean {
+  if (
+    map.flatMask === 0 ||
+    (map.flatUsed + 1) * 2 > map.flatMask + 1 ||
+    map.flatLen >= map.flatKeys.length
+  ) {
+    growFlatNumericMap(map);
+  }
+  const table = map.flatTable;
+  const keys = map.flatKeys;
+  const vals = map.flatVals;
+  const mask = map.flatMask;
+  let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+  let firstTombstone = -1;
+  while (true) {
+    const entry = table[slot] ?? 0;
+    if (entry === 0) {
+      const targetSlot = firstTombstone >= 0 ? firstTombstone : slot;
+      const idx = map.flatLen;
+      keys[idx] = key === 0 ? 0 : key;
+      vals[idx] = value;
+      table[targetSlot] = idx + 1;
+      map.flatLen = idx + 1;
+      if (firstTombstone < 0) map.flatUsed = map.flatUsed + 1;
+      map.size = map.size + 1;
+      map.numDirty = true;
+      return true;
+    }
+    if (entry === flatTombstone) {
+      if (firstTombstone < 0) firstTombstone = slot;
+    } else {
+      const idx = entry - 1;
+      if (keys[idx] === key) {
+        vals[idx] = value;
+        return false;
+      }
+    }
+    slot = (slot + 1) & mask;
+  }
+}
+
+function addFlatNumericSet(map: ScriptMap, value: number): void {
+  if (
+    map.flatMask === 0 ||
+    (map.flatUsed + 1) * 2 > map.flatMask + 1 ||
+    map.flatLen >= map.flatKeys.length
+  ) {
+    growFlatNumericMap(map);
+  }
+  const table = map.flatTable;
+  const keys = map.flatKeys;
+  const vals = map.flatVals;
+  const mask = map.flatMask;
+  let slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;
+  let firstTombstone = -1;
+  while (true) {
+    const entry = table[slot] ?? 0;
+    if (entry === 0) {
+      const targetSlot = firstTombstone >= 0 ? firstTombstone : slot;
+      const idx = map.flatLen;
+      const normalized = value === 0 ? 0 : value;
+      keys[idx] = normalized;
+      vals[idx] = normalized;
+      table[targetSlot] = idx + 1;
+      map.flatLen = idx + 1;
+      if (firstTombstone < 0) map.flatUsed = map.flatUsed + 1;
+      map.size = map.size + 1;
+      map.numDirty = true;
+      return;
+    }
+    if (entry === flatTombstone) {
+      if (firstTombstone < 0) firstTombstone = slot;
+    } else if (keys[entry - 1] === value) {
+      return;
+    }
+    slot = (slot + 1) & mask;
+  }
 }
 
 function invalidateObservedCollection(map: ScriptMap): void {
@@ -169,6 +349,10 @@ function invalidateObservedCollection(map: ScriptMap): void {
 }
 
 export function syncScriptMapNumbers(map: ScriptMap): void {
+  if (map.flatMode) {
+    materializeFlatNumericMap(map);
+    return;
+  }
   if (!map.numDirty) return;
   const buckets = map.buckets;
   if (buckets !== undefined && map.mask > 0) {
@@ -372,6 +556,19 @@ function hasScriptMapSlow(map: ScriptMap, key: unknown): boolean {
 }
 
 export function hasScriptMap(map: ScriptMap, key: unknown): boolean {
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask === 0 || typeof key !== "number" || key !== key) return false;
+    const table = map.flatTable;
+    const keys = map.flatKeys;
+    let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+    while (true) {
+      const entry = table[slot] ?? 0;
+      if (entry === 0) return false;
+      if (entry !== flatTombstone && keys[entry - 1] === key) return true;
+      slot = (slot + 1) & mask;
+    }
+  }
   const mask = map.mask;
   if (mask > 0 && typeof key === "number" && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -442,6 +639,20 @@ function getScriptMapSlow(map: ScriptMap, key: unknown): unknown {
 }
 
 export function getScriptMap(map: ScriptMap, key: unknown): unknown {
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask === 0 || typeof key !== "number" || key !== key) return undefined;
+    const table = map.flatTable;
+    const keys = map.flatKeys;
+    let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+    while (true) {
+      const entry = table[slot] ?? 0;
+      if (entry === 0) return undefined;
+      if (entry !== flatTombstone && keys[entry - 1] === key)
+        return map.flatVals[entry - 1];
+      slot = (slot + 1) & mask;
+    }
+  }
   const mask = map.mask;
   if (mask > 0 && typeof key === "number" && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -576,6 +787,12 @@ export function setScriptMap(
   const beforeSet = map.beforeSet;
   if (beforeSet !== undefined) beforeSet(key, value);
   if (map.observedTarget !== undefined) invalidateObservedCollection(map);
+  if (map.flatMode) {
+    if (typeof key === "number" && key === key && typeof value === "number") {
+      return setFlatNumericMap(map, key, value);
+    }
+    materializeFlatNumericMap(map);
+  }
   const mask = map.mask;
   if (
     mask > 0 &&
@@ -676,6 +893,13 @@ export function addScriptSet(map: ScriptMap, value: unknown): void {
   const beforeSet = map.beforeSet;
   if (beforeSet !== undefined) beforeSet(value, value);
   if (map.observedTarget !== undefined) invalidateObservedCollection(map);
+  if (map.flatMode) {
+    if (typeof value === "number" && value === value) {
+      addFlatNumericSet(map, value);
+      return;
+    }
+    materializeFlatNumericMap(map);
+  }
   const mask = map.mask;
   if (mask > 0 && typeof value === "number" && value === value) {
     const slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -689,6 +913,27 @@ export function deleteScriptMap(map: ScriptMap, key: unknown): boolean {
   if (beforeMutate !== undefined) beforeMutate();
   if (map.observedTarget !== undefined) invalidateObservedCollection(map);
   if (map.size === 0) return false;
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask === 0 || typeof key !== "number" || key !== key) return false;
+    const table = map.flatTable;
+    const keys = map.flatKeys;
+    let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+    while (true) {
+      const entry = table[slot] ?? 0;
+      if (entry === 0) return false;
+      if (entry !== flatTombstone) {
+        const idx = entry - 1;
+        if (keys[idx] === key) {
+          table[slot] = flatTombstone;
+          keys[idx] = Number.NaN;
+          map.size = map.size - 1;
+          return true;
+        }
+      }
+      slot = (slot + 1) & mask;
+    }
+  }
   if (map.numDirty) syncScriptMapNumbers(map);
   const buckets = map.buckets;
   let entry: ScriptMapEntry | undefined;
@@ -786,6 +1031,13 @@ export function clearScriptMap(map: ScriptMap): void {
   map.numVals = noNumVals;
   map.numKind = noNumKind;
   map.numDirty = false;
+  map.flatMode = true;
+  map.flatKeys = noNumKeys;
+  map.flatVals = noNumVals;
+  map.flatTable = noFlatTable;
+  map.flatMask = 0;
+  map.flatLen = 0;
+  map.flatUsed = 0;
   map.head = undefined;
   map.tail = undefined;
   map.size = 0;
@@ -802,7 +1054,7 @@ export interface ScriptMapCursor {
 }
 
 export function createScriptMapCursor(map: ScriptMap): ScriptMapCursor {
-  if (map.numDirty) syncScriptMapNumbers(map);
+  if (map.flatMode || map.numDirty) syncScriptMapNumbers(map);
   return {
     map,
     after: 0,
@@ -856,6 +1108,21 @@ export function readScriptMapCursorValue(cursor: ScriptMapCursor): unknown {
  * builtin intrinsics so the IR inliner expands them directly into untyped
  * script loops. */
 export function scriptMapHasFast(map: ScriptMap, key: number): number {
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask > 0 && key === key) {
+      const table = map.flatTable;
+      const keys = map.flatKeys;
+      let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+      while (true) {
+        const entry = table[slot] ?? 0;
+        if (entry === 0) return 0;
+        if (entry !== flatTombstone && keys[entry - 1] === key) return 1;
+        slot = (slot + 1) & mask;
+      }
+    }
+    return map.size === 0 ? 0 : -1;
+  }
   const mask = map.mask;
   if (mask > 0 && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -869,6 +1136,22 @@ export function scriptMapGetFast(
   map: ScriptMap,
   key: number,
 ): number | undefined {
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask > 0 && key === key) {
+      const table = map.flatTable;
+      const keys = map.flatKeys;
+      let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+      while (true) {
+        const entry = table[slot] ?? 0;
+        if (entry === 0) return undefined;
+        if (entry !== flatTombstone && keys[entry - 1] === key)
+          return map.flatVals[entry - 1];
+        slot = (slot + 1) & mask;
+      }
+    }
+    return undefined;
+  }
   const mask = map.mask;
   if (mask > 0 && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -883,7 +1166,42 @@ export function scriptMapSetFast(
   key: number,
   value: number,
 ): boolean {
-  if (map.beforeSet !== undefined) return false;
+  if (map.beforeSet !== undefined || map.observedTarget !== undefined)
+    return false;
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask > 0 && key === key) {
+      const table = map.flatTable;
+      const keys = map.flatKeys;
+      const vals = map.flatVals;
+      let slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
+      while (true) {
+        const entry = table[slot] ?? 0;
+        if (entry === 0) {
+          const len = map.flatLen;
+          if ((map.flatUsed + 1) * 2 <= mask + 1 && len < keys.length) {
+            keys[len] = key === 0 ? 0 : key;
+            vals[len] = value;
+            table[slot] = len + 1;
+            map.flatLen = len + 1;
+            map.flatUsed = map.flatUsed + 1;
+            map.size = map.size + 1;
+            map.numDirty = true;
+            return true;
+          }
+          return false;
+        }
+        if (entry === flatTombstone) return false;
+        const idx = entry - 1;
+        if (keys[idx] === key) {
+          vals[idx] = value;
+          return true;
+        }
+        slot = (slot + 1) & mask;
+      }
+    }
+    return false;
+  }
   const mask = map.mask;
   if (mask > 0 && key === key) {
     const slot = (Math.imul(key >>> 0, 0x9e3779b1) >>> 0) & mask;
@@ -897,7 +1215,38 @@ export function scriptMapSetFast(
 }
 
 export function scriptSetAddFast(map: ScriptMap, value: number): boolean {
-  if (map.beforeSet !== undefined) return false;
+  if (map.beforeSet !== undefined || map.observedTarget !== undefined)
+    return false;
+  if (map.flatMode) {
+    const mask = map.flatMask;
+    if (mask > 0 && value === value) {
+      const table = map.flatTable;
+      const keys = map.flatKeys;
+      let slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;
+      while (true) {
+        const entry = table[slot] ?? 0;
+        if (entry === 0) {
+          const len = map.flatLen;
+          if ((map.flatUsed + 1) * 2 <= mask + 1 && len < keys.length) {
+            const normalized = value === 0 ? 0 : value;
+            keys[len] = normalized;
+            map.flatVals[len] = normalized;
+            table[slot] = len + 1;
+            map.flatLen = len + 1;
+            map.flatUsed = map.flatUsed + 1;
+            map.size = map.size + 1;
+            map.numDirty = true;
+            return true;
+          }
+          return false;
+        }
+        if (entry === flatTombstone) return false;
+        if (keys[entry - 1] === value) return true;
+        slot = (slot + 1) & mask;
+      }
+    }
+    return false;
+  }
   const mask = map.mask;
   if (mask > 0 && value === value) {
     const slot = (Math.imul(value >>> 0, 0x9e3779b1) >>> 0) & mask;

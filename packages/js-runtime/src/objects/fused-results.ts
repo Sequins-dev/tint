@@ -15,6 +15,7 @@ import {
   setObjectValuePropertyWithReceiver,
   sloppyCallReceiver,
   deleteObjectValueProperty,
+  viewObjectValue,
 } from "./values.ts";
 import { constructObjectValue } from "./functions.ts";
 
@@ -221,6 +222,22 @@ export function callObjectValueOrThrow(
   witness: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
 ): unknown {
+  const object = viewObjectValue(value, witness);
+  if (object !== undefined) {
+    const rare = object.internalRareSlots;
+    const implementation = rare?.internalCall;
+    if (
+      implementation !== undefined &&
+      rare?.internalTailDispatch === undefined
+    ) {
+      const context = rare?.internalExecutionContext;
+      if (context === undefined) return implementation(receiver, arguments_);
+      const contextCall = context.call;
+      if (contextCall !== undefined)
+        return contextCall(implementation, receiver, arguments_);
+      return context.run((): unknown => implementation(receiver, arguments_));
+    }
+  }
   const result = callObjectValue(value, receiver, arguments_, witness);
   if (result.error !== "none")
     throwIfRuntimeError(
