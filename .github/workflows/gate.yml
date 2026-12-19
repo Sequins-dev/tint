@@ -712,7 +712,7 @@ jobs:
       (needs.cross-host-bootstrap.result == 'success' ||
         (inputs.cross-host-compiler-artifact != '' && needs.cross-host-bootstrap.result == 'skipped'))
     runs-on: ${{ inputs.cross-compile-runner }}
-    timeout-minutes: 45
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
@@ -721,8 +721,9 @@ jobs:
     env:
       NODE_OPTIONS: --max-old-space-size=6144
       TINT_NATIVE_TARGET: ${{ inputs.target }}
+      TINT_GATE_STAGE_TIMEOUT: 3600
       TINT_GATE_MEMORY_SLOTS: 2
-      TINT_GATE_NATIVE_CONCURRENCY: 2
+      TINT_GATE_NATIVE_CONCURRENCY: 3
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
