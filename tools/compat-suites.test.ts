@@ -762,8 +762,8 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
   const manifest = loadNodeCoreManifest();
   const names = Object.keys(manifest.categories);
   assert.ok(
-    names.length >= 80,
-    `expected >= 80 node-core categories, got ${names.length}`,
+    names.length >= 131,
+    `expected >= 131 node-core categories, got ${names.length}`,
   );
   for (const expected of [
     "stream",
@@ -789,6 +789,17 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
     "sequential",
     "async-hooks-suite",
     "module-hooks",
+    "parallel-other",
+    "test-runner-suite",
+    "pummel",
+    "client-proxy",
+    "pseudo-tty",
+    "wasi",
+    "wpt-suite",
+    "known-issues",
+    "report",
+    "abort-suite",
+    "system-ca",
   ]) {
     assert.ok(
       manifest.categories[expected] !== undefined,
@@ -797,8 +808,8 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
   }
 
   const seen = new Set<string>();
-  for (let s = 1; s <= 4; s++) {
-    const shard = selectNodeCoreShard(names, s, 4);
+  for (let s = 1; s <= 8; s++) {
+    const shard = selectNodeCoreShard(names, s, 8);
     assert.ok(shard.length > 0);
     for (const c of shard) {
       assert.equal(seen.has(c), false, `duplicate category ${c} across shards`);
@@ -871,6 +882,29 @@ test("node-core manifest covers expanded categories, sharding partitions cleanly
     assert.equal(esmDiscovered.length, 1);
     assert.equal(esmDiscovered[0]?.runnable, true);
     assert.equal(esmDiscovered[0]?.dir, "test/es-module");
+
+    // Verify excludeCovered catch-all excludes sibling prefixes without duplicates
+    const parallelDir = join(dir, "test/parallel");
+    mkdirSync(parallelDir, { recursive: true });
+    writeFileSync(join(parallelDir, "test-foo-one.js"), "1 + 1;\n");
+    writeFileSync(join(parallelDir, "test-bar-two.js"), "2 + 2;\n");
+    const miniManifest = {
+      ...manifest,
+      categories: {
+        foo: { prefix: "test-foo", nodeEventLoop: false },
+        other: { prefix: "test", excludeCovered: true, nodeEventLoop: true },
+      },
+    };
+    const otherDiscovered = discoverNodeCoreCategoryFiles(
+      dir,
+      "other",
+      miniManifest.categories.other,
+      miniManifest,
+    );
+    assert.deepEqual(
+      otherDiscovered.map((d) => d.file),
+      ["test-bar-two.js"],
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

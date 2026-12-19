@@ -188,7 +188,7 @@ node tools/citgm-full.ts --shard 1/4 --report .tint-bootstrap/citgm-full-shard-1
 - **Manifest:** [node-core-manifest.json](../tools/node-core-manifest.json) (pinned `nodejs/node` `v24.12.0` / `70f6b58ac655234435a99d72b857dd7b316d34bf`)
 - **Latest baseline:** [node-core-baseline-v1.json](results/node-core-baseline-v1.json)
 
-To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies `test/parallel/`, `test/es-module/`, `test/sequential/`, `test/async-hooks/`, and `test/module-hooks/` files across all **80 configured categories** (~3,700 discovered / ~2,940 runnable, covering ~84% of `test/parallel/` and virtually all non-internal public-API tests) into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`), retaining every discovered file in the report denominator. `test/common/index.{js,mjs}`, `test/common/tmpdir.{js,mjs}`, `test/common/fixtures.{js,mjs}` (backed by sparse-checked-out `/test/fixtures`), `test/common/tls.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified. In [daily.yml](../.github/workflows/daily.yml), `node-core` runs sharded 6 ways (`--shard 1/6`..`6/6`) and merges all category reports via `tools/compat-ci-summary.ts --kind node-core --merge-dir ...`.
+To test **API behavior equivalence** rather than V8/Node internals, the runner mechanically classifies **100% of all 15 offline JS/ESM test directories** in `nodejs/node/test/` (`test/parallel/`, `test/es-module/`, `test/sequential/`, `test/async-hooks/`, `test/module-hooks/`, `test/test-runner/`, `test/pummel/`, `test/client-proxy/`, `test/pseudo-tty/`, `test/wasi/`, `test/wpt/`, `test/known_issues/`, `test/report/`, `test/abort/`, `test/system-ca/`) across **131 configured categories** (4,735 discovered / 3,383 runnable, 0 missing files, 0 duplicates — including a `parallel-other` `excludeCovered` catch-all for `test/parallel/`) into runnable public-API tests vs explicitly accounted exclusions (`excluded-internals`, `excluded-node-flags`, `excluded-cli-spawn`, `excluded-v8-or-vm`, `excluded-deprecated-domain`, `excluded-common-helper-or-fixture`), retaining every discovered file in the report denominator. `test/common/index.{js,mjs}`, `test/common/tmpdir.{js,mjs}`, `test/common/fixtures.{js,mjs}` (backed by sparse-checked-out `/test/fixtures`), `test/common/tls.js`, and a CJS root `package.json` are overlaid in-memory through `FileHost` so zero upstream bytes are modified. In [daily.yml](../.github/workflows/daily.yml), `node-core` runs sharded 8 ways (`--shard 1/8`..`8/8`) and merges all category reports via `tools/compat-ci-summary.ts --kind node-core --merge-dir ...`.
 
 In addition to upstream tests, PR CI runs dedicated Node.js-oracle vs native-LLDB differential parity tests for:
 
@@ -200,12 +200,12 @@ In addition to upstream tests, PR CI runs dedicated Node.js-oracle vs native-LLD
 ### Usage
 
 ```sh
-# Inspect discovered vs runnable counts across all 80 configured categories
+# Inspect discovered vs runnable counts across all 131 configured categories
 node tools/node-core-suite-runner.ts --list
 
-# Run shard 1 of 6 natively under LLDB
+# Run shard 1 of 8 natively under LLDB
 NODE_OPTIONS=--max-old-space-size=16384 node tools/node-core-suite-runner.ts \
-  --batch 80 --shard 1/6 \
+  --batch 80 --shard 1/8 \
   --report .tint-bootstrap/node-core-shard-1.json
 
 # Run selected categories natively under LLDB

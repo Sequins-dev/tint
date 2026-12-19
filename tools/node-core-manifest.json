@@ -11,7 +11,17 @@
     "/test/es-module",
     "/test/sequential",
     "/test/async-hooks",
-    "/test/module-hooks"
+    "/test/module-hooks",
+    "/test/test-runner",
+    "/test/pummel",
+    "/test/client-proxy",
+    "/test/pseudo-tty",
+    "/test/wasi",
+    "/test/wpt",
+    "/test/known_issues",
+    "/test/report",
+    "/test/abort",
+    "/test/system-ca"
   ],
   "categories": {
     "querystring": { "prefix": "test-querystring", "nodeEventLoop": false },
@@ -96,7 +106,7 @@
     "worker": { "prefix": "test-worker", "nodeEventLoop": true },
     "es-module": {
       "dir": "test/es-module",
-      "prefix": "test-esm",
+      "prefix": "test",
       "nodeEventLoop": true,
       "allowEsm": true
     },
@@ -171,6 +181,108 @@
     "inspect": { "prefix": "test-inspect", "nodeEventLoop": false },
     "webstream": { "prefix": "test-webstream", "nodeEventLoop": true },
     "async-wrap": { "prefix": "test-async-wrap", "nodeEventLoop": true },
-    "promise-hook": { "prefix": "test-promise-hook", "nodeEventLoop": true }
+    "promise-hook": { "prefix": "test-promise-hook", "nodeEventLoop": true },
+    "abortsignal": { "prefix": "test-abortsignal", "nodeEventLoop": true },
+    "abort": { "prefix": "test-abort", "nodeEventLoop": true },
+    "domexception": { "prefix": "test-domexception", "nodeEventLoop": false },
+    "structuredClone": {
+      "prefix": "test-structuredClone",
+      "nodeEventLoop": false
+    },
+    "urlpattern": { "prefix": "test-urlpattern", "nodeEventLoop": false },
+    "microtask": { "prefix": "test-microtask", "nodeEventLoop": true },
+    "queue": { "prefix": "test-queue", "nodeEventLoop": true },
+    "promises": { "prefix": "test-promises", "nodeEventLoop": true },
+    "filehandle": { "prefix": "test-filehandle", "nodeEventLoop": true },
+    "blocklist": { "prefix": "test-blocklist", "nodeEventLoop": false },
+    "fastutf8stream": {
+      "prefix": "test-fastutf8stream",
+      "nodeEventLoop": true
+    },
+    "exception": { "prefix": "test-exception", "nodeEventLoop": true },
+    "eval": { "prefix": "test-eval", "nodeEventLoop": false },
+    "warn": { "prefix": "test-warn", "nodeEventLoop": true },
+    "parse": { "prefix": "test-parse", "nodeEventLoop": false },
+    "set": { "prefix": "test-set", "nodeEventLoop": true },
+    "outgoing": { "prefix": "test-outgoing", "nodeEventLoop": true },
+    "debugger": { "prefix": "test-debugger", "nodeEventLoop": true },
+    "trace": { "prefix": "test-trace", "nodeEventLoop": true },
+    "cli": { "prefix": "test-cli", "nodeEventLoop": true },
+    "snapshot": { "prefix": "test-snapshot", "nodeEventLoop": true },
+    "permission": { "prefix": "test-permission", "nodeEventLoop": true },
+    "compile": { "prefix": "test-compile", "nodeEventLoop": true },
+    "domain": { "prefix": "test-domain", "nodeEventLoop": true },
+    "internal": { "prefix": "test-internal", "nodeEventLoop": true },
+    "heap": { "prefix": "test-heap", "nodeEventLoop": true },
+    "shadow": { "prefix": "test-shadow", "nodeEventLoop": true },
+    "icu": { "prefix": "test-icu", "nodeEventLoop": false },
+    "quic": { "prefix": "test-quic", "nodeEventLoop": true },
+    "watch": { "prefix": "test-watch", "nodeEventLoop": true },
+    "preload": { "prefix": "test-preload", "nodeEventLoop": true },
+    "uv": { "prefix": "test-uv", "nodeEventLoop": true },
+    "wrap": { "prefix": "test-wrap", "nodeEventLoop": true },
+    "dotenv": { "prefix": "test-dotenv", "nodeEventLoop": false },
+    "source": { "prefix": "test-source", "nodeEventLoop": true },
+    "startup": { "prefix": "test-startup", "nodeEventLoop": true },
+    "tcp": { "prefix": "test-tcp", "nodeEventLoop": true },
+    "eslint": { "prefix": "test-eslint", "nodeEventLoop": false },
+    "common": { "prefix": "test-common", "nodeEventLoop": true },
+    "node": { "prefix": "test-node", "nodeEventLoop": true },
+    "parallel-other": {
+      "prefix": "test",
+      "excludeCovered": true,
+      "nodeEventLoop": true
+    },
+    "test-runner-suite": {
+      "dir": "test/test-runner",
+      "prefix": "test",
+      "nodeEventLoop": true,
+      "allowEsm": true
+    },
+    "pummel": {
+      "dir": "test/pummel",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "client-proxy": {
+      "dir": "test/client-proxy",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "pseudo-tty": {
+      "dir": "test/pseudo-tty",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "wasi": {
+      "dir": "test/wasi",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "wpt-suite": {
+      "dir": "test/wpt",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "known-issues": {
+      "dir": "test/known_issues",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "report": {
+      "dir": "test/report",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "abort-suite": {
+      "dir": "test/abort",
+      "prefix": "test",
+      "nodeEventLoop": true
+    },
+    "system-ca": {
+      "dir": "test/system-ca",
+      "prefix": "test",
+      "nodeEventLoop": true
+    }
   }
 }
