@@ -139,13 +139,14 @@ function matchArray(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const values: unknown[] = [],
-    pairs: unknown[] = [];
+  const values: unknown[] = [];
+  const hasIndices = data.flags.indices;
+  const pairs: unknown[] | undefined = hasIndices ? [] : undefined;
   for (const range of match.captures) {
     values.push(
       range === undefined ? undefined : input.slice(range.start, range.end),
     );
-    if (data.flags.indices)
+    if (pairs !== undefined)
       pairs.push(
         range === undefined
           ? undefined
@@ -177,11 +178,11 @@ function matchArray(
       ? undefined
       : createObject<ScriptPropertyKey, unknown>(undefined);
   const indexGroups =
-    groups === undefined || !data.flags.indices
+    groups === undefined || !hasIndices
       ? undefined
       : createObject<ScriptPropertyKey, unknown>(undefined);
-  const assigned = new Set<string>();
   if (groups !== undefined && data.program !== undefined) {
+    const assigned = new Set<string>();
     for (const named of data.program.names) {
       if (named === undefined) throw "REGEXP_NAME_INVARIANT";
       if (assigned.has(named.name)) continue;
@@ -192,7 +193,7 @@ function matchArray(
         values[named.capture],
         hooks,
       );
-      if (indexGroups !== undefined)
+      if (indexGroups !== undefined && pairs !== undefined)
         createDataProperty<ScriptPropertyKey, unknown>(
           indexGroups,
           named.name,
@@ -207,7 +208,7 @@ function matchArray(
     groups,
     hooks,
   );
-  if (data.flags.indices) {
+  if (pairs !== undefined) {
     const indices = createArrayFromList(
       pairs,
       0,
@@ -256,11 +257,8 @@ export function executeRegExpObject(
     updates && index.value > 0
       ? Math.min(Math.floor(index.value), 9007199254740991)
       : 0;
-  function writeIndex(value: number): void {
-    setRegExpLastIndex(object, value, realm, hooks);
-  }
   if (start > input.length) {
-    if (updates) writeIndex(0);
+    if (updates) setRegExpLastIndex(object, 0, realm, hooks);
     return null;
   }
   const program = data.program;
@@ -275,10 +273,10 @@ export function executeRegExpObject(
   if (result.kind === "limit" || result.kind === "invalid")
     return rejectUnsupportedExecution(realm);
   if (result.kind === "no-match") {
-    if (updates) writeIndex(0);
+    if (updates) setRegExpLastIndex(object, 0, realm, hooks);
     return null;
   }
-  if (updates) writeIndex(result.match.end);
+  if (updates) setRegExpLastIndex(object, result.match.end, realm, hooks);
   const array = matchArray(result.match, input, data, realm, hooks);
   if (data.legacyState === realm.regexpLegacyState) {
     if (data.legacyEnabled)

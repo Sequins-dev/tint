@@ -55,6 +55,7 @@ export function installMathIntrinsics(
   random: (() => number) | undefined,
 ): void {
   function number(value: unknown): number {
+    if (typeof value === "number") return value;
     const converted = numberValue(value, hooks, realm);
     if (converted.error === "unsupported") rejectUnsupportedExecution(realm);
     if (converted.error === "type") throw createRuntimeError(realm, "type");

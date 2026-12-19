@@ -8474,22 +8474,41 @@ function emitSingleCandidate(
             subArgScalars.push(undefined);
           }
 
-          // Pure Math intrinsics (`Math.sqrt`, `Math.floor`, `Math.abs`).
-          if (
-            evalArgs.length === 1 &&
-            (callee.property === "sqrt" ||
-              callee.property === "floor" ||
-              callee.property === "abs")
-          ) {
-            const field =
-              callee.property === "sqrt"
+          // Pure Math intrinsics (unary and binary numeric operations).
+          const mathField =
+            evalArgs.length === 1
+              ? callee.property === "sqrt"
                 ? "mathSqrt"
                 : callee.property === "floor"
                   ? "mathFloor"
-                  : "mathAbs";
-            ctx.markIntrinsicField(field);
+                  : callee.property === "abs"
+                    ? "mathAbs"
+                    : callee.property === "ceil"
+                      ? "mathCeil"
+                      : callee.property === "round"
+                        ? "mathRound"
+                        : callee.property === "trunc"
+                          ? "mathTrunc"
+                          : callee.property === "sign"
+                            ? "mathSign"
+                            : callee.property === "clz32"
+                              ? "mathClz32"
+                              : undefined
+              : evalArgs.length === 2
+                ? callee.property === "imul"
+                  ? "mathImul"
+                  : callee.property === "min"
+                    ? "mathMin"
+                    : callee.property === "max"
+                      ? "mathMax"
+                      : undefined
+                : undefined;
+          if (mathField !== undefined) {
+            ctx.markIntrinsicField(mathField);
             const arg0 = evalArgs[0];
             if (arg0 === undefined) return undefined;
+            const arg1 = evalArgs.length === 2 ? evalArgs[1] : undefined;
+            if (evalArgs.length === 2 && arg1 === undefined) return undefined;
             const targetName = ctx.freshName("$iin");
             out.push(
               constVar(
@@ -8500,13 +8519,13 @@ function emitSingleCandidate(
                     "intrinsicFunctions",
                     expr,
                   ),
-                  field,
+                  mathField,
                   expr,
                 ),
                 expr,
               ),
             );
-            const mathGuard = bin(
+            let mathGuard = bin(
               "&&",
               bin(
                 "&&",
@@ -8522,11 +8541,21 @@ function emitSingleCandidate(
               typeofIs(arg0, "number", expr),
               expr,
             );
+            const mathArgs: Expression[] = [asNumber(arg0, expr)];
+            if (arg1 !== undefined) {
+              mathGuard = bin(
+                "&&",
+                mathGuard,
+                typeofIs(arg1, "number", expr),
+                expr,
+              );
+              mathArgs.push(asNumber(arg1, expr));
+            }
             const mathCall: Expression = {
               ...atSpan(expr),
               kind: "call",
               callee: propAccess(ident("Math", expr), callee.property, expr),
-              arguments: [asNumber(arg0, expr)],
+              arguments: mathArgs,
             };
             if (committed) {
               const resName = ctx.freshName("$imr");

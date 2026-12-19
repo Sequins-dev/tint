@@ -413,7 +413,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   // and `ScriptSourceLocations.functions` (`ReadonlyMap<string, ScriptScopeLocations>`).
   // Per-capacity prototype root shapes (`OrdinaryRareSlots.internalChildShapes`)
   // add one list anchor/class (+8 list operations).
-  assert.equal(census.value.anchors.length, 156);
+  // Zero-closure `ObjectExecutionContext.call` (`arguments_: readonly Value[]`)
+  // adds one list anchor.
+  assert.equal(census.value.anchors.length, 157);
   assert.equal(census.value.collections.length, 68);
   assert.deepEqual(
     ["list", "set", "map"].map(

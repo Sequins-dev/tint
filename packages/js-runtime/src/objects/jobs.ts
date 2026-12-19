@@ -732,6 +732,29 @@ export function createSourceExecutionContext(
           agent.executionNameTop = top;
         }
       },
+      call: (implementation, receiver, args): unknown => {
+        const top = agent.executionNameTop,
+          reused = top.next,
+          named = reused === undefined ? executionNameFrame(top) : reused;
+        if (reused === undefined) top.next = named;
+        named.name = "";
+        named.scriptOrModule = context.scriptOrModule;
+        named.nativeTop = activationTop();
+        agent.executionNameTop = named;
+        const previous = agent.activeContext;
+        const depth = agent.executionContextDepth;
+        agent.executionContextDepth = depth + 1;
+        agent.activeContext = context;
+        try {
+          return implementation(receiver, args);
+        } finally {
+          agent.executionContextDepth = depth;
+          agent.activeContext = previous;
+          named.name = undefined;
+          named.scriptOrModule = undefined;
+          agent.executionNameTop = top;
+        }
+      },
     };
     realm.cachedAnonymousContextKey = context;
     realm.cachedAnonymousExecution = created;
@@ -759,6 +782,31 @@ export function createSourceExecutionContext(
         if (barrier >= 0) exitSourceCall(agent, barrier);
       }
     },
+    call: (implementation, receiver, args): unknown => {
+      const top = agent.executionNameTop,
+        reused = top.next,
+        named = reused === undefined ? executionNameFrame(top) : reused;
+      if (reused === undefined) top.next = named;
+      named.name = traceName;
+      named.scriptOrModule = context.scriptOrModule;
+      named.nativeTop = activationTop();
+      agent.executionNameTop = named;
+      const barrier = callerBarrier ? enterSourceCall(agent, undefined) : -1;
+      const previous = agent.activeContext;
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = context;
+      try {
+        return implementation(receiver, args);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = previous;
+        named.name = undefined;
+        named.scriptOrModule = undefined;
+        agent.executionNameTop = top;
+        if (barrier >= 0) exitSourceCall(agent, barrier);
+      }
+    },
   };
 }
 
@@ -769,5 +817,7 @@ export function createFunctionRealmContext(
   return {
     getRealm: (): ErrorRealm => realm,
     run: (action): unknown => action(),
+    call: (implementation, receiver, args): unknown =>
+      implementation(receiver, args),
   };
 }
