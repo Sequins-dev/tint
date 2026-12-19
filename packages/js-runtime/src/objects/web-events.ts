@@ -1,3 +1,4 @@
+import { latin1Text } from "@tint/foundation/text/latin1";
 import { createArrayFromList } from "./array-like.ts";
 import { isCallableObject } from "./call.ts";
 import {
@@ -605,105 +606,139 @@ export function installWebEventIntrinsics(
   }
 
   // WHATWG HTML forgiving-base64 `btoa` / `atob` globals (WinterTC ECMA-429).
+  const base64EncodeTable = new Uint8Array(64);
   const base64Alphabet =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  function base64DecodeChar(code: number): number {
-    if (code >= 65 && code <= 90) return code - 65;
-    if (code >= 97 && code <= 122) return code - 71;
-    if (code >= 48 && code <= 57) return code + 4;
-    if (code === 43) return 62;
-    if (code === 47) return 63;
-    return -1;
+  for (let i = 0; i < 64; i++) {
+    base64EncodeTable[i] = base64Alphabet.charCodeAt(i);
   }
+  const base64DecodeTable = new Uint8Array(128);
+  base64DecodeTable.fill(255);
+  for (let i = 0; i < 64; i++) {
+    base64DecodeTable[base64EncodeTable[i] ?? 0] = i;
+  }
+  base64DecodeTable[0x09] = 254;
+  base64DecodeTable[0x0a] = 254;
+  base64DecodeTable[0x0c] = 254;
+  base64DecodeTable[0x0d] = 254;
+  base64DecodeTable[0x20] = 254;
+  base64DecodeTable[61] = 253;
+
   method(global, "btoa", "btoa", 1, (_receiver, args): unknown => {
     if (args.length === 0) return typeError();
     const input = text(args[0]);
     const len = input.length;
-    for (let i = 0; i < len; i++) {
-      if (input.charCodeAt(i) > 0xff) {
+    if (len === 0) return "";
+    const fullGroups = Math.floor(len / 3);
+    const rem = len - fullGroups * 3;
+    const outLen = fullGroups * 4 + (rem === 0 ? 0 : 4);
+    const out = new Uint8Array(outLen);
+    let si = 0;
+    let di = 0;
+    const fullEnd = fullGroups * 3;
+    while (si < fullEnd) {
+      const b0 = input.charCodeAt(si++);
+      const b1 = input.charCodeAt(si++);
+      const b2 = input.charCodeAt(si++);
+      if ((b0 | b1 | b2) > 0xff) {
         throw domException(
           "The string to be encoded contains characters outside of the Latin1 range.",
           "InvalidCharacterError",
         );
       }
+      const triple = (b0 << 16) | (b1 << 8) | b2;
+      out[di++] = base64EncodeTable[(triple >>> 18) & 63] ?? 0;
+      out[di++] = base64EncodeTable[(triple >>> 12) & 63] ?? 0;
+      out[di++] = base64EncodeTable[(triple >>> 6) & 63] ?? 0;
+      out[di++] = base64EncodeTable[triple & 63] ?? 0;
     }
-    let out = "";
-    let i = 0;
-    for (; i + 2 < len; i += 3) {
-      const triple =
-        (input.charCodeAt(i) << 16) |
-        (input.charCodeAt(i + 1) << 8) |
-        input.charCodeAt(i + 2);
-      out +=
-        base64Alphabet.charAt((triple >>> 18) & 63) +
-        base64Alphabet.charAt((triple >>> 12) & 63) +
-        base64Alphabet.charAt((triple >>> 6) & 63) +
-        base64Alphabet.charAt(triple & 63);
-    }
-    const rem = len - i;
     if (rem === 1) {
-      const b0 = input.charCodeAt(i);
-      out +=
-        base64Alphabet.charAt(b0 >>> 2) +
-        base64Alphabet.charAt((b0 & 3) << 4) +
-        "==";
+      const b0 = input.charCodeAt(si);
+      if (b0 > 0xff) {
+        throw domException(
+          "The string to be encoded contains characters outside of the Latin1 range.",
+          "InvalidCharacterError",
+        );
+      }
+      out[di++] = base64EncodeTable[b0 >>> 2] ?? 0;
+      out[di++] = base64EncodeTable[(b0 & 3) << 4] ?? 0;
+      out[di++] = 61;
+      out[di++] = 61;
     } else if (rem === 2) {
-      const b0 = input.charCodeAt(i);
-      const b1 = input.charCodeAt(i + 1);
-      out +=
-        base64Alphabet.charAt(b0 >>> 2) +
-        base64Alphabet.charAt(((b0 & 3) << 4) | (b1 >>> 4)) +
-        base64Alphabet.charAt((b1 & 15) << 2) +
-        "=";
+      const b0 = input.charCodeAt(si);
+      const b1 = input.charCodeAt(si + 1);
+      if ((b0 | b1) > 0xff) {
+        throw domException(
+          "The string to be encoded contains characters outside of the Latin1 range.",
+          "InvalidCharacterError",
+        );
+      }
+      out[di++] = base64EncodeTable[b0 >>> 2] ?? 0;
+      out[di++] = base64EncodeTable[((b0 & 3) << 4) | (b1 >>> 4)] ?? 0;
+      out[di++] = base64EncodeTable[(b1 & 15) << 2] ?? 0;
+      out[di++] = 61;
     }
-    return out;
+    return latin1Text(out, 0, outLen);
   });
   method(global, "atob", "atob", 1, (_receiver, args): unknown => {
     if (args.length === 0) return typeError();
     const raw = text(args[0]);
-    let cleaned = "";
-    for (let i = 0; i < raw.length; i++) {
-      const code = raw.charCodeAt(i);
-      if (
-        code === 0x09 ||
-        code === 0x0a ||
-        code === 0x0c ||
-        code === 0x0d ||
-        code === 0x20
-      )
-        continue;
-      cleaned += raw.charAt(i);
-    }
-    let len = cleaned.length;
-    if (len % 4 === 0) {
-      if (len > 0 && cleaned.charCodeAt(len - 1) === 61) len--;
-      if (len > 0 && cleaned.charCodeAt(len - 1) === 61) len--;
-    }
-    if (len % 4 === 1) {
-      throw domException(
-        "The string to be decoded is not correctly encoded.",
-        "InvalidCharacterError",
-      );
-    }
-    let out = "";
+    const rawLen = raw.length;
+    if (rawLen === 0) return "";
+    const out = new Uint8Array(((rawLen + 3) >>> 2) * 3);
+    let outIdx = 0;
     let buffer = 0;
     let bits = 0;
-    for (let i = 0; i < len; i++) {
-      const val = base64DecodeChar(cleaned.charCodeAt(i));
-      if (val < 0) {
+    let nonWs = 0;
+    let padCount = 0;
+    for (let i = 0; i < rawLen; i++) {
+      const code = raw.charCodeAt(i);
+      if (code > 127) {
         throw domException(
           "The string to be decoded is not correctly encoded.",
           "InvalidCharacterError",
         );
       }
-      buffer = (buffer << 6) | val;
-      bits += 6;
-      if (bits >= 8) {
-        bits -= 8;
-        out += String.fromCharCode((buffer >>> bits) & 0xff);
+      const val = base64DecodeTable[code] ?? 255;
+      if (val < 64) {
+        if (padCount > 0) {
+          throw domException(
+            "The string to be decoded is not correctly encoded.",
+            "InvalidCharacterError",
+          );
+        }
+        nonWs++;
+        buffer = (buffer << 6) | val;
+        bits += 6;
+        if (bits >= 8) {
+          bits -= 8;
+          out[outIdx++] = (buffer >>> bits) & 0xff;
+        }
+      } else if (val === 254) {
+        continue;
+      } else if (val === 253) {
+        padCount++;
+        nonWs++;
+        if (padCount > 2) {
+          throw domException(
+            "The string to be decoded is not correctly encoded.",
+            "InvalidCharacterError",
+          );
+        }
+      } else {
+        throw domException(
+          "The string to be decoded is not correctly encoded.",
+          "InvalidCharacterError",
+        );
       }
     }
-    return out;
+    if ((padCount > 0 && (nonWs & 3) !== 0) || ((nonWs - padCount) & 3) === 1) {
+      throw domException(
+        "The string to be decoded is not correctly encoded.",
+        "InvalidCharacterError",
+      );
+    }
+    return latin1Text(out, 0, outIdx);
   });
 
   const eventPrototype = createObject<ScriptPropertyKey, unknown>(
