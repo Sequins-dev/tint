@@ -1069,6 +1069,7 @@ export function advanceScriptMapCursor(cursor: ScriptMapCursor): boolean {
   const map = cursor.map;
   cursor.current = undefined;
   if (map === undefined) return false;
+  if (map.flatMode) materializeFlatNumericMap(map);
   let selected = cursor.next;
   if (cursor.tail !== map.tail || cursor.size !== map.size) {
     selected = map.head;
