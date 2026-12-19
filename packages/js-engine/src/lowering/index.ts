@@ -6528,7 +6528,18 @@ function lowerScriptEntry(
           index: { ...uint },
         };
         const valueExpr = signed32
-          ? scalarBinary("|", elemExpr, scalarNumber(0, span), span)
+          ? scalarBinary(
+              "|",
+              {
+                ...at(span),
+                kind: "binary",
+                operator: "??",
+                left: elemExpr,
+                right: scalarNumber(0, span),
+              },
+              scalarNumber(0, span),
+              span,
+            )
           : elemExpr;
         return {
           ...at(span),
