@@ -1023,6 +1023,7 @@
     "tools/node-buffer-codecs.test.ts",
     "tools/node-events.test.ts",
     "tools/node-path-url.test.ts",
+    "tools/node-process-lifecycle-parity.test.ts",
     "tools/node-process-timers-console.test.ts",
     "tools/node-stdlib-gap-closure.test.ts",
     "tools/node-ecosystem-unblockers.test.ts",

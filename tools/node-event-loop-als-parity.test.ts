@@ -13,7 +13,7 @@ test("event loop phase ordering and AsyncLocalStorage match Node.js oracle", asy
 });
 
 test("event loop phase ordering and AsyncLocalStorage match natively under LLDB", () => {
-  runNodeCoreSuiteCase("m1p8-event-loop-als-parity", [], {
+  runNodeCoreSuiteCase("m3p6-event-loop-als-parity", [], {
     expectedStatus: 42,
     runs: 1,
   });

@@ -155,6 +155,22 @@
       "prefix": "test",
       "nodeEventLoop": true,
       "allowEsm": true
-    }
+    },
+    "require": { "prefix": "test-require", "nodeEventLoop": false },
+    "global": { "prefix": "test-global", "nodeEventLoop": false },
+    "stdin": { "prefix": "test-stdin", "nodeEventLoop": true },
+    "stdout": { "prefix": "test-stdout", "nodeEventLoop": true },
+    "stdio": { "prefix": "test-stdio", "nodeEventLoop": true },
+    "pipe": { "prefix": "test-pipe", "nodeEventLoop": true },
+    "file": { "prefix": "test-file", "nodeEventLoop": true },
+    "readable": { "prefix": "test-readable", "nodeEventLoop": true },
+    "socket": { "prefix": "test-socket", "nodeEventLoop": true },
+    "signal": { "prefix": "test-signal", "nodeEventLoop": true },
+    "error": { "prefix": "test-error", "nodeEventLoop": false },
+    "listen": { "prefix": "test-listen", "nodeEventLoop": true },
+    "inspect": { "prefix": "test-inspect", "nodeEventLoop": false },
+    "webstream": { "prefix": "test-webstream", "nodeEventLoop": true },
+    "async-wrap": { "prefix": "test-async-wrap", "nodeEventLoop": true },
+    "promise-hook": { "prefix": "test-promise-hook", "nodeEventLoop": true }
   }
 }
