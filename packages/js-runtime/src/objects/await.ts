@@ -11,6 +11,10 @@ import {
 } from "./operations.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import type { ErrorRealm } from "./errors.ts";
+import {
+  createSourceExecutionContext,
+  enqueueScriptJobWithContext,
+} from "./jobs.ts";
 
 /** Intrinsic Await reactions bypass mutable .then and allocate no chained
  * Promise. A synchronous PromiseResolve failure belongs to the suspension site. */
@@ -35,6 +39,20 @@ export function awaitScriptValue(
   }
   const constructor = realm.promiseConstructor;
   if (constructor === undefined) throw "AWAIT_PROMISE_INTRINSIC_INVARIANT";
+  const agent = realm.agent;
+  if (object === undefined && !agent.asyncHooksActive) {
+    const active = agent.activeContext;
+    const jobRealm = active === undefined ? realm : active.realm;
+    enqueueScriptJobWithContext(
+      agent,
+      (): void => {
+        fulfilled(value);
+      },
+      createSourceExecutionContext(jobRealm),
+      agent.asyncContext,
+    );
+    return;
+  }
   const awaited = viewObjectValue(
     promiseResolve(constructor, value, realm, hooks),
     realm.objectPrototype,
@@ -44,6 +62,34 @@ export function awaitScriptValue(
       ? undefined
       : exoticSlots(awaited).internalPromiseData;
   if (record === undefined) throw "AWAIT_PROMISE_RECORD_INVARIANT";
+  if (record.asyncId === 0 && record.state !== "pending") {
+    const active = agent.activeContext;
+    const jobRealm = active === undefined ? realm : active.realm;
+    const settled = record.result;
+    if (record.state === "fulfilled") {
+      record.handled = true;
+      enqueueScriptJobWithContext(
+        agent,
+        (): void => {
+          fulfilled(settled);
+        },
+        createSourceExecutionContext(jobRealm),
+        agent.asyncContext,
+      );
+      return;
+    }
+    if (!record.handled) protocol.rejectionTracker(record, "handle");
+    record.handled = true;
+    enqueueScriptJobWithContext(
+      agent,
+      (): void => {
+        rejected(settled);
+      },
+      createSourceExecutionContext(jobRealm),
+      agent.asyncContext,
+    );
+    return;
+  }
   const onFulfilled = builtinFunction(
     realm.functionPrototype,
     "",
