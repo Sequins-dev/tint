@@ -42,7 +42,7 @@ import {
 type ScriptObject = OrdinaryObject<ScriptPropertyKey, unknown>;
 type ScriptShape = OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
 
-const jsonBufCapacity = 65536;
+const jsonBufCapacity = 262144;
 let jsonBufScratch: Uint8Array | undefined = undefined;
 let jsonBufInUse = false;
 const jsonHexBytes = [
@@ -256,9 +256,15 @@ export function stringifyJSON(
     if (value === null) return "null";
     if (value === undefined) return undefined;
   }
-  const hasReplacer = isCallable(replacer, realm);
+  const hasReplacer =
+    replacer !== undefined && replacer !== null && isCallable(replacer, realm);
   let propertyList: string[] | undefined = undefined;
-  if (!hasReplacer && isArrayValue(replacer, realm)) {
+  if (
+    !hasReplacer &&
+    replacer !== undefined &&
+    replacer !== null &&
+    isArrayValue(replacer, realm)
+  ) {
     const list: string[] = [];
     const array = viewObjectValue(replacer, realm.objectPrototype);
     if (array === undefined) throw "JSON_REPLACER_INVARIANT";
@@ -316,16 +322,22 @@ export function stringifyJSON(
     propertyList = list;
   }
   let spacing = space;
-  const spaceObject = viewObjectValue(spacing, realm.objectPrototype);
-  const spaceData =
-    spaceObject === undefined
-      ? undefined
-      : exoticSlots(spaceObject).internalPrimitiveData;
-  if (spaceData !== undefined) {
-    if (spaceData.kind === "number")
-      spacing = toNumberChecked(spacing, realm, hooks);
-    else if (spaceData.kind === "string")
-      spacing = toStringChecked(spacing, realm, hooks);
+  if (
+    spacing !== undefined &&
+    spacing !== null &&
+    typeof spacing === "object"
+  ) {
+    const spaceObject = viewObjectValue(spacing, realm.objectPrototype);
+    const spaceData =
+      spaceObject === undefined
+        ? undefined
+        : exoticSlots(spaceObject).internalPrimitiveData;
+    if (spaceData !== undefined) {
+      if (spaceData.kind === "number")
+        spacing = toNumberChecked(spacing, realm, hooks);
+      else if (spaceData.kind === "string")
+        spacing = toStringChecked(spacing, realm, hooks);
+    }
   }
   let gap = "";
   if (typeof spacing === "number") {
@@ -346,6 +358,8 @@ export function stringifyJSON(
 
   const out: string[] = [];
   const stack: ScriptObject[] = [];
+  let cleanShape0: ScriptShape | undefined = undefined;
+  let cleanShape1: ScriptShape | undefined = undefined;
   const ownsScratch = !jsonBufInUse;
   if (ownsScratch) jsonBufInUse = true;
   const buf: Uint8Array = ownsScratch ? getJsonBufScratch() : new Uint8Array(0);
@@ -467,45 +481,81 @@ export function stringifyJSON(
     pushQuotedJSONString(out, text);
   }
 
+  function emitUintBelow10000(val: number): void {
+    let p = bufLen;
+    if (val < 10) {
+      buf[p++] = 48 + val;
+    } else if (val < 100) {
+      const tens = (val / 10) | 0;
+      buf[p++] = 48 + tens;
+      buf[p++] = 48 + (val - tens * 10);
+    } else if (val < 1000) {
+      const h = (val / 100) | 0;
+      const r = val - h * 100;
+      const t = (r / 10) | 0;
+      buf[p++] = 48 + h;
+      buf[p++] = 48 + t;
+      buf[p++] = 48 + (r - t * 10);
+    } else {
+      const th = (val / 1000) | 0;
+      const r1 = val - th * 1000;
+      const h = (r1 / 100) | 0;
+      const r2 = r1 - h * 100;
+      const t = (r2 / 10) | 0;
+      buf[p++] = 48 + th;
+      buf[p++] = 48 + h;
+      buf[p++] = 48 + t;
+      buf[p++] = 48 + (r2 - t * 10);
+    }
+    bufLen = p;
+  }
+
   function emitNumber(n: number): void {
     const intVal = n | 0;
-    if (intVal === n && useBuf) {
-      if (bufLen + 12 > jsonBufCapacity) flushBuf();
-      if (intVal === 0) {
-        buf[bufLen++] = 48;
-        return;
-      }
-      if (intVal > 0 && intVal < 1000000000) {
-        let p = bufLen;
-        if (intVal < 10) {
-          buf[p++] = 48 + intVal;
-        } else if (intVal < 100) {
-          const tens = (intVal / 10) | 0;
-          buf[p++] = 48 + tens;
-          buf[p++] = 48 + (intVal - tens * 10);
-        } else if (intVal < 1000) {
-          const h = (intVal / 100) | 0;
-          const r = intVal - h * 100;
-          const t = (r / 10) | 0;
-          buf[p++] = 48 + h;
-          buf[p++] = 48 + t;
-          buf[p++] = 48 + (r - t * 10);
-        } else if (intVal < 10000) {
-          const th = (intVal / 1000) | 0;
-          const r1 = intVal - th * 1000;
-          const h = (r1 / 100) | 0;
-          const r2 = r1 - h * 100;
-          const t = (r2 / 10) | 0;
-          buf[p++] = 48 + th;
-          buf[p++] = 48 + h;
-          buf[p++] = 48 + t;
-          buf[p++] = 48 + (r2 - t * 10);
-        } else {
-          const s = String(intVal);
-          for (let i = 0; i < s.length; i++) buf[p++] = s.charCodeAt(i);
+    if (useBuf) {
+      if (intVal === n) {
+        if (bufLen + 12 > jsonBufCapacity) flushBuf();
+        if (intVal === 0) {
+          buf[bufLen++] = 48;
+          return;
         }
-        bufLen = p;
-        return;
+        if (intVal > 0 && intVal < 10000) {
+          emitUintBelow10000(intVal);
+          return;
+        }
+        if (intVal < 0 && intVal > -10000) {
+          buf[bufLen++] = 45;
+          emitUintBelow10000(-intVal);
+          return;
+        }
+      } else if (n > 0 && n < 10000) {
+        // Fast direct-to-buffer formatting for 1- and 2-decimal positive
+        // floats (scores, latencies, prices) without intermediate strings.
+        const r1 = Math.round(n * 10);
+        if (r1 % 10 !== 0 && r1 / 10 === n) {
+          if (bufLen + 12 > jsonBufCapacity) flushBuf();
+          const whole = Math.floor(n);
+          emitUintBelow10000(whole);
+          let p = bufLen;
+          buf[p++] = 46;
+          buf[p++] = 48 + (r1 - whole * 10);
+          bufLen = p;
+          return;
+        }
+        const r2 = Math.round(n * 100);
+        if (r2 % 10 !== 0 && r2 / 100 === n) {
+          if (bufLen + 12 > jsonBufCapacity) flushBuf();
+          const whole = Math.floor(n);
+          const frac = r2 - whole * 100;
+          const tens = (frac / 10) | 0;
+          emitUintBelow10000(whole);
+          let p = bufLen;
+          buf[p++] = 46;
+          buf[p++] = 48 + tens;
+          buf[p++] = 48 + (frac - tens * 10);
+          bufLen = p;
+          return;
+        }
       }
     }
     if (intVal === n && intVal >= 0 && intVal < 256)
@@ -543,13 +593,49 @@ export function stringifyJSON(
     }
   }
 
+  function emitNull(): void {
+    if (useBuf) {
+      if (bufLen + 4 > jsonBufCapacity) flushBuf();
+      let p = bufLen;
+      buf[p++] = 110;
+      buf[p++] = 117;
+      buf[p++] = 108;
+      buf[p++] = 108;
+      bufLen = p;
+      return;
+    }
+    out.push("null");
+  }
+
+  function emitBoolean(value: boolean): void {
+    if (useBuf) {
+      if (bufLen + 5 > jsonBufCapacity) flushBuf();
+      let p = bufLen;
+      if (value) {
+        buf[p++] = 116;
+        buf[p++] = 114;
+        buf[p++] = 117;
+        buf[p++] = 101;
+      } else {
+        buf[p++] = 102;
+        buf[p++] = 97;
+        buf[p++] = 108;
+        buf[p++] = 115;
+        buf[p++] = 101;
+      }
+      bufLen = p;
+      return;
+    }
+    out.push(value ? "true" : "false");
+  }
+
   function appendPrimitive(current: unknown): boolean {
     if (current === null) {
-      emitAscii("null");
+      emitNull();
       return true;
     }
     if (typeof current === "boolean") {
-      emitAscii(current ? "true" : "false");
+      emitBoolean(current);
       return true;
     }
     if (typeof current === "string") {
@@ -561,6 +647,35 @@ export function stringifyJSON(
       return true;
     }
     return false;
+  }
+
+  function skipsToJSONFast(object: ScriptObject): boolean {
+    if (
+      objectProtoClean &&
+      propertyEpoch.propertyEpochTick === initialEpoch &&
+      object.internalMethods === undefined &&
+      object.internalArrayElements === undefined &&
+      object.internalRareSlots === undefined &&
+      object.prototype === realm.objectPrototype &&
+      (object.internalFlags & objectFlagDictionary) === 0
+    ) {
+      const shape = object.internalShape;
+      if (shape === undefined || shape === cleanShape0 || shape === cleanShape1)
+        return true;
+      if (!shapeHasToJSON(shape)) {
+        cleanShape1 = cleanShape0;
+        cleanShape0 = shape;
+        return true;
+      }
+      return false;
+    }
+    return objectSkipsToJSON(
+      object,
+      realm,
+      objectProtoClean,
+      arrayProtoClean,
+      initialEpoch,
+    );
   }
 
   function serializeValue(
@@ -576,15 +691,7 @@ export function stringifyJSON(
     }
     const initialObject = viewObjectValue(current, realm.objectPrototype);
     if (initialObject !== undefined) {
-      if (
-        !objectSkipsToJSON(
-          initialObject,
-          realm,
-          objectProtoClean,
-          arrayProtoClean,
-          initialEpoch,
-        )
-      ) {
+      if (!skipsToJSONFast(initialObject)) {
         const method = getPropertyChecked(current, "toJSON", realm, hooks);
         if (isCallable(method, realm))
           current = callChecked(method, current, [key], realm);
@@ -614,11 +721,11 @@ export function stringifyJSON(
       }
     }
     if (current === null) {
-      emitAscii("null");
+      emitNull();
       return true;
     }
     if (typeof current === "boolean") {
-      emitAscii(current ? "true" : "false");
+      emitBoolean(current);
       return true;
     }
     if (typeof current === "string") {
@@ -654,18 +761,15 @@ export function stringifyJSON(
         );
     }
     stack.push(object);
-    try {
-      const isArray = isArrayValue(current, realm);
-      const nested = gap === "" ? "" : indent + gap;
-      if (isArray) {
-        serializeArray(object, indent, nested);
-      } else {
-        serializeObject(object, indent, nested);
-      }
-      return true;
-    } finally {
-      stack.pop();
+    const isArray = isArrayValue(current, realm);
+    const nested = gap === "" ? "" : indent + gap;
+    if (isArray) {
+      serializeArray(object, indent, nested);
+    } else {
+      serializeObject(object, indent, nested);
     }
+    stack.pop();
+    return true;
   }
 
   function serializeArray(

@@ -570,18 +570,6 @@ function incrementDecimal(digits: string): string {
   for (let i = end; i < digits.length; i++) result += "0";
   return result;
 }
-/** Whether the product of `a` and `b` is exactly their rounded product
- * `product` (Dekker's two-product error term without a fused multiply-add;
- * operands and product are finite and normal). */
-function exactProduct(a: number, b: number, product: number): boolean {
-  const ca = 134217729 * a,
-    ah = ca - (ca - a),
-    al = a - ah;
-  const cb = 134217729 * b,
-    bh = cb - (cb - b),
-    bl = b - bh;
-  return ah * bh - product + ah * bl + al * bh + al * bl === 0;
-}
 /** Nonnegative integer below 10^8 followed by "." and one digit, in one string. */
 function decimalPoint1(whole: number, f0: number): string {
   if (whole < 10) return String.fromCharCode(48 + whole, 46, f0);
@@ -772,24 +760,29 @@ function decimalPoint3(
   );
 }
 /** The shortest decimal text of a positive finite non-integer `value`
- * whose exact decimal expansion has at most 15 significant digits, else "".
- * Every decimal of at most 15 significant digits round-trips through
- * binary64 (DBL_DIG), so two such decimals never denote the same double:
- * the exact expansion is then the unique shortest one. The smallest k with
- * value * 10^k an exact integer gives its digits, without trailing zeros. */
+ * that round-trips through a decimal of at most 15 significant digits and
+ * at most 22 fractional digits, else "".
+ * Because every 15-digit decimal is separated by > 4 ULP in binary64, at most
+ * one integer `rounded < 1e15` can satisfy `rounded / 10^k === value` (and
+ * both `rounded` and `10^k` for k <= 22 are exact in binary64, so one
+ * correctly rounded IEEE-754 division proves round-trip equivalence). The
+ * smallest such k (with `rounded % 10 !== 0`) yields the unique shortest form. */
 function shortExactDecimal(value: number): string {
   let scale = 1;
   for (let k = 1; k <= 22; k++) {
     scale *= 10;
     const scaled = value * scale;
     if (scaled >= 1e15) return "";
-    if (Math.floor(scaled) === scaled && exactProduct(value, scale, scaled)) {
-      // From 1 up, the integer digits, the point and k fraction digits, the
-      // last nonzero as k is least: whole * scale is at most scaled, so
-      // both it and the fraction's units are exact integers.
+    const rounded = Math.round(scaled);
+    if (
+      rounded > 0 &&
+      rounded < 1e15 &&
+      rounded % 10 !== 0 &&
+      rounded / scale === value
+    ) {
       if (value >= 1) {
         const whole = Math.floor(value),
-          fraction = scaled - whole * scale;
+          fraction = rounded - whole * scale;
         if (whole < 100000000) {
           if (k === 1) return decimalPoint1(whole, 48 + fraction);
           if (k === 2) {
@@ -809,7 +802,7 @@ function shortExactDecimal(value: number): string {
         }
         return decimalInteger(whole) + "." + paddedDigits(fraction, k);
       }
-      const digits = decimalInteger(scaled);
+      const digits = decimalInteger(rounded);
       return decimalLayout(digits, digits.length - k);
     }
   }
