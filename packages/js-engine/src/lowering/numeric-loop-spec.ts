@@ -4711,19 +4711,19 @@ export function specializeUint8ForLoop(
   // Outer bound must be a read-only numeric scalar, a non-negative integer
   // literal, or `arr.length`.
   const boundNode = unwrap(unwrappedTest.right);
-  let boundScalar: U8ScalarInfo | undefined;
-  let boundArrayLen: U8ArrayInfo | undefined;
-  let boundConst: number | undefined;
+  let boundScalarInit: U8ScalarInfo | undefined;
+  let boundArrayLenInit: U8ArrayInfo | undefined;
+  let boundConstInit: number | undefined;
   if (boundNode.kind === "identifier") {
-    boundScalar = ensureScalar(boundNode, false);
-    if (boundScalar === undefined) return undefined;
+    boundScalarInit = ensureScalar(boundNode, false);
+    if (boundScalarInit === undefined) return undefined;
   } else if (
     boundNode.kind === "number" &&
     Number.isInteger(boundNode.value) &&
     boundNode.value >= 0 &&
     boundNode.value <= 33554432
   ) {
-    boundConst = boundNode.value;
+    boundConstInit = boundNode.value;
   } else if (
     boundNode.kind === "member" &&
     !boundNode.optional &&
@@ -4733,11 +4733,14 @@ export function specializeUint8ForLoop(
   ) {
     const arrIdent = unwrap(boundNode.object);
     if (arrIdent.kind !== "identifier") return undefined;
-    boundArrayLen = ensureArray(arrIdent);
-    if (boundArrayLen === undefined) return undefined;
+    boundArrayLenInit = ensureArray(arrIdent);
+    if (boundArrayLenInit === undefined) return undefined;
   } else {
     return undefined;
   }
+  const boundScalar = boundScalarInit;
+  const boundArrayLen = boundArrayLenInit;
+  const boundConst = boundConstInit;
 
   // Track inner loop induction variables (bound by inner `for (let m = ...)`).
   // Maps inner var name -> typed param/local name.
