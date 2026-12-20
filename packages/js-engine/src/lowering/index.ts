@@ -1,5 +1,9 @@
 import { forwardSingleUseTemporaries } from "./forward-temporaries.ts";
-import { specializeNumericForLoop } from "./numeric-loop-spec.ts";
+import {
+  specializeNumericForLoop,
+  specializeUint8ForLoop,
+  type NumericLoopSpecContext,
+} from "./numeric-loop-spec.ts";
 import {
   analyzeScalarReturnConstructor,
   candidateEscapesParam,
@@ -667,6 +671,22 @@ function numericLeafExpression(
         )
       );
     }
+    case "conditional":
+      return (
+        node.test.kind === "binary" &&
+        (node.test.operator === "<" ||
+          node.test.operator === "<=" ||
+          node.test.operator === ">" ||
+          node.test.operator === ">=" ||
+          node.test.operator === "===" ||
+          node.test.operator === "!==" ||
+          node.test.operator === "==" ||
+          node.test.operator === "!=") &&
+        numericLeafExpression(node.test.left, bindings) &&
+        numericLeafExpression(node.test.right, bindings) &&
+        numericLeafExpression(node.consequent, bindings) &&
+        numericLeafExpression(node.alternate, bindings)
+      );
     default:
       return false;
   }
@@ -806,6 +826,7 @@ interface CallableOptions {
   readonly codeStrict?: boolean;
   readonly functionName?: Expression | undefined;
   readonly homeObject?: Expression | undefined;
+  readonly selfDeclarationName?: string | undefined;
 }
 
 interface PrivateMethodDefinition extends Span {
@@ -6019,6 +6040,139 @@ function lowerScriptEntry(
       body: implementationBody,
     };
   }
+  /** Accept a closed self-recursive numeric function declaration whose self
+   * calls resolve to its own fixed module/lexical cell. Emits a typed top-level
+   * helper function and returns its identifier plus the self-binding index for
+   * a one-time entry identity check (`cell.value === callee`). */
+  function numericRecursiveImplementation(
+    source: readonly Parameter[],
+    body: Expression | BlockStatement,
+    span: Span,
+    selfName: string | undefined,
+  ): { readonly callee: Expression; readonly selfBinding: number } | undefined {
+    if (
+      selfName === undefined ||
+      body.kind !== "block" ||
+      body.statements.length === 0
+    )
+      return undefined;
+    const finish = body.statements[body.statements.length - 1];
+    if (finish?.kind !== "return" || finish.expression === undefined)
+      return undefined;
+    const bindings = new Map<string, NumericBinding>();
+    const parameters = numericParameters(source, bindings);
+    if (
+      parameters === undefined ||
+      parameters.length === 0 ||
+      bindings.has(selfName)
+    )
+      return undefined;
+    bindings.set(selfName, parameters.length);
+    if (!numericReturnTree(body, bindings)) return undefined;
+
+    // Verify at least one self-call exists and every self-call resolves to
+    // THIS declaration's fixed binding cell.
+    let selfBinding: number | undefined;
+    let selfCalls = 0;
+    let valid = true;
+    function scanExpr(expr: Expression): void {
+      if (!valid) return;
+      switch (expr.kind) {
+        case "group":
+          scanExpr(expr.expression);
+          return;
+        case "unary":
+          scanExpr(expr.operand);
+          return;
+        case "binary":
+          scanExpr(expr.left);
+          scanExpr(expr.right);
+          return;
+        case "conditional":
+          scanExpr(expr.test);
+          scanExpr(expr.consequent);
+          scanExpr(expr.alternate);
+          return;
+        case "call": {
+          if (
+            expr.callee.kind === "identifier" &&
+            expr.callee.name === selfName
+          ) {
+            const refBinding = fixedCellReferences.get(expr.callee.start);
+            if (
+              refBinding === undefined ||
+              !fixedCellIndices.has(refBinding) ||
+              boundBindings[refBinding]?.node.start !== span.start
+            ) {
+              valid = false;
+              return;
+            }
+            if (selfBinding === undefined) selfBinding = refBinding;
+            else if (selfBinding !== refBinding) {
+              valid = false;
+              return;
+            }
+            selfCalls++;
+          }
+          for (const arg of expr.arguments) {
+            if (arg !== undefined) scanExpr(arg);
+          }
+          return;
+        }
+        default:
+          return;
+      }
+    }
+    function scanStmt(stmt: Statement): void {
+      if (!valid) return;
+      switch (stmt.kind) {
+        case "return":
+          if (stmt.expression !== undefined) scanExpr(stmt.expression);
+          return;
+        case "block":
+          for (const child of stmt.statements) {
+            if (child !== undefined) scanStmt(child);
+          }
+          return;
+        case "if":
+          scanExpr(stmt.test);
+          scanStmt(stmt.consequent);
+          if (stmt.alternate !== undefined) scanStmt(stmt.alternate);
+          return;
+        default:
+          return;
+      }
+    }
+    scanStmt(body);
+    if (!valid || selfCalls === 0 || selfBinding === undefined)
+      return undefined;
+
+    const helperName = "__tint_spec_rec_" + serial++;
+    const rewrittenBody = rewriteModule(
+      { ...at(body), imports: [], statements: [body] },
+      {
+        hashes: true,
+        expression: (value) =>
+          value.kind === "identifier" && value.name === selfName
+            ? id(helperName, value)
+            : value,
+      },
+    ).statements[0];
+    if (rewrittenBody === undefined || rewrittenBody.kind !== "block")
+      return undefined;
+    specLoopHelpers.push({
+      ...at(span),
+      kind: "function",
+      name: helperName,
+      exported: false,
+      async: false,
+      generator: false,
+      parameters,
+      returnType: named("number"),
+      body: rewrittenBody,
+    });
+    return { callee: id(helperName, span), selfBinding };
+  }
   /** Rewrite a pure numeric return expression (parameters + numeric literals
    * and arithmetic/bitwise ops) by substituting parameter names with narrowed
    * local names, for inline specialization inside native script entries. */
@@ -9517,22 +9671,45 @@ function lowerScriptEntry(
       const { entry, accepts } = scriptEntryGuard(target, false, span);
       const result = uninitializedGeneralTemporary(span);
       const start = statements.length;
-      const slow = invokeList(
-        target,
-        thisValue,
-        {
+      if (actuals.length <= 2) {
+        usesRegisterCalls = true;
+        const firstArg = actuals[0] ?? id("undefined", span);
+        const secondArg = actuals[1] ?? id("undefined", span);
+        expression({
           ...at(span),
-          kind: "array",
-          elements: actuals,
-        },
-        span,
-      );
-      expression({
-        ...at(span),
-        kind: "assignment",
-        target: result,
-        value: slow,
-      });
+          kind: "assignment",
+          target: result,
+          value: runtimeCall(
+            "callRegisterObjectValue",
+            [
+              id("$errors", span),
+              scalarNumber(actuals.length, span),
+              target,
+              thisValue,
+              firstArg,
+              secondArg,
+            ],
+            span,
+          ),
+        });
+      } else {
+        const slow = invokeList(
+          target,
+          thisValue,
+          {
+            ...at(span),
+            kind: "array",
+            elements: actuals,
+          },
+          span,
+        );
+        expression({
+          ...at(span),
+          kind: "assignment",
+          target: result,
+          value: slow,
+        });
+      }
       const alternate: BlockStatement = {
         ...at(span),
         kind: "block",
@@ -13685,7 +13862,7 @@ function lowerScriptEntry(
     const tailEnabled = localTailEnds.size !== 0;
     if (tailEnabled) usesTailCalls = true;
     tailEnds = localTailEnds;
-    const numericBody =
+    const numericLoopBody =
       !compactResults &&
       !raw &&
       !suspending &&
@@ -13697,8 +13874,31 @@ function lowerScriptEntry(
       options.resultType === undefined
         ? numericLoopImplementation(parameters, body, span)
         : undefined;
+    const numericRecursive =
+      numericLoopBody === undefined &&
+      !compactResults &&
+      !raw &&
+      !suspending &&
+      !tailEnabled &&
+      !derived &&
+      !options.packed &&
+      !options.classFieldInitializer &&
+      !options.baseConstructor &&
+      options.resultType === undefined &&
+      withDepth === 0 &&
+      !functionHasDirectEval
+        ? numericRecursiveImplementation(
+            parameters,
+            body,
+            span,
+            options.selfDeclarationName,
+          )
+        : undefined;
     const numericImplementation =
-      numericBody === undefined ? undefined : temporary(numericBody);
+      numericLoopBody !== undefined
+        ? temporary(numericLoopBody)
+        : numericRecursive?.callee;
+    const numericRecursiveSelfBinding = numericRecursive?.selfBinding;
     const hasArguments = !arrow && observesArguments(span);
     const hasRest = parameters.some((parameter) => parameter?.rest);
     const nativeEntry =
@@ -14064,6 +14264,61 @@ function lowerScriptEntry(
             arguments: operands,
           },
         };
+        if (numericRecursiveSelfBinding !== undefined) {
+          const selfCellIndex = fixedCellIndices.get(
+            numericRecursiveSelfBinding,
+          );
+          if (selfCellIndex === undefined)
+            throw "NUMERIC_RECURSIVE_CELL_INVARIANT";
+          const selfCellName = "$selfCell" + serial++;
+          branch = {
+            ...at(span),
+            kind: "block",
+            statements: [
+              {
+                ...at(span),
+                kind: "variable",
+                mode: "const",
+                exported: false,
+                declarations: [
+                  {
+                    ...at(span),
+                    name: selfCellName,
+                    type: undefined,
+                    initializer: slotField("$fixedCells", selfCellIndex, span),
+                  },
+                ],
+              },
+              {
+                ...at(span),
+                kind: "if",
+                test: scalarBinary(
+                  "&&",
+                  scalarBinary(
+                    "!==",
+                    id(selfCellName, span),
+                    id("undefined", span),
+                    span,
+                  ),
+                  scalarBinary(
+                    "&&",
+                    member(id(selfCellName, span), "initialized", span),
+                    scalarBinary(
+                      "===",
+                      member(id(selfCellName, span), "value", span),
+                      id(calleeName, span),
+                      span,
+                    ),
+                    span,
+                  ),
+                  span,
+                ),
+                consequent: branch,
+                alternate: undefined,
+              },
+            ],
+          };
+        }
         for (let i = parameters.length - 1; i >= 0; i--) {
           const name = names[i];
           const arg = operands[i];
@@ -14126,20 +14381,76 @@ function lowerScriptEntry(
                 };
         }
         if (guard === undefined) throw "SCRIPT_NUMERIC_PARAMETERS_INVARIANT";
+        let returnStmt: Statement = {
+          ...at(span),
+          kind: "return",
+          expression: {
+            ...at(span),
+            kind: "call",
+            callee: numericImplementation,
+            arguments: operands,
+          },
+        };
+        if (numericRecursiveSelfBinding !== undefined) {
+          const selfCellIndex = fixedCellIndices.get(
+            numericRecursiveSelfBinding,
+          );
+          if (selfCellIndex === undefined)
+            throw "NUMERIC_RECURSIVE_CELL_INVARIANT";
+          const selfCellName = "$selfCell" + serial++;
+          returnStmt = {
+            ...at(span),
+            kind: "block",
+            statements: [
+              {
+                ...at(span),
+                kind: "variable",
+                mode: "const",
+                exported: false,
+                declarations: [
+                  {
+                    ...at(span),
+                    name: selfCellName,
+                    type: undefined,
+                    initializer: slotField("$fixedCells", selfCellIndex, span),
+                  },
+                ],
+              },
+              {
+                ...at(span),
+                kind: "if",
+                test: scalarBinary(
+                  "&&",
+                  scalarBinary(
+                    "!==",
+                    id(selfCellName, span),
+                    id("undefined", span),
+                    span,
+                  ),
+                  scalarBinary(
+                    "&&",
+                    member(id(selfCellName, span), "initialized", span),
+                    scalarBinary(
+                      "===",
+                      member(id(selfCellName, span), "value", span),
+                      id(calleeName, span),
+                      span,
+                    ),
+                    span,
+                  ),
+                  span,
+                ),
+                consequent: returnStmt,
+                alternate: undefined,
+              },
+            ],
+          };
+        }
         statements.push({
           ...at(span),
           kind: "if",
           test: guard,
-          consequent: {
-            ...at(span),
-            kind: "return",
-            expression: {
-              ...at(span),
-              kind: "call",
-              callee: numericImplementation,
-              arguments: operands,
-            },
-          },
+          consequent: returnStmt,
           alternate: undefined,
         });
       }
@@ -19273,6 +19584,7 @@ function lowerScriptEntry(
       async: declaration.async,
       codeStrict: declaration.strict ?? strict,
       functionName: text(declaration.name, declaration),
+      selfDeclarationName: declaration.name,
     });
   }
   function moduleDefaultFunction(
@@ -20297,7 +20609,7 @@ function lowerScriptEntry(
       // pointer is updated before the increment, including after continue.
       const fixed = iterationContext(initializedSlots, node);
       resetCompletion(node);
-      const specialized =
+      const specContext: NumericLoopSpecContext | undefined =
         node.kind === "for" &&
         !suppressingNumericLoopSpec &&
         !compactResults &&
@@ -20309,7 +20621,7 @@ function lowerScriptEntry(
         fixed === undefined &&
         iterationNames.length === 0 &&
         resources === undefined
-          ? specializeNumericForLoop(node, {
+          ? {
               freshName: (prefix) => prefix + serial++,
               resolveLocalSlot: (span, forWrite) => {
                 const binding = localBindingReferences.get(span.start);
@@ -20359,6 +20671,16 @@ function lowerScriptEntry(
                   span,
                 );
               },
+              fastUint8ViewCall: (target, span) => {
+                usesIntrinsicCalls = true;
+                return runtimeCall(
+                  "scriptFastUint8View",
+                  [target, id("$errors")],
+                  span,
+                );
+              },
+              isLoopInitBinding: (binding) =>
+                initializedSlots.includes(binding),
               readFloat64ElementCall: (array, index, span) =>
                 runtimeCall("readFloat64Element", [array, index], span),
               writeFloat64ElementCall: (array, index, val, span) =>
@@ -20378,7 +20700,12 @@ function lowerScriptEntry(
               markElementAccess: () => {
                 usesElementAccess = true;
               },
-            })
+            }
+          : undefined;
+      const specialized =
+        specContext !== undefined && node.kind === "for"
+          ? (specializeNumericForLoop(node, specContext) ??
+            specializeUint8ForLoop(node, specContext))
           : undefined;
       if (specialized !== undefined) {
         for (const stmt of specialized.statements) statements.push(stmt);
