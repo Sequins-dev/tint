@@ -134,6 +134,112 @@ function consumeUnit(
   } else throw "REGEXP_SINGLE_CHARACTER_INVARIANT";
   return matches ? end : -1;
 }
+/** Tight single-character repetition loop kept outside `run()` so the main VM
+ * dispatch CFG stays compact. Writes `[position, minimum]` into `out` and
+ * returns the matched count (or -1 if the work budget was exhausted). */
+function matchRepeatUnit(
+  body: Instruction,
+  input: string,
+  position: number,
+  minCount: number,
+  maxCount: number,
+  direction: number,
+  unicode: boolean,
+  unicodeSets: boolean,
+  budget: WorkBudget,
+  out: Uint32Array,
+): number {
+  const inputLength = input.length;
+  let count = 0;
+  let minimum = position;
+  if (!unicode && direction > 0 && body.kind === "class") {
+    const ascii = body.ascii;
+    const entries = body.entries;
+    const inverted = body.inverted;
+    const ignoreCase = body.ignoreCase;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      const code = input.charCodeAt(position);
+      const matched =
+        code < 128
+          ? ascii[code] !== 0
+          : matchClassNonAscii(
+              entries,
+              inverted,
+              ignoreCase,
+              code,
+              false,
+              false,
+            );
+      if (!matched) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else if (!unicode && direction > 0 && body.kind === "character") {
+    const target = body.value;
+    const ignoreCase = body.ignoreCase;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      const code = input.charCodeAt(position);
+      const matched = ignoreCase
+        ? equalCharacter(code, target, true, false)
+        : code === target;
+      if (!matched) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else if (!unicode && direction > 0 && body.kind === "dot") {
+    const dotAll = body.dotAll;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      if (!dotAll && lineTerminator(input.charCodeAt(position))) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else {
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      const end = consumeUnit(
+        body,
+        input,
+        position,
+        direction,
+        unicode,
+        unicodeSets,
+        budget,
+      );
+      if (budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (end < 0) break;
+      position = end;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  }
+  out[0] = position;
+  out[1] = minimum;
+  return count;
+}
 function run(
   program: RegExpProgram,
   input: string,
@@ -158,6 +264,7 @@ function run(
   if (starts !== undefined) {
     for (let i = 0; i < repeats; i++) starts[i] = NONE;
   }
+  const repeatOut = new Uint32Array(2);
   const frameStride = 3 + capLen + repeats * 2;
   let frameData = new Uint32Array(0);
   let frameTop = 0;
@@ -196,91 +303,9 @@ function run(
         captures[instruction.slot] = position;
         pc = instruction.next;
         break;
-      case "character": {
-        if (fastForward) {
-          if (position >= inputLength) {
-            failed = true;
-          } else {
-            const code = input.charCodeAt(position);
-            const matched = instruction.ignoreCase
-              ? equalCharacter(code, instruction.value, true, false)
-              : code === instruction.value;
-            if (matched) {
-              position++;
-              pc = instruction.next;
-            } else failed = true;
-          }
-          break;
-        }
-        const end = consumeUnit(
-          instruction,
-          input,
-          position,
-          direction,
-          unicode,
-          unicodeSets,
-          budget,
-        );
-        if (end < 0) failed = true;
-        else {
-          position = end;
-          pc = instruction.next;
-        }
-        break;
-      }
-      case "dot": {
-        if (fastForward) {
-          if (position >= inputLength) {
-            failed = true;
-          } else {
-            const code = input.charCodeAt(position);
-            if (instruction.dotAll || !lineTerminator(code)) {
-              position++;
-              pc = instruction.next;
-            } else failed = true;
-          }
-          break;
-        }
-        const end = consumeUnit(
-          instruction,
-          input,
-          position,
-          direction,
-          unicode,
-          unicodeSets,
-          budget,
-        );
-        if (end < 0) failed = true;
-        else {
-          position = end;
-          pc = instruction.next;
-        }
-        break;
-      }
+      case "character":
+      case "dot":
       case "class": {
-        if (fastForward) {
-          if (position >= inputLength) {
-            failed = true;
-          } else {
-            const code = input.charCodeAt(position);
-            const matched =
-              code < 128
-                ? instruction.ascii[code] !== 0
-                : matchClassNonAscii(
-                    instruction.entries,
-                    instruction.inverted,
-                    instruction.ignoreCase,
-                    code,
-                    false,
-                    false,
-                  );
-            if (matched) {
-              position++;
-              pc = instruction.next;
-            } else failed = true;
-          }
-          break;
-        }
         const end = consumeUnit(
           instruction,
           input,
@@ -389,92 +414,28 @@ function run(
       case "repeat-unit": {
         const body = instructions[instruction.body];
         if (body === undefined) throw "REGEXP_SINGLE_CHARACTER_INVARIANT";
-        const minCount = instruction.min;
-        const maxCount = instruction.max;
-        let count = 0;
-        let minimum = position;
-        if (fastForward && body.kind === "class") {
-          const ascii = body.ascii;
-          const entries = body.entries;
-          const inverted = body.inverted;
-          const ignoreCase = body.ignoreCase;
-          while (count < maxCount) {
-            if (--budget.remaining < 0)
-              return { kind: "limit", position, captures };
-            if (position >= inputLength) break;
-            const code = input.charCodeAt(position);
-            const matched =
-              code < 128
-                ? ascii[code] !== 0
-                : matchClassNonAscii(
-                    entries,
-                    inverted,
-                    ignoreCase,
-                    code,
-                    false,
-                    false,
-                  );
-            if (!matched) break;
-            position++;
-            count++;
-            if (count === minCount) minimum = position;
-          }
-        } else if (fastForward && body.kind === "character") {
-          const target = body.value;
-          const ignoreCase = body.ignoreCase;
-          while (count < maxCount) {
-            if (--budget.remaining < 0)
-              return { kind: "limit", position, captures };
-            if (position >= inputLength) break;
-            const code = input.charCodeAt(position);
-            const matched = ignoreCase
-              ? equalCharacter(code, target, true, false)
-              : code === target;
-            if (!matched) break;
-            position++;
-            count++;
-            if (count === minCount) minimum = position;
-          }
-        } else if (fastForward && body.kind === "dot") {
-          const dotAll = body.dotAll;
-          while (count < maxCount) {
-            if (--budget.remaining < 0)
-              return { kind: "limit", position, captures };
-            if (position >= inputLength) break;
-            if (!dotAll && lineTerminator(input.charCodeAt(position))) break;
-            position++;
-            count++;
-            if (count === minCount) minimum = position;
-          }
-        } else {
-          while (count < maxCount) {
-            if (--budget.remaining < 0)
-              return { kind: "limit", position, captures };
-            const end = consumeUnit(
-              body,
-              input,
-              position,
-              direction,
-              unicode,
-              unicodeSets,
-              budget,
-            );
-            if (budget.remaining < 0)
-              return { kind: "limit", position, captures };
-            if (end < 0) break;
-            position = end;
-            count++;
-            if (count === minCount) minimum = position;
-          }
-        }
-        if (count < minCount) failed = true;
+        const count = matchRepeatUnit(
+          body,
+          input,
+          position,
+          instruction.min,
+          instruction.max,
+          direction,
+          unicode,
+          unicodeSets,
+          budget,
+          repeatOut,
+        );
+        position = repeatOut[0] ?? position;
+        if (count < 0) return { kind: "limit", position, captures };
+        if (count < instruction.min) failed = true;
         else {
-          if (count > minCount) {
+          if (count > instruction.min) {
             const prevEnd = fastForward
               ? position - 1
               : stepBack(input, position, direction, unicode);
             if (prevEnd < 0) throw "REGEXP_REPEAT_INVARIANT";
-            push(instruction.next, prevEnd, minimum);
+            push(instruction.next, prevEnd, repeatOut[1] ?? position);
           }
           pc = instruction.next;
         }
