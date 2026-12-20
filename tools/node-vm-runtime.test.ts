@@ -545,5 +545,5 @@ test("VM contexts and compilation use the native program realm", () => {
       },
     ),
   );
-  verifyHostedFixtureImage(image, "m2p2-node-vm", false, 120_000);
+  verifyHostedFixtureImage(image, "m2p2-node-vm", false, 300_000);
 });

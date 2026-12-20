@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createSourceTextView } from "@tint/source/text";
 import {
+  parseModule,
   parseScript,
   rewriteModule,
   type Expression,
 } from "@tint/typescript/syntax";
-import { lowerScript } from "../src/lowering/index.ts";
+import { lowerScript, lowerSourceTextModule } from "../src/lowering/index.ts";
 import { createLoweredRealm } from "./lowered-node-host.ts";
 
 function countExpressions(
@@ -436,6 +437,75 @@ test("numeric loops specialize whole functions behind an argument guard", () => 
     "none",
   );
   assert.deepEqual(realm.printed, ["6", "6", "0", "3", "3"]);
+});
+
+test("Uint8Array numeric loops specialize behind bounds and type guards", () => {
+  const source = `
+    function sieveCount(limit, flags) {
+      let count = 0;
+      for (let p = 2; p <= limit; p++) {
+        if (flags[p] === 0) {
+          count++;
+          for (let m = p * p; m <= limit; m += p) {
+            flags[m] = 1;
+          }
+        }
+      }
+      return count;
+    }
+  `;
+  const parsed = parseScript(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const lowered = lowerScript(parsed.value, source);
+  assert.ok(lowered.ok);
+  const u8Helpers = lowered.value.statements.filter(
+    (s) => s?.kind === "function" && s.name.startsWith("__tint_spec_u8_"),
+  );
+  assert.equal(u8Helpers.length, 1);
+
+  const realm = createLoweredRealm();
+  assert.equal(
+    realm.run(
+      source +
+        `
+      print(String(sieveCount(30, new Uint8Array(31))));
+      print(String(sieveCount(10, new Uint8Array(11))));
+      // Non-Uint8Array fallback (plain array)
+      const arr = new Array(11).fill(0);
+      print(String(sieveCount(10, arr)));
+      // Out-of-bounds limit fallback (Uint8Array shorter than limit)
+      const short = new Uint8Array(5);
+      print(String(sieveCount(6, short)));
+    `,
+    ),
+    "none",
+  );
+  assert.deepEqual(realm.printed, ["10", "4", "4", "2"]);
+});
+
+test("pure-numeric recursive functions specialize behind identity and argument guards", () => {
+  const source = `
+    function fib(n) {
+      return n < 2 ? n : fib(n - 1) + fib(n - 2);
+    }
+    export { fib };
+  `;
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const lowered = lowerSourceTextModule(
+    parsed.value,
+    source,
+    undefined,
+    false,
+    false,
+    undefined,
+    true,
+  );
+  assert.ok(lowered.ok);
+  const recHelpers = lowered.value.statements.filter(
+    (s) => s?.kind === "function" && s.name.startsWith("__tint_spec_rec_"),
+  );
+  assert.equal(recHelpers.length, 1);
 });
 
 test("simple parameter reads and writes use their bound slots", () => {

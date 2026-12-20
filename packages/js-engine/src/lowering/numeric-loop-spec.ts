@@ -27,6 +27,8 @@ export interface NumericLoopSpecContext {
   ) => Expression;
   readonly viewObjectValueCall: (target: Expression, span: Span) => Expression;
   readonly fastFloat64ViewCall: (target: Expression, span: Span) => Expression;
+  readonly fastUint8ViewCall: (target: Expression, span: Span) => Expression;
+  readonly isLoopInitBinding: (binding: number) => boolean;
   readonly lowerGeneralLoopTail: (
     innerFor: Statement & { readonly kind: "for" },
     outerUpdate: Expression | undefined,
@@ -4561,5 +4563,823 @@ export function specializeNumericForLoop(
     doneFlag: ident(doneName, node),
     statements: result,
     nested: isNested,
+  };
+}
+
+interface U8ArrayInfo {
+  readonly binding: number;
+  readonly sample: Expression & { readonly kind: "identifier" };
+  readonly viewVar: string;
+  readonly paramName: string;
+}
+
+interface U8ScalarInfo {
+  readonly binding: number;
+  readonly sample: Expression & { readonly kind: "identifier" };
+  readonly slot: Expression;
+  readonly valVar: string;
+  readonly okVar: string;
+  readonly initVar: string;
+  readonly paramName: string;
+  written: boolean;
+  readonly loopLocal: boolean;
+}
+
+/** Specialize a numeric `for` loop over one or more `Uint8Array` views
+ * (including loops with guarded inner `for` loops such as Eratosthenes sieves)
+ * into a typed top-level helper operating directly on `Uint8Array` and `number`.
+ * Pre-loop guards prove every array index is a non-negative in-bounds integer,
+ * so no mid-loop deopt is possible. */
+export function specializeUint8ForLoop(
+  node: Statement & { readonly kind: "for" },
+  context: NumericLoopSpecContext,
+):
+  | {
+      readonly doneFlag: Expression;
+      readonly statements: readonly Statement[];
+      readonly nested: boolean;
+    }
+  | undefined {
+  const test = node.test;
+  const update = node.update;
+  if (test === undefined || update === undefined) return undefined;
+
+  // Match outer loop test: `iv < bound` or `iv <= bound`.
+  const unwrappedTest = unwrap(test);
+  if (
+    unwrappedTest.kind !== "binary" ||
+    (unwrappedTest.operator !== "<" && unwrappedTest.operator !== "<=")
+  )
+    return undefined;
+  const inclusive = unwrappedTest.operator === "<=";
+  const outerIvNode = unwrap(unwrappedTest.left);
+  if (outerIvNode.kind !== "identifier") return undefined;
+  const outerIvSlot = context.resolveLocalSlot(outerIvNode, true);
+  if (outerIvSlot === undefined) return undefined;
+
+  // Match outer loop update: `iv++`, `++iv`, or `iv += k` (positive integer).
+  let outerStep = 0;
+  const unwrappedUpdate = unwrap(update);
+  if (
+    unwrappedUpdate.kind === "update" &&
+    unwrappedUpdate.operator === "++" &&
+    unwrap(unwrappedUpdate.target).kind === "identifier"
+  ) {
+    const opIdent = unwrap(unwrappedUpdate.target);
+    if (
+      opIdent.kind === "identifier" &&
+      context.resolveLocalSlot(opIdent, true)?.binding === outerIvSlot.binding
+    ) {
+      outerStep = 1;
+    }
+  } else if (
+    unwrappedUpdate.kind === "compound" &&
+    unwrappedUpdate.operator === "+"
+  ) {
+    const lhs = unwrap(unwrappedUpdate.target);
+    const rhs = unwrap(unwrappedUpdate.value);
+    if (
+      lhs.kind === "identifier" &&
+      context.resolveLocalSlot(lhs, true)?.binding === outerIvSlot.binding &&
+      rhs.kind === "number" &&
+      Number.isInteger(rhs.value) &&
+      rhs.value >= 1 &&
+      rhs.value <= 1024
+    ) {
+      outerStep = rhs.value;
+    }
+  }
+  if (outerStep <= 0) return undefined;
+
+  // Track Uint8Array bindings and numeric scalar bindings.
+  const arrays = new Map<number, U8ArrayInfo>();
+  const arrayList: U8ArrayInfo[] = [];
+  const scalars = new Map<number, U8ScalarInfo>();
+  const scalarList: U8ScalarInfo[] = [];
+
+  function ensureScalar(
+    identNode: Expression & { readonly kind: "identifier" },
+    forWrite: boolean,
+  ): U8ScalarInfo | undefined {
+    const slot = context.resolveLocalSlot(identNode, forWrite);
+    if (slot === undefined) return undefined;
+    if (arrays.has(slot.binding)) return undefined;
+    let info = scalars.get(slot.binding);
+    if (info === undefined) {
+      info = {
+        binding: slot.binding,
+        sample: identNode,
+        slot: slot.slot,
+        valVar: context.freshName("$u8sVal"),
+        okVar: context.freshName("$u8sOk"),
+        initVar: context.freshName("$u8sInit"),
+        paramName: context.freshName("$u8p"),
+        written: forWrite,
+        loopLocal: context.isLoopInitBinding(slot.binding),
+      };
+      scalars.set(slot.binding, info);
+      scalarList.push(info);
+    } else if (forWrite) {
+      info.written = true;
+    }
+    return info;
+  }
+
+  function ensureArray(
+    identNode: Expression & { readonly kind: "identifier" },
+  ): U8ArrayInfo | undefined {
+    const slot = context.resolveLocalSlot(identNode, false);
+    if (slot === undefined) return undefined;
+    if (scalars.has(slot.binding)) return undefined;
+    let info = arrays.get(slot.binding);
+    if (info === undefined) {
+      info = {
+        binding: slot.binding,
+        sample: identNode,
+        viewVar: context.freshName("$u8v"),
+        paramName: context.freshName("$u8a"),
+      };
+      arrays.set(slot.binding, info);
+      arrayList.push(info);
+    }
+    return info;
+  }
+
+  const outerIvInfoMaybe = ensureScalar(outerIvNode, true);
+  if (outerIvInfoMaybe === undefined) return undefined;
+  const outerIvInfo: U8ScalarInfo = outerIvInfoMaybe;
+
+  // Outer bound must be a read-only numeric scalar, a non-negative integer
+  // literal, or `arr.length`.
+  const boundNode = unwrap(unwrappedTest.right);
+  let boundScalarInit: U8ScalarInfo | undefined;
+  let boundArrayLenInit: U8ArrayInfo | undefined;
+  let boundConstInit: number | undefined;
+  if (boundNode.kind === "identifier") {
+    boundScalarInit = ensureScalar(boundNode, false);
+    if (boundScalarInit === undefined) return undefined;
+  } else if (
+    boundNode.kind === "number" &&
+    Number.isInteger(boundNode.value) &&
+    boundNode.value >= 0 &&
+    boundNode.value <= 33554432
+  ) {
+    boundConstInit = boundNode.value;
+  } else if (
+    boundNode.kind === "member" &&
+    !boundNode.optional &&
+    !boundNode.private &&
+    boundNode.property === "length" &&
+    unwrap(boundNode.object).kind === "identifier"
+  ) {
+    const arrIdent = unwrap(boundNode.object);
+    if (arrIdent.kind !== "identifier") return undefined;
+    boundArrayLenInit = ensureArray(arrIdent);
+    if (boundArrayLenInit === undefined) return undefined;
+  } else {
+    return undefined;
+  }
+  const boundScalar = boundScalarInit;
+  const boundArrayLen = boundArrayLenInit;
+  const boundConst = boundConstInit;
+
+  // Track inner loop induction variables (bound by inner `for (let m = ...)`).
+  // Maps inner var name -> typed param/local name.
+  const innerIvs = new Map<string, string>();
+  let hasInnerFor = false;
+  let needsOuterIvPositive = false;
+
+  function isSafeBoundExpr(expr: Expression): boolean {
+    const e = unwrap(expr);
+    if (boundScalar !== undefined && e.kind === "identifier") {
+      const slot = context.resolveLocalSlot(e, false);
+      return slot !== undefined && slot.binding === boundScalar.binding;
+    }
+    if (boundConst !== undefined && e.kind === "number") {
+      return e.value === boundConst;
+    }
+    if (
+      boundArrayLen !== undefined &&
+      e.kind === "member" &&
+      !e.optional &&
+      !e.private &&
+      e.property === "length"
+    ) {
+      const obj = unwrap(e.object);
+      if (obj.kind === "identifier") {
+        const slot = context.resolveLocalSlot(obj, false);
+        return slot !== undefined && slot.binding === boundArrayLen.binding;
+      }
+    }
+    return false;
+  }
+
+  function isNonNegIntIndexExpr(expr: Expression): boolean {
+    const e = unwrap(expr);
+    if (e.kind === "identifier") {
+      if (innerIvs.has(e.name)) return true;
+      const slot = context.resolveLocalSlot(e, false);
+      return slot !== undefined && slot.binding === outerIvInfo.binding;
+    }
+    return false;
+  }
+
+  function rewriteNonNegIntExpr(expr: Expression): Expression | undefined {
+    const e = unwrap(expr);
+    if (e.kind === "number") {
+      if (Number.isInteger(e.value) && e.value >= 0 && e.value <= 33554432)
+        return e;
+      return undefined;
+    }
+    if (e.kind === "identifier") {
+      const innerName = innerIvs.get(e.name);
+      if (innerName !== undefined) return ident(innerName, e);
+      const slot = context.resolveLocalSlot(e, false);
+      if (slot !== undefined && slot.binding === outerIvInfo.binding) {
+        return ident(outerIvInfo.paramName, e);
+      }
+      return undefined;
+    }
+    if (e.kind === "binary" && (e.operator === "+" || e.operator === "*")) {
+      const l = rewriteNonNegIntExpr(e.left);
+      const r = rewriteNonNegIntExpr(e.right);
+      if (l === undefined || r === undefined) return undefined;
+      return binaryExpr(e.operator, l, r, e);
+    }
+    return undefined;
+  }
+
+  function rewriteNumericExpr(expr: Expression): Expression | undefined {
+    const e = unwrap(expr);
+    switch (e.kind) {
+      case "number":
+        return e;
+      case "identifier": {
+        const innerName = innerIvs.get(e.name);
+        if (innerName !== undefined) return ident(innerName, e);
+        const sc = ensureScalar(e, false);
+        if (sc === undefined) return undefined;
+        return ident(sc.paramName, e);
+      }
+      case "index": {
+        if (e.optional) return undefined;
+        const obj = unwrap(e.object);
+        if (obj.kind !== "identifier") return undefined;
+        if (!isNonNegIntIndexExpr(e.index)) return undefined;
+        const arr = ensureArray(obj);
+        if (arr === undefined) return undefined;
+        const idx = rewriteNumericExpr(e.index);
+        if (idx === undefined) return undefined;
+        return binaryExpr(
+          "??",
+          {
+            ...spanOf(e),
+            kind: "index",
+            object: ident(arr.paramName, obj),
+            index: idx,
+            optional: false,
+          },
+          numLiteral(0, e),
+          e,
+        );
+      }
+      case "unary": {
+        if (e.operator !== "-" && e.operator !== "+" && e.operator !== "~")
+          return undefined;
+        const op = rewriteNumericExpr(e.operand);
+        if (op === undefined) return undefined;
+        return {
+          ...spanOf(e),
+          kind: "unary",
+          operator: e.operator,
+          operand: op,
+        };
+      }
+      case "binary": {
+        if (!isArithmeticBinary(e.operator)) return undefined;
+        const l = rewriteNumericExpr(e.left);
+        const r = rewriteNumericExpr(e.right);
+        if (l === undefined || r === undefined) return undefined;
+        return binaryExpr(e.operator, l, r, e);
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  function rewriteCond(expr: Expression): Expression | undefined {
+    const e = unwrap(expr);
+    if (e.kind === "binary" && isComparisonBinary(e.operator)) {
+      const l = rewriteNumericExpr(e.left);
+      const r = rewriteNumericExpr(e.right);
+      if (l === undefined || r === undefined) return undefined;
+      return binaryExpr(e.operator, l, r, e);
+    }
+    if (e.kind === "binary" && (e.operator === "&&" || e.operator === "||")) {
+      const l = rewriteCond(e.left);
+      const r = rewriteCond(e.right);
+      if (l === undefined || r === undefined) return undefined;
+      return binaryExpr(e.operator, l, r, e);
+    }
+    return undefined;
+  }
+
+  function rewriteStmt(stmt: Statement): Statement | undefined {
+    switch (stmt.kind) {
+      case "empty":
+        return stmt;
+      case "block": {
+        const out: Statement[] = [];
+        for (const child of stmt.statements) {
+          if (child === undefined) return undefined;
+          const r = rewriteStmt(child);
+          if (r === undefined) return undefined;
+          out.push(r);
+        }
+        return blockStmt(out, stmt);
+      }
+      case "if": {
+        const cond = rewriteCond(stmt.test);
+        if (cond === undefined) return undefined;
+        const cons = rewriteStmt(stmt.consequent);
+        if (cons === undefined) return undefined;
+        const alt =
+          stmt.alternate === undefined
+            ? undefined
+            : rewriteStmt(stmt.alternate);
+        if (stmt.alternate !== undefined && alt === undefined) return undefined;
+        return ifStmt(cond, cons, alt, stmt);
+      }
+      case "expression": {
+        const e = unwrap(stmt.expression);
+        if (e.kind === "update") {
+          const op = unwrap(e.target);
+          if (op.kind !== "identifier") return undefined;
+          if (innerIvs.has(op.name)) return undefined;
+          const sc = ensureScalar(op, true);
+          if (sc === undefined || sc.binding === outerIvInfo.binding)
+            return undefined;
+          return exprStmt(
+            assignExpr(
+              ident(sc.paramName, op),
+              binaryExpr(
+                e.operator === "++" ? "+" : "-",
+                ident(sc.paramName, op),
+                numLiteral(1, e),
+                e,
+              ),
+              e,
+            ),
+            stmt,
+          );
+        }
+        if (e.kind === "assignment") {
+          const target = unwrap(e.target);
+          if (target.kind === "index" && !target.optional) {
+            const obj = unwrap(target.object);
+            if (obj.kind !== "identifier") return undefined;
+            if (!isNonNegIntIndexExpr(target.index)) return undefined;
+            const arr = ensureArray(obj);
+            if (arr === undefined) return undefined;
+            const idx = rewriteNumericExpr(target.index);
+            const rhs = rewriteNumericExpr(e.value);
+            if (idx === undefined || rhs === undefined) return undefined;
+            return exprStmt(
+              assignExpr(
+                {
+                  ...spanOf(target),
+                  kind: "index",
+                  object: ident(arr.paramName, obj),
+                  index: idx,
+                  optional: false,
+                },
+                rhs,
+                e,
+              ),
+              stmt,
+            );
+          }
+          if (target.kind === "identifier" && !innerIvs.has(target.name)) {
+            const sc = ensureScalar(target, true);
+            if (sc === undefined || sc.binding === outerIvInfo.binding)
+              return undefined;
+            const rhs = rewriteNumericExpr(e.value);
+            if (rhs === undefined) return undefined;
+            return exprStmt(
+              assignExpr(ident(sc.paramName, target), rhs, e),
+              stmt,
+            );
+          }
+          return undefined;
+        }
+        if (e.kind === "compound" && isNumericCompound(e.operator)) {
+          const target = unwrap(e.target);
+          if (target.kind === "identifier" && !innerIvs.has(target.name)) {
+            const sc = ensureScalar(target, true);
+            if (sc === undefined || sc.binding === outerIvInfo.binding)
+              return undefined;
+            const rhs = rewriteNumericExpr(e.value);
+            if (rhs === undefined) return undefined;
+            return exprStmt(
+              assignExpr(
+                ident(sc.paramName, target),
+                binaryExpr(e.operator, ident(sc.paramName, target), rhs, e),
+                e,
+              ),
+              stmt,
+            );
+          }
+          return undefined;
+        }
+        return undefined;
+      }
+      case "for": {
+        if (hasInnerFor) return undefined;
+        const init = stmt.initializer;
+        const innerTest = stmt.test;
+        const innerUpdate = stmt.update;
+        if (
+          init === undefined ||
+          init.kind !== "variable" ||
+          init.mode === "const" ||
+          init.disposal !== undefined ||
+          init.declarations.length !== 1 ||
+          innerTest === undefined ||
+          innerUpdate === undefined
+        )
+          return undefined;
+        const decl = init.declarations[0];
+        if (
+          decl === undefined ||
+          decl.kind === "array-binding" ||
+          decl.kind === "object-binding" ||
+          decl.type !== undefined ||
+          decl.initializer === undefined
+        )
+          return undefined;
+        const innerInitExpr = rewriteNonNegIntExpr(decl.initializer);
+        if (innerInitExpr === undefined) return undefined;
+
+        const uTest = unwrap(innerTest);
+        if (
+          uTest.kind !== "binary" ||
+          (uTest.operator !== "<" && uTest.operator !== "<=")
+        )
+          return undefined;
+        // Must not exceed outer bound (if outer is `<`, inner must also be `<`).
+        if (!inclusive && uTest.operator === "<=") return undefined;
+        const testLhs = unwrap(uTest.left);
+        if (testLhs.kind !== "identifier" || testLhs.name !== decl.name)
+          return undefined;
+        if (!isSafeBoundExpr(uTest.right)) return undefined;
+
+        // Inner update: `m += p` or `m += k` (positive integer) or `m++`.
+        const innerLocalName = context.freshName("$u8m");
+        let innerStepExpr: Expression | undefined;
+        const uUpd = unwrap(innerUpdate);
+        if (
+          uUpd.kind === "update" &&
+          uUpd.operator === "++" &&
+          unwrap(uUpd.target).kind === "identifier"
+        ) {
+          const op = unwrap(uUpd.target);
+          if (op.kind === "identifier" && op.name === decl.name) {
+            innerStepExpr = numLiteral(1, uUpd);
+          }
+        } else if (uUpd.kind === "compound" && uUpd.operator === "+") {
+          const lhs = unwrap(uUpd.target);
+          const rhs = unwrap(uUpd.value);
+          if (lhs.kind === "identifier" && lhs.name === decl.name) {
+            if (
+              rhs.kind === "number" &&
+              Number.isInteger(rhs.value) &&
+              rhs.value >= 1 &&
+              rhs.value <= 1024
+            ) {
+              innerStepExpr = rhs;
+            } else if (rhs.kind === "identifier") {
+              const slot = context.resolveLocalSlot(rhs, false);
+              if (slot !== undefined && slot.binding === outerIvInfo.binding) {
+                innerStepExpr = ident(outerIvInfo.paramName, rhs);
+                needsOuterIvPositive = true;
+              }
+            }
+          }
+        }
+        if (innerStepExpr === undefined) return undefined;
+
+        hasInnerFor = true;
+        innerIvs.set(decl.name, innerLocalName);
+        const rewrittenInnerBody = rewriteStmt(stmt.body);
+        innerIvs.delete(decl.name);
+        if (rewrittenInnerBody === undefined) return undefined;
+
+        const innerBoundExpr =
+          boundScalar !== undefined
+            ? ident(boundScalar.paramName, uTest.right)
+            : boundArrayLen !== undefined
+              ? memberExpr(
+                  ident(boundArrayLen.paramName, uTest.right),
+                  "length",
+                  uTest.right,
+                )
+              : numLiteral(boundConst ?? 0, uTest.right);
+
+        return {
+          ...spanOf(stmt),
+          kind: "for",
+          initializer: varDecl(
+            "let",
+            innerLocalName,
+            innerInitExpr,
+            decl,
+            namedType("number", decl),
+          ),
+          test: binaryExpr(
+            uTest.operator,
+            ident(innerLocalName, testLhs),
+            innerBoundExpr,
+            innerTest,
+          ),
+          update: assignExpr(
+            ident(innerLocalName, uUpd),
+            binaryExpr("+", ident(innerLocalName, uUpd), innerStepExpr, uUpd),
+            uUpd,
+          ),
+          body: rewrittenInnerBody,
+        };
+      }
+      default:
+        return undefined;
+    }
+  }
+
+  const rewrittenBody = rewriteStmt(node.body);
+  if (rewrittenBody === undefined) return undefined;
+  if (arrayList.length === 0 || arrayList.length > 4 || scalarList.length > 16)
+    return undefined;
+  if (boundScalar !== undefined && boundScalar.written) return undefined;
+
+  // Identify live-out written scalars (excluding loop-initializer-scoped `let`).
+  const liveOutScalars = scalarList.filter((s) => s.written && !s.loopLocal);
+  if (liveOutScalars.length > 1) return undefined;
+
+  const helperName = context.freshName("__tint_spec_u8_");
+  const helperParams: Parameter[] = [];
+  const callArgs: Expression[] = [];
+  for (const arr of arrayList) {
+    helperParams.push({
+      ...spanOf(arr.sample),
+      name: arr.paramName,
+      type: namedType("Uint8Array", arr.sample),
+    });
+    callArgs.push(ident(arr.viewVar, arr.sample));
+  }
+  for (const sc of scalarList) {
+    helperParams.push({
+      ...spanOf(sc.sample),
+      name: sc.paramName,
+      type: namedType("number", sc.sample),
+    });
+    callArgs.push(ident(sc.initVar, sc.sample));
+  }
+
+  const outerBoundParamExpr =
+    boundScalar !== undefined
+      ? ident(boundScalar.paramName, boundNode)
+      : boundArrayLen !== undefined
+        ? memberExpr(
+            ident(boundArrayLen.paramName, boundNode),
+            "length",
+            boundNode,
+          )
+        : numLiteral(boundConst ?? 0, boundNode);
+
+  const helperBody: Statement[] = [
+    {
+      ...spanOf(node),
+      kind: "for",
+      initializer: undefined,
+      test: binaryExpr(
+        inclusive ? "<=" : "<",
+        ident(outerIvInfo.paramName, outerIvNode),
+        outerBoundParamExpr,
+        test,
+      ),
+      update: assignExpr(
+        ident(outerIvInfo.paramName, update),
+        binaryExpr(
+          "+",
+          ident(outerIvInfo.paramName, update),
+          numLiteral(outerStep, update),
+          update,
+        ),
+        update,
+      ),
+      body: rewrittenBody,
+    },
+  ];
+
+  const liveOut = liveOutScalars[0];
+  if (liveOut !== undefined) {
+    helperBody.push({
+      ...spanOf(node),
+      kind: "return",
+      expression: ident(liveOut.paramName, node),
+    });
+  }
+
+  context.addHelperFunction({
+    ...spanOf(node),
+    kind: "function",
+    name: helperName,
+    exported: false,
+    async: false,
+    generator: false,
+    parameters: helperParams,
+    returnType: namedType(liveOut !== undefined ? "number" : "void", node),
+    body: blockStmt(helperBody, node),
+  });
+
+  // Build preamble and guards.
+  const doneName = context.freshName("$u8Done");
+  const stmts: Statement[] = [
+    varDecl(
+      "let",
+      doneName,
+      boolLiteral(false, node),
+      node,
+      namedType("boolean", node),
+    ),
+  ];
+
+  for (const arr of arrayList) {
+    const generalVal = context.evaluateGeneralIdentifier(arr.sample);
+    stmts.push(
+      varDecl(
+        "const",
+        arr.viewVar,
+        context.fastUint8ViewCall(generalVal, arr.sample),
+        arr.sample,
+      ),
+    );
+  }
+  for (const sc of scalarList) {
+    const generalVal = context.evaluateGeneralIdentifier(sc.sample);
+    stmts.push(varDecl("const", sc.valVar, generalVal, sc.sample));
+    stmts.push(
+      varDecl(
+        "const",
+        sc.okVar,
+        binaryExpr(
+          "===",
+          {
+            ...spanOf(sc.sample),
+            kind: "unary",
+            operator: "typeof",
+            operand: ident(sc.valVar, sc.sample),
+          },
+          { ...spanOf(sc.sample), kind: "string", value: "number" },
+          sc.sample,
+        ),
+        sc.sample,
+        namedType("boolean", sc.sample),
+      ),
+    );
+    stmts.push(
+      varDecl(
+        "const",
+        sc.initVar,
+        {
+          ...spanOf(sc.sample),
+          kind: "conditional",
+          test: binaryExpr(
+            "===",
+            {
+              ...spanOf(sc.sample),
+              kind: "unary",
+              operator: "typeof",
+              operand: ident(sc.valVar, sc.sample),
+            },
+            { ...spanOf(sc.sample), kind: "string", value: "number" },
+            sc.sample,
+          ),
+          consequent: ident(sc.valVar, sc.sample),
+          alternate: numLiteral(0, sc.sample),
+        },
+        sc.sample,
+        namedType("number", sc.sample),
+      ),
+    );
+  }
+
+  let guardCond: Expression | undefined;
+  function addGuard(expr: Expression): void {
+    guardCond =
+      guardCond === undefined ? expr : binaryExpr("&&", guardCond, expr, node);
+  }
+  for (const sc of scalarList) addGuard(ident(sc.okVar, sc.sample));
+  // Outer IV start must be a non-negative integer (and >= 1 if used as inner step).
+  addGuard(
+    binaryExpr(
+      ">=",
+      ident(outerIvInfo.initVar, outerIvNode),
+      numLiteral(needsOuterIvPositive ? 1 : 0, outerIvNode),
+      outerIvNode,
+    ),
+  );
+  addGuard(
+    binaryExpr(
+      "===",
+      binaryExpr(
+        "|",
+        ident(outerIvInfo.initVar, outerIvNode),
+        numLiteral(0, outerIvNode),
+        outerIvNode,
+      ),
+      ident(outerIvInfo.initVar, outerIvNode),
+      outerIvNode,
+    ),
+  );
+  // Outer bound must be a non-negative safe integer and in-bounds for every array.
+  const boundInitExpr =
+    boundScalar !== undefined
+      ? ident(boundScalar.initVar, boundNode)
+      : boundArrayLen !== undefined
+        ? memberExpr(
+            ident(boundArrayLen.viewVar, boundNode),
+            "length",
+            boundNode,
+          )
+        : numLiteral(boundConst ?? 0, boundNode);
+  addGuard(
+    binaryExpr(">=", boundInitExpr, numLiteral(0, boundNode), boundNode),
+  );
+  addGuard(
+    binaryExpr("<=", boundInitExpr, numLiteral(33554432, boundNode), boundNode),
+  );
+  addGuard(
+    binaryExpr(
+      "===",
+      binaryExpr("|", boundInitExpr, numLiteral(0, boundNode), boundNode),
+      boundInitExpr,
+      boundNode,
+    ),
+  );
+  for (const arr of arrayList) {
+    addGuard(
+      binaryExpr(
+        inclusive ? "<" : "<=",
+        boundInitExpr,
+        memberExpr(ident(arr.viewVar, arr.sample), "length", arr.sample),
+        arr.sample,
+      ),
+    );
+  }
+
+  const callExpr: Expression = {
+    ...spanOf(node),
+    kind: "call",
+    callee: ident(helperName, node),
+    arguments: callArgs,
+  };
+  const callBody: Statement[] = [];
+  if (liveOut !== undefined) {
+    callBody.push(exprStmt(assignExpr(liveOut.slot, callExpr, node), node));
+  } else {
+    callBody.push(exprStmt(callExpr, node));
+  }
+  callBody.push(
+    exprStmt(
+      assignExpr(ident(doneName, node), boolLiteral(true, node), node),
+      node,
+    ),
+  );
+
+  let guarded: Statement =
+    guardCond !== undefined
+      ? ifStmt(guardCond, blockStmt(callBody, node), undefined, node)
+      : blockStmt(callBody, node);
+  for (let i = arrayList.length - 1; i >= 0; i--) {
+    const arr = arrayList[i];
+    if (arr === undefined) continue;
+    guarded = ifStmt(
+      binaryExpr(
+        "!==",
+        ident(arr.viewVar, arr.sample),
+        ident("undefined", arr.sample),
+        arr.sample,
+      ),
+      guarded,
+      undefined,
+      arr.sample,
+    );
+  }
+  stmts.push(guarded);
+
+  return {
+    doneFlag: ident(doneName, node),
+    statements: stmts,
+    nested: hasInnerFor,
   };
 }
