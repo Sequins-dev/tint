@@ -4566,6 +4566,25 @@ export function specializeNumericForLoop(
   };
 }
 
+interface U8ArrayInfo {
+  readonly binding: number;
+  readonly sample: Expression & { readonly kind: "identifier" };
+  readonly viewVar: string;
+  readonly paramName: string;
+}
+
+interface U8ScalarInfo {
+  readonly binding: number;
+  readonly sample: Expression & { readonly kind: "identifier" };
+  readonly slot: Expression;
+  readonly valVar: string;
+  readonly okVar: string;
+  readonly initVar: string;
+  readonly paramName: string;
+  written: boolean;
+  readonly loopLocal: boolean;
+}
+
 /** Specialize a numeric `for` loop over one or more `Uint8Array` views
  * (including loops with guarded inner `for` loops such as Eratosthenes sieves)
  * into a typed top-level helper operating directly on `Uint8Array` and `number`.
@@ -4633,24 +4652,6 @@ export function specializeUint8ForLoop(
   if (outerStep <= 0) return undefined;
 
   // Track Uint8Array bindings and numeric scalar bindings.
-  interface U8ArrayInfo {
-    readonly binding: number;
-    readonly sample: Expression & { readonly kind: "identifier" };
-    readonly viewVar: string;
-    readonly paramName: string;
-  }
-  interface U8ScalarInfo {
-    readonly binding: number;
-    readonly sample: Expression & { readonly kind: "identifier" };
-    readonly slot: Expression;
-    readonly valVar: string;
-    readonly okVar: string;
-    readonly initVar: string;
-    readonly paramName: string;
-    written: boolean;
-    readonly loopLocal: boolean;
-  }
-
   const arrays = new Map<number, U8ArrayInfo>();
   const arrayList: U8ArrayInfo[] = [];
   const scalars = new Map<number, U8ScalarInfo>();
