@@ -20351,12 +20351,14 @@ function lowerScriptEntry(
                   [target, member(id("$errors"), "objectPrototype", span)],
                   span,
                 ),
-              fastFloat64ViewCall: (target, span) =>
-                runtimeCall(
+              fastFloat64ViewCall: (target, span) => {
+                usesIntrinsicCalls = true;
+                return runtimeCall(
                   "scriptFastFloat64View",
                   [target, id("$errors")],
                   span,
-                ),
+                );
+              },
               readFloat64ElementCall: (array, index, span) =>
                 runtimeCall("readFloat64Element", [array, index], span),
               writeFloat64ElementCall: (array, index, val, span) =>
