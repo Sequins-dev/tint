@@ -4705,8 +4705,9 @@ export function specializeUint8ForLoop(
     return info;
   }
 
-  const outerIvInfo = ensureScalar(outerIvNode, true);
-  if (outerIvInfo === undefined) return undefined;
+  const outerIvInfoMaybe = ensureScalar(outerIvNode, true);
+  if (outerIvInfoMaybe === undefined) return undefined;
+  const outerIvInfo: U8ScalarInfo = outerIvInfoMaybe;
 
   // Outer bound must be a read-only numeric scalar, a non-negative integer
   // literal, or `arr.length`.
@@ -4778,7 +4779,7 @@ export function specializeUint8ForLoop(
     if (e.kind === "identifier") {
       if (innerIvs.has(e.name)) return true;
       const slot = context.resolveLocalSlot(e, false);
-      return slot !== undefined && slot.binding === outerIvInfo?.binding;
+      return slot !== undefined && slot.binding === outerIvInfo.binding;
     }
     return false;
   }
@@ -4794,7 +4795,7 @@ export function specializeUint8ForLoop(
       const innerName = innerIvs.get(e.name);
       if (innerName !== undefined) return ident(innerName, e);
       const slot = context.resolveLocalSlot(e, false);
-      if (slot !== undefined && slot.binding === outerIvInfo?.binding) {
+      if (slot !== undefined && slot.binding === outerIvInfo.binding) {
         return ident(outerIvInfo.paramName, e);
       }
       return undefined;
@@ -4911,7 +4912,7 @@ export function specializeUint8ForLoop(
           if (op.kind !== "identifier") return undefined;
           if (innerIvs.has(op.name)) return undefined;
           const sc = ensureScalar(op, true);
-          if (sc === undefined || sc.binding === outerIvInfo?.binding)
+          if (sc === undefined || sc.binding === outerIvInfo.binding)
             return undefined;
           return exprStmt(
             assignExpr(
@@ -4955,7 +4956,7 @@ export function specializeUint8ForLoop(
           }
           if (target.kind === "identifier" && !innerIvs.has(target.name)) {
             const sc = ensureScalar(target, true);
-            if (sc === undefined || sc.binding === outerIvInfo?.binding)
+            if (sc === undefined || sc.binding === outerIvInfo.binding)
               return undefined;
             const rhs = rewriteNumericExpr(e.value);
             if (rhs === undefined) return undefined;
@@ -4970,7 +4971,7 @@ export function specializeUint8ForLoop(
           const target = unwrap(e.target);
           if (target.kind === "identifier" && !innerIvs.has(target.name)) {
             const sc = ensureScalar(target, true);
-            if (sc === undefined || sc.binding === outerIvInfo?.binding)
+            if (sc === undefined || sc.binding === outerIvInfo.binding)
               return undefined;
             const rhs = rewriteNumericExpr(e.value);
             if (rhs === undefined) return undefined;
@@ -5053,7 +5054,7 @@ export function specializeUint8ForLoop(
               innerStepExpr = rhs;
             } else if (rhs.kind === "identifier") {
               const slot = context.resolveLocalSlot(rhs, false);
-              if (slot !== undefined && slot.binding === outerIvInfo?.binding) {
+              if (slot !== undefined && slot.binding === outerIvInfo.binding) {
                 innerStepExpr = ident(outerIvInfo.paramName, rhs);
                 needsOuterIvPositive = true;
               }

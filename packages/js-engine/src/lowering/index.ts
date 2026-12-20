@@ -671,22 +671,24 @@ function numericLeafExpression(
         )
       );
     }
-    case "conditional":
+    case "conditional": {
+      const test = node.test;
       return (
-        node.test.kind === "binary" &&
-        (node.test.operator === "<" ||
-          node.test.operator === "<=" ||
-          node.test.operator === ">" ||
-          node.test.operator === ">=" ||
-          node.test.operator === "===" ||
-          node.test.operator === "!==" ||
-          node.test.operator === "==" ||
-          node.test.operator === "!=") &&
-        numericLeafExpression(node.test.left, bindings) &&
-        numericLeafExpression(node.test.right, bindings) &&
+        test.kind === "binary" &&
+        (test.operator === "<" ||
+          test.operator === "<=" ||
+          test.operator === ">" ||
+          test.operator === ">=" ||
+          test.operator === "===" ||
+          test.operator === "!==" ||
+          test.operator === "==" ||
+          test.operator === "!=") &&
+        numericLeafExpression(test.left, bindings) &&
+        numericLeafExpression(test.right, bindings) &&
         numericLeafExpression(node.consequent, bindings) &&
         numericLeafExpression(node.alternate, bindings)
       );
+    }
     default:
       return false;
   }
@@ -6048,14 +6050,9 @@ function lowerScriptEntry(
     source: readonly Parameter[],
     body: Expression | BlockStatement,
     span: Span,
-    selfName: string | undefined,
+    selfName: string,
   ): { readonly callee: Expression; readonly selfBinding: number } | undefined {
-    if (
-      selfName === undefined ||
-      body.kind !== "block" ||
-      body.statements.length === 0
-    )
-      return undefined;
+    if (body.kind !== "block" || body.statements.length === 0) return undefined;
     const finish = body.statements[body.statements.length - 1];
     if (finish?.kind !== "return" || finish.expression === undefined)
       return undefined;
@@ -6094,11 +6091,9 @@ function lowerScriptEntry(
           scanExpr(expr.alternate);
           return;
         case "call": {
-          if (
-            expr.callee.kind === "identifier" &&
-            expr.callee.name === selfName
-          ) {
-            const refBinding = fixedCellReferences.get(expr.callee.start);
+          const callee = expr.callee;
+          if (callee.kind === "identifier" && callee.name === selfName) {
+            const refBinding = fixedCellReferences.get(callee.start);
             if (
               refBinding === undefined ||
               !fixedCellIndices.has(refBinding) ||
@@ -6144,7 +6139,8 @@ function lowerScriptEntry(
       }
     }
     scanStmt(body);
-    if (!valid || selfCalls === 0 || selfBinding === undefined)
+    const resolvedSelfBinding = selfBinding;
+    if (!valid || selfCalls === 0 || resolvedSelfBinding === undefined)
       return undefined;
 
     const helperName = "__tint_spec_rec_" + serial++;
@@ -6171,7 +6167,10 @@ function lowerScriptEntry(
       returnType: named("number"),
       body: rewrittenBody,
     });
-    return { callee: id(helperName, span), selfBinding };
+    return {
+      callee: id(helperName, span),
+      selfBinding: resolvedSelfBinding,
+    };
   }
   /** Rewrite a pure numeric return expression (parameters + numeric literals
    * and arithmetic/bitwise ops) by substituting parameter names with narrowed
@@ -13874,8 +13873,10 @@ function lowerScriptEntry(
       options.resultType === undefined
         ? numericLoopImplementation(parameters, body, span)
         : undefined;
+    const selfDeclarationName = options.selfDeclarationName;
     const numericRecursive =
       numericLoopBody === undefined &&
+      selfDeclarationName !== undefined &&
       !compactResults &&
       !raw &&
       !suspending &&
@@ -13891,7 +13892,7 @@ function lowerScriptEntry(
             parameters,
             body,
             span,
-            options.selfDeclarationName,
+            selfDeclarationName,
           )
         : undefined;
     const numericImplementation =
