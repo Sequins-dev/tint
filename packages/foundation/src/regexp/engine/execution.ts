@@ -4,9 +4,9 @@ import type {
   RegExpProgram,
   MatchResult,
   CaptureRange,
+  CompiledClassEntry,
 } from "./model.ts";
 import {
-  readCharacter,
   matchText,
   lineTerminator,
   wordCharacter,
@@ -15,23 +15,56 @@ import {
   orderedEnds,
   type WorkBudget,
 } from "./characters.ts";
-interface Frame {
-  readonly pc: number;
-  readonly position: number;
-  readonly captures: number[];
-  readonly counts: number[];
-  readonly starts: number[];
-  readonly repeatMinimum: number | undefined;
-}
 interface RunResult {
   readonly kind: "match" | "no-match" | "limit";
   readonly position: number;
-  readonly captures: number[];
+  readonly captures: Uint32Array;
 }
-function filled(length: number, value: number): number[] {
-  const result: number[] = [];
-  for (let i = 0; i < length; i++) result.push(value);
-  return result;
+const NONE = 0xffffffff;
+function matchClassNonAscii(
+  entries: readonly CompiledClassEntry[],
+  inverted: boolean,
+  ignoreCase: boolean,
+  value: number,
+  unicode: boolean,
+  unicodeSets: boolean,
+): boolean {
+  let matches = false;
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    if (item === undefined) throw "REGEXP_CLASS_INVARIANT";
+    if (entryMatches(item, value, ignoreCase, unicode, unicodeSets)) {
+      matches = true;
+      break;
+    }
+  }
+  return inverted ? !matches : matches;
+}
+function stepBack(
+  input: string,
+  position: number,
+  direction: number,
+  unicode: boolean,
+): number {
+  if (direction > 0) {
+    if (position <= 0) return -1;
+    let end = position - 1;
+    if (unicode && end > 0) {
+      const value = input.charCodeAt(end);
+      if (value >= 56320 && value <= 57343) {
+        const lead = input.charCodeAt(end - 1);
+        if (lead >= 55296 && lead <= 56319) end--;
+      }
+    }
+    return end;
+  }
+  if (position >= input.length) return -1;
+  if (unicode) {
+    const value = input.codePointAt(position);
+    if (value === undefined) return -1;
+    return position + (value > 65535 ? 2 : 1);
+  }
+  return position + 1;
 }
 function consumeUnit(
   instruction: Instruction,
@@ -54,78 +87,216 @@ function consumeUnit(
     if (ends.length > 1) throw "REGEXP_SINGLE_CHARACTER_INVARIANT";
     return ends[0] ?? -1;
   }
-  const character = readCharacter(input, position, direction, unicode);
-  if (character === undefined) return -1;
-  let matches = false;
-  if (instruction.kind === "character")
-    matches = equalCharacter(
-      character.value,
-      instruction.value,
-      instruction.ignoreCase,
-      unicode,
-    );
-  else if (instruction.kind === "dot")
-    matches = instruction.dotAll || !lineTerminator(character.value);
-  else if (instruction.kind === "class") {
-    for (const item of instruction.entries) {
-      if (item === undefined) throw "REGEXP_CLASS_INVARIANT";
-      if (
-        entryMatches(
-          item,
-          character.value,
-          instruction.ignoreCase,
-          unicode,
-          unicodeSets,
-        )
-      ) {
-        matches = true;
-        break;
+  let value = 0;
+  let end = 0;
+  if (direction > 0) {
+    if (position >= input.length) return -1;
+    if (unicode) {
+      const cp = input.codePointAt(position);
+      if (cp === undefined) return -1;
+      value = cp;
+      end = position + (cp > 65535 ? 2 : 1);
+    } else {
+      value = input.charCodeAt(position);
+      end = position + 1;
+    }
+  } else {
+    if (position <= 0) return -1;
+    end = position - 1;
+    value = input.charCodeAt(end);
+    if (unicode && value >= 56320 && value <= 57343 && end > 0) {
+      const lead = input.charCodeAt(end - 1);
+      if (lead >= 55296 && lead <= 56319) {
+        value = (lead - 55296) * 1024 + value - 56320 + 65536;
+        end--;
       }
     }
-    if (instruction.inverted) matches = !matches;
+  }
+  let matches = false;
+  if (instruction.kind === "character")
+    matches = instruction.ignoreCase
+      ? equalCharacter(value, instruction.value, true, unicode)
+      : value === instruction.value;
+  else if (instruction.kind === "dot")
+    matches = instruction.dotAll || !lineTerminator(value);
+  else if (instruction.kind === "class") {
+    matches =
+      value < 128
+        ? instruction.ascii[value] !== 0
+        : matchClassNonAscii(
+            instruction.entries,
+            instruction.inverted,
+            instruction.ignoreCase,
+            value,
+            unicode,
+            unicodeSets,
+          );
   } else throw "REGEXP_SINGLE_CHARACTER_INVARIANT";
-  return matches ? character.end : -1;
+  return matches ? end : -1;
+}
+/** Tight single-character repetition loop kept outside `run()` so the main VM
+ * dispatch CFG stays compact. Writes `[position, minimum]` into `out` and
+ * returns the matched count (or -1 if the work budget was exhausted). */
+function matchRepeatUnit(
+  body: Instruction,
+  input: string,
+  position: number,
+  minCount: number,
+  maxCount: number,
+  direction: number,
+  unicode: boolean,
+  unicodeSets: boolean,
+  budget: WorkBudget,
+  out: Uint32Array,
+): number {
+  const inputLength = input.length;
+  let count = 0;
+  let minimum = position;
+  if (!unicode && direction > 0 && body.kind === "class") {
+    const ascii = body.ascii;
+    const entries = body.entries;
+    const inverted = body.inverted;
+    const ignoreCase = body.ignoreCase;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      const code = input.charCodeAt(position);
+      const matched =
+        code < 128
+          ? ascii[code] !== 0
+          : matchClassNonAscii(
+              entries,
+              inverted,
+              ignoreCase,
+              code,
+              false,
+              false,
+            );
+      if (!matched) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else if (!unicode && direction > 0 && body.kind === "character") {
+    const target = body.value;
+    const ignoreCase = body.ignoreCase;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      const code = input.charCodeAt(position);
+      const matched = ignoreCase
+        ? equalCharacter(code, target, true, false)
+        : code === target;
+      if (!matched) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else if (!unicode && direction > 0 && body.kind === "dot") {
+    const dotAll = body.dotAll;
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (position >= inputLength) break;
+      if (!dotAll && lineTerminator(input.charCodeAt(position))) break;
+      position++;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  } else {
+    while (count < maxCount) {
+      if (--budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      const end = consumeUnit(
+        body,
+        input,
+        position,
+        direction,
+        unicode,
+        unicodeSets,
+        budget,
+      );
+      if (budget.remaining < 0) {
+        out[0] = position;
+        return -1;
+      }
+      if (end < 0) break;
+      position = end;
+      count++;
+      if (count === minCount) minimum = position;
+    }
+  }
+  out[0] = position;
+  out[1] = minimum;
+  return count;
 }
 function run(
   program: RegExpProgram,
   input: string,
   entry: number,
   initialPosition: number,
-  initialCaptures: number[],
+  initialCaptures: Uint32Array,
+  capLen: number,
   direction: number,
   budget: WorkBudget,
 ): RunResult {
-  let pc = entry,
-    position = initialPosition,
-    captures = initialCaptures,
-    counts = filled(program.repeats, 0),
-    starts = filled(program.repeats, -1);
-  const stack: Frame[] = [],
-    unicode = program.flags.unicode || program.flags.unicodeSets;
-  function push(
-    next: number,
-    end: number,
-    repeatMinimum: number | undefined = undefined,
-  ): void {
-    stack.push({
-      pc: next,
-      position: end,
-      captures: captures.slice(),
-      counts: counts.slice(),
-      starts: starts.slice(),
-      repeatMinimum,
-    });
+  const instructions = program.instructions;
+  const inputLength = input.length;
+  const repeats = program.repeats;
+  const unicode = program.flags.unicode || program.flags.unicodeSets;
+  const unicodeSets = program.flags.unicodeSets;
+  const fastForward = !unicode && direction > 0;
+  let pc = entry;
+  let position = initialPosition;
+  let captures = initialCaptures;
+  const counts = repeats > 0 ? new Uint32Array(repeats) : undefined;
+  const starts = repeats > 0 ? new Uint32Array(repeats) : undefined;
+  if (starts !== undefined) {
+    for (let i = 0; i < repeats; i++) starts[i] = NONE;
+  }
+  const repeatOut = new Uint32Array(2);
+  const frameStride = 3 + capLen + repeats * 2;
+  let frameData = new Uint32Array(0);
+  let frameTop = 0;
+  function push(next: number, end: number, repeatMinimum: number): void {
+    const needed = frameTop + frameStride;
+    if (needed > frameData.length) {
+      const nextCap = Math.max(frameData.length * 2, frameStride * 8, needed);
+      const nextData = new Uint32Array(nextCap);
+      if (frameTop > 0) nextData.set(frameData);
+      frameData = nextData;
+    }
+    let offset = frameTop;
+    frameData[offset++] = next;
+    frameData[offset++] = end;
+    frameData[offset++] = repeatMinimum;
+    for (let i = 0; i < capLen; i++) frameData[offset++] = captures[i] ?? NONE;
+    if (counts !== undefined && starts !== undefined) {
+      for (let i = 0; i < repeats; i++) frameData[offset++] = counts[i] ?? 0;
+      for (let i = 0; i < repeats; i++) frameData[offset++] = starts[i] ?? NONE;
+    }
+    frameTop = offset;
   }
   while (true) {
     if (--budget.remaining < 0) return { kind: "limit", position, captures };
-    const instruction = program.instructions[pc];
+    const instruction = instructions[pc];
     if (instruction === undefined) throw "REGEXP_INSTRUCTION_INVARIANT";
     let failed = false;
     switch (instruction.kind) {
       case "accept":
         return { kind: "match", position, captures };
       case "split":
-        push(instruction.second, position);
+        push(instruction.second, position, NONE);
         pc = instruction.first;
         break;
       case "save":
@@ -141,7 +312,7 @@ function run(
           position,
           direction,
           unicode,
-          program.flags.unicodeSets,
+          unicodeSets,
           budget,
         );
         if (end < 0) failed = true;
@@ -171,7 +342,7 @@ function run(
         for (let i = ends.length - 1; i > 0; i--) {
           const end = ends[i];
           if (end === undefined) throw "REGEXP_ENDPOINT_INVARIANT";
-          push(instruction.next, end);
+          push(instruction.next, end, NONE);
         }
         position = first;
         pc = instruction.next;
@@ -186,7 +357,7 @@ function run(
               lineTerminator(input.charCodeAt(position - 1)));
         else if (instruction.assertion === "end")
           matches =
-            position === input.length ||
+            position === inputLength ||
             (instruction.multiline &&
               lineTerminator(input.charCodeAt(position)));
         else {
@@ -214,7 +385,7 @@ function run(
           if (capture === undefined) throw "REGEXP_CAPTURE_INVARIANT";
           const a = captures[capture * 2],
             b = captures[capture * 2 + 1];
-          if (a !== undefined && b !== undefined && a >= 0 && b >= 0) {
+          if (a !== undefined && b !== undefined && a !== NONE && b !== NONE) {
             start = a;
             end = b;
             break;
@@ -241,61 +412,55 @@ function run(
         break;
       }
       case "repeat-unit": {
-        const body = program.instructions[instruction.body];
+        const body = instructions[instruction.body];
         if (body === undefined) throw "REGEXP_SINGLE_CHARACTER_INVARIANT";
-        let count = 0,
-          minimum = position;
-        while (count < instruction.max) {
-          if (--budget.remaining < 0)
-            return { kind: "limit", position, captures };
-          const end = consumeUnit(
-            body,
-            input,
-            position,
-            direction,
-            unicode,
-            program.flags.unicodeSets,
-            budget,
-          );
-          if (budget.remaining < 0)
-            return { kind: "limit", position, captures };
-          if (end < 0) break;
-          position = end;
-          count++;
-          if (count === instruction.min) minimum = position;
-        }
+        const count = matchRepeatUnit(
+          body,
+          input,
+          position,
+          instruction.min,
+          instruction.max,
+          direction,
+          unicode,
+          unicodeSets,
+          budget,
+          repeatOut,
+        );
+        position = repeatOut[0] ?? position;
+        if (count < 0) return { kind: "limit", position, captures };
         if (count < instruction.min) failed = true;
         else {
           if (count > instruction.min) {
-            const previous = readCharacter(
-              input,
-              position,
-              -direction,
-              unicode,
-            );
-            if (previous === undefined) throw "REGEXP_REPEAT_INVARIANT";
-            push(instruction.next, previous.end, minimum);
+            const prevEnd = fastForward
+              ? position - 1
+              : stepBack(input, position, direction, unicode);
+            if (prevEnd < 0) throw "REGEXP_REPEAT_INVARIANT";
+            push(instruction.next, prevEnd, repeatOut[1] ?? position);
           }
           pc = instruction.next;
         }
         break;
       }
       case "repeat-enter":
+        if (counts === undefined || starts === undefined)
+          throw "REGEXP_REPEAT_INVARIANT";
         counts[instruction.slot] = 0;
-        starts[instruction.slot] = -1;
+        starts[instruction.slot] = NONE;
         pc = instruction.next;
         break;
       case "repeat-body":
+        if (starts === undefined) throw "REGEXP_REPEAT_INVARIANT";
         starts[instruction.slot] = position;
         for (const capture of instruction.captures) {
           if (capture === undefined) throw "REGEXP_CAPTURE_INVARIANT";
-          captures[capture * 2] = -1;
-          captures[capture * 2 + 1] = -1;
+          captures[capture * 2] = NONE;
+          captures[capture * 2 + 1] = NONE;
         }
         pc = instruction.next;
         break;
       case "repeat": {
-        const count = counts[instruction.slot];
+        const count =
+          counts === undefined ? undefined : counts[instruction.slot];
         if (count === undefined) throw "REGEXP_REPEAT_INVARIANT";
         if (count < instruction.min) pc = instruction.body;
         else if (count >= instruction.max) pc = instruction.exit;
@@ -303,12 +468,15 @@ function run(
           push(
             instruction.greedy ? instruction.exit : instruction.body,
             position,
+            NONE,
           );
           pc = instruction.greedy ? instruction.body : instruction.exit;
         }
         break;
       }
       case "repeat-end": {
+        if (counts === undefined || starts === undefined)
+          throw "REGEXP_REPEAT_INVARIANT";
         const count = counts[instruction.slot];
         if (count === undefined) throw "REGEXP_REPEAT_INVARIANT";
         if (position === starts[instruction.slot] && count >= instruction.min)
@@ -320,12 +488,15 @@ function run(
         break;
       }
       case "look": {
+        const savedCaptures = new Uint32Array(capLen);
+        for (let i = 0; i < capLen; i++) savedCaptures[i] = captures[i] ?? NONE;
         const result = run(
           program,
           input,
           instruction.entry,
           position,
-          captures.slice(),
+          savedCaptures,
+          capLen,
           instruction.behind ? -1 : 1,
           budget,
         );
@@ -340,38 +511,29 @@ function run(
     }
     if (failed) {
       if (budget.remaining < 0) return { kind: "limit", position, captures };
-      const frame = stack.pop();
-      if (frame === undefined) return { kind: "no-match", position, captures };
-      pc = frame.pc;
-      position = frame.position;
-      if (
-        frame.repeatMinimum !== undefined &&
-        frame.position !== frame.repeatMinimum
-      ) {
-        const previous = readCharacter(
-          input,
-          frame.position,
-          -direction,
-          unicode,
-        );
-        if (previous === undefined) throw "REGEXP_REPEAT_INVARIANT";
-        // The checkpoint stays immutable while later instructions change captures
-        // and enclosing repetition counters on each alternative.
-        stack.push({
-          pc: frame.pc,
-          position: previous.end,
-          captures: frame.captures,
-          counts: frame.counts,
-          starts: frame.starts,
-          repeatMinimum: frame.repeatMinimum,
-        });
-        captures = frame.captures.slice();
-        counts = frame.counts.slice();
-        starts = frame.starts.slice();
+      if (frameTop === 0) return { kind: "no-match", position, captures };
+      const base = frameTop - frameStride;
+      pc = frameData[base] ?? 0;
+      position = frameData[base + 1] ?? 0;
+      const repeatMinimum = frameData[base + 2] ?? NONE;
+      let offset = base + 3;
+      for (let i = 0; i < capLen; i++)
+        captures[i] = frameData[offset++] ?? NONE;
+      if (counts !== undefined && starts !== undefined) {
+        for (let i = 0; i < repeats; i++) counts[i] = frameData[offset++] ?? 0;
+        for (let i = 0; i < repeats; i++)
+          starts[i] = frameData[offset++] ?? NONE;
+      }
+      if (repeatMinimum !== NONE && position !== repeatMinimum) {
+        const prevEnd = fastForward
+          ? position - 1
+          : stepBack(input, position, direction, unicode);
+        if (prevEnd < 0) throw "REGEXP_REPEAT_INVARIANT";
+        // Update the checkpoint in place while later instructions mutate
+        // captures and enclosing repetition counters on each alternative.
+        frameData[base + 1] = prevEnd;
       } else {
-        captures = frame.captures;
-        counts = frame.counts;
-        starts = frame.starts;
+        frameTop = base;
       }
     }
   }
@@ -437,7 +599,7 @@ export function executeRegExp(
     }
   }
   const captureSlots = (program.captures + 1) * 2;
-  const captureScratch = filled(captureSlots, -1);
+  const captureScratch = new Uint32Array(captureSlots);
   let firstIteration = true;
   while (position <= input.length) {
     if (!firstIteration && firstLiteralChar !== "") {
@@ -454,13 +616,14 @@ export function executeRegExp(
       }
     }
     firstIteration = false;
-    for (let i = 0; i < captureSlots; i++) captureScratch[i] = -1;
+    for (let i = 0; i < captureSlots; i++) captureScratch[i] = NONE;
     const result = run(
       program,
       input,
       program.entry,
       position,
       captureScratch,
+      captureSlots,
       1,
       budget,
     );
@@ -477,7 +640,7 @@ export function executeRegExp(
         const from = result.captures[i * 2],
           to = result.captures[i * 2 + 1];
         captures.push(
-          from === undefined || to === undefined || from < 0 || to < 0
+          from === undefined || to === undefined || from === NONE || to === NONE
             ? undefined
             : { start: from, end: to },
         );
@@ -488,9 +651,13 @@ export function executeRegExp(
       };
     }
     if (sticky || anchoredStart || position === input.length) break;
-    const character = readCharacter(input, position, 1, unicode);
-    if (character === undefined) break;
-    position = character.end;
+    if (unicode) {
+      const cp = input.codePointAt(position);
+      if (cp === undefined) break;
+      position += cp > 65535 ? 2 : 1;
+    } else {
+      position++;
+    }
   }
   return { kind: "no-match" };
 }

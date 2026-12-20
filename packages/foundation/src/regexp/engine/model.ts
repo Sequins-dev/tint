@@ -36,6 +36,7 @@ export type Instruction =
       readonly ignoreCase: boolean;
       readonly entries: readonly CompiledClassEntry[];
       readonly inverted: boolean;
+      readonly ascii: Uint8Array;
       readonly next: number;
     }
   | {

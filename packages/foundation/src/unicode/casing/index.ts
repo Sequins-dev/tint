@@ -226,6 +226,14 @@ function convertShort(text: string, upper: boolean): string {
       }
       continue;
     }
+    if (
+      (point >= 0x2e00 && point <= 0xa63f) ||
+      (point >= 0xac00 && point <= 0xd7ff) ||
+      (point >= 0x2000 && point <= 0x20ff)
+    ) {
+      offset++;
+      continue;
+    }
     let next = offset + 1;
     // Batch consecutive non-ASCII BMP single-unit mappings (e.g. Greek words
     // like "ΌΣΟΣ" -> "όσος") into a single String.fromCharCode allocation.
@@ -379,6 +387,14 @@ function convert(text: string, upper: boolean): string {
       } else {
         offset++;
       }
+      continue;
+    }
+    if (
+      (point >= 0x2e00 && point <= 0xa63f) ||
+      (point >= 0xac00 && point <= 0xd7ff) ||
+      (point >= 0x2000 && point <= 0x20ff)
+    ) {
+      offset++;
       continue;
     }
     let next = offset + 1;

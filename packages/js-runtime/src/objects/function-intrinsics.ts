@@ -190,11 +190,27 @@ export function installFunctionIntrinsics(
   );
   realm.functionCall = call;
   realm.functionApply = apply;
+  const emptyCallArgs: readonly unknown[] = [];
   function forwardCall(
     receiver: unknown,
     args: readonly unknown[],
     applying: boolean,
   ): ObjectCallDispatch<ScriptPropertyKey, unknown> {
+    if (!applying) {
+      const target = callable(receiver);
+      const count = args.length;
+      const values: readonly unknown[] =
+        count <= 1
+          ? emptyCallArgs
+          : count === 2
+            ? [args[1]]
+            : count === 3
+              ? [args[1], args[2]]
+              : count === 4
+                ? [args[1], args[2], args[3]]
+                : args.slice(1);
+      return { kind: "call", target, receiver: args[0], arguments: values };
+    }
     let step: ObjectCallDispatch<ScriptPropertyKey, unknown> | undefined =
       undefined;
     // Validate the callee and read the array-like arguments in the builtin's
@@ -202,11 +218,10 @@ export function installFunctionIntrinsics(
     realm.executionContext.run((): unknown => {
       const target = callable(receiver);
       const list = args[1];
-      const values = applying
-        ? list === undefined || list === null
-          ? []
-          : arrayLikeValues(list, realm, hooks)
-        : args.slice(1);
+      const values =
+        list === undefined || list === null
+          ? emptyCallArgs
+          : arrayLikeValues(list, realm, hooks);
       step = { kind: "call", target, receiver: args[0], arguments: values };
       return undefined;
     });
