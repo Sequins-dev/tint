@@ -4830,13 +4830,18 @@ export function specializeUint8ForLoop(
         if (arr === undefined) return undefined;
         const idx = rewriteNumericExpr(e.index);
         if (idx === undefined) return undefined;
-        return {
-          ...spanOf(e),
-          kind: "index",
-          object: ident(arr.paramName, obj),
-          index: idx,
-          optional: false,
-        };
+        return binaryExpr(
+          "??",
+          {
+            ...spanOf(e),
+            kind: "index",
+            object: ident(arr.paramName, obj),
+            index: idx,
+            optional: false,
+          },
+          numLiteral(0, e),
+          e,
+        );
       }
       case "unary": {
         if (e.operator !== "-" && e.operator !== "+" && e.operator !== "~")
