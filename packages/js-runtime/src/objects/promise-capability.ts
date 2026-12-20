@@ -1,5 +1,10 @@
-import type { PromiseResolvingFunctions } from "../promises/index.ts";
 import {
+  createFulfilledPromiseRecord,
+  type PromiseResolvingFunctions,
+} from "../promises/index.ts";
+import {
+  createObject,
+  ensureExoticSlots,
   exoticSlots,
   type OrdinaryObject,
   type ObjectHooks,
@@ -107,6 +112,18 @@ export function promiseResolve(
       hooks,
     );
     if (hooks.sameValue(actual, constructor)) return value;
+  }
+  if (
+    constructor === realm.promiseConstructor &&
+    !realm.agent.asyncHooksActive &&
+    promise === undefined
+  ) {
+    const resolved = createObject<ScriptPropertyKey, unknown>(
+      realm.promisePrototype,
+    );
+    ensureExoticSlots(resolved).internalPromiseData =
+      createFulfilledPromiseRecord<unknown>(resolved, value);
+    return resolved;
   }
   const capability = newPromiseCapability(constructor, realm, hooks);
   capability.resolve(value);

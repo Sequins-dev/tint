@@ -26,6 +26,7 @@ export interface NumericLoopSpecContext {
     ident: Expression & { readonly kind: "identifier" },
   ) => Expression;
   readonly viewObjectValueCall: (target: Expression, span: Span) => Expression;
+  readonly fastFloat64ViewCall: (target: Expression, span: Span) => Expression;
   readonly lowerGeneralLoopTail: (
     innerFor: Statement & { readonly kind: "for" },
     outerUpdate: Expression | undefined,
@@ -3493,28 +3494,9 @@ export function specializeNumericForLoop(
   }
 
   // Build fast-path inner block (inside all array-elements & scalar-number
-  // guards).
+  // guards). `$specRaw` (`Float64Array`) and `$specCount` (`number`) are
+  // already bound and narrowed in the enclosing preamble.
   const inner: Statement[] = [];
-  for (const arr of arrayList) {
-    if (arr === undefined) throw "NUMERIC_LOOP_ARRAY_INVARIANT";
-    inner.push(
-      varDecl(
-        "const",
-        arr.rawName,
-        memberExpr(ident(arr.elName, node), "numbers", node),
-        node,
-      ),
-    );
-    inner.push(
-      varDecl(
-        "const",
-        arr.countName,
-        memberExpr(ident(arr.elName, node), "numberCount", node),
-        node,
-        namedType("number", node),
-      ),
-    );
-  }
   for (const scalar of scalarList) {
     if (scalar === undefined) throw "NUMERIC_LOOP_SCALAR_INVARIANT";
     if (scalar.defBeforeUse) {
@@ -4347,7 +4329,7 @@ export function specializeNumericForLoop(
   );
 
   // Build combined scalar & count & distinctness condition inside nested
-  // `if (arrEl !== undefined)` guards (narrowing each ArrayElements cleanly).
+  // `if (arrRaw !== undefined)` guards (narrowing each Float64Array cleanly).
   let guardCond: Expression | undefined = undefined;
   function addGuard(expr: Expression): void {
     guardCond =
@@ -4356,17 +4338,12 @@ export function specializeNumericForLoop(
   for (const arr of arrayList) {
     if (arr === undefined) throw "NUMERIC_LOOP_ARRAY_INVARIANT";
     addGuard(
-      binaryExpr(
-        ">",
-        memberExpr(ident(arr.elName, node), "numberCount", node),
-        numLiteral(0, node),
-        node,
-      ),
+      binaryExpr(">", ident(arr.countName, node), numLiteral(0, node), node),
     );
     addGuard(
       binaryExpr(
         "<=",
-        memberExpr(ident(arr.elName, node), "numberCount", node),
+        ident(arr.countName, node),
         numLiteral(2147483647, node),
         node,
       ),
@@ -4374,12 +4351,8 @@ export function specializeNumericForLoop(
     addGuard(
       binaryExpr(
         "<=",
-        memberExpr(ident(arr.elName, node), "numberCount", node),
-        memberExpr(
-          memberExpr(ident(arr.elName, node), "numbers", node),
-          "length",
-          node,
-        ),
+        ident(arr.countName, node),
+        memberExpr(ident(arr.rawName, node), "length", node),
         node,
       ),
     );
@@ -4391,6 +4364,22 @@ export function specializeNumericForLoop(
         bArr = arrays.get(pair.second);
       if (aArr === undefined || bArr === undefined)
         throw "NUMERIC_LOOP_DISTINCT_INVARIANT";
+      addGuard(
+        binaryExpr(
+          "!==",
+          ident(aArr.elName, node),
+          ident("undefined", node),
+          node,
+        ),
+      );
+      addGuard(
+        binaryExpr(
+          "!==",
+          ident(bArr.elName, node),
+          ident("undefined", node),
+          node,
+        ),
+      );
       addGuard(
         binaryExpr(
           "!==",
@@ -4417,7 +4406,7 @@ export function specializeNumericForLoop(
     guarded = ifStmt(
       binaryExpr(
         "!==",
-        ident(arr.elName, node),
+        ident(arr.rawName, node),
         ident("undefined", node),
         node,
       ),
@@ -4427,7 +4416,8 @@ export function specializeNumericForLoop(
     );
   }
 
-  // Emit preamble: `$specDone = false`, array element views, scalar checks.
+  // Emit preamble: `$specDone = false`, array element views (dense JS Array
+  // or ordinary Float64Array), scalar checks.
   const result: Statement[] = [
     varDecl(
       "let",
@@ -4449,6 +4439,68 @@ export function specializeNumericForLoop(
           arr.sample,
         ),
         arr.sample,
+      ),
+    );
+    result.push(
+      varDecl(
+        "const",
+        arr.rawName,
+        {
+          ...spanOf(arr.sample),
+          kind: "conditional",
+          test: binaryExpr(
+            "!==",
+            ident(arr.elName, arr.sample),
+            ident("undefined", arr.sample),
+            arr.sample,
+          ),
+          consequent: memberExpr(
+            ident(arr.elName, arr.sample),
+            "numbers",
+            arr.sample,
+          ),
+          alternate: context.fastFloat64ViewCall(generalVal, arr.sample),
+        },
+        arr.sample,
+      ),
+    );
+    result.push(
+      varDecl(
+        "const",
+        arr.countName,
+        {
+          ...spanOf(arr.sample),
+          kind: "conditional",
+          test: binaryExpr(
+            "!==",
+            ident(arr.elName, arr.sample),
+            ident("undefined", arr.sample),
+            arr.sample,
+          ),
+          consequent: memberExpr(
+            ident(arr.elName, arr.sample),
+            "numberCount",
+            arr.sample,
+          ),
+          alternate: {
+            ...spanOf(arr.sample),
+            kind: "conditional",
+            test: binaryExpr(
+              "!==",
+              ident(arr.rawName, arr.sample),
+              ident("undefined", arr.sample),
+              arr.sample,
+            ),
+            consequent: memberExpr(
+              ident(arr.rawName, arr.sample),
+              "length",
+              arr.sample,
+            ),
+            alternate: numLiteral(0, arr.sample),
+          },
+        },
+        arr.sample,
+        namedType("number", arr.sample),
       ),
     );
   }

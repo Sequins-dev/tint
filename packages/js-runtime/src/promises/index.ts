@@ -76,6 +76,21 @@ export function createPromiseRecord<Value>(
     triggerAsyncId: 0,
   };
 }
+export function createFulfilledPromiseRecord<Value>(
+  promise: Value,
+  value: Value,
+): PromiseRecord<Value> {
+  return {
+    promise,
+    state: "fulfilled",
+    result: value,
+    fulfillReactions: undefined,
+    rejectReactions: undefined,
+    handled: false,
+    asyncId: 0,
+    triggerAsyncId: 0,
+  };
+}
 export function createResolvingFunctions<Value>(
   promise: PromiseRecord<Value>,
   hooks: PromiseHooks<Value>,
