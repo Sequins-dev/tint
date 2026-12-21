@@ -131,10 +131,7 @@ function nameOf(input: unknown): string {
 function valueOf(input: unknown): string {
   const raw = typeof input === "string" ? input : String(input);
   const len = raw.length;
-  for (let i = 0; i < len; i++) {
-    const code = raw.charCodeAt(i);
-    if (code > 255) throwByteStringError(i, code);
-  }
+  if (len === 0) return raw;
   let start = 0;
   while (start < len) {
     const c = raw.charCodeAt(start);
@@ -148,8 +145,9 @@ function valueOf(input: unknown): string {
     else break;
   }
   for (let i = start; i < end; i++) {
-    const byte = raw.charCodeAt(i);
-    if (byte === 0 || byte === 10 || byte === 13)
+    const code = raw.charCodeAt(i);
+    if (code > 255) throwByteStringError(i, code);
+    if (code === 0 || code === 10 || code === 13)
       throw new TypeError("Invalid header value");
   }
   return start === 0 && end === len ? raw : raw.slice(start, end);
@@ -280,6 +278,7 @@ function isNoCorsSafelistedRequestHeader(key: string, value: string): boolean {
 export class Headers implements Iterable<Entry> {
   readonly #entries = new Map<string, string[]>();
   #guard: HeadersGuard = "none";
+  #version = 0;
   constructor(init?: HeadersInit) {
     if (init === undefined) return;
     if (typeof init !== "object" || init === null)
@@ -287,19 +286,28 @@ export class Headers implements Iterable<Entry> {
         "Headers constructor: Argument 1 cannot be converted to a sequence or record.",
       );
     if (Array.isArray(init)) {
+      const entries = this.#entries;
       for (let i = 0; i < init.length; i++) {
         const pair: unknown = init[i];
         if (Array.isArray(pair)) {
           if (pair.length !== 2)
             throw new TypeError("Expected a header name and value");
-          this.append(String(pair[0]), String(pair[1]));
+          const key = nameOf(pair[0]);
+          const field = valueOf(pair[1]);
+          const current = entries.get(key);
+          if (current === undefined) entries.set(key, [field]);
+          else current.push(field);
         } else {
           if (!isIterableObject(pair))
             throw new TypeError("Expected a header name and value");
           const items = Array.from(pair);
           if (items.length !== 2)
             throw new TypeError("Expected a header name and value");
-          this.append(String(items[0]), String(items[1]));
+          const key = nameOf(items[0]);
+          const field = valueOf(items[1]);
+          const current = entries.get(key);
+          if (current === undefined) entries.set(key, [field]);
+          else current.push(field);
         }
       }
       return;
@@ -346,50 +354,57 @@ export class Headers implements Iterable<Entry> {
       }
     }
   }
-  #requireMutable(): void {
-    if (this.#guard === "immutable") throw new TypeError("immutable");
-  }
   append(name: string, value: string): void {
     requireArgs("Headers.append", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
-    this.#requireMutable();
-    if (this.#guard === "request" && isForbiddenRequestHeader(key, field)) {
-      return;
+    const guard = this.#guard;
+    if (guard === "immutable") throw new TypeError("immutable");
+    const entries = this.#entries;
+    if (guard !== "none") {
+      if (guard === "request" && isForbiddenRequestHeader(key, field)) {
+        return;
+      }
+      if (guard === "request-no-cors") {
+        const existing = entries.get(key);
+        const combined =
+          existing !== undefined && existing.length > 0
+            ? existing.join(", ") + ", " + field
+            : field;
+        if (!isNoCorsSafelistedRequestHeader(key, combined)) return;
+      }
     }
-    if (this.#guard === "request-no-cors") {
-      const existing = this.#entries.get(key);
-      const combined =
-        existing !== undefined && existing.length > 0
-          ? existing.join(", ") + ", " + field
-          : field;
-      if (!isNoCorsSafelistedRequestHeader(key, combined)) return;
-    }
-    const current = this.#entries.get(key);
-    if (current === undefined) this.#entries.set(key, [field]);
+    const current = entries.get(key);
+    if (current === undefined) entries.set(key, [field]);
     else current.push(field);
+    this.#version++;
   }
   set(name: string, value: string): void {
     requireArgs("Headers.set", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
-    this.#requireMutable();
-    if (this.#guard === "request" && isForbiddenRequestHeader(key, field)) {
-      return;
-    }
-    if (
-      this.#guard === "request-no-cors" &&
-      !isNoCorsSafelistedRequestHeader(key, field)
-    ) {
-      return;
+    const guard = this.#guard;
+    if (guard === "immutable") throw new TypeError("immutable");
+    if (guard !== "none") {
+      if (guard === "request" && isForbiddenRequestHeader(key, field)) {
+        return;
+      }
+      if (
+        guard === "request-no-cors" &&
+        !isNoCorsSafelistedRequestHeader(key, field)
+      ) {
+        return;
+      }
     }
     this.#entries.set(key, [field]);
+    this.#version++;
   }
   delete(name: string): void {
     requireArgs("Headers.delete", arguments.length, 1);
     const key = nameOf(name);
-    this.#requireMutable();
-    if (this.#guard === "request-no-cors") {
+    const guard = this.#guard;
+    if (guard === "immutable") throw new TypeError("immutable");
+    if (guard === "request-no-cors") {
       if (
         key !== "accept" &&
         key !== "accept-language" &&
@@ -399,7 +414,7 @@ export class Headers implements Iterable<Entry> {
         return;
       }
     }
-    this.#entries.delete(key);
+    if (this.#entries.delete(key)) this.#version++;
   }
   has(name: string): boolean {
     requireArgs("Headers.has", arguments.length, 1);
@@ -407,19 +422,34 @@ export class Headers implements Iterable<Entry> {
   }
   get(name: string): string | null {
     requireArgs("Headers.get", arguments.length, 1);
-    return this.#entries.get(nameOf(name))?.join(", ") ?? null;
+    const fields = this.#entries.get(nameOf(name));
+    if (fields === undefined) return null;
+    return fields.length === 1 ? (fields[0] ?? "") : fields.join(", ");
   }
   getSetCookie(): string[] {
     return this.#entries.get("set-cookie")?.slice() ?? [];
   }
   #valuePairs(): Entry[] {
+    const entries = this.#entries;
+    const keys: string[] = [];
+    for (const key of entries.keys()) keys.push(key);
+    if (keys.length > 1) keys.sort();
     const pairs: Entry[] = [];
-    for (const key of Array.from(this.#entries.keys()).sort()) {
-      const fields = this.#entries.get(key) ?? [];
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      if (key === undefined) continue;
+      const fields = entries.get(key);
+      if (fields === undefined) continue;
       if (key === "set-cookie") {
-        for (const field of fields) pairs.push([key, field]);
+        for (let j = 0; j < fields.length; j++) {
+          const field = fields[j];
+          if (field !== undefined) pairs.push([key, field]);
+        }
       } else {
-        pairs.push([key, fields.join(", ")]);
+        pairs.push([
+          key,
+          fields.length === 1 ? (fields[0] ?? "") : fields.join(", "),
+        ]);
       }
     }
     return pairs;
@@ -427,14 +457,20 @@ export class Headers implements Iterable<Entry> {
   #createIterator<R>(kind: "entries" | "keys" | "values"): IterableIterator<R> {
     let index = 0;
     const self = this;
+    let cachedVersion = self.#version;
+    let cachedPairs = self.#valuePairs();
     const iter = Object.create(headersIteratorPrototype);
     headersIteratorStates.set(iter, {
       next(): IteratorResult<unknown> {
-        const pairs = self.#valuePairs();
-        if (index >= pairs.length) {
+        const currentVersion = self.#version;
+        if (currentVersion !== cachedVersion) {
+          cachedVersion = currentVersion;
+          cachedPairs = self.#valuePairs();
+        }
+        if (index >= cachedPairs.length) {
           return { value: undefined, done: true };
         }
-        const pair = pairs[index++];
+        const pair = cachedPairs[index++];
         if (pair === undefined) {
           return { value: undefined, done: true };
         }

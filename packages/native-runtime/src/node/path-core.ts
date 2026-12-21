@@ -139,7 +139,50 @@ export function createPath(
     return parts.join(sep);
   }
 
+  function isCleanPosix(path: string): boolean {
+    const len = path.length;
+    if (len === 0) return false;
+    if (path.indexOf("//") !== -1) return false;
+    const dot = path.indexOf(".");
+    if (dot !== -1) {
+      let idx = dot;
+      while (idx !== -1) {
+        const prevIsStartOrSlash = idx === 0 || path.charCodeAt(idx - 1) === 47;
+        if (prevIsStartOrSlash) {
+          const next = idx + 1;
+          if (next === len || path.charCodeAt(next) === 47) return false;
+          if (
+            path.charCodeAt(next) === 46 &&
+            (next + 1 === len || path.charCodeAt(next + 1) === 47)
+          )
+            return false;
+        }
+        idx = path.indexOf(".", idx + 1);
+      }
+    }
+    return true;
+  }
+
   function resolve(...paths: string[]): string {
+    if (!windows) {
+      let resolved = "";
+      let absolute = false;
+      for (let i = paths.length - 1; i >= -1 && !absolute; i--) {
+        const path =
+          i === -1 ? currentDirectory() : check(paths[i], "paths[" + i + "]");
+        if (path.length === 0) continue;
+        resolved = resolved === "" ? path : path + "/" + resolved;
+        absolute = path.charCodeAt(0) === 47;
+      }
+      if (absolute && isCleanPosix(resolved)) {
+        return resolved.length > 1 &&
+          resolved.charCodeAt(resolved.length - 1) === 47
+          ? resolved.slice(0, -1)
+          : resolved;
+      }
+      const body = reduce(absolute ? resolved.slice(1) : resolved, absolute);
+      return (absolute ? "/" : "") + body || ".";
+    }
     let device = "",
       tail = "";
     let absolute = false;
@@ -209,6 +252,15 @@ export function createPath(
     path = check(path, "path");
     const len = path.length;
     if (len === 0) return ".";
+    if (!windows) {
+      if (isCleanPosix(path)) return path;
+      const isAbs = path.charCodeAt(0) === 47;
+      const trailingSep = path.charCodeAt(len - 1) === 47;
+      let body = reduce(isAbs ? path.slice(1) : path, isAbs);
+      if (body === "" && !isAbs) body = ".";
+      if (body !== "" && trailingSep) body += "/";
+      return (isAbs ? "/" : "") + body;
+    }
     const parsed = normalizeRoot(path);
     const trailingSep = isSepCode(path.charCodeAt(len - 1));
     let body = reduce(
@@ -268,6 +320,51 @@ export function createPath(
     from = check(from, "from");
     to = check(to, "to");
     if (from === to) return "";
+    if (!windows) {
+      const a =
+        from.length > 0 && from.charCodeAt(0) === 47 && isCleanPosix(from)
+          ? from.length > 1 && from.charCodeAt(from.length - 1) === 47
+            ? from.slice(0, -1)
+            : from
+          : resolve(from);
+      const b =
+        to.length > 0 && to.charCodeAt(0) === 47 && isCleanPosix(to)
+          ? to.length > 1 && to.charCodeAt(to.length - 1) === 47
+            ? to.slice(0, -1)
+            : to
+          : resolve(to);
+      if (a === b) return "";
+      const aLen = a.length;
+      const bLen = b.length;
+      if (aLen === 1) return b.slice(1);
+      if (bLen > aLen && b.charCodeAt(aLen) === 47 && b.startsWith(a)) {
+        return b.slice(aLen + 1);
+      }
+      let commonEnd = 0;
+      const minLen = aLen < bLen ? aLen : bLen;
+      let i = 1;
+      for (; i < minLen; i++) {
+        const ca = a.charCodeAt(i);
+        if (ca !== b.charCodeAt(i)) break;
+        if (ca === 47) commonEnd = i;
+      }
+      if (i === minLen) {
+        if (aLen === bLen) return "";
+        if (aLen < bLen && b.charCodeAt(i) === 47) commonEnd = i;
+        else if (bLen < aLen && a.charCodeAt(i) === 47) commonEnd = i;
+      }
+      let out = "";
+      for (let k = commonEnd + 1; k <= aLen; k++) {
+        if (k === aLen || a.charCodeAt(k) === 47) {
+          out = out === "" ? ".." : out + "/..";
+        }
+      }
+      if (commonEnd + 1 < bLen) {
+        const tail = b.slice(commonEnd + 1);
+        return out === "" ? tail : out + "/" + tail;
+      }
+      return out;
+    }
     const a = resolve(from),
       b = resolve(to);
     if (windows && a.toLowerCase() === b.toLowerCase()) return "";
@@ -331,6 +428,25 @@ export function createPath(
 
   function parse(path: string): ParsedPath {
     path = check(path, "path");
+    if (!windows) {
+      const len = path.length;
+      const isAbs = len > 0 && path.charCodeAt(0) === 47;
+      const rootEnd = isAbs ? 1 : 0;
+      let end = len;
+      while (end > rootEnd && path.charCodeAt(end - 1) === 47) end--;
+      const slash = end > rootEnd ? path.lastIndexOf("/", end - 1) : -1;
+      const start = slash >= rootEnd ? slash + 1 : rootEnd;
+      const base = path.slice(start, end);
+      const ext = base === ".." && start === 1 && isAbs ? "." : extension(base);
+      const prefix = isAbs ? "/" : "";
+      return {
+        root: prefix,
+        dir: start > rootEnd ? path.slice(0, start - 1) : prefix,
+        base,
+        ext,
+        name: ext.length === 0 ? base : base.slice(0, base.length - ext.length),
+      };
+    }
     const parsed = root(path);
     const segment = scan(path, parsed.end);
     const base = path.slice(segment.start, segment.end);
