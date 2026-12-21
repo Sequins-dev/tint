@@ -1148,6 +1148,11 @@ export function resolveInterfaceTypes(
           names.set(name, id);
           return id;
         }
+        if (name === "$tint_dynamic") {
+          const id = add({ kind: "dynamic-result" }, node);
+          names.set(name, id);
+          return id;
+        }
         if (realmOnlyTypedArrays.includes(name)) {
           const brand = add({ kind: "literal", value: name }, node);
           const id = add(realmArrayInstance(name, brand), node);

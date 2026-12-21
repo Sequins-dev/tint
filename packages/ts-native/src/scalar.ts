@@ -6530,8 +6530,18 @@ export function lowerFunction(
     node: Expression,
     downcast: CheckedDowncast,
   ): number {
-    if (slots[operand] !== "general")
+    const operandRep = slots[operand];
+    if (operandRep !== "general") {
+      if (
+        (operandRep === "number" && downcast.tests.includes("number")) ||
+        (operandRep === "string" && downcast.tests.includes("string")) ||
+        (operandRep === "boolean" && downcast.tests.includes("boolean"))
+      ) {
+        const type = scalarType(node);
+        return save(coerce(load(operand, node), type, node), type, node);
+      }
       throw "downcast operand representation invariant";
+    }
     // Values are block-local: each test block reloads the operand slot.
     const matched =
       downcast.sharedBuffer === true

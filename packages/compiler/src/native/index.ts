@@ -113,8 +113,10 @@ import {
   type X64SignpostSite,
 } from "@tint/codegen/x86_64/scalar";
 import type { PosixHostFacts } from "@tint/abi/host";
+import { createSourceTextView } from "@tint/source/text";
 import {
   bindingIdentifiers,
+  parseModule,
   visitModule,
   syntaxHash,
   type Span as SyntaxSpan,
@@ -196,7 +198,10 @@ import {
   type BoundaryRecord,
   type TypedBoundaryModule,
 } from "./general-partition.ts";
-import { lowerTypedAsyncModule } from "./async-lowering.ts";
+import {
+  lowerTypedAsyncModule,
+  moduleHasAsyncFunction,
+} from "./async-lowering.ts";
 import {
   linkModules,
   locateSource,
@@ -2328,8 +2333,7 @@ function compileWithTypedEventLoopEntry<T>(
   const lowering = request.generalLowering;
   const prepare = lowering?.prepareTypedEventLoop;
   const start = request.start;
-  if (lowering === undefined || prepare === undefined || start === undefined)
-    return compile(request);
+  if (lowering === undefined || prepare === undefined) return compile(request);
   const baseAvailable = requestModules(request);
   const baseById = new Map<string, SourceModule>();
   for (const module of baseAvailable)
@@ -2347,7 +2351,10 @@ function compileWithTypedEventLoopEntry<T>(
   let needsEventLoop = false;
   for (const module of appModules) {
     if (module === undefined) continue;
-    if (usesScopedGlobals(module, eventLoopGlobals)) {
+    if (
+      usesScopedGlobals(module, eventLoopGlobals) ||
+      moduleHasAsyncFunction(module.module)
+    ) {
       needsEventLoop = true;
       break;
     }
@@ -2445,11 +2452,40 @@ function compileWithTypedEventLoopEntry<T>(
     preludeBoundaries = partition.boundaries;
     preludeRecords = partition.records;
   }
+  let entryId = request.entry;
+  let startName = start;
+  if (startName === undefined) {
+    let wrapperId = "__tint_typed_entry";
+    while (available.some((m) => m?.id === wrapperId)) wrapperId += "$";
+    const parsedWrapper = parseModule(
+      createSourceTextView(
+        'import "./app";\nexport function __tint_entry(): void {}\n',
+      ),
+    );
+    if (!parsedWrapper.ok) return compile(request);
+    const wrapperDeps = new Map<string, string>();
+    wrapperDeps.set("./app", request.entry);
+    const wrapperModule: SourceModule = {
+      id: wrapperId,
+      module: parsedWrapper.value,
+      dependencies: wrapperDeps,
+    };
+    const nextAvailable = available.slice();
+    nextAvailable.push(wrapperModule);
+    available = nextAvailable;
+    entryId = wrapperId;
+    startName = "__tint_entry";
+    targetRequest = {
+      ...targetRequest,
+      start: startName,
+      exports: [startName],
+    };
+  }
   const prepared = prepare({
     available,
     modules: preludeModules,
-    entry: request.entry,
-    start,
+    entry: entryId,
+    start: startName,
     boundaries: preludeBoundaries,
     ...(preludeRecords === undefined ? {} : { records: preludeRecords }),
   });

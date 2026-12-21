@@ -2002,6 +2002,7 @@ function copyType(
   readonly refs: readonly number[];
 }> {
   let refs: readonly number[] = [],
+    voidChecked: readonly number[] | undefined = undefined,
     copy: Type;
   switch (t.kind) {
     case "literal":
@@ -2061,7 +2062,6 @@ function copyType(
       }
       const objectRefs = t.properties.map((p) => p.type);
       if (t.iteratorElement !== undefined) objectRefs.push(t.iteratorElement);
-      if (t.promiseValue !== undefined) objectRefs.push(t.promiseValue);
       const index = t.stringIndex;
       if (index !== undefined) objectRefs.push(index.type);
       for (const signature of [t.call, t.construct]) {
@@ -2074,6 +2074,10 @@ function copyType(
         const signature = input[t.construct];
         if (signature?.kind !== "function" || signature.receiver !== undefined)
           return { ok: false, error: "INVALID_TYPE" };
+      }
+      if (t.promiseValue !== undefined) {
+        voidChecked = objectRefs.slice();
+        objectRefs.push(t.promiseValue);
       }
       refs = objectRefs;
       const objectCopy: {
@@ -2199,7 +2203,7 @@ function copyType(
       break;
     }
   }
-  const values = t.kind === "function" ? t.parameters : refs;
+  const values = t.kind === "function" ? t.parameters : (voidChecked ?? refs);
   if (values.some((ref) => input[ref]?.kind === "void"))
     return { ok: false, error: "INVALID_TYPE" };
   for (const ref of refs)
