@@ -107,6 +107,7 @@
   "tools/native-typed-builtins-and-views.test.ts": 47,
   "tools/native-typed-classes-c3.test.ts": 219,
   "tools/native-typed-classes.test.ts": 119,
+  "tools/native-typed-async.test.ts": 120,
   "tools/native-typed-json-and-bigint.test.ts": 165,
   "tools/native-typed-shared-buffer.test.ts": 8,
   "tools/native-union-reads.test.ts": 12,

@@ -135,6 +135,8 @@ export interface ErrorRealm {
   dynamicFunctionCompiler: DynamicFunctionCompiler | undefined;
   /** Whether eval / Function code generation from strings is allowed (Node vm codeGeneration.strings). */
   codeGenerationStrings: boolean;
+  /** Whether typed native objects (such as native Error/class instances) are valid thrown/rejected values in this realm. */
+  allowNativeValues: boolean;
   /** Lookup a VM context's inner ErrorRealm for `moveMessagePortToContext`. */
   vmContextRealm:
     | ((
@@ -571,6 +573,7 @@ export function createErrorRealm(
     evalCompiler: undefined,
     directEvalCompiler: undefined,
     codeGenerationStrings: true,
+    allowNativeValues: false,
     vmContextRealm: undefined,
     namedTimeZones: undefined,
     availableTimeZoneIdentifiers: undefined,
@@ -1358,6 +1361,7 @@ export interface ScriptCompletionRecord {
  * value (including any string) stays ordinary. */
 export function isEngineAbort(realm: ErrorRealm, value: unknown): boolean {
   if (typeof value === "function") return true;
+  if (realm.allowNativeValues) return isUnsupportedExecutionAbort(value);
   return (
     typeof value === "object" &&
     value !== null &&

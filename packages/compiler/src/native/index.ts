@@ -196,6 +196,7 @@ import {
   type BoundaryRecord,
   type TypedBoundaryModule,
 } from "./general-partition.ts";
+import { lowerTypedAsyncModule } from "./async-lowering.ts";
 import {
   linkModules,
   locateSource,
@@ -3915,6 +3916,18 @@ function checkApplication(
     )
       nativeProjections.push("stringSplitRegExp");
   });
+  if (checked.value.hasAsyncFunctions === true) {
+    for (const helperName of ["asyncResolve", "asyncReject", "asyncRun"]) {
+      if (!nativeProjections.includes(helperName))
+        nativeProjections.push(helperName);
+    }
+    if (
+      checked.value.hasForAwait === true &&
+      !nativeProjections.includes("asyncIteratorOpen")
+    ) {
+      nativeProjections.push("asyncIteratorOpen");
+    }
+  }
   // Retained runtime functions can dispatch through attached error views
   // without capturing the program instance's realm closures.
   function canCaptureErrorRealm(site: Span): boolean {
@@ -3981,9 +3994,27 @@ function checkApplication(
         needsBuiltins: missingBuiltins.length > 0 ? missingBuiltins : undefined,
       },
     };
+  let loweredApplication = application;
+  if (checked.value.hasAsyncFunctions === true) {
+    const resolveHelper = helpers.get("dynamic-object:asyncResolve");
+    const rejectHelper = helpers.get("dynamic-object:asyncReject");
+    const runHelper = helpers.get("dynamic-object:asyncRun");
+    if (
+      resolveHelper === undefined ||
+      rejectHelper === undefined ||
+      runHelper === undefined
+    )
+      throw "typed async runtime helper invariant";
+    loweredApplication = lowerTypedAsyncModule(application, checked.value, {
+      resolve: resolveHelper,
+      reject: rejectHelper,
+      run: runHelper,
+      iteratorOpen: helpers.get("dynamic-object:asyncIteratorOpen"),
+    });
+  }
   const instanceSource = hasDynamicRuntime
     ? insertDynamicObjectRuntime(
-        application,
+        loweredApplication,
         checked.value,
         helpers,
         realmInstanceof,
@@ -3991,7 +4022,7 @@ function checkApplication(
         canCaptureErrorRealm,
         linkedProgram.sourceNames,
       )
-    : application;
+    : loweredApplication;
   let callsGeneral = false;
   if (callHelper !== undefined)
     checked.value.intrinsics.forEach((intrinsic, _expression) => {

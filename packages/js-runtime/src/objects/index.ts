@@ -584,6 +584,7 @@ export {
   createScriptPromiseHooks,
   type ScriptResolvingFunctions,
 } from "./promises.ts";
+export { awaitScriptValue } from "./await.ts";
 export type { PromiseRecord } from "../promises/index.ts";
 export {
   newPromiseCapability,

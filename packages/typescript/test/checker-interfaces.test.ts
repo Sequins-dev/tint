@@ -501,6 +501,10 @@ test("defaulted constraints and string index contracts coexist", () => {
 test("unmodelled and generic library types report unmodelled-type fallback capabilities", () => {
   assert.equal(resolve("type T = object;").ok, true);
   assert.equal(resolve("type T = symbol;").ok, true);
+  assert.equal(resolve("type T = Promise<number>;").ok, true);
+  assert.equal(resolve("type T = PromiseLike<number>;").ok, true);
+  assert.equal(resolve("type T = Awaited<Promise<number>>;").ok, true);
+  assert.equal(resolve("type T = AsyncIterable<number>;").ok, true);
   for (const name of ["any", "PropertyKey"]) {
     const result = resolve(`type T = ${name};`);
     assert.equal(result.ok, false, name);
@@ -508,7 +512,6 @@ test("unmodelled and generic library types report unmodelled-type fallback capab
     assert.equal(result.error.fallback?.capability, "unmodelled-type", name);
   }
   for (const [text, expectedName] of [
-    ["type T = Promise<number>;", "Promise<T>"],
     ["interface Box { a: number } type T = Readonly<Box>;", "Readonly<T>"],
     ["interface Box { a: number } type T = Partial<Box>;", "Partial<T>"],
     ["interface Box { a: number } type T = Required<Box>;", "Required<T>"],
@@ -524,12 +527,10 @@ test("unmodelled and generic library types report unmodelled-type fallback capab
     ['type T = Extract<"a" | "b", "a">;', "Extract<...>"],
     ["type T = NonNullable<number | undefined>;", "NonNullable<T>"],
     ["type T = ReturnType<() => number>;", "ReturnType<T>"],
-    ["type T = Awaited<number>;", "Awaited<T>"],
     ['type T = Lowercase<"A">;', "Lowercase<T>"],
     ["type T = Iterator<number>;", "Iterator<T>"],
     ["type T = IterableIterator<number>;", "IterableIterator<T>"],
     ["type T = Generator<number>;", "Generator<T>"],
-    ["type T = AsyncIterable<number>;", "AsyncIterable<T>"],
     ["type T = ArrayLike<number>;", "ArrayLike<T>"],
     [
       "interface Key { id: number } type T = WeakMap<Key, number>;",

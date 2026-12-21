@@ -859,6 +859,12 @@ export {
   stringSplitRegExp,
 } from "./regexp.ts";
 export {
+  asyncResolve,
+  asyncReject,
+  asyncRun,
+  asyncIteratorOpen,
+} from "./async.ts";
+export {
   projectUnaryNumber,
   projectNativeCallback,
   projectNumberList,

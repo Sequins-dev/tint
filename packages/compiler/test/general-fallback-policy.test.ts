@@ -386,7 +386,6 @@ test("validated source refuses fallback when a typed rejection sets preventsFall
 
 test("validated source falls back with unmodelled-type for library generic types", () => {
   for (const text of [
-    "export function run(p: Promise<number>): number { return 1; }",
     "interface Box { a: number } export function run(b: Partial<Box>): number { return 1; }",
     "interface Box { a: number } export function run(b: Readonly<Box>): number { return 1; }",
   ]) {

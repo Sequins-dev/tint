@@ -2913,15 +2913,30 @@ test("typed templates accept fixed primitive inputs and reject unresolved object
 test("typed native checks do not silently erase async function semantics", () => {
   for (const text of [
     "async function f():number{return 42;}",
-    "async function* f():number{yield 42;}",
-    "class C{async *f():number{yield 42;}}",
     "class C{async f():number{return 42;}}",
     "function f():number {let g=async (x:number):number=>x;return 1;}",
     "function f():number {let g=async function():number{return 42;};return 1;}",
   ]) {
     const result = check(text);
-    assert.equal(result.ok, false);
-    if (!result.ok) assert.equal(result.error.code, "UNSUPPORTED");
+    assert.equal(result.ok, false, text);
+    if (!result.ok) assert.equal(result.error.code, "TYPE_MISMATCH", text);
+  }
+  for (const text of [
+    "async function* f():number{yield 42;}",
+    "class C{async *f():number{yield 42;}}",
+  ]) {
+    const result = check(text);
+    assert.equal(result.ok, false, text);
+    if (!result.ok) assert.equal(result.error.code, "UNSUPPORTED", text);
+  }
+  for (const text of [
+    "async function f():Promise<number>{return 42;}",
+    "class C{async f():Promise<number>{return await Promise.resolve(42);}}",
+    "function f():number {let g=async (x:number):Promise<number>=>x;return 1;}",
+    "function f():number {let g=async function():Promise<number>{return 42;};return 1;}",
+  ]) {
+    const result = check(text);
+    assert.equal(result.ok, true, text);
   }
 });
 
