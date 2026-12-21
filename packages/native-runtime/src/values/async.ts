@@ -30,6 +30,7 @@ function ensureAsyncRealm(): {
   if (asyncCore !== undefined && asyncProtocol !== undefined)
     return { core: asyncCore, protocol: asyncProtocol };
   const core = programRealmCore();
+  core.realm.allowNativeValues = true;
   installProgramErrorIntrinsics(core);
   installProgramPromiseIntrinsics(core);
   const protocol = createScriptPromiseHooks(
