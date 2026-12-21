@@ -1008,6 +1008,7 @@
     "tools/native-typed-builtins-and-views.test.ts",
     "tools/native-typed-classes.test.ts",
     "tools/native-typed-classes-c3.test.ts",
+    "tools/native-typed-async.test.ts",
     "tools/native-typed-json-and-bigint.test.ts",
     "tools/native-large-array-off-heap.test.ts",
     "tools/native-shared-buffer-reclamation.test.ts",
