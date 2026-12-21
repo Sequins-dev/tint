@@ -1,11 +1,13 @@
 import {
-  updateRegExpLegacyState,
+  updateRegExpLegacyStateFromCaptures,
   invalidateRegExpLegacyState,
 } from "./regexp-legacy-state.ts";
 import {
+  REGEXP_CAPTURE_NONE,
   compileRegExp,
-  executeRegExp,
-  type RegExpMatch,
+  createRegExpExecScratch,
+  executeRegExpInto,
+  type RegExpExecScratch,
 } from "@tint/foundation/regexp/engine";
 import { parseRegExpFlags } from "@tint/foundation/regexp/syntax";
 import {
@@ -132,8 +134,24 @@ export function regexpSource(source: string): string {
   if (literal < source.length) pieces.push(source.slice(literal));
   return pieces.join("");
 }
-function matchArray(
-  match: RegExpMatch,
+export function borrowRegExpScratch(realm: ErrorRealm): RegExpExecScratch {
+  const scratch = realm.regexpScratch;
+  if (scratch !== undefined) {
+    realm.regexpScratch = undefined;
+    return scratch;
+  }
+  return createRegExpExecScratch();
+}
+export function releaseRegExpScratch(
+  realm: ErrorRealm,
+  scratch: RegExpExecScratch,
+): void {
+  if (realm.regexpScratch === undefined) realm.regexpScratch = scratch;
+}
+function matchArrayFromScratch(
+  matchStart: number,
+  captureCount: number,
+  captures: Uint32Array,
   input: string,
   data: RegExpData,
   realm: ErrorRealm,
@@ -142,21 +160,22 @@ function matchArray(
   const values: unknown[] = [];
   const hasIndices = data.flags.indices;
   const pairs: unknown[] | undefined = hasIndices ? [] : undefined;
-  for (const range of match.captures) {
-    values.push(
-      range === undefined ? undefined : input.slice(range.start, range.end),
-    );
+  for (let i = 0; i <= captureCount; i++) {
+    const from = captures[i * 2] ?? REGEXP_CAPTURE_NONE;
+    const to = captures[i * 2 + 1] ?? REGEXP_CAPTURE_NONE;
+    const matched = from !== REGEXP_CAPTURE_NONE && to !== REGEXP_CAPTURE_NONE;
+    values.push(matched ? input.slice(from, to) : undefined);
     if (pairs !== undefined)
       pairs.push(
-        range === undefined
-          ? undefined
-          : createArrayFromList(
-              [range.start, range.end],
+        matched
+          ? createArrayFromList(
+              [from, to],
               0,
               realm.arrayPrototype,
               realm,
               hooks,
-            ),
+            )
+          : undefined,
       );
   }
   const result = createArrayFromList(
@@ -169,7 +188,7 @@ function matchArray(
   createDataProperty<ScriptPropertyKey, unknown>(
     result,
     "index",
-    match.start,
+    matchStart,
     hooks,
   );
   createDataProperty<ScriptPropertyKey, unknown>(result, "input", input, hooks);
@@ -240,13 +259,32 @@ export function executeRegExpObject(
 ): OrdinaryObject<ScriptPropertyKey, unknown> | null {
   if (exoticSlots(object).internalRegExpData === undefined)
     throw createRuntimeError(realm, "type");
-  const index = numberValue(
-    getProperty<ScriptPropertyKey, unknown>(object, "lastIndex", object, hooks),
-    hooks,
-    realm,
+  const lastIndexOwn = getOwnProperty<ScriptPropertyKey, unknown>(
+    object,
+    "lastIndex",
   );
-  if (index.error === "unsupported") return rejectUnsupportedExecution(realm);
-  if (index.error !== "none") throw createRuntimeError(realm, "type");
+  const lastIndexVal =
+    lastIndexOwn !== undefined && lastIndexOwn.get === undefined
+      ? lastIndexOwn.value
+      : undefined;
+  let rawLastIndex = 0;
+  if (typeof lastIndexVal === "number") {
+    rawLastIndex = lastIndexVal;
+  } else {
+    const index = numberValue(
+      getProperty<ScriptPropertyKey, unknown>(
+        object,
+        "lastIndex",
+        object,
+        hooks,
+      ),
+      hooks,
+      realm,
+    );
+    if (index.error === "unsupported") return rejectUnsupportedExecution(realm);
+    if (index.error !== "none") throw createRuntimeError(realm, "type");
+    rawLastIndex = index.value;
+  }
   // [[OriginalFlags]] and [[RegExpMatcher]] are read after ToLength(lastIndex):
   // a lastIndex valueOf may recompile this RegExp (Annex B compile), which
   // replaces its internal data.
@@ -254,8 +292,8 @@ export function executeRegExpObject(
   if (data === undefined) throw createRuntimeError(realm, "type");
   const updates = data.flags.global || data.flags.sticky;
   const start =
-    updates && index.value > 0
-      ? Math.min(Math.floor(index.value), 9007199254740991)
+    updates && rawLastIndex > 0
+      ? Math.min(Math.floor(rawLastIndex), 9007199254740991)
       : 0;
   if (start > input.length) {
     if (updates) setRegExpLastIndex(object, 0, realm, hooks);
@@ -263,26 +301,50 @@ export function executeRegExpObject(
   }
   const program = data.program;
   if (program === undefined) return rejectUnsupportedExecution(realm);
-  const result = executeRegExp(
+  const scratch = borrowRegExpScratch(realm);
+  const kind = executeRegExpInto(
     program,
     input,
     start,
     data.flags.sticky,
     realm.regexpMaxSteps,
+    scratch,
   );
-  if (result.kind === "limit" || result.kind === "invalid")
+  if (kind === "limit" || kind === "invalid") {
+    releaseRegExpScratch(realm, scratch);
     return rejectUnsupportedExecution(realm);
-  if (result.kind === "no-match") {
+  }
+  if (kind === "no-match") {
+    releaseRegExpScratch(realm, scratch);
     if (updates) setRegExpLastIndex(object, 0, realm, hooks);
     return null;
   }
-  if (updates) setRegExpLastIndex(object, result.match.end, realm, hooks);
-  const array = matchArray(result.match, input, data, realm, hooks);
+  const matchStart = scratch.matchStart;
+  const matchEnd = scratch.matchEnd;
+  const resultCaptures = scratch.resultCaptures;
+  if (updates) setRegExpLastIndex(object, matchEnd, realm, hooks);
+  const array = matchArrayFromScratch(
+    matchStart,
+    program.captures,
+    resultCaptures,
+    input,
+    data,
+    realm,
+    hooks,
+  );
   if (data.legacyState === realm.regexpLegacyState) {
     if (data.legacyEnabled)
-      updateRegExpLegacyState(realm.regexpLegacyState, input, result.match);
+      updateRegExpLegacyStateFromCaptures(
+        realm.regexpLegacyState,
+        input,
+        matchStart,
+        matchEnd,
+        program.captures,
+        resultCaptures,
+      );
     else invalidateRegExpLegacyState(realm.regexpLegacyState);
   }
+  releaseRegExpScratch(realm, scratch);
   return array;
 }
 

@@ -1,7 +1,7 @@
 import {
+  REGEXP_CAPTURE_NONE,
   executeRegExp,
-  type CaptureRange,
-  type RegExpMatch,
+  executeRegExpInto,
 } from "@tint/foundation/regexp/engine";
 import type { NamedCapture } from "@tint/foundation/regexp/syntax";
 import {
@@ -20,10 +20,12 @@ import { toObjectValue } from "./boxing.ts";
 import { lengthOfArrayLike } from "./array-like.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import {
-  updateRegExpLegacyState,
+  updateRegExpLegacyStateFromCaptures,
   invalidateRegExpLegacyState,
 } from "./regexp-legacy-state.ts";
 import {
+  borrowRegExpScratch,
+  releaseRegExpScratch,
   regexpString,
   regexpInteger,
   regexpLength,
@@ -34,17 +36,19 @@ import {
 } from "./regexp-runtime.ts";
 import { substituteMatch } from "./substitution.ts";
 
-function readNamedCapture(
+function readNamedCaptureFromScratch(
   names: readonly NamedCapture[],
-  captures: readonly (CaptureRange | undefined)[],
+  captures: Uint32Array,
   input: string,
   name: string,
 ): string | undefined {
   for (let i = 0; i < names.length; i++) {
     const entry = names[i];
     if (entry === undefined || entry.name !== name) continue;
-    const range = captures[entry.capture];
-    if (range !== undefined) return input.slice(range.start, range.end);
+    const from = captures[entry.capture * 2] ?? REGEXP_CAPTURE_NONE;
+    const to = captures[entry.capture * 2 + 1] ?? REGEXP_CAPTURE_NONE;
+    if (from !== REGEXP_CAPTURE_NONE && to !== REGEXP_CAPTURE_NONE)
+      return input.slice(from, to);
   }
   return undefined;
 }
@@ -156,41 +160,63 @@ function tryFastReplaceRegExp(
   const templateParts = hasDollar
     ? compileReplacementTemplate(template, program.captures, hasNamed)
     : undefined;
+  const scratch = borrowRegExpScratch(realm);
+  const trackLegacy = data.legacyState === realm.regexpLegacyState;
   let pieces: string[] | undefined = undefined;
   let next = 0;
-  let lastMatch: RegExpMatch | undefined = undefined;
+  let hadMatch = false;
+  let lastEnd = 0;
   while (start <= input.length) {
-    const result = executeRegExp(
+    const kind = executeRegExpInto(
       program,
       input,
       start,
       sticky,
       realm.regexpMaxSteps,
+      scratch,
     );
-    if (result.kind === "limit" || result.kind === "invalid") {
+    if (kind === "limit" || kind === "invalid") {
+      releaseRegExpScratch(realm, scratch);
       if (updates) setRegExpLastIndex(object, start, realm, hooks);
       return rejectUnsupportedExecution(realm);
     }
-    if (result.kind === "no-match") break;
-    const match = result.match;
-    lastMatch = match;
-    const position = match.start;
-    const end = match.end;
+    if (kind === "no-match") break;
+    const position = scratch.matchStart;
+    const end = scratch.matchEnd;
+    const matchCaptures = scratch.resultCaptures;
+    hadMatch = true;
+    lastEnd = end;
+    if (trackLegacy) {
+      if (data.legacyEnabled)
+        updateRegExpLegacyStateFromCaptures(
+          realm.regexpLegacyState,
+          input,
+          position,
+          end,
+          program.captures,
+          matchCaptures,
+        );
+      else invalidateRegExpLegacyState(realm.regexpLegacyState);
+    }
     if (pieces === undefined) pieces = [];
     if (position > next) pieces.push(input.slice(next, position));
     if (templateParts === undefined) {
       if (template.length > 0) pieces.push(template);
     } else {
-      const matchCaptures = match.captures;
       for (let i = 0; i < templateParts.length; i++) {
         const part = templateParts[i];
         if (part === undefined) continue;
         if (part.kind === "literal") {
           pieces.push(part.text);
         } else if (part.kind === "capture") {
-          const range = matchCaptures[part.index];
-          if (range !== undefined && range.end > range.start)
-            pieces.push(input.slice(range.start, range.end));
+          const from = matchCaptures[part.index * 2] ?? REGEXP_CAPTURE_NONE;
+          const to = matchCaptures[part.index * 2 + 1] ?? REGEXP_CAPTURE_NONE;
+          if (
+            from !== REGEXP_CAPTURE_NONE &&
+            to !== REGEXP_CAPTURE_NONE &&
+            to > from
+          )
+            pieces.push(input.slice(from, to));
         } else if (part.kind === "match") {
           if (end > position) pieces.push(input.slice(position, end));
         } else if (part.kind === "before") {
@@ -198,7 +224,7 @@ function tryFastReplaceRegExp(
         } else if (part.kind === "after") {
           if (end < input.length) pieces.push(input.slice(end));
         } else {
-          const named = readNamedCapture(
+          const named = readNamedCaptureFromScratch(
             program.names,
             matchCaptures,
             input,
@@ -212,19 +238,10 @@ function tryFastReplaceRegExp(
     if (!global) break;
     start = end === position ? advanceStringIndex(input, end, unicode) : end;
   }
+  releaseRegExpScratch(realm, scratch);
   if (global) setRegExpLastIndex(object, 0, realm, hooks);
   else if (sticky)
-    setRegExpLastIndex(
-      object,
-      lastMatch === undefined ? 0 : lastMatch.end,
-      realm,
-      hooks,
-    );
-  if (lastMatch !== undefined && data.legacyState === realm.regexpLegacyState) {
-    if (data.legacyEnabled)
-      updateRegExpLegacyState(realm.regexpLegacyState, input, lastMatch);
-    else invalidateRegExpLegacyState(realm.regexpLegacyState);
-  }
+    setRegExpLastIndex(object, hadMatch ? lastEnd : 0, realm, hooks);
   if (pieces === undefined) return input;
   if (next < input.length) pieces.push(input.slice(next));
   if (pieces.length === 0) return "";

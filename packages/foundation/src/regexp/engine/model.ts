@@ -30,6 +30,11 @@ export type Instruction =
       readonly value: number;
       readonly next: number;
     }
+  | {
+      readonly kind: "literal";
+      readonly text: string;
+      readonly next: number;
+    }
   | { readonly kind: "dot"; readonly dotAll: boolean; readonly next: number }
   | {
       readonly kind: "class";
@@ -66,6 +71,7 @@ export type Instruction =
       readonly min: number;
       readonly max: number;
       readonly next: number;
+      readonly possessive?: boolean;
     }
   | {
       readonly kind: "repeat-enter";
@@ -109,7 +115,8 @@ export interface RegExpProgram {
   readonly flags: RegExpFlags;
   readonly names: readonly NamedCapture[];
   readonly anchoredStart: boolean;
-  readonly firstLiteralCode: number;
+  readonly firstLiteralPrefix: string;
+  readonly firstAsciiClass: Uint8Array | undefined;
   readonly requiredChar: string;
   readonly minMatchLength: number;
 }
