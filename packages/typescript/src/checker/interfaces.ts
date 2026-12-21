@@ -1034,10 +1034,13 @@ export function resolveInterfaceTypes(
         node,
       );
     }
-    if (name === "Iterable" && !declarations.has(name)) {
+    if (
+      (name === "Iterable" || name === "AsyncIterable") &&
+      !declarations.has(name)
+    ) {
       const element = args[0];
       if (args.length !== 1 || element === undefined)
-        fail(node, "INVALID_TYPE", "Iterable requires one element type");
+        fail(node, "INVALID_TYPE", name + " requires one element type");
       return add(
         {
           kind: "object",
@@ -1047,6 +1050,60 @@ export function resolveInterfaceTypes(
         },
         node,
       );
+    }
+    if (name === "Promise" && !declarations.has(name)) {
+      const resolved = args[0];
+      if (args.length !== 1 || resolved === undefined)
+        fail(node, "INVALID_TYPE", "Promise requires one value type");
+      return add(
+        {
+          kind: "object",
+          realmLibrary: "Promise",
+          realmConstructor: false,
+          promiseValue: resolved,
+          properties: [{ name: "\0Promise", type: 0, readonly: true }],
+        },
+        node,
+      );
+    }
+    if (name === "PromiseLike" && !declarations.has(name)) {
+      const resolved = args[0];
+      if (args.length !== 1 || resolved === undefined)
+        fail(node, "INVALID_TYPE", "PromiseLike requires one value type");
+      return add(
+        {
+          kind: "object",
+          properties: [],
+          realmRecord: true,
+          promiseValue: resolved,
+        },
+        node,
+      );
+    }
+    if (name === "Awaited" && !declarations.has(name)) {
+      const target = args[0];
+      if (args.length !== 1 || target === undefined)
+        fail(node, "INVALID_TYPE", "Awaited requires one type argument");
+      function unwrap(id: number, depth: number): number {
+        if (depth > 16) return id;
+        const current = types[id];
+        if (current === undefined) return id;
+        if (current.kind === "object" && current.promiseValue !== undefined)
+          return unwrap(current.promiseValue, depth + 1);
+        if (current.kind === "union") {
+          const members: number[] = [];
+          for (const member of current.members) {
+            if (member === undefined) continue;
+            const unwrapped = unwrap(member, depth + 1);
+            if (!members.includes(unwrapped)) members.push(unwrapped);
+          }
+          const first = members[0];
+          if (members.length === 1 && first !== undefined) return first;
+          return add({ kind: "union", members }, node);
+        }
+        return id;
+      }
+      return unwrap(target, 0);
     }
     if ((name === "Map" || name === "ReadonlyMap") && !declarations.has(name)) {
       const key = args[0],

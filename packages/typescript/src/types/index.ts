@@ -139,6 +139,7 @@ export type Type =
       readonly stringIndex?: StringIndex;
       readonly realmRecord?: boolean;
       readonly iteratorElement?: number | undefined;
+      readonly promiseValue?: number | undefined;
       /** An interface without an index does not imply one from its fields. */
       readonly interfaceDeclaration?: boolean;
       /** Function-signature IDs for independent internal call/construct capabilities. */
@@ -847,6 +848,15 @@ export function createTypeSystemWithBudget(
       (exact && offered !== undefined && required === undefined)
     )
       return false;
+    const offeredPromise = source.promiseValue,
+      requiredPromise = target.promiseValue;
+    if (
+      (requiredPromise !== undefined &&
+        offeredPromise === undefined &&
+        source.realmLibrary !== "Promise") ||
+      (exact && offeredPromise !== undefined && requiredPromise === undefined)
+    )
+      return false;
     const sourceIndex = source.stringIndex,
       targetIndex = target.stringIndex,
       indexed = sourceIndex !== undefined || targetIndex !== undefined;
@@ -1177,6 +1187,10 @@ export function createTypeSystemWithBudget(
             beginClause(i),
             pair(sourceIterator, targetIterator, exact),
           );
+        const sourcePromise = source.promiseValue,
+          targetPromise = target.promiseValue;
+        if (sourcePromise !== undefined && targetPromise !== undefined)
+          dependency(beginClause(i), pair(sourcePromise, targetPromise, exact));
         if (targetIndex !== undefined) {
           if (sourceIndex !== undefined)
             dependency(
@@ -2047,6 +2061,7 @@ function copyType(
       }
       const objectRefs = t.properties.map((p) => p.type);
       if (t.iteratorElement !== undefined) objectRefs.push(t.iteratorElement);
+      if (t.promiseValue !== undefined) objectRefs.push(t.promiseValue);
       const index = t.stringIndex;
       if (index !== undefined) objectRefs.push(index.type);
       for (const signature of [t.call, t.construct]) {
@@ -2067,6 +2082,7 @@ function copyType(
         stringIndex?: StringIndex;
         realmRecord?: boolean;
         iteratorElement?: number | undefined;
+        promiseValue?: number | undefined;
         interfaceDeclaration?: boolean;
         call?: number;
         construct?: number;
@@ -2077,6 +2093,9 @@ function copyType(
       } = {
         kind: t.kind,
         iteratorElement: t.iteratorElement,
+        ...(t.promiseValue !== undefined
+          ? { promiseValue: t.promiseValue }
+          : {}),
         properties: t.properties.map((p) => ({
           name: p.name,
           ...(p.hasInstanceSymbol === true ? { hasInstanceSymbol: true } : {}),

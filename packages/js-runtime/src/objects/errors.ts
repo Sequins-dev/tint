@@ -1358,6 +1358,7 @@ export interface ScriptCompletionRecord {
  * value (including any string) stays ordinary. */
 export function isEngineAbort(realm: ErrorRealm, value: unknown): boolean {
   if (typeof value === "function") return true;
+  if (value instanceof Error) return false;
   return (
     typeof value === "object" &&
     value !== null &&

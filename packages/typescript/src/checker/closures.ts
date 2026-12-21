@@ -496,6 +496,8 @@ export interface CheckedClosures {
     PrivateMemberAccess
   >;
   readonly operations: readonly BindingOperation[];
+  readonly hasAsyncFunctions?: boolean;
+  readonly hasForAwait?: boolean;
 }
 export interface NativeCallbackView {
   readonly parameters: readonly string[];
@@ -1005,18 +1007,6 @@ function checkClosureModuleLayout(
               continue;
             }
             if (member.ambient !== undefined) continue;
-            if (member.kind !== "field" && member.async)
-              fail(
-                member,
-                "UNSUPPORTED",
-                "typed async method lowering is not implemented",
-                false,
-                {
-                  capability: "async-suspension",
-                  ownerKind: "class",
-                  owner: node,
-                },
-              );
             if (member.kind !== "field" && member.generator)
               fail(
                 member,
@@ -1057,18 +1047,6 @@ function checkClosureModuleLayout(
         case "function":
           // Overload signatures only constrain callers. The implementation
           // signature carries the contracts, and calls are checked against it.
-          if (node.async)
-            fail(
-              node,
-              "UNSUPPORTED",
-              "typed async function lowering is not implemented",
-              false,
-              {
-                capability: "async-suspension",
-                ownerKind: "function",
-                owner: node,
-              },
-            );
           if (node.generator)
             fail(
               node,
@@ -1103,18 +1081,6 @@ function checkClosureModuleLayout(
               node,
               "UNSUPPORTED",
               "generic function expressions require specialization",
-            );
-          if (node.async)
-            fail(
-              node,
-              "UNSUPPORTED",
-              "typed async function lowering is not implemented",
-              false,
-              {
-                capability: "async-suspension",
-                ownerKind: "function",
-                owner: node,
-              },
             );
           if (node.kind === "function-expression" && node.generator)
             fail(
@@ -1261,12 +1227,6 @@ function checkClosureModuleLayout(
           break;
         case "for-in":
         case "for-of": {
-          if (node.await)
-            unsupported(
-              node,
-              "async-suspension",
-              "typed for-await lowering is not implemented",
-            );
           const loopBinding = node.binding;
           if (
             loopBinding.kind === "object-binding" ||
@@ -1361,6 +1321,9 @@ function checkClosureModuleLayout(
           for (const argument of node.arguments) collect(argument);
           break;
         }
+        case "await":
+          collect(node.expression);
+          break;
         case "call":
           if (node.typeArguments !== undefined)
             for (const argument of node.typeArguments) {
@@ -2122,7 +2085,22 @@ function checkClosureModuleLayout(
           return false;
       }
       const type = expressions.get(node);
-      if (type !== undefined && holdsClassValues(type)) return true;
+      if (type !== undefined) {
+        const typeShape = types[type];
+        if (
+          typeShape?.kind === "number" ||
+          typeShape?.kind === "string" ||
+          typeShape?.kind === "boolean" ||
+          typeShape?.kind === "undefined" ||
+          typeShape?.kind === "null" ||
+          typeShape?.kind === "bigint" ||
+          typeShape?.kind === "void" ||
+          typeShape?.kind === "never" ||
+          typeShape?.kind === "literal"
+        )
+          return false;
+        if (holdsClassValues(type)) return true;
+      }
       switch (value.kind) {
         case "identifier": {
           const target = references.get(value);
@@ -2131,6 +2109,8 @@ function checkClosureModuleLayout(
         case "member":
         case "index":
           return tainted(value.object);
+        case "await":
+          return tainted(value.expression);
         case "call": {
           const id = calledFunction(value);
           return id !== undefined && taintedResults.has(id);
@@ -5353,6 +5333,71 @@ function checkClosureModuleLayout(
       fallbackAt(node, "aggregate-inference"),
     );
   }
+  let hasAsyncFunctions = false;
+  let hasForAwait = false;
+  let inAsyncFunction = false;
+  function promiseOf(valueType: number, site: Span): number {
+    return appendType(
+      {
+        kind: "object",
+        realmLibrary: "Promise",
+        realmConstructor: false,
+        promiseValue: valueType,
+        properties: [{ name: "\0Promise", type: 0, readonly: true }],
+      },
+      site,
+      "invalid Promise type",
+    );
+  }
+  function awaitedType(id: number, site: Span, depth: number = 0): number {
+    if (depth > 16) return id;
+    const t = types[id];
+    if (t === undefined) return id;
+    if (t.kind === "object" && t.promiseValue !== undefined)
+      return awaitedType(t.promiseValue, site, depth + 1);
+    if (
+      t.kind === "object" &&
+      t.realmLibrary === "Promise" &&
+      t.realmConstructor !== true
+    )
+      return generalFact("dynamic-result", site);
+    if (t.kind === "union") {
+      const members: number[] = [];
+      for (const member of t.members) {
+        if (member === undefined) continue;
+        const unwrapped = awaitedType(member, site, depth + 1);
+        if (!members.includes(unwrapped)) members.push(unwrapped);
+      }
+      const first = members[0];
+      if (members.length === 1 && first !== undefined) return first;
+      return unionSubset(members, site);
+    }
+    return id;
+  }
+  function asyncBodyExpectedReturn(
+    signatureResult: number,
+    site: Span,
+  ): number {
+    const t = types[signatureResult];
+    if (t === undefined) return signatureResult;
+    if (t.kind === "unknown" || t.kind === "dynamic-result")
+      return signatureResult;
+    if (t.kind === "object" && t.promiseValue !== undefined) {
+      const inner = t.promiseValue;
+      return inner === undefinedType ? voidType : inner;
+    }
+    if (
+      t.kind === "object" &&
+      t.realmLibrary === "Promise" &&
+      t.realmConstructor !== true
+    )
+      return generalFact("dynamic-result", site);
+    fail(
+      site,
+      "TYPE_MISMATCH",
+      "the return type of an async function must be Promise<T>",
+    );
+  }
   function checkFunction(
     node: Span,
     params: readonly Parameter[],
@@ -5364,10 +5409,14 @@ function checkClosureModuleLayout(
     scriptEntry: true | undefined = undefined,
     noLegacyArguments: true | undefined = undefined,
     allowShorterArity: boolean = false,
+    isAsync: boolean = false,
   ): number {
     const savedFacts = present,
-      savedCallSafeFacts = callSafeFacts;
+      savedCallSafeFacts = callSafeFacts,
+      savedInAsync = inAsyncFunction;
     present = inheritStableFacts ? stableFacts() : new Set<number>();
+    inAsyncFunction = isAsync;
+    if (isAsync) hasAsyncFunctions = true;
     try {
       const type = types[signature];
       if (type?.kind !== "function") throw "signature invariant";
@@ -5471,6 +5520,10 @@ function checkClosureModuleLayout(
         returnAnnotation === undefined ? type.result : typeOf(returnAnnotation);
       if (realmPlan?.results.has(owner)) result = realmPayload(result, node);
       if (type.result !== voidType) requireType(result, type.result, node);
+      const bodyResult =
+        isAsync && !inferResult
+          ? asyncBodyExpectedReturn(result, node)
+          : result;
       bodies.set(owner, {
         node,
         scriptEntry,
@@ -5484,7 +5537,7 @@ function checkClosureModuleLayout(
       if (body.kind === "block") {
         const returns: number[] = [];
         if (inferResult) inferredReturns.set(owner, returns);
-        const completed = statement(body, owner, result);
+        const completed = statement(body, owner, bodyResult);
         if (inferResult) inferredReturns.delete(owner);
         if (inferResult) {
           if (returns.length === 0)
@@ -5500,6 +5553,11 @@ function checkClosureModuleLayout(
               body,
             );
           }
+          if (isAsync) {
+            const inner =
+              result === voidType ? voidType : awaitedType(result, body);
+            result = promiseOf(inner, node);
+          }
           bodies.set(owner, {
             node,
             scriptEntry,
@@ -5509,17 +5567,22 @@ function checkClosureModuleLayout(
             body,
             result,
           });
-        } else if ((completed & 1) !== 0 && result !== voidType) {
-          requireType(undefinedType, result, body);
+        } else if ((completed & 1) !== 0 && bodyResult !== voidType) {
+          requireType(undefinedType, bodyResult, body);
         }
       } else {
         const actual = expression(
           body,
           owner,
-          inferResult ? undefined : result,
+          inferResult ? undefined : bodyResult,
         );
         if (inferResult) {
-          result = actual;
+          result = isAsync
+            ? promiseOf(
+                actual === voidType ? voidType : awaitedType(actual, body),
+                node,
+              )
+            : actual;
           bodies.set(owner, {
             node,
             scriptEntry,
@@ -5529,14 +5592,21 @@ function checkClosureModuleLayout(
             body,
             result,
           });
+        } else {
+          const checkedActual = isAsync ? awaitedType(actual, body) : actual;
+          if (
+            bodyResult === voidType &&
+            types[checkedActual]?.kind === "void-value"
+          )
+            recordVoidReturn(owner, body);
+          requireType(
+            checkedActual === undefinedType && bodyResult === voidType
+              ? voidType
+              : checkedActual,
+            bodyResult,
+            body,
+          );
         }
-        if (result === voidType && types[actual]?.kind === "void-value")
-          recordVoidReturn(owner, body);
-        requireType(
-          actual === undefinedType && result === voidType ? voidType : actual,
-          result,
-          body,
-        );
       }
       return result;
     } finally {
@@ -5546,6 +5616,7 @@ function checkClosureModuleLayout(
       }
       present = savedFacts;
       callSafeFacts = savedCallSafeFacts;
+      inAsyncFunction = savedInAsync;
     }
   }
   function isVoidExpression(type: number): boolean {
@@ -5984,6 +6055,12 @@ function checkClosureModuleLayout(
           element.returnType,
           elementBody,
           signature,
+          false,
+          false,
+          undefined,
+          undefined,
+          false,
+          element.async === true,
         );
       }
     }
@@ -6954,7 +7031,7 @@ function checkClosureModuleLayout(
     if (++depth > 256)
       fail(node, "LIMIT", "closure checking nesting limit exceeded");
     try {
-      let result: number;
+      let result: number = 0;
       let skipped: Set<number> | undefined;
       function chainReceiver(input: Expression, optional: boolean): number {
         const full = expression(input, owner);
@@ -7184,7 +7261,10 @@ function checkClosureModuleLayout(
             (types[result]?.kind === "unknown" ||
               types[result]?.kind === "dynamic-result") &&
             target?.kind === "object" &&
-            target.iteratorElement !== undefined
+            (target.iteratorElement !== undefined ||
+              target.promiseValue !== undefined ||
+              (target.realmLibrary === "Promise" &&
+                target.realmConstructor !== true))
           ) {
             result = constraint;
             break;
@@ -7823,6 +7903,7 @@ function checkClosureModuleLayout(
             node.kind === "arrow" ? node.scriptEntry : undefined,
             node.kind === "arrow" ? node.noLegacyArguments : undefined,
             true,
+            node.async === true,
           );
           if (signature.result === voidType && returned !== voidType) {
             result = appendType(
@@ -9784,10 +9865,44 @@ function checkClosureModuleLayout(
                   const fields = member.split("|");
                   return fields[0] === target.property && fields.length > 2;
                 });
-              if (!pinned && map.realmConstructor === true) {
+              if (
+                !pinned &&
+                (map.realmConstructor === true ||
+                  map.realmLibrary === "Promise")
+              ) {
                 intrinsics.set(target, "dynamic-object-read");
                 expressions.set(target, generalFact("dynamic-result", target));
                 result = generalCall(node, owner);
+                if (map.realmLibrary === "Promise") {
+                  if (
+                    map.realmConstructor === true &&
+                    target.property === "resolve"
+                  ) {
+                    const firstArg = node.arguments[0];
+                    if (firstArg === undefined) {
+                      result = promiseOf(undefinedType, node);
+                    } else if (firstArg.kind !== "spread") {
+                      const argType = expressions.get(firstArg);
+                      if (argType !== undefined)
+                        result = promiseOf(awaitedType(argType, node), node);
+                    }
+                  } else if (
+                    map.realmConstructor === true &&
+                    target.property === "reject"
+                  ) {
+                    result = promiseOf(neverType(node), node);
+                  } else if (
+                    map.realmConstructor !== true &&
+                    (target.property === "then" ||
+                      target.property === "catch" ||
+                      target.property === "finally")
+                  ) {
+                    result = promiseOf(
+                      generalFact("dynamic-result", node),
+                      node,
+                    );
+                  }
+                }
                 break;
               }
               result = libraryCall(
@@ -10417,6 +10532,10 @@ function checkClosureModuleLayout(
                   provisional,
                   false,
                   true,
+                  undefined,
+                  undefined,
+                  false,
+                  callback.async === true,
                 );
                 const accepted = callback.parameters.map((p): number => {
                   if (p === undefined) throw "missing callback parameter";
@@ -10614,6 +10733,10 @@ function checkClosureModuleLayout(
                   provisional,
                   output === undefined,
                   true,
+                  undefined,
+                  undefined,
+                  false,
+                  callback.async === true,
                 );
                 const accepted = callback.parameters.map((p): number => {
                   if (p === undefined) throw "missing callback parameter";
@@ -12571,6 +12694,23 @@ function checkClosureModuleLayout(
           }
           break;
         }
+        case "await": {
+          if (!inAsyncFunction)
+            return fail(
+              node,
+              "UNSUPPORTED",
+              "await expression requires an async function",
+              false,
+              {
+                capability: "async-suspension",
+                ownerKind: "module",
+                owner: node,
+              },
+            );
+          const operand = expression(node.expression, owner);
+          result = awaitedType(operand, node);
+          break;
+        }
         default:
           return fail(
             node,
@@ -13010,7 +13150,7 @@ function checkClosureModuleLayout(
                   end: property.end,
                   nodeHash: syntheticNodeHash(),
                 };
-          let result: number;
+          let result: number = 0;
           if (general) {
             if (key !== undefined) expression(key, owner);
             intrinsics.set(read, "dynamic-object-read");
@@ -13359,6 +13499,11 @@ function checkClosureModuleLayout(
             body,
             type,
             infer,
+            false,
+            undefined,
+            undefined,
+            false,
+            node.async === true,
           );
           if (infer && returned !== voidType) {
             const sig = types[type];
@@ -13482,16 +13627,19 @@ function checkClosureModuleLayout(
                 "class-heritage",
                 "constructors returning a value require general construction",
               );
+            const checkedActual = inAsyncFunction
+              ? awaitedType(actual, node)
+              : actual;
             if (
               owner !== undefined &&
               result === voidType &&
-              types[actual]?.kind === "void-value"
+              types[checkedActual]?.kind === "void-value"
             )
               recordVoidReturn(owner, node.expression);
             requireType(
-              actual === undefinedType && result === voidType
+              checkedActual === undefinedType && result === voidType
                 ? voidType
-                : actual,
+                : checkedActual,
               result,
               node,
             );
@@ -13730,18 +13878,75 @@ function checkClosureModuleLayout(
           return loopCompletion(body, false);
         }
         case "for-of": {
-          if (node.await)
-            unsupported(
-              node,
-              "async-suspension",
-              "typed for-await lowering is not implemented",
-            );
           const loopBinding = node.binding;
           // The iterable is evaluated once, under the incoming facts. Only
           // immutable object discriminants remain valid across iterations.
           const iterable = expression(node.iterable, owner);
           const definiteEntry = entryFacts(node);
           present = new Set(definiteEntry);
+          if (node.await) {
+            if (!inAsyncFunction)
+              fail(
+                node,
+                "UNSUPPORTED",
+                "for-await requires an async function",
+                false,
+                {
+                  capability: "async-suspension",
+                  ownerKind: "module",
+                  owner: node,
+                },
+              );
+            hasAsyncFunctions = true;
+            hasForAwait = true;
+            const iterType = types[iterable];
+            let element: number;
+            if (
+              iterType?.kind === "object" &&
+              iterType.iteratorElement !== undefined
+            ) {
+              element = awaitedType(iterType.iteratorElement, node.iterable);
+            } else if (isArray(iterable)) {
+              element = number;
+            } else if (isList(iterable)) {
+              const listType = types[iterable];
+              element =
+                listType?.kind === "array"
+                  ? awaitedType(listType.element, node.iterable)
+                  : generalFact("dynamic-result", node.iterable);
+            } else if (iterType?.kind === "set") {
+              element = awaitedType(iterType.element, node.iterable);
+            } else if (system.assignable(iterable, string)) {
+              element = string;
+            } else {
+              element = generalFact("dynamic-result", node.iterable);
+            }
+            if (
+              loopBinding.kind === "object-binding" ||
+              loopBinding.kind === "array-binding"
+            ) {
+              initializeBindingPattern(
+                loopBinding,
+                undefined,
+                element,
+                owner,
+                node,
+                undefined,
+                node.mode === "var",
+                false,
+              );
+            } else {
+              initializeIteration(
+                loopBinding,
+                element,
+                owner,
+                node.mode === "var",
+              );
+            }
+            const body = loopBody(node.body, owner, result);
+            present = new Set(definiteEntry);
+            return loopCompletion(body, false);
+          }
           const map = types[iterable];
           if (loopBinding.kind === "array-binding" && map?.kind === "map") {
             if (loopBinding.rest !== undefined)
@@ -14075,6 +14280,8 @@ function checkClosureModuleLayout(
       realmImports: options.realmImports,
       realmBufferSpans: options.realmBufferSpans,
       bodies,
+      ...(hasAsyncFunctions ? { hasAsyncFunctions: true } : {}),
+      ...(hasForAwait ? { hasForAwait: true } : {}),
     },
   };
 }

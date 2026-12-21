@@ -4655,10 +4655,15 @@ function lowerEntries(
                       ? undefined
                       : targetIds[source];
                   if (callee === undefined) {
-                    const id =
+                    const targetId =
                       (chain !== undefined || node.optional
                         ? checked.chainReceivers.get(node)
                         : undefined) ?? checked.expressions.get(target);
+                    const id =
+                      targetId !== undefined &&
+                      checked.types[targetId]?.kind === "function"
+                        ? targetId
+                        : (checked.expressions.get(node.callee) ?? targetId);
                     const signature =
                       id === undefined ? undefined : checked.types[id];
                     if (layout !== undefined || signature?.kind !== "function")

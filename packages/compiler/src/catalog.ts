@@ -423,6 +423,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "compiler",
     },
     {
+      id: "packages/compiler/src/native/async-lowering.ts",
+      packageId: "compiler",
+    },
+    {
       id: "packages/compiler/src/native/boundary.ts",
       packageId: "compiler",
     },
@@ -3932,6 +3936,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/native-runtime/src/tracing/transitions.ts",
+      packageId: "native-runtime",
+    },
+    {
+      id: "packages/native-runtime/src/values/async.ts",
       packageId: "native-runtime",
     },
     {
