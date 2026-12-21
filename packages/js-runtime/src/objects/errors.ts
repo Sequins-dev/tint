@@ -9,6 +9,7 @@ import type { SharedBlockService } from "../bytes/shared.ts";
 import type { ModuleLoader } from "../modules/loading.ts";
 import { installModuleSourceIntrinsic } from "./module-source.ts";
 import type { NamedTimeZoneProvider } from "./named-time-zones.ts";
+import type { RegExpExecScratch } from "@tint/foundation/regexp/engine";
 import {
   createRegExpLegacyState,
   type RegExpLegacyState,
@@ -227,6 +228,7 @@ export interface ErrorRealm {
   >;
   /** Undefined selects the engine's input-proportional default work allowance. */
   regexpMaxSteps: number | undefined;
+  regexpScratch: RegExpExecScratch | undefined;
   readonly regexpLegacyState: RegExpLegacyState;
   readonly regexpPrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   /** Last propertyEpoch at which RegExp.prototype kept its unmodified exec,
@@ -730,6 +732,7 @@ export function createErrorRealm(
       objectPrototype,
     ),
     regexpMaxSteps: undefined,
+    regexpScratch: undefined,
     regexpLegacyState: createRegExpLegacyState(),
     regexpPrototype: createObject<ScriptPropertyKey, unknown>(objectPrototype),
     cleanRegExpPrototypeEpoch: -1,

@@ -15,12 +15,104 @@ import {
   orderedEnds,
   type WorkBudget,
 } from "./characters.ts";
-interface RunResult {
-  readonly kind: "match" | "no-match" | "limit";
-  readonly position: number;
-  readonly captures: Uint32Array;
+export const REGEXP_CAPTURE_NONE = 0xffffffff;
+const NONE = REGEXP_CAPTURE_NONE;
+export interface RegExpExecScratch {
+  captures: Uint32Array;
+  readonly repeatOut: Uint32Array;
+  frameData: Uint32Array;
+  counts: Uint32Array | undefined;
+  starts: Uint32Array | undefined;
+  readonly budget: WorkBudget;
+  resultKind: "match" | "no-match" | "limit" | "invalid";
+  resultPosition: number;
+  matchStart: number;
+  matchEnd: number;
+  resultCaptures: Uint32Array;
 }
-const NONE = 0xffffffff;
+export function createRegExpExecScratch(): RegExpExecScratch {
+  const captures = new Uint32Array(16);
+  return {
+    captures,
+    repeatOut: new Uint32Array(2),
+    frameData: new Uint32Array(0),
+    counts: undefined,
+    starts: undefined,
+    budget: { remaining: 0 },
+    resultKind: "no-match",
+    resultPosition: 0,
+    matchStart: 0,
+    matchEnd: 0,
+    resultCaptures: captures,
+  };
+}
+function ensureScratchCapacity(
+  scratch: RegExpExecScratch,
+  captureSlots: number,
+  repeats: number,
+): void {
+  if (scratch.captures.length < captureSlots) {
+    scratch.captures = new Uint32Array(captureSlots);
+  }
+  if (repeats > 0) {
+    const counts = scratch.counts;
+    if (counts === undefined || counts.length < repeats) {
+      scratch.counts = new Uint32Array(repeats);
+      scratch.starts = new Uint32Array(repeats);
+    }
+  }
+}
+function createSubScratch(
+  repeats: number,
+  captures: Uint32Array,
+): RegExpExecScratch {
+  return {
+    captures,
+    repeatOut: new Uint32Array(2),
+    frameData: new Uint32Array(0),
+    counts: repeats > 0 ? new Uint32Array(repeats) : undefined,
+    starts: repeats > 0 ? new Uint32Array(repeats) : undefined,
+    budget: { remaining: 0 },
+    resultKind: "no-match",
+    resultPosition: 0,
+    matchStart: 0,
+    matchEnd: 0,
+    resultCaptures: captures,
+  };
+}
+function pushFrame(
+  scratch: RegExpExecScratch,
+  frameTop: number,
+  frameStride: number,
+  next: number,
+  end: number,
+  repeatMinimum: number,
+  captures: Uint32Array,
+  capLen: number,
+  repeats: number,
+): number {
+  let frameData = scratch.frameData;
+  const needed = frameTop + frameStride;
+  if (needed > frameData.length) {
+    const nextCap = Math.max(frameData.length * 2, frameStride * 8, needed);
+    const nextData = new Uint32Array(nextCap);
+    if (frameTop > 0) nextData.set(frameData);
+    frameData = nextData;
+    scratch.frameData = nextData;
+  }
+  let offset = frameTop;
+  frameData[offset++] = next;
+  frameData[offset++] = end;
+  frameData[offset++] = repeatMinimum;
+  for (let i = 0; i < capLen; i++) frameData[offset++] = captures[i] ?? NONE;
+  const counts = scratch.counts;
+  const starts = scratch.starts;
+  if (counts !== undefined && starts !== undefined) {
+    for (let i = 0; i < repeats; i++) frameData[offset++] = counts[i] ?? 0;
+    for (let i = 0; i < repeats; i++) frameData[offset++] = starts[i] ?? NONE;
+  }
+  return offset;
+}
 function matchClassNonAscii(
   entries: readonly CompiledClassEntry[],
   inverted: boolean,
@@ -249,7 +341,8 @@ function run(
   capLen: number,
   direction: number,
   budget: WorkBudget,
-): RunResult {
+  scratch: RegExpExecScratch,
+): void {
   const instructions = program.instructions;
   const inputLength = input.length;
   const repeats = program.repeats;
@@ -259,66 +352,183 @@ function run(
   let pc = entry;
   let position = initialPosition;
   let captures = initialCaptures;
-  const counts = repeats > 0 ? new Uint32Array(repeats) : undefined;
-  const starts = repeats > 0 ? new Uint32Array(repeats) : undefined;
-  if (starts !== undefined) {
-    for (let i = 0; i < repeats; i++) starts[i] = NONE;
+  const counts = scratch.counts;
+  const starts = scratch.starts;
+  if (counts !== undefined && starts !== undefined) {
+    for (let i = 0; i < repeats; i++) {
+      counts[i] = 0;
+      starts[i] = NONE;
+    }
   }
-  const repeatOut = new Uint32Array(2);
+  const repeatOut = scratch.repeatOut;
   const frameStride = 3 + capLen + repeats * 2;
-  let frameData = new Uint32Array(0);
   let frameTop = 0;
-  function push(next: number, end: number, repeatMinimum: number): void {
-    const needed = frameTop + frameStride;
-    if (needed > frameData.length) {
-      const nextCap = Math.max(frameData.length * 2, frameStride * 8, needed);
-      const nextData = new Uint32Array(nextCap);
-      if (frameTop > 0) nextData.set(frameData);
-      frameData = nextData;
-    }
-    let offset = frameTop;
-    frameData[offset++] = next;
-    frameData[offset++] = end;
-    frameData[offset++] = repeatMinimum;
-    for (let i = 0; i < capLen; i++) frameData[offset++] = captures[i] ?? NONE;
-    if (counts !== undefined && starts !== undefined) {
-      for (let i = 0; i < repeats; i++) frameData[offset++] = counts[i] ?? 0;
-      for (let i = 0; i < repeats; i++) frameData[offset++] = starts[i] ?? NONE;
-    }
-    frameTop = offset;
-  }
   while (true) {
-    if (--budget.remaining < 0) return { kind: "limit", position, captures };
+    if (--budget.remaining < 0) {
+      scratch.resultKind = "limit";
+      scratch.resultPosition = position;
+      scratch.resultCaptures = captures;
+      return;
+    }
     const instruction = instructions[pc];
     if (instruction === undefined) throw "REGEXP_INSTRUCTION_INVARIANT";
     let failed = false;
     switch (instruction.kind) {
       case "accept":
-        return { kind: "match", position, captures };
+        scratch.resultKind = "match";
+        scratch.resultPosition = position;
+        scratch.resultCaptures = captures;
+        return;
       case "split":
-        push(instruction.second, position, NONE);
+        frameTop = pushFrame(
+          scratch,
+          frameTop,
+          frameStride,
+          instruction.second,
+          position,
+          NONE,
+          captures,
+          capLen,
+          repeats,
+        );
         pc = instruction.first;
         break;
       case "save":
         captures[instruction.slot] = position;
         pc = instruction.next;
         break;
-      case "character":
-      case "dot":
-      case "class": {
-        const end = consumeUnit(
-          instruction,
-          input,
-          position,
-          direction,
-          unicode,
-          unicodeSets,
-          budget,
-        );
-        if (end < 0) failed = true;
-        else {
-          position = end;
+      case "literal": {
+        const text = instruction.text;
+        const textLen = text.length;
+        if (position + textLen > inputLength) {
+          failed = true;
+          break;
+        }
+        let matched = true;
+        for (let i = 0; i < textLen; i++) {
+          if (input.charCodeAt(position + i) !== text.charCodeAt(i)) {
+            budget.remaining -= i;
+            matched = false;
+            break;
+          }
+        }
+        if (matched) {
+          budget.remaining -= textLen - 1;
+          if (budget.remaining < 0) {
+            scratch.resultKind = "limit";
+            scratch.resultPosition = position;
+            scratch.resultCaptures = captures;
+            return;
+          }
+          position += textLen;
           pc = instruction.next;
+        } else {
+          failed = true;
+        }
+        break;
+      }
+      case "character": {
+        if (fastForward) {
+          if (position >= inputLength) {
+            failed = true;
+          } else {
+            const code = input.charCodeAt(position);
+            const matched = instruction.ignoreCase
+              ? equalCharacter(code, instruction.value, true, false)
+              : code === instruction.value;
+            if (matched) {
+              position++;
+              pc = instruction.next;
+            } else {
+              failed = true;
+            }
+          }
+        } else {
+          const end = consumeUnit(
+            instruction,
+            input,
+            position,
+            direction,
+            unicode,
+            unicodeSets,
+            budget,
+          );
+          if (end < 0) failed = true;
+          else {
+            position = end;
+            pc = instruction.next;
+          }
+        }
+        break;
+      }
+      case "dot": {
+        if (fastForward) {
+          if (
+            position >= inputLength ||
+            (!instruction.dotAll && lineTerminator(input.charCodeAt(position)))
+          ) {
+            failed = true;
+          } else {
+            position++;
+            pc = instruction.next;
+          }
+        } else {
+          const end = consumeUnit(
+            instruction,
+            input,
+            position,
+            direction,
+            unicode,
+            unicodeSets,
+            budget,
+          );
+          if (end < 0) failed = true;
+          else {
+            position = end;
+            pc = instruction.next;
+          }
+        }
+        break;
+      }
+      case "class": {
+        if (fastForward) {
+          if (position >= inputLength) {
+            failed = true;
+          } else {
+            const code = input.charCodeAt(position);
+            const matched =
+              code < 128
+                ? instruction.ascii[code] !== 0
+                : matchClassNonAscii(
+                    instruction.entries,
+                    instruction.inverted,
+                    instruction.ignoreCase,
+                    code,
+                    false,
+                    false,
+                  );
+            if (matched) {
+              position++;
+              pc = instruction.next;
+            } else {
+              failed = true;
+            }
+          }
+        } else {
+          const end = consumeUnit(
+            instruction,
+            input,
+            position,
+            direction,
+            unicode,
+            unicodeSets,
+            budget,
+          );
+          if (end < 0) failed = true;
+          else {
+            position = end;
+            pc = instruction.next;
+          }
         }
         break;
       }
@@ -342,7 +552,17 @@ function run(
         for (let i = ends.length - 1; i > 0; i--) {
           const end = ends[i];
           if (end === undefined) throw "REGEXP_ENDPOINT_INVARIANT";
-          push(instruction.next, end, NONE);
+          frameTop = pushFrame(
+            scratch,
+            frameTop,
+            frameStride,
+            instruction.next,
+            end,
+            NONE,
+            captures,
+            capLen,
+            repeats,
+          );
         }
         position = first;
         pc = instruction.next;
@@ -427,15 +647,33 @@ function run(
           repeatOut,
         );
         position = repeatOut[0] ?? position;
-        if (count < 0) return { kind: "limit", position, captures };
+        if (count < 0) {
+          scratch.resultKind = "limit";
+          scratch.resultPosition = position;
+          scratch.resultCaptures = captures;
+          return;
+        }
         if (count < instruction.min) failed = true;
         else {
-          if (count > instruction.min) {
+          if (
+            count > instruction.min &&
+            !(fastForward && instruction.possessive === true)
+          ) {
             const prevEnd = fastForward
               ? position - 1
               : stepBack(input, position, direction, unicode);
             if (prevEnd < 0) throw "REGEXP_REPEAT_INVARIANT";
-            push(instruction.next, prevEnd, repeatOut[1] ?? position);
+            frameTop = pushFrame(
+              scratch,
+              frameTop,
+              frameStride,
+              instruction.next,
+              prevEnd,
+              repeatOut[1] ?? position,
+              captures,
+              capLen,
+              repeats,
+            );
           }
           pc = instruction.next;
         }
@@ -465,10 +703,16 @@ function run(
         if (count < instruction.min) pc = instruction.body;
         else if (count >= instruction.max) pc = instruction.exit;
         else {
-          push(
+          frameTop = pushFrame(
+            scratch,
+            frameTop,
+            frameStride,
             instruction.greedy ? instruction.exit : instruction.body,
             position,
             NONE,
+            captures,
+            capLen,
+            repeats,
           );
           pc = instruction.greedy ? instruction.body : instruction.exit;
         }
@@ -490,7 +734,8 @@ function run(
       case "look": {
         const savedCaptures = new Uint32Array(capLen);
         for (let i = 0; i < capLen; i++) savedCaptures[i] = captures[i] ?? NONE;
-        const result = run(
+        const subScratch = createSubScratch(repeats, savedCaptures);
+        run(
           program,
           input,
           instruction.entry,
@@ -499,19 +744,37 @@ function run(
           capLen,
           instruction.behind ? -1 : 1,
           budget,
+          subScratch,
         );
-        if (result.kind === "limit") return result;
-        if ((result.kind === "match") === instruction.negative) failed = true;
+        if (subScratch.resultKind === "limit") {
+          scratch.resultKind = "limit";
+          scratch.resultPosition = subScratch.resultPosition;
+          scratch.resultCaptures = subScratch.resultCaptures;
+          return;
+        }
+        if ((subScratch.resultKind === "match") === instruction.negative)
+          failed = true;
         else {
-          if (!instruction.negative) captures = result.captures;
+          if (!instruction.negative) captures = subScratch.resultCaptures;
           pc = instruction.next;
         }
         break;
       }
     }
     if (failed) {
-      if (budget.remaining < 0) return { kind: "limit", position, captures };
-      if (frameTop === 0) return { kind: "no-match", position, captures };
+      if (budget.remaining < 0) {
+        scratch.resultKind = "limit";
+        scratch.resultPosition = position;
+        scratch.resultCaptures = captures;
+        return;
+      }
+      if (frameTop === 0) {
+        scratch.resultKind = "no-match";
+        scratch.resultPosition = position;
+        scratch.resultCaptures = captures;
+        return;
+      }
+      const frameData = scratch.frameData;
       const base = frameTop - frameStride;
       pc = frameData[base] ?? 0;
       position = frameData[base + 1] ?? 0;
@@ -538,6 +801,152 @@ function run(
     }
   }
 }
+/** Zero-allocation execution into a caller-owned `RegExpExecScratch`.
+ * On `"match"`, `scratch.matchStart`, `scratch.matchEnd`, and
+ * `scratch.resultCaptures[0 .. (program.captures + 1) * 2 - 1]` hold the match
+ * and capture UTF-16 ranges (`REGEXP_CAPTURE_NONE` for unmatched captures). */
+export function executeRegExpInto(
+  program: RegExpProgram,
+  input: string,
+  start: number,
+  sticky: boolean,
+  maxSteps: number | undefined,
+  scratch: RegExpExecScratch,
+): "match" | "no-match" | "limit" | "invalid" {
+  const explicitBudget = maxSteps !== undefined;
+  const stepLimit = maxSteps ?? Math.max(1000000, (input.length + 1) * 16);
+  if (
+    !Number.isSafeInteger(start) ||
+    start < 0 ||
+    !Number.isSafeInteger(stepLimit) ||
+    stepLimit < 1
+  ) {
+    scratch.resultKind = "invalid";
+    return "invalid";
+  }
+  const budget = scratch.budget;
+  budget.remaining = stepLimit;
+  let position = start;
+  const unicode = program.flags.unicode || program.flags.unicodeSets;
+  // A UTF-16 index into a surrogate pair identifies its containing code point.
+  if (unicode && position > 0 && position < input.length) {
+    const trail = input.charCodeAt(position),
+      lead = input.charCodeAt(position - 1);
+    if (trail >= 56320 && trail <= 57343 && lead >= 55296 && lead <= 56319)
+      position--;
+  }
+  // Precomputed linear entry hints let non-matching long or empty inputs fail
+  // in O(1)/O(indexOf) without running the VM.
+  // Explicit caller budgets bypass pre-scans so exact step limits stay observable.
+  const anchoredStart = !explicitBudget && program.anchoredStart;
+  const firstLiteralPrefix = explicitBudget ? "" : program.firstLiteralPrefix;
+  const firstAsciiClass = explicitBudget ? undefined : program.firstAsciiClass;
+  const requiredChar = explicitBudget ? "" : program.requiredChar;
+  const minMatchLength = explicitBudget ? 0 : program.minMatchLength;
+  const maxStart = input.length - minMatchLength;
+  if (anchoredStart && position > 0) {
+    scratch.resultKind = "no-match";
+    return "no-match";
+  }
+  if (position > maxStart) {
+    scratch.resultKind = "no-match";
+    return "no-match";
+  }
+  if (requiredChar !== "" && input.indexOf(requiredChar, position) < 0) {
+    scratch.resultKind = "no-match";
+    return "no-match";
+  }
+  if (firstLiteralPrefix !== "") {
+    if (sticky || anchoredStart) {
+      if (!input.startsWith(firstLiteralPrefix, position)) {
+        scratch.resultKind = "no-match";
+        return "no-match";
+      }
+    } else {
+      const found = input.indexOf(firstLiteralPrefix, position);
+      if (found < 0 || found > maxStart) {
+        scratch.resultKind = "no-match";
+        return "no-match";
+      }
+      position = found;
+    }
+  } else if (firstAsciiClass !== undefined && !sticky && !anchoredStart) {
+    while (position <= maxStart && position < input.length) {
+      const code = input.charCodeAt(position);
+      if (code >= 128 || firstAsciiClass[code] !== 0) break;
+      position++;
+    }
+    if (position > maxStart) {
+      scratch.resultKind = "no-match";
+      return "no-match";
+    }
+  }
+  const captureSlots = (program.captures + 1) * 2;
+  ensureScratchCapacity(scratch, captureSlots, program.repeats);
+  const captureScratch = scratch.captures;
+  let firstIteration = true;
+  while (position <= maxStart) {
+    if (!firstIteration) {
+      if (firstLiteralPrefix !== "") {
+        if (sticky || anchoredStart) {
+          if (!input.startsWith(firstLiteralPrefix, position)) {
+            scratch.resultKind = "no-match";
+            return "no-match";
+          }
+        } else {
+          const found = input.indexOf(firstLiteralPrefix, position);
+          if (found < 0 || found > maxStart) {
+            scratch.resultKind = "no-match";
+            return "no-match";
+          }
+          position = found;
+        }
+      } else if (firstAsciiClass !== undefined && !sticky && !anchoredStart) {
+        while (position <= maxStart && position < input.length) {
+          const code = input.charCodeAt(position);
+          if (code >= 128 || firstAsciiClass[code] !== 0) break;
+          position++;
+        }
+        if (position > maxStart) {
+          scratch.resultKind = "no-match";
+          return "no-match";
+        }
+      }
+    }
+    firstIteration = false;
+    for (let i = 0; i < captureSlots; i++) captureScratch[i] = NONE;
+    run(
+      program,
+      input,
+      program.entry,
+      position,
+      captureScratch,
+      captureSlots,
+      1,
+      budget,
+      scratch,
+    );
+    if (scratch.resultKind === "limit") return "limit";
+    if (scratch.resultKind === "match") {
+      const resultCaptures = scratch.resultCaptures;
+      resultCaptures[0] = position;
+      resultCaptures[1] = scratch.resultPosition;
+      scratch.matchStart = position;
+      scratch.matchEnd = scratch.resultPosition;
+      return "match";
+    }
+    if (sticky || anchoredStart || position === input.length) break;
+    if (unicode) {
+      const cp = input.codePointAt(position);
+      if (cp === undefined) break;
+      position += cp > 65535 ? 2 : 1;
+    } else {
+      position++;
+    }
+  }
+  scratch.resultKind = "no-match";
+  return "no-match";
+}
 /** Input and capture offsets are UTF-16; execution never mutates the program.
  * Default work grows linearly with input size so a long linear scan is not
  * rejected solely for exceeding the small-input allowance. Explicit embedding
@@ -549,115 +958,40 @@ export function executeRegExp(
   sticky: boolean = program.flags.sticky,
   maxSteps?: number,
 ): MatchResult {
-  const explicitBudget = maxSteps !== undefined;
-  const stepLimit = maxSteps ?? Math.max(1000000, (input.length + 1) * 16);
-  if (
-    !Number.isSafeInteger(start) ||
-    start < 0 ||
-    !Number.isSafeInteger(stepLimit) ||
-    stepLimit < 1
-  )
+  const scratch = createRegExpExecScratch();
+  const kind = executeRegExpInto(
+    program,
+    input,
+    start,
+    sticky,
+    maxSteps,
+    scratch,
+  );
+  if (kind === "invalid")
     return {
       kind: "invalid",
       message:
         "matching requires a nonnegative integer start and positive work budget",
     };
-  const budget: WorkBudget = { remaining: stepLimit };
-  let position = start;
-  const unicode = program.flags.unicode || program.flags.unicodeSets;
-  // A UTF-16 index into a surrogate pair identifies its containing code point.
-  if (unicode && position > 0 && position < input.length) {
-    const trail = input.charCodeAt(position),
-      lead = input.charCodeAt(position - 1);
-    if (trail >= 56320 && trail <= 57343 && lead >= 55296 && lead <= 56319)
-      position--;
-  }
-  // Precomputed linear entry hints let non-matching long or empty inputs fail
-  // in O(1)/O(indexOf) without allocating per-position scratch arrays.
-  // Explicit caller budgets bypass pre-scans so exact step limits stay observable.
-  const anchoredStart = !explicitBudget && program.anchoredStart;
-  const firstLiteralCode = explicitBudget ? -1 : program.firstLiteralCode;
-  const requiredChar = explicitBudget ? "" : program.requiredChar;
-  if (anchoredStart && position > 0) return { kind: "no-match" };
-  if (!explicitBudget && program.minMatchLength > input.length - position)
-    return { kind: "no-match" };
-  if (requiredChar !== "" && input.indexOf(requiredChar, position) < 0)
-    return { kind: "no-match" };
-  const firstLiteralChar =
-    firstLiteralCode >= 0 ? String.fromCharCode(firstLiteralCode) : "";
-  if (firstLiteralChar !== "") {
-    if (sticky || anchoredStart) {
-      if (
-        position >= input.length ||
-        input.charCodeAt(position) !== firstLiteralCode
-      )
-        return { kind: "no-match" };
-    } else {
-      const found = input.indexOf(firstLiteralChar, position);
-      if (found < 0) return { kind: "no-match" };
-      position = found;
-    }
-  }
-  const captureSlots = (program.captures + 1) * 2;
-  const captureScratch = new Uint32Array(captureSlots);
-  let firstIteration = true;
-  while (position <= input.length) {
-    if (!firstIteration && firstLiteralChar !== "") {
-      if (sticky || anchoredStart) {
-        if (
-          position >= input.length ||
-          input.charCodeAt(position) !== firstLiteralCode
-        )
-          return { kind: "no-match" };
-      } else {
-        const found = input.indexOf(firstLiteralChar, position);
-        if (found < 0) return { kind: "no-match" };
-        position = found;
-      }
-    }
-    firstIteration = false;
-    for (let i = 0; i < captureSlots; i++) captureScratch[i] = NONE;
-    const result = run(
-      program,
-      input,
-      program.entry,
-      position,
-      captureScratch,
-      captureSlots,
-      1,
-      budget,
+  if (kind === "limit")
+    return {
+      kind: "limit",
+      message: "regular expression work budget exhausted",
+    };
+  if (kind === "no-match") return { kind: "no-match" };
+  const resultCaptures = scratch.resultCaptures;
+  const captures: (CaptureRange | undefined)[] = [];
+  for (let i = 0; i <= program.captures; i++) {
+    const from = resultCaptures[i * 2],
+      to = resultCaptures[i * 2 + 1];
+    captures.push(
+      from === undefined || to === undefined || from === NONE || to === NONE
+        ? undefined
+        : { start: from, end: to },
     );
-    if (result.kind === "limit")
-      return {
-        kind: "limit",
-        message: "regular expression work budget exhausted",
-      };
-    if (result.kind === "match") {
-      result.captures[0] = position;
-      result.captures[1] = result.position;
-      const captures: (CaptureRange | undefined)[] = [];
-      for (let i = 0; i <= program.captures; i++) {
-        const from = result.captures[i * 2],
-          to = result.captures[i * 2 + 1];
-        captures.push(
-          from === undefined || to === undefined || from === NONE || to === NONE
-            ? undefined
-            : { start: from, end: to },
-        );
-      }
-      return {
-        kind: "match",
-        match: { start: position, end: result.position, captures },
-      };
-    }
-    if (sticky || anchoredStart || position === input.length) break;
-    if (unicode) {
-      const cp = input.codePointAt(position);
-      if (cp === undefined) break;
-      position += cp > 65535 ? 2 : 1;
-    } else {
-      position++;
-    }
   }
-  return { kind: "no-match" };
+  return {
+    kind: "match",
+    match: { start: scratch.matchStart, end: scratch.matchEnd, captures },
+  };
 }

@@ -234,6 +234,41 @@ export function compileRegExp(
       });
     if (node.kind === "sequence") {
       let entry = next;
+      if (direction > 0 && !options.ignoreCase && !unicode) {
+        let i = node.terms.length - 1;
+        while (i >= 0) {
+          const term = node.terms[i];
+          if (term === undefined) throw "REGEXP_SEQUENCE_INVARIANT";
+          if (term.kind === "character" && term.value <= 0xffff) {
+            let start = i;
+            while (start > 0) {
+              const prev = node.terms[start - 1];
+              if (
+                prev === undefined ||
+                prev.kind !== "character" ||
+                prev.value > 0xffff
+              )
+                break;
+              start--;
+            }
+            if (start < i) {
+              let text = "";
+              for (let j = start; j <= i; j++) {
+                const ch = node.terms[j];
+                if (ch === undefined || ch.kind !== "character")
+                  throw "REGEXP_SEQUENCE_INVARIANT";
+                text += String.fromCharCode(ch.value);
+              }
+              entry = push({ kind: "literal", text, next: entry });
+              i = start - 1;
+              continue;
+            }
+          }
+          entry = emit(term, entry, options, direction);
+          i--;
+        }
+        return entry;
+      }
       for (
         let i = direction > 0 ? node.terms.length - 1 : 0;
         direction > 0 ? i >= 0 : i < node.terms.length;
@@ -403,8 +438,100 @@ export function compileRegExp(
     const accept = push({ kind: "accept" });
     const entry = emit(syntax.body, accept, syntax.flags, 1);
     const unicode = syntax.flags.unicode || syntax.flags.unicodeSets;
+    if (!unicode) {
+      for (let i = 0; i < instructions.length; i++) {
+        const ins = instructions[i];
+        if (ins === undefined || ins.kind !== "repeat-unit") continue;
+        if (ins.min === ins.max) continue;
+        const body = instructions[ins.body];
+        if (body === undefined || body.kind !== "class") continue;
+        let followPc = ins.next;
+        let possessive = false;
+        for (let steps = 0; steps < 32; steps++) {
+          const follow = instructions[followPc];
+          if (follow === undefined) break;
+          if (follow.kind === "save") {
+            followPc = follow.next;
+            continue;
+          }
+          if (follow.kind === "accept") {
+            possessive = true;
+          } else if (
+            follow.kind === "assert" &&
+            follow.assertion === "end" &&
+            !follow.multiline
+          ) {
+            possessive = true;
+          } else if (
+            follow.kind === "character" &&
+            !follow.ignoreCase &&
+            follow.value < 128 &&
+            body.ascii[follow.value] === 0
+          ) {
+            possessive = true;
+          } else if (follow.kind === "literal") {
+            const firstCode = follow.text.charCodeAt(0);
+            if (firstCode < 128 && body.ascii[firstCode] === 0)
+              possessive = true;
+          } else if (
+            !body.inverted &&
+            (follow.kind === "class" ||
+              (follow.kind === "repeat-unit" && follow.min >= 1))
+          ) {
+            let bodyAsciiOnly = true;
+            for (let e = 0; e < body.entries.length; e++) {
+              const entryItem = body.entries[e];
+              if (entryItem === undefined) {
+                bodyAsciiOnly = false;
+                break;
+              }
+              if (entryItem.kind === "range") {
+                if (entryItem.to >= 128) {
+                  bodyAsciiOnly = false;
+                  break;
+                }
+              } else if (entryItem.kind === "category") {
+                if (entryItem.inverted || entryItem.category === "space") {
+                  bodyAsciiOnly = false;
+                  break;
+                }
+              } else {
+                bodyAsciiOnly = false;
+                break;
+              }
+            }
+            if (bodyAsciiOnly) {
+              const followClass =
+                follow.kind === "class" ? follow : instructions[follow.body];
+              if (followClass !== undefined && followClass.kind === "class") {
+                let disjoint = true;
+                for (let c = 0; c < 128; c++) {
+                  if (body.ascii[c] !== 0 && followClass.ascii[c] !== 0) {
+                    disjoint = false;
+                    break;
+                  }
+                }
+                if (disjoint) possessive = true;
+              }
+            }
+          }
+          break;
+        }
+        if (possessive) {
+          instructions[i] = {
+            kind: "repeat-unit",
+            body: ins.body,
+            min: ins.min,
+            max: ins.max,
+            next: ins.next,
+            possessive: true,
+          };
+        }
+      }
+    }
     let anchoredStart = false;
-    let firstLiteralCode = -1;
+    let firstLiteralPrefix = "";
+    let firstAsciiClass: Uint8Array | undefined = undefined;
     let scanPc = entry;
     for (let steps = 0; steps < 64; steps++) {
       const ins = instructions[scanPc];
@@ -414,7 +541,18 @@ export function compileRegExp(
         continue;
       }
       if (ins.kind === "assert") {
-        if (ins.assertion === "start" && !ins.multiline) anchoredStart = true;
+        if (
+          firstLiteralPrefix === "" &&
+          ins.assertion === "start" &&
+          !ins.multiline
+        )
+          anchoredStart = true;
+        scanPc = ins.next;
+        continue;
+      }
+      if (ins.kind === "literal") {
+        firstLiteralPrefix += ins.text;
+        if (firstLiteralPrefix.length >= 32) break;
         scanPc = ins.next;
         continue;
       }
@@ -424,12 +562,24 @@ export function compileRegExp(
         ins.value <= 0xffff &&
         (!unicode || ins.value < 0xd800 || ins.value > 0xdfff)
       ) {
-        firstLiteralCode = ins.value;
+        firstLiteralPrefix += String.fromCharCode(ins.value);
+        if (firstLiteralPrefix.length >= 32) break;
+        scanPc = ins.next;
+        continue;
+      }
+      if (firstLiteralPrefix === "" && !unicode) {
+        if (ins.kind === "class") {
+          firstAsciiClass = ins.ascii;
+        } else if (ins.kind === "repeat-unit" && ins.min >= 1) {
+          const body = instructions[ins.body];
+          if (body !== undefined && body.kind === "class")
+            firstAsciiClass = body.ascii;
+        }
       }
       break;
     }
     const requiredChar =
-      firstLiteralCode >= 0
+      firstLiteralPrefix !== ""
         ? ""
         : nodeRequiredChar(syntax.body, syntax.flags.ignoreCase, unicode);
     const minMatchLength = nodeMinLength(syntax.body);
@@ -443,7 +593,8 @@ export function compileRegExp(
         flags: syntax.flags,
         names: syntax.names,
         anchoredStart,
-        firstLiteralCode,
+        firstLiteralPrefix,
+        firstAsciiClass,
         requiredChar,
         minMatchLength,
       },

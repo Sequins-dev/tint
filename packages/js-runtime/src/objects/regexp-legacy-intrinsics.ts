@@ -1,6 +1,10 @@
 import { builtinAccessor, builtinFunction } from "./intrinsics.ts";
 import type { OrdinaryObject, ObjectHooks } from "./operations.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
+import {
+  readRegExpLegacyValue,
+  setRegExpLegacyInput,
+} from "./regexp-legacy-state.ts";
 import { regexpString } from "./regexp-runtime.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 /** Legacy accessors require their own realm's intrinsic constructor as receiver. */
@@ -41,7 +45,7 @@ export function installRegExpLegacyAccessors(
       0,
       (receiver, args): unknown => {
         if (receiver !== constructor) throw createRuntimeError(realm, "type");
-        const value = state.values[index];
+        const value = readRegExpLegacyValue(state, index);
         if (value === undefined) throw createRuntimeError(realm, "type");
         return value;
       },
@@ -56,7 +60,7 @@ export function installRegExpLegacyAccessors(
             (receiver, args): unknown => {
               if (receiver !== constructor)
                 throw createRuntimeError(realm, "type");
-              state.values[0] = regexpString(args[0], realm, hooks);
+              setRegExpLegacyInput(state, regexpString(args[0], realm, hooks));
               return undefined;
             },
             hooks,

@@ -3538,6 +3538,9 @@ export function resolveInterfaceTypes(
                 ...(t.privateBrands === undefined
                   ? {}
                   : { privateBrands: t.privateBrands.map(canonical) }),
+                ...(t.promiseValue === undefined
+                  ? {}
+                  : { promiseValue: canonical(t.promiseValue) }),
                 properties: t.properties.map((p) => ({
                   ...p,
                   type: canonical(p.type),

@@ -55,6 +55,8 @@ function fingerprint(type: Type): number {
           (index.readonly ? 2 : 0) + (index.origin === "record" ? 1 : 0),
         );
       if (type.interfaceDeclaration === true) hash = mix(hash, 1);
+      if (type.promiseValue !== undefined)
+        hash = mix(hash, type.promiseValue + 1);
       const brands = type.privateBrands;
       if (brands !== undefined)
         for (const brand of brands) {
@@ -147,6 +149,7 @@ function same(left: Type, right: Type): boolean {
         left.stringIndex?.origin !== right.stringIndex?.origin ||
         left.call !== right.call ||
         left.construct !== right.construct ||
+        left.promiseValue !== right.promiseValue ||
         !sameTuple(left.privateBrands, right.privateBrands) ||
         left.properties.length !== right.properties.length
       )
