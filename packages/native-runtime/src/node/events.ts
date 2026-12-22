@@ -771,7 +771,7 @@ EventEmitterBase.EventEmitter = EventEmitter;
       Object.defineProperty(EventEmitterBase.prototype, "emit", {
         value: fastEmit,
         writable: true,
-        enumerable: false,
+        enumerable: true,
         configurable: true,
       });
     }
