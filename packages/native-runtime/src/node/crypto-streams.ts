@@ -38,6 +38,7 @@ import {
   destroySignatureState,
   randomBytes as random,
   randomBytesAsync,
+  randomUUIDHost,
   randomFillSyncHost,
   randomFillAsyncHost,
   timingSafeEqualHost,
@@ -1393,30 +1394,14 @@ export function randomUUID(options?: {
     (options === null || typeof options !== "object" || Array.isArray(options))
   )
     throw invalidArg("options", "of type object", options);
-  if (
-    options?.disableEntropyCache !== undefined &&
-    typeof options.disableEntropyCache !== "boolean"
-  )
+  const disableCache = options?.disableEntropyCache;
+  if (disableCache !== undefined && typeof disableCache !== "boolean")
     throw invalidArg(
       "options.disableEntropyCache",
       "of type boolean",
-      options.disableEntropyCache,
+      disableCache,
     );
-  const data = asBuffer(random(16));
-  data[6] = ((data[6] ?? 0) & 15) | 64;
-  data[8] = ((data[8] ?? 0) & 63) | 128;
-  const value = asBuffer(data).toString("hex");
-  return (
-    value.slice(0, 8) +
-    "-" +
-    value.slice(8, 12) +
-    "-" +
-    value.slice(12, 16) +
-    "-" +
-    value.slice(16, 20) +
-    "-" +
-    value.slice(20)
-  );
+  return randomUUIDHost(disableCache === true);
 }
 
 function resolveFillRange(
