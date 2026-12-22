@@ -222,328 +222,393 @@ export function tryParseJSONStringLiteral(source: string): string | undefined {
   return pieces.join("");
 }
 
+interface DirectParseState {
+  source: string;
+  length: number;
+  position: number;
+  realm: ErrorRealm;
+  hooks: ObjectHooks<unknown>;
+}
+
+let cachedDirectParseState: DirectParseState | undefined = undefined;
+let directParseStateInUse = false;
+
+function directSkipWhitespace(state: DirectParseState): void {
+  const source = state.source;
+  const length = state.length;
+  let position = state.position;
+  while (position < length) {
+    const unit = source.charCodeAt(position);
+    if (unit !== 32 && unit !== 9 && unit !== 10 && unit !== 13) break;
+    position++;
+  }
+  state.position = position;
+}
+
+function directSyntaxError(state: DirectParseState): never {
+  throw createRuntimeError(state.realm, "syntax");
+}
+
+function directParseString(state: DirectParseState): string {
+  const source = state.source;
+  const length = state.length;
+  let position = state.position;
+  if (source.charCodeAt(position) !== 34) directSyntaxError(state);
+  position++;
+  const begin = position;
+  while (position < length) {
+    const unit = source.charCodeAt(position);
+    if (unit === 34) {
+      state.position = position + 1;
+      return source.slice(begin, position);
+    }
+    if (unit === 92 || unit < 32) break;
+    position++;
+  }
+  const pieces: string[] = [];
+  let start = begin;
+  while (position < length) {
+    const unit = source.charCodeAt(position++);
+    if (unit === 34) {
+      state.position = position;
+      if (position - 1 > start) pieces.push(source.slice(start, position - 1));
+      if (pieces.length === 0) return "";
+      if (pieces.length === 1) return pieces[0] ?? "";
+      return pieces.join("");
+    }
+    if (unit < 32) directSyntaxError(state);
+    if (unit !== 92) continue;
+    if (position - 1 > start) pieces.push(source.slice(start, position - 1));
+    if (position >= length) directSyntaxError(state);
+    const esc = source.charCodeAt(position++);
+    if (esc === 34) pieces.push('"');
+    else if (esc === 92) pieces.push("\\");
+    else if (esc === 47) pieces.push("/");
+    else if (esc === 98) pieces.push("\b");
+    else if (esc === 102) pieces.push("\f");
+    else if (esc === 110) pieces.push("\n");
+    else if (esc === 114) pieces.push("\r");
+    else if (esc === 116) pieces.push("\t");
+    else if (esc === 117) {
+      if (position + 4 > length) directSyntaxError(state);
+      const h0 = hexNibble(source.charCodeAt(position)),
+        h1 = hexNibble(source.charCodeAt(position + 1)),
+        h2 = hexNibble(source.charCodeAt(position + 2)),
+        h3 = hexNibble(source.charCodeAt(position + 3));
+      if ((h0 | h1 | h2 | h3) < 0) directSyntaxError(state);
+      position += 4;
+      pieces.push(String.fromCharCode((h0 << 12) | (h1 << 8) | (h2 << 4) | h3));
+    } else directSyntaxError(state);
+    start = position;
+  }
+  directSyntaxError(state);
+}
+
+function directParseArray(
+  state: DirectParseState,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const source = state.source;
+  const realm = state.realm;
+  state.position++;
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  if (source.charCodeAt(state.position) === 93) {
+    state.position++;
+    return createArray0(realm);
+  }
+  const e0 = directParseValue(state);
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  let sep = source.charCodeAt(state.position);
+  if (sep === 93) {
+    state.position++;
+    return createArray1(e0, realm);
+  }
+  if (sep !== 44) directSyntaxError(state);
+  state.position++;
+  const e1 = directParseValue(state);
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  sep = source.charCodeAt(state.position);
+  if (sep === 93) {
+    state.position++;
+    return createArray2(e0, e1, realm);
+  }
+  if (sep !== 44) directSyntaxError(state);
+  state.position++;
+  const e2 = directParseValue(state);
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  sep = source.charCodeAt(state.position);
+  if (sep === 93) {
+    state.position++;
+    return createArray3(e0, e1, e2, realm);
+  }
+  if (sep !== 44) directSyntaxError(state);
+  state.position++;
+  const e3 = directParseValue(state);
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  sep = source.charCodeAt(state.position);
+  if (sep === 93) {
+    state.position++;
+    return createArray4(e0, e1, e2, e3, realm);
+  }
+  if (sep !== 44) directSyntaxError(state);
+  state.position++;
+  const elements: unknown[] = [e0, e1, e2, e3];
+  while (true) {
+    elements.push(directParseValue(state));
+    if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+    const next = source.charCodeAt(state.position);
+    if (next === 93) {
+      state.position++;
+      return createArrayFromList(
+        elements,
+        0,
+        realm.arrayPrototype,
+        realm,
+        state.hooks,
+      );
+    }
+    if (next !== 44) directSyntaxError(state);
+    state.position++;
+  }
+}
+
+function directParseObject(
+  state: DirectParseState,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const source = state.source;
+  const length = state.length;
+  const hooks = state.hooks;
+  state.position++;
+  const object = createObject<ScriptPropertyKey, unknown>(
+    state.realm.objectPrototype,
+  );
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  if (source.charCodeAt(state.position) === 125) {
+    state.position++;
+    return object;
+  }
+  while (true) {
+    if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+    if (source.charCodeAt(state.position) === 34) {
+      const begin = state.position + 1;
+      let scan = begin;
+      let simple = false;
+      while (scan < length) {
+        const unit = source.charCodeAt(scan);
+        if (unit === 34) {
+          simple = true;
+          break;
+        }
+        if (unit === 92 || unit < 32) break;
+        scan++;
+      }
+      if (simple) {
+        state.position = scan + 1;
+        const transition = findParsedDataTransition<ScriptPropertyKey, unknown>(
+          object,
+          source,
+          begin,
+          scan,
+          hooks,
+        );
+        if (source.charCodeAt(state.position) <= 32)
+          directSkipWhitespace(state);
+        if (source.charCodeAt(state.position++) !== 58)
+          directSyntaxError(state);
+        const child = directParseValue(state);
+        if (transition !== undefined) {
+          commitParsedDataTransition<ScriptPropertyKey, unknown>(
+            object,
+            transition,
+            child,
+          );
+        } else {
+          createParsedDataProperty<ScriptPropertyKey, unknown>(
+            object,
+            source.slice(begin, scan),
+            child,
+            hooks,
+          );
+        }
+        if (source.charCodeAt(state.position) <= 32)
+          directSkipWhitespace(state);
+        const next = source.charCodeAt(state.position);
+        if (next === 125) {
+          state.position++;
+          return object;
+        }
+        if (next !== 44) directSyntaxError(state);
+        state.position++;
+        continue;
+      }
+    }
+    const key = directParseString(state);
+    if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+    if (source.charCodeAt(state.position++) !== 58) directSyntaxError(state);
+    const child = directParseValue(state);
+    createParsedDataProperty<ScriptPropertyKey, unknown>(
+      object,
+      key,
+      child,
+      hooks,
+    );
+    if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+    const next = source.charCodeAt(state.position);
+    if (next === 125) {
+      state.position++;
+      return object;
+    }
+    if (next !== 44) directSyntaxError(state);
+    state.position++;
+  }
+}
+
+function directParseValue(state: DirectParseState): unknown {
+  const source = state.source;
+  const length = state.length;
+  if (source.charCodeAt(state.position) <= 32) directSkipWhitespace(state);
+  let position = state.position;
+  const start = position;
+  const first = source.charCodeAt(position);
+  if (first === 34) return directParseString(state);
+  if (first === 123) return directParseObject(state);
+  if (first === 91) return directParseArray(state);
+  if (
+    first === 116 &&
+    position + 4 <= length &&
+    source.charCodeAt(position + 1) === 114 &&
+    source.charCodeAt(position + 2) === 117 &&
+    source.charCodeAt(position + 3) === 101
+  ) {
+    state.position = position + 4;
+    return true;
+  }
+  if (
+    first === 102 &&
+    position + 5 <= length &&
+    source.charCodeAt(position + 1) === 97 &&
+    source.charCodeAt(position + 2) === 108 &&
+    source.charCodeAt(position + 3) === 115 &&
+    source.charCodeAt(position + 4) === 101
+  ) {
+    state.position = position + 5;
+    return false;
+  }
+  if (
+    first === 110 &&
+    position + 4 <= length &&
+    source.charCodeAt(position + 1) === 117 &&
+    source.charCodeAt(position + 2) === 108 &&
+    source.charCodeAt(position + 3) === 108
+  ) {
+    state.position = position + 4;
+    return null;
+  }
+  const negative = first === 45;
+  if (negative) position++;
+  let intValue = 0;
+  let totalDigits = 0;
+  const head = source.charCodeAt(position);
+  if (head === 48) {
+    position++;
+    totalDigits = 1;
+  } else {
+    if (head < 48 || head > 57) directSyntaxError(state);
+    intValue = head - 48;
+    totalDigits = 1;
+    position++;
+    while (position < length) {
+      const c = source.charCodeAt(position);
+      if (c < 48 || c > 57) break;
+      if (totalDigits < 15) intValue = intValue * 10 + (c - 48);
+      totalDigits++;
+      position++;
+    }
+  }
+  let fracDigits = 0;
+  if (source.charCodeAt(position) === 46) {
+    position++;
+    const d0 = source.charCodeAt(position);
+    if (d0 < 48 || d0 > 57) directSyntaxError(state);
+    if (totalDigits < 15) intValue = intValue * 10 + (d0 - 48);
+    totalDigits++;
+    fracDigits = 1;
+    position++;
+    while (position < length) {
+      const c = source.charCodeAt(position);
+      if (c < 48 || c > 57) break;
+      if (totalDigits < 15) intValue = intValue * 10 + (c - 48);
+      totalDigits++;
+      fracDigits++;
+      position++;
+    }
+  }
+  let hasExp = false;
+  const exp = source.charCodeAt(position);
+  if (exp === 101 || exp === 69) {
+    hasExp = true;
+    position++;
+    const sign = source.charCodeAt(position);
+    if (sign === 43 || sign === 45) position++;
+    const e0 = source.charCodeAt(position);
+    if (e0 < 48 || e0 > 57) directSyntaxError(state);
+    position++;
+    while (position < length) {
+      const c = source.charCodeAt(position);
+      if (c < 48 || c > 57) break;
+      position++;
+    }
+  }
+  state.position = position;
+  if (!hasExp && totalDigits <= 15) {
+    if (fracDigits === 0) return negative ? -intValue : intValue;
+    if (fracDigits <= 6) {
+      const scale = pow10[fracDigits];
+      if (scale !== undefined) {
+        const val = intValue / scale;
+        return negative ? -val : val;
+      }
+    }
+  }
+  return Number(source.slice(start, position));
+}
+
 /** Direct recursive-descent JSON parser realizing realm objects/arrays with
- * zero JSONBuilder indirect dispatch and fast small-array/short-decimal paths. */
+ * zero JSONBuilder indirect dispatch, zero per-call closures, and fast
+ * small-array/short-decimal paths. */
 function parseJSONDirect(
   source: string,
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): unknown {
-  const length = source.length;
-  let position = 0;
-  function skipWhitespace(): void {
-    while (position < length) {
-      const unit = source.charCodeAt(position);
-      if (unit !== 32 && unit !== 9 && unit !== 10 && unit !== 13) break;
-      position++;
-    }
-  }
-  function syntaxError(): never {
-    throw createRuntimeError(realm, "syntax");
-  }
-  function parseString(): string {
-    if (source.charCodeAt(position) !== 34) syntaxError();
-    position++;
-    const begin = position;
-    while (position < length) {
-      const unit = source.charCodeAt(position);
-      if (unit === 34) {
-        position++;
-        return source.slice(begin, position - 1);
-      }
-      if (unit === 92 || unit < 32) break;
-      position++;
-    }
-    const pieces: string[] = [];
-    let start = begin;
-    while (position < length) {
-      const unit = source.charCodeAt(position++);
-      if (unit === 34) {
-        if (position - 1 > start)
-          pieces.push(source.slice(start, position - 1));
-        if (pieces.length === 0) return "";
-        if (pieces.length === 1) return pieces[0] ?? "";
-        return pieces.join("");
-      }
-      if (unit < 32) syntaxError();
-      if (unit !== 92) continue;
-      if (position - 1 > start) pieces.push(source.slice(start, position - 1));
-      if (position >= length) syntaxError();
-      const esc = source.charCodeAt(position++);
-      if (esc === 34) pieces.push('"');
-      else if (esc === 92) pieces.push("\\");
-      else if (esc === 47) pieces.push("/");
-      else if (esc === 98) pieces.push("\b");
-      else if (esc === 102) pieces.push("\f");
-      else if (esc === 110) pieces.push("\n");
-      else if (esc === 114) pieces.push("\r");
-      else if (esc === 116) pieces.push("\t");
-      else if (esc === 117) {
-        if (position + 4 > length) syntaxError();
-        const h0 = hexNibble(source.charCodeAt(position)),
-          h1 = hexNibble(source.charCodeAt(position + 1)),
-          h2 = hexNibble(source.charCodeAt(position + 2)),
-          h3 = hexNibble(source.charCodeAt(position + 3));
-        if ((h0 | h1 | h2 | h3) < 0) syntaxError();
-        position += 4;
-        pieces.push(
-          String.fromCharCode((h0 << 12) | (h1 << 8) | (h2 << 4) | h3),
-        );
-      } else syntaxError();
-      start = position;
-    }
-    syntaxError();
-  }
-  function parseArray(): OrdinaryObject<ScriptPropertyKey, unknown> {
-    position++;
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    if (source.charCodeAt(position) === 93) {
-      position++;
-      return createArray0(realm);
-    }
-    const e0 = parseValue();
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    let sep = source.charCodeAt(position);
-    if (sep === 93) {
-      position++;
-      return createArray1(e0, realm);
-    }
-    if (sep !== 44) syntaxError();
-    position++;
-    const e1 = parseValue();
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    sep = source.charCodeAt(position);
-    if (sep === 93) {
-      position++;
-      return createArray2(e0, e1, realm);
-    }
-    if (sep !== 44) syntaxError();
-    position++;
-    const e2 = parseValue();
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    sep = source.charCodeAt(position);
-    if (sep === 93) {
-      position++;
-      return createArray3(e0, e1, e2, realm);
-    }
-    if (sep !== 44) syntaxError();
-    position++;
-    const e3 = parseValue();
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    sep = source.charCodeAt(position);
-    if (sep === 93) {
-      position++;
-      return createArray4(e0, e1, e2, e3, realm);
-    }
-    if (sep !== 44) syntaxError();
-    position++;
-    const elements: unknown[] = [e0, e1, e2, e3];
-    while (true) {
-      elements.push(parseValue());
-      if (source.charCodeAt(position) <= 32) skipWhitespace();
-      const next = source.charCodeAt(position);
-      if (next === 93) {
-        position++;
-        return createArrayFromList(
-          elements,
-          0,
-          realm.arrayPrototype,
-          realm,
-          hooks,
-        );
-      }
-      if (next !== 44) syntaxError();
-      position++;
-    }
-  }
-  function parseObject(): OrdinaryObject<ScriptPropertyKey, unknown> {
-    position++;
-    const object = createObject<ScriptPropertyKey, unknown>(
-      realm.objectPrototype,
-    );
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    if (source.charCodeAt(position) === 125) {
-      position++;
-      return object;
-    }
-    while (true) {
-      if (source.charCodeAt(position) <= 32) skipWhitespace();
-      if (source.charCodeAt(position) === 34) {
-        const begin = position + 1;
-        let scan = begin;
-        let simple = false;
-        while (scan < length) {
-          const unit = source.charCodeAt(scan);
-          if (unit === 34) {
-            simple = true;
-            break;
-          }
-          if (unit === 92 || unit < 32) break;
-          scan++;
-        }
-        if (simple) {
-          position = scan + 1;
-          const transition = findParsedDataTransition<
-            ScriptPropertyKey,
-            unknown
-          >(object, source, begin, scan, hooks);
-          if (source.charCodeAt(position) <= 32) skipWhitespace();
-          if (source.charCodeAt(position++) !== 58) syntaxError();
-          const child = parseValue();
-          if (transition !== undefined) {
-            commitParsedDataTransition<ScriptPropertyKey, unknown>(
-              object,
-              transition,
-              child,
-            );
-          } else {
-            createParsedDataProperty<ScriptPropertyKey, unknown>(
-              object,
-              source.slice(begin, scan),
-              child,
-              hooks,
-            );
-          }
-          if (source.charCodeAt(position) <= 32) skipWhitespace();
-          const next = source.charCodeAt(position);
-          if (next === 125) {
-            position++;
-            return object;
-          }
-          if (next !== 44) syntaxError();
-          position++;
-          continue;
-        }
-      }
-      const key = parseString();
-      if (source.charCodeAt(position) <= 32) skipWhitespace();
-      if (source.charCodeAt(position++) !== 58) syntaxError();
-      const child = parseValue();
-      createParsedDataProperty<ScriptPropertyKey, unknown>(
-        object,
-        key,
-        child,
-        hooks,
-      );
-      if (source.charCodeAt(position) <= 32) skipWhitespace();
-      const next = source.charCodeAt(position);
-      if (next === 125) {
-        position++;
-        return object;
-      }
-      if (next !== 44) syntaxError();
-      position++;
-    }
-  }
-  function parseValue(): unknown {
-    if (source.charCodeAt(position) <= 32) skipWhitespace();
-    const start = position;
-    const first = source.charCodeAt(position);
-    if (first === 34) return parseString();
-    if (first === 123) return parseObject();
-    if (first === 91) return parseArray();
-    if (
-      first === 116 &&
-      position + 4 <= length &&
-      source.charCodeAt(position + 1) === 114 &&
-      source.charCodeAt(position + 2) === 117 &&
-      source.charCodeAt(position + 3) === 101
-    ) {
-      position += 4;
-      return true;
-    }
-    if (
-      first === 102 &&
-      position + 5 <= length &&
-      source.charCodeAt(position + 1) === 97 &&
-      source.charCodeAt(position + 2) === 108 &&
-      source.charCodeAt(position + 3) === 115 &&
-      source.charCodeAt(position + 4) === 101
-    ) {
-      position += 5;
-      return false;
-    }
-    if (
-      first === 110 &&
-      position + 4 <= length &&
-      source.charCodeAt(position + 1) === 117 &&
-      source.charCodeAt(position + 2) === 108 &&
-      source.charCodeAt(position + 3) === 108
-    ) {
-      position += 4;
-      return null;
-    }
-    const negative = first === 45;
-    if (negative) position++;
-    let intValue = 0;
-    let totalDigits = 0;
-    const head = source.charCodeAt(position);
-    if (head === 48) {
-      position++;
-      totalDigits = 1;
+  const ownsState = !directParseStateInUse;
+  let state: DirectParseState;
+  if (ownsState) {
+    directParseStateInUse = true;
+    if (cachedDirectParseState !== undefined) {
+      state = cachedDirectParseState;
+      state.source = source;
+      state.length = source.length;
+      state.position = 0;
+      state.realm = realm;
+      state.hooks = hooks;
     } else {
-      if (head < 48 || head > 57) syntaxError();
-      intValue = head - 48;
-      totalDigits = 1;
-      position++;
-      while (position < length) {
-        const c = source.charCodeAt(position);
-        if (c < 48 || c > 57) break;
-        if (totalDigits < 15) intValue = intValue * 10 + (c - 48);
-        totalDigits++;
-        position++;
-      }
+      state = { source, length: source.length, position: 0, realm, hooks };
+      cachedDirectParseState = state;
     }
-    let fracDigits = 0;
-    if (source.charCodeAt(position) === 46) {
-      position++;
-      const d0 = source.charCodeAt(position);
-      if (d0 < 48 || d0 > 57) syntaxError();
-      if (totalDigits < 15) intValue = intValue * 10 + (d0 - 48);
-      totalDigits++;
-      fracDigits = 1;
-      position++;
-      while (position < length) {
-        const c = source.charCodeAt(position);
-        if (c < 48 || c > 57) break;
-        if (totalDigits < 15) intValue = intValue * 10 + (c - 48);
-        totalDigits++;
-        fracDigits++;
-        position++;
-      }
-    }
-    let hasExp = false;
-    const exp = source.charCodeAt(position);
-    if (exp === 101 || exp === 69) {
-      hasExp = true;
-      position++;
-      const sign = source.charCodeAt(position);
-      if (sign === 43 || sign === 45) position++;
-      const e0 = source.charCodeAt(position);
-      if (e0 < 48 || e0 > 57) syntaxError();
-      position++;
-      while (position < length) {
-        const c = source.charCodeAt(position);
-        if (c < 48 || c > 57) break;
-        position++;
-      }
-    }
-    if (!hasExp && totalDigits <= 15) {
-      if (fracDigits === 0) return negative ? -intValue : intValue;
-      if (fracDigits <= 6) {
-        const scale = pow10[fracDigits];
-        if (scale !== undefined) {
-          const val = intValue / scale;
-          return negative ? -val : val;
-        }
-      }
-    }
-    return Number(source.slice(start, position));
+  } else {
+    state = { source, length: source.length, position: 0, realm, hooks };
   }
-  const result = parseValue();
-  skipWhitespace();
-  if (position !== length) syntaxError();
-  return result;
+  try {
+    const result = directParseValue(state);
+    directSkipWhitespace(state);
+    if (state.position !== state.length) directSyntaxError(state);
+    return result;
+  } finally {
+    if (ownsState) {
+      state.source = "";
+      directParseStateInUse = false;
+    }
+  }
 }
 
 /** Realize a JSON tree, retaining the original values for reviver source contexts. */
