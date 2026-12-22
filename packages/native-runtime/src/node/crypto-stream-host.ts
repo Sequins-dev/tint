@@ -24,7 +24,11 @@ import {
 } from "tint:c/openssl3";
 import { allocate, release, address } from "tint:ffi";
 import { memcpy$into } from "tint:c/memory";
-import { asciiEndOfText, copyLatin1 } from "@tint/foundation/text/latin1";
+import {
+  asciiEndOfText,
+  copyLatin1,
+  latin1Text,
+} from "@tint/foundation/text/latin1";
 import {
   createUTF8Decoder,
   decodeUTF8,
@@ -789,6 +793,46 @@ function formatBufferOutput(
     return bufferText(raw, enc);
   }
   return adoptNodeBuffer(programRealmCore(), raw);
+}
+
+const uuidEntropyBytes = 2048;
+let uuidEntropyCache: Uint8Array | undefined = undefined;
+let uuidEntropyOffset: number = uuidEntropyBytes;
+let uuidOutScratch: Uint8Array | undefined = undefined;
+const uuidHexChars = "0123456789abcdef";
+
+export function randomUUIDHost(disableEntropyCache: boolean): string {
+  let bytes: Uint8Array;
+  let base: number;
+  if (disableEntropyCache) {
+    bytes = nativeRandom(16);
+    base = 0;
+  } else {
+    let cached: Uint8Array | undefined = uuidEntropyCache;
+    if (cached === undefined || uuidEntropyOffset >= uuidEntropyBytes) {
+      cached = nativeRandom(uuidEntropyBytes);
+      uuidEntropyCache = cached;
+      uuidEntropyOffset = 0;
+    }
+    bytes = cached;
+    base = uuidEntropyOffset;
+    uuidEntropyOffset = base + 16;
+  }
+  let out: Uint8Array | undefined = uuidOutScratch;
+  if (out === undefined) {
+    out = new Uint8Array(36);
+    uuidOutScratch = out;
+  }
+  let p = 0;
+  for (let i = 0; i < 16; i++) {
+    if (i === 4 || i === 6 || i === 8 || i === 10) out[p++] = 45;
+    let b = bytes[base + i] ?? 0;
+    if (i === 6) b = (b & 15) | 64;
+    else if (i === 8) b = (b & 63) | 128;
+    out[p++] = uuidHexChars.charCodeAt(b >> 4);
+    out[p++] = uuidHexChars.charCodeAt(b & 15);
+  }
+  return latin1Text(out, 0, 36);
 }
 
 export function randomBytes(length: number): unknown {
