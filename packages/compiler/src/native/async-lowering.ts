@@ -2,6 +2,7 @@ import type { CheckedClosures } from "@tint/typescript/checker";
 import type { Type } from "@tint/typescript/types";
 import {
   rewriteModule,
+  visitModule,
   type BlockStatement,
   type CatchClause,
   type ClassElement,
@@ -561,9 +562,10 @@ function synthesizeTypeNode(
     case "bigint":
       return namedType("bigint", span);
     case "unknown":
-    case "dynamic-result":
     case "void-value":
       return namedType("unknown", span);
+    case "dynamic-result":
+      return namedType("$tint_dynamic", span);
     case "literal":
       return namedType(
         typeof t.value === "number"
@@ -3267,6 +3269,43 @@ function lowerSuspendingAsyncBody(
     ),
   });
   return blockStmt(prologue, span);
+}
+
+/** Return true if any function, arrow, or class method in `module` is `async`. */
+export function moduleHasAsyncFunction(module: Module): boolean {
+  let found = false;
+  visitModule(module, {
+    statement(stmt: Statement): void {
+      if (found) return;
+      if (stmt.kind === "function" && stmt.async === true) found = true;
+      else if (stmt.kind === "class") {
+        for (const m of stmt.definition.elements) {
+          if (m !== undefined && m.kind === "method" && m.async === true) {
+            found = true;
+            return;
+          }
+        }
+      }
+    },
+    expression(expr: Expression): void {
+      if (found) return;
+      if (
+        (expr.kind === "function-expression" || expr.kind === "arrow") &&
+        expr.async === true
+      )
+        found = true;
+      else if (expr.kind === "await") found = true;
+      else if (expr.kind === "class-expression") {
+        for (const m of expr.definition.elements) {
+          if (m !== undefined && m.kind === "method" && m.async === true) {
+            found = true;
+            return;
+          }
+        }
+      }
+    },
+  });
+  return found;
 }
 
 /** Rewrite every typed `async` function, arrow, function expression, and class

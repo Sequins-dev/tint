@@ -4169,6 +4169,30 @@ function checkClosureModuleLayout(
         );
       return symbolPrimitiveType(node);
     }
+    if (
+      entry.name === "RegExp" &&
+      type.realmConstructor !== true &&
+      name === "exec"
+    ) {
+      if (args.length !== 1)
+        return fail(
+          node,
+          "TYPE_MISMATCH",
+          "No pinned library overload matches RegExp.exec",
+          true,
+        );
+      const first = args[0];
+      if (first === undefined) throw "realm library argument invariant";
+      const actual = expression(first, owner);
+      if (!system.assignable(actual, string))
+        return fail(
+          first,
+          "TYPE_MISMATCH",
+          "No pinned library overload matches RegExp.exec",
+          true,
+        );
+      return generalFact("dynamic-result", node);
+    }
     const members =
       type.realmConstructor === true ? entry.statics : entry.members;
     for (const member of members) {
@@ -7260,6 +7284,15 @@ function checkClosureModuleLayout(
             node.assertion === "as" &&
             (types[result]?.kind === "unknown" ||
               types[result]?.kind === "dynamic-result") &&
+            target?.kind === "dynamic-result"
+          ) {
+            result = constraint;
+            break;
+          }
+          if (
+            node.assertion === "as" &&
+            (types[result]?.kind === "unknown" ||
+              types[result]?.kind === "dynamic-result") &&
             target?.kind === "object" &&
             (target.iteratorElement !== undefined ||
               target.promiseValue !== undefined ||
@@ -7437,6 +7470,10 @@ function checkClosureModuleLayout(
               listReferenceElement(presentType(firstType) ?? firstType)
             )
               context = arrayOf(firstType, first);
+            else if (
+              isOpenRealmValue(types[presentType(firstType) ?? firstType])
+            )
+              context = realmArray(unknownType(first), first);
             else
               unsupported(
                 first,
@@ -9342,23 +9379,36 @@ function checkClosureModuleLayout(
             target.name === "Number" &&
             !references.has(target)
           ) {
-            if (node.arguments.length !== 1)
+            if (node.arguments.length === 1) {
+              const argument = node.arguments[0];
+              if (argument === undefined) throw "Number argument invariant";
+              const input = expression(argument, owner);
+              if (system.assignable(input, bigint)) {
+                intrinsics.set(node, "number-from-bigint");
+                result = number;
+                break;
+              }
+              if (system.assignable(input, string)) {
+                intrinsics.set(node, "number-from-string");
+                result = number;
+                break;
+              }
+              if (
+                !isOpenRealmValue(types[input]) &&
+                types[input]?.kind !== "unknown"
+              ) {
+                requireType(input, string, argument);
+                intrinsics.set(node, "number-from-string");
+                result = number;
+                break;
+              }
+            } else {
               fail(
                 node,
                 "ARITY",
                 "Number currently requires one string argument",
               );
-            const argument = node.arguments[0];
-            if (argument === undefined) throw "Number argument invariant";
-            const input = expression(argument, owner);
-            if (system.assignable(input, bigint))
-              intrinsics.set(node, "number-from-bigint");
-            else {
-              requireType(input, string, argument);
-              intrinsics.set(node, "number-from-string");
             }
-            result = number;
-            break;
           }
           if (
             target.kind === "identifier" &&
@@ -11372,6 +11422,10 @@ function checkClosureModuleLayout(
             if (signature.realmLibrary === "Symbol") {
               generalCall(node, owner);
               result = symbolPrimitiveType(node);
+              break;
+            }
+            if (signature.realmLibrary === "Number") {
+              result = generalCall(node, owner);
               break;
             }
             unsupported(

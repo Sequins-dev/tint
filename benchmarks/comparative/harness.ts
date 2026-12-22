@@ -72,14 +72,8 @@ export async function runBenchmarkGroup(
       samplesMs.push(elapsed);
     }
 
-    const record: BenchSampleRecord = {
-      group,
-      variant,
-      name: item.name,
-      operations: item.operations,
-      checksum: expectedChecksum,
-      samplesMs,
-    };
-    console.log("BENCH_RESULT:" + JSON.stringify(record));
+    console.log(
+      `BENCH_RESULT:{"group":${JSON.stringify(group)},"variant":${JSON.stringify(variant)},"name":${JSON.stringify(item.name)},"operations":${item.operations},"checksum":${JSON.stringify(expectedChecksum)},"samplesMs":[${samplesMs.join(",")}]}`,
+    );
   }
 }

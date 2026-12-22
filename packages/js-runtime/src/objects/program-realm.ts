@@ -249,6 +249,8 @@ export function ensureProgramGlobal(
     case "DOMException":
     case "AbortController":
     case "AbortSignal":
+    case "atob":
+    case "btoa":
       group = "installWebEventIntrinsics";
       break;
     case "structuredClone":

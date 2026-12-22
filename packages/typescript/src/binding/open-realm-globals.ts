@@ -93,6 +93,16 @@ export const openRealmGlobals: readonly OpenRealmGlobal[] = [
     typeName: true,
   },
   {
+    name: "atob",
+    kind: "callable",
+    installer: "installWebEventIntrinsics",
+  },
+  {
+    name: "btoa",
+    kind: "callable",
+    installer: "installWebEventIntrinsics",
+  },
+  {
     name: "structuredClone",
     kind: "callable",
     installer: "installStructuredClone",

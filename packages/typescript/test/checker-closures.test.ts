@@ -3664,8 +3664,8 @@ test("library constructor and member diagnostics identify the missing support", 
       "No pinned TypeScript library value named MadeUpConstructor",
     ],
     [
-      "function f(x: unknown): void { if (x instanceof RegExp) x.exec('a'); }",
-      "Realm method RegExp.exec requires unsupported library signature lowering",
+      "function f(x: unknown): void { if (x instanceof RegExp) x.compile('a'); }",
+      "Realm method RegExp.compile requires unsupported library signature lowering",
     ],
     [
       "function f(): number { return Uint8Array.prototype.length; }",
