@@ -763,6 +763,21 @@ export const EventEmitter: typeof EventEmitterBase = new Proxy(
 );
 EventEmitterBase.EventEmitter = EventEmitter;
 
+{
+  const createFastEmit = schedulingFunction("createEventEmitterEmit");
+  if (typeof createFastEmit === "function") {
+    const fastEmit: unknown = createFastEmit(EventEmitterBase.prototype.emit);
+    if (typeof fastEmit === "function") {
+      Object.defineProperty(EventEmitterBase.prototype, "emit", {
+        value: fastEmit,
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  }
+}
+
 const targetLimit = new WeakMap<object, number>();
 const targetWarned = new WeakMap<object, Set<string>>();
 
