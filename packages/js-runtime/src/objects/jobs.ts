@@ -116,6 +116,7 @@ export interface StackGuard {
 interface QueuedScriptJob {
   readonly asyncContext: AsyncContextSnapshot;
   readonly execution: ObjectExecutionContext<unknown> | undefined;
+  readonly directRealm?: ErrorRealm | undefined;
   readonly scriptOrModule: unknown;
 }
 export interface AsyncHookDispatcher {
@@ -610,6 +611,20 @@ export function enqueueScriptJobWithContext(
     scriptOrModule: active === undefined ? undefined : active.scriptOrModule,
   });
 }
+export function enqueueScriptJobDirect(
+  agent: ScriptAgent,
+  job: () => void,
+  realm: ErrorRealm,
+  asyncContext: AsyncContextSnapshot,
+): void {
+  const active = agent.activeContext;
+  enqueueJob<QueuedScriptJob>(agent.jobs, job, {
+    asyncContext,
+    execution: undefined,
+    directRealm: realm,
+    scriptOrModule: active === undefined ? undefined : active.scriptOrModule,
+  });
+}
 /** Host checkpoint only: active Script executions keep their targets alive. */
 export function clearKeptObjects(agent: ScriptAgent): void {
   if (agent.activeContext === undefined) {
@@ -628,37 +643,70 @@ export function drainScriptJobs(
   clearKeptObjects(agent);
   if (agent.jobs.size === 0) return 0;
   return drainJobs<QueuedScriptJob>(agent.jobs, (job, queued): void => {
-    const invoke = (): unknown => {
-      const active = agent.activeContext;
-      if (active === undefined) {
-        job();
-        return undefined;
-      }
-      return runScriptContext<unknown>(
-        agent,
-        {
-          realm: active.realm,
-          scriptOrModule: queued.scriptOrModule,
-        },
-        (): unknown => {
-          job();
-          return undefined;
-        },
-      );
-    };
     const previous = agent.asyncContext;
     agent.asyncContext = queued.asyncContext;
+    const directRealm = queued.directRealm;
     try {
-      const execution = queued.execution;
-      if (execution === undefined) invoke();
-      else execution.run(invoke);
+      if (directRealm !== undefined) {
+        const top = agent.executionNameTop,
+          reused = top.next,
+          named = reused === undefined ? executionNameFrame(top) : reused;
+        if (reused === undefined) top.next = named;
+        named.name = "";
+        named.scriptOrModule = queued.scriptOrModule;
+        named.nativeTop = activationTop();
+        agent.executionNameTop = named;
+        const previousContext = agent.activeContext;
+        const depth = agent.executionContextDepth;
+        agent.executionContextDepth = depth + 1;
+        agent.activeContext = {
+          realm: directRealm,
+          scriptOrModule: queued.scriptOrModule,
+        };
+        try {
+          job();
+        } finally {
+          agent.executionContextDepth = depth;
+          agent.activeContext = previousContext;
+          named.name = undefined;
+          named.scriptOrModule = undefined;
+          agent.executionNameTop = top;
+        }
+      } else {
+        const invoke = (): unknown => {
+          const active = agent.activeContext;
+          if (active === undefined) {
+            job();
+            return undefined;
+          }
+          return runScriptContext<unknown>(
+            agent,
+            {
+              realm: active.realm,
+              scriptOrModule: queued.scriptOrModule,
+            },
+            (): unknown => {
+              job();
+              return undefined;
+            },
+          );
+        };
+        const execution = queued.execution;
+        if (execution === undefined) invoke();
+        else execution.run(invoke);
+      }
     } catch (error) {
       // An engine abort ends the job's realm as unsupported, like other engine
       // limits, and is not a JavaScript job error; a stack overflow is
       // reported as its RangeError. Without a realm, hosts receive the value.
       const execution = queued.execution,
         getRealm = execution === undefined ? undefined : execution.getRealm;
-      const jobRealm = getRealm === undefined ? undefined : getRealm();
+      const jobRealm =
+        directRealm !== undefined
+          ? directRealm
+          : getRealm === undefined
+            ? undefined
+            : getRealm();
       let reported: unknown = error,
         aborted = false;
       if (jobRealm !== undefined) {
