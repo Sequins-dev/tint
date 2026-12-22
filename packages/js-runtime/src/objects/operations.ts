@@ -3216,7 +3216,7 @@ export function writePropertyCell<Value>(
 
 /** Attributes a shape records for a fast-mode key: an open bit set, and
  * transitions key on the exact kind, so a new bit gives new shapes. */
-const propertyWritable = 1;
+export const propertyWritable = 1;
 export const propertyEnumerable = 2;
 const propertyConfigurable = 4;
 /** An accessor: its descriptor stays in `properties` and its value slot

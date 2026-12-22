@@ -34,7 +34,84 @@ import {
   advanceStringIndex,
   unmodifiedBuiltInRegExp,
 } from "./regexp-runtime.ts";
+import { latin1Text } from "@tint/foundation/text/latin1";
 import { substituteMatch } from "./substitution.ts";
+
+interface ReplaceBufferState {
+  buf: Uint8Array;
+  bufLen: number;
+  useBuf: boolean;
+  pieces: string[] | undefined;
+}
+
+let replaceScratchBuf: Uint8Array | undefined = undefined;
+let replaceScratchInUse = false;
+
+function getReplaceScratchBuf(minCap: number): Uint8Array {
+  const existing = replaceScratchBuf;
+  if (existing !== undefined && existing.length >= minCap) return existing;
+  let cap = existing !== undefined ? existing.length : 16384;
+  while (cap < minCap) cap *= 2;
+  const created = new Uint8Array(cap);
+  replaceScratchBuf = created;
+  return created;
+}
+
+function flushReplaceStateBuf(state: ReplaceBufferState): string[] {
+  let target = state.pieces;
+  if (target === undefined) {
+    target = [];
+    state.pieces = target;
+  }
+  if (state.bufLen > 0) {
+    target.push(latin1Text(state.buf, 0, state.bufLen));
+    state.bufLen = 0;
+  }
+  state.useBuf = false;
+  return target;
+}
+
+function appendReplaceSlice(
+  state: ReplaceBufferState,
+  source: string,
+  from: number,
+  to: number,
+  ownsBuf: boolean,
+): void {
+  const len = to - from;
+  if (len <= 0) return;
+  if (state.useBuf) {
+    let buf = state.buf;
+    const bufLen = state.bufLen;
+    const needed = bufLen + len;
+    if (needed > buf.length) {
+      let cap = buf.length;
+      while (cap < needed) cap *= 2;
+      const grown = new Uint8Array(cap);
+      if (bufLen > 0) grown.set(buf.subarray(0, bufLen));
+      buf = grown;
+      state.buf = grown;
+      if (ownsBuf) replaceScratchBuf = grown;
+    }
+    let p = bufLen;
+    for (let i = from; i < to; i++) {
+      const c = source.charCodeAt(i);
+      if (c > 0xff) {
+        flushReplaceStateBuf(state).push(source.slice(from, to));
+        return;
+      }
+      buf[p++] = c;
+    }
+    state.bufLen = p;
+    return;
+  }
+  let target = state.pieces;
+  if (target === undefined) {
+    target = [];
+    state.pieces = target;
+  }
+  target.push(source.slice(from, to));
+}
 
 function readNamedCaptureFromScratch(
   names: readonly NamedCapture[],
@@ -162,10 +239,20 @@ function tryFastReplaceRegExp(
     : undefined;
   const scratch = borrowRegExpScratch(realm);
   const trackLegacy = data.legacyState === realm.regexpLegacyState;
-  let pieces: string[] | undefined = undefined;
+  const ownsBuf = !replaceScratchInUse;
+  if (ownsBuf) replaceScratchInUse = true;
+  const state: ReplaceBufferState = {
+    buf: ownsBuf
+      ? getReplaceScratchBuf(Math.max(16384, input.length + 256))
+      : new Uint8Array(0),
+    bufLen: 0,
+    useBuf: ownsBuf,
+    pieces: undefined,
+  };
   let next = 0;
   let hadMatch = false;
   let lastEnd = 0;
+
   while (start <= input.length) {
     const kind = executeRegExpInto(
       program,
@@ -176,6 +263,7 @@ function tryFastReplaceRegExp(
       scratch,
     );
     if (kind === "limit" || kind === "invalid") {
+      if (ownsBuf) replaceScratchInUse = false;
       releaseRegExpScratch(realm, scratch);
       if (updates) setRegExpLastIndex(object, start, realm, hooks);
       return rejectUnsupportedExecution(realm);
@@ -198,16 +286,17 @@ function tryFastReplaceRegExp(
         );
       else invalidateRegExpLegacyState(realm.regexpLegacyState);
     }
-    if (pieces === undefined) pieces = [];
-    if (position > next) pieces.push(input.slice(next, position));
+    if (position > next)
+      appendReplaceSlice(state, input, next, position, ownsBuf);
     if (templateParts === undefined) {
-      if (template.length > 0) pieces.push(template);
+      if (template.length > 0)
+        appendReplaceSlice(state, template, 0, template.length, ownsBuf);
     } else {
       for (let i = 0; i < templateParts.length; i++) {
         const part = templateParts[i];
         if (part === undefined) continue;
         if (part.kind === "literal") {
-          pieces.push(part.text);
+          appendReplaceSlice(state, part.text, 0, part.text.length, ownsBuf);
         } else if (part.kind === "capture") {
           const from = matchCaptures[part.index * 2] ?? REGEXP_CAPTURE_NONE;
           const to = matchCaptures[part.index * 2 + 1] ?? REGEXP_CAPTURE_NONE;
@@ -216,13 +305,16 @@ function tryFastReplaceRegExp(
             to !== REGEXP_CAPTURE_NONE &&
             to > from
           )
-            pieces.push(input.slice(from, to));
+            appendReplaceSlice(state, input, from, to, ownsBuf);
         } else if (part.kind === "match") {
-          if (end > position) pieces.push(input.slice(position, end));
+          if (end > position)
+            appendReplaceSlice(state, input, position, end, ownsBuf);
         } else if (part.kind === "before") {
-          if (position > 0) pieces.push(input.slice(0, position));
+          if (position > 0)
+            appendReplaceSlice(state, input, 0, position, ownsBuf);
         } else if (part.kind === "after") {
-          if (end < input.length) pieces.push(input.slice(end));
+          if (end < input.length)
+            appendReplaceSlice(state, input, end, input.length, ownsBuf);
         } else {
           const named = readNamedCaptureFromScratch(
             program.names,
@@ -230,7 +322,8 @@ function tryFastReplaceRegExp(
             input,
             part.name,
           );
-          if (named !== undefined && named.length > 0) pieces.push(named);
+          if (named !== undefined && named.length > 0)
+            appendReplaceSlice(state, named, 0, named.length, ownsBuf);
         }
       }
     }
@@ -239,14 +332,30 @@ function tryFastReplaceRegExp(
     start = end === position ? advanceStringIndex(input, end, unicode) : end;
   }
   releaseRegExpScratch(realm, scratch);
+  let out: string;
+  if (!hadMatch) {
+    out = input;
+  } else {
+    if (next < input.length)
+      appendReplaceSlice(state, input, next, input.length, ownsBuf);
+    if (state.useBuf) {
+      out = state.bufLen === 0 ? "" : latin1Text(state.buf, 0, state.bufLen);
+    } else {
+      const pieces = state.pieces;
+      if (pieces === undefined || pieces.length === 0) {
+        out = "";
+      } else if (pieces.length === 1) {
+        out = pieces[0] ?? "";
+      } else {
+        out = pieces.join("");
+      }
+    }
+  }
+  if (ownsBuf) replaceScratchInUse = false;
   if (global) setRegExpLastIndex(object, 0, realm, hooks);
   else if (sticky)
     setRegExpLastIndex(object, hadMatch ? lastEnd : 0, realm, hooks);
-  if (pieces === undefined) return input;
-  if (next < input.length) pieces.push(input.slice(next));
-  if (pieces.length === 0) return "";
-  if (pieces.length === 1) return pieces[0] ?? "";
-  return pieces.join("");
+  return out;
 }
 
 /** Collect all exec results before observable replacement callbacks. */
