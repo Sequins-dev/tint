@@ -167,28 +167,156 @@ export type HeadersInit =
 const iteratorPrototype: object = Object.getPrototypeOf(
   Object.getPrototypeOf([][Symbol.iterator]()),
 );
-interface HeadersIteratorState {
-  readonly next: () => IteratorResult<unknown>;
-}
-const headersIteratorStates = new WeakMap<object, HeadersIteratorState>();
-const headersIteratorPrototype: object = Object.create(iteratorPrototype);
-Object.defineProperty(headersIteratorPrototype, "next", {
-  value(this: unknown): IteratorResult<unknown> {
-    const state =
-      this !== null && typeof this === "object"
-        ? headersIteratorStates.get(this)
-        : undefined;
-    if (state === undefined) {
-      throw new TypeError("Illegal invocation");
-    }
-    return state.next();
-  },
-  writable: true,
-  enumerable: true,
-  configurable: true,
-});
 
 type HeadersGuard = "none" | "request" | "request-no-cors" | "immutable";
+
+interface HeadersState {
+  readonly keys: string[];
+  readonly values: string[];
+  setCookies: string[] | undefined;
+  guard: HeadersGuard;
+  version: number;
+  sorted: boolean;
+}
+
+function findHeaderIndex(keys: readonly string[], key: string): number {
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] === key) return i;
+  }
+  return -1;
+}
+
+function appendHeaderEntry(
+  state: HeadersState,
+  key: string,
+  field: string,
+): void {
+  const keys = state.keys;
+  if (key === "set-cookie") {
+    const cookies = state.setCookies;
+    if (cookies === undefined) {
+      state.setCookies = [field];
+      keys.push(key);
+      state.values.push("");
+      if (keys.length > 1) state.sorted = false;
+    } else {
+      cookies.push(field);
+    }
+    return;
+  }
+  const idx = findHeaderIndex(keys, key);
+  if (idx < 0) {
+    keys.push(key);
+    state.values.push(field);
+    if (keys.length > 1) state.sorted = false;
+  } else {
+    state.values[idx] = (state.values[idx] ?? "") + ", " + field;
+  }
+}
+
+function sortHeadersState(state: HeadersState): void {
+  if (state.sorted) return;
+  const keys = state.keys;
+  const values = state.values;
+  const len = keys.length;
+  for (let i = 1; i < len; i++) {
+    const k = keys[i] ?? "";
+    const v = values[i] ?? "";
+    let j = i - 1;
+    while (j >= 0 && (keys[j] ?? "") > k) {
+      keys[j + 1] = keys[j] ?? "";
+      values[j + 1] = values[j] ?? "";
+      j--;
+    }
+    keys[j + 1] = k;
+    values[j + 1] = v;
+  }
+  state.sorted = true;
+}
+
+function buildHeaderValuePairs(state: HeadersState): Entry[] {
+  sortHeadersState(state);
+  const keys = state.keys;
+  const values = state.values;
+  const pairs: Entry[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === undefined) continue;
+    if (key === "set-cookie") {
+      const cookies = state.setCookies;
+      if (cookies !== undefined) {
+        for (let j = 0; j < cookies.length; j++) {
+          const field = cookies[j];
+          if (field !== undefined) pairs.push([key, field]);
+        }
+      }
+    } else {
+      pairs.push([key, values[i] ?? ""]);
+    }
+  }
+  return pairs;
+}
+
+function readHeaderEntry(key: string, value: string): Entry {
+  return [key, value];
+}
+function readHeaderKey(key: string, _value: string): string {
+  return key;
+}
+function readHeaderValue(_key: string, value: string): string {
+  return value;
+}
+
+class HeadersIteratorImpl<R> implements IterableIterator<R> {
+  readonly _state: HeadersState;
+  readonly _read: (key: string, value: string) => R;
+  _index = 0;
+  _cachedVersion = -1;
+  _cachedPairs: Entry[] | undefined = undefined;
+  constructor(state: HeadersState, read: (key: string, value: string) => R) {
+    this._state = state;
+    this._read = read;
+  }
+  next(): IteratorResult<R> {
+    if (!(this instanceof HeadersIteratorImpl)) {
+      throw new TypeError("Illegal invocation");
+    }
+    const state = this._state;
+    if (state.setCookies === undefined) {
+      if (!state.sorted) sortHeadersState(state);
+      const idx = this._index;
+      if (idx >= state.keys.length) {
+        return { value: undefined, done: true };
+      }
+      this._index = idx + 1;
+      return {
+        value: this._read(state.keys[idx] ?? "", state.values[idx] ?? ""),
+        done: false,
+      };
+    }
+    const currentVersion = state.version;
+    let pairs = this._cachedPairs;
+    if (pairs === undefined || currentVersion !== this._cachedVersion) {
+      this._cachedVersion = currentVersion;
+      pairs = buildHeaderValuePairs(state);
+      this._cachedPairs = pairs;
+    }
+    const idx = this._index;
+    if (idx >= pairs.length) {
+      return { value: undefined, done: true };
+    }
+    this._index = idx + 1;
+    const pair = pairs[idx];
+    if (pair === undefined) {
+      return { value: undefined, done: true };
+    }
+    return { value: this._read(pair[0], pair[1]), done: false };
+  }
+  [Symbol.iterator](): IterableIterator<R> {
+    return this;
+  }
+}
+Object.setPrototypeOf(HeadersIteratorImpl.prototype, iteratorPrototype);
 
 const forbiddenMethodOverrideNames = new Set([
   "x-http-method",
@@ -276,9 +404,14 @@ function isNoCorsSafelistedRequestHeader(key: string, value: string): boolean {
 }
 
 export class Headers implements Iterable<Entry> {
-  readonly #entries = new Map<string, string[]>();
-  #guard: HeadersGuard = "none";
-  #version = 0;
+  readonly #state: HeadersState = {
+    keys: [],
+    values: [],
+    setCookies: undefined,
+    guard: "none",
+    version: 0,
+    sorted: true,
+  };
   constructor(init?: HeadersInit) {
     if (init === undefined) return;
     if (typeof init !== "object" || init === null)
@@ -286,28 +419,20 @@ export class Headers implements Iterable<Entry> {
         "Headers constructor: Argument 1 cannot be converted to a sequence or record.",
       );
     if (Array.isArray(init)) {
-      const entries = this.#entries;
+      const state = this.#state;
       for (let i = 0; i < init.length; i++) {
         const pair: unknown = init[i];
         if (Array.isArray(pair)) {
           if (pair.length !== 2)
             throw new TypeError("Expected a header name and value");
-          const key = nameOf(pair[0]);
-          const field = valueOf(pair[1]);
-          const current = entries.get(key);
-          if (current === undefined) entries.set(key, [field]);
-          else current.push(field);
+          appendHeaderEntry(state, nameOf(pair[0]), valueOf(pair[1]));
         } else {
           if (!isIterableObject(pair))
             throw new TypeError("Expected a header name and value");
           const items = Array.from(pair);
           if (items.length !== 2)
             throw new TypeError("Expected a header name and value");
-          const key = nameOf(items[0]);
-          const field = valueOf(items[1]);
-          const current = entries.get(key);
-          if (current === undefined) entries.set(key, [field]);
-          else current.push(field);
+          appendHeaderEntry(state, nameOf(items[0]), valueOf(items[1]));
         }
       }
       return;
@@ -358,32 +483,35 @@ export class Headers implements Iterable<Entry> {
     requireArgs("Headers.append", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
-    const guard = this.#guard;
+    const state = this.#state;
+    const guard = state.guard;
     if (guard === "immutable") throw new TypeError("immutable");
-    const entries = this.#entries;
     if (guard !== "none") {
       if (guard === "request" && isForbiddenRequestHeader(key, field)) {
         return;
       }
       if (guard === "request-no-cors") {
-        const existing = entries.get(key);
-        const combined =
-          existing !== undefined && existing.length > 0
-            ? existing.join(", ") + ", " + field
-            : field;
+        let combined = field;
+        if (key === "set-cookie") {
+          const existing = state.setCookies;
+          if (existing !== undefined && existing.length > 0)
+            combined = existing.join(", ") + ", " + field;
+        } else {
+          const idx = findHeaderIndex(state.keys, key);
+          if (idx >= 0) combined = (state.values[idx] ?? "") + ", " + field;
+        }
         if (!isNoCorsSafelistedRequestHeader(key, combined)) return;
       }
     }
-    const current = entries.get(key);
-    if (current === undefined) entries.set(key, [field]);
-    else current.push(field);
-    this.#version++;
+    appendHeaderEntry(state, key, field);
+    state.version++;
   }
   set(name: string, value: string): void {
     requireArgs("Headers.set", arguments.length, 2);
     const key = nameOf(name);
     const field = valueOf(value);
-    const guard = this.#guard;
+    const state = this.#state;
+    const guard = state.guard;
     if (guard === "immutable") throw new TypeError("immutable");
     if (guard !== "none") {
       if (guard === "request" && isForbiddenRequestHeader(key, field)) {
@@ -396,13 +524,28 @@ export class Headers implements Iterable<Entry> {
         return;
       }
     }
-    this.#entries.set(key, [field]);
-    this.#version++;
+    const idx = findHeaderIndex(state.keys, key);
+    if (key === "set-cookie") {
+      state.setCookies = [field];
+      if (idx < 0) {
+        state.keys.push(key);
+        state.values.push("");
+        if (state.keys.length > 1) state.sorted = false;
+      }
+    } else if (idx < 0) {
+      state.keys.push(key);
+      state.values.push(field);
+      if (state.keys.length > 1) state.sorted = false;
+    } else {
+      state.values[idx] = field;
+    }
+    state.version++;
   }
   delete(name: string): void {
     requireArgs("Headers.delete", arguments.length, 1);
     const key = nameOf(name);
-    const guard = this.#guard;
+    const state = this.#state;
+    const guard = state.guard;
     if (guard === "immutable") throw new TypeError("immutable");
     if (guard === "request-no-cors") {
       if (
@@ -414,81 +557,42 @@ export class Headers implements Iterable<Entry> {
         return;
       }
     }
-    if (this.#entries.delete(key)) this.#version++;
+    const idx = findHeaderIndex(state.keys, key);
+    if (idx >= 0) {
+      state.keys.splice(idx, 1);
+      state.values.splice(idx, 1);
+      if (key === "set-cookie") state.setCookies = undefined;
+      state.version++;
+    }
   }
   has(name: string): boolean {
     requireArgs("Headers.has", arguments.length, 1);
-    return this.#entries.has(nameOf(name));
+    return findHeaderIndex(this.#state.keys, nameOf(name)) >= 0;
   }
   get(name: string): string | null {
     requireArgs("Headers.get", arguments.length, 1);
-    const fields = this.#entries.get(nameOf(name));
-    if (fields === undefined) return null;
-    return fields.length === 1 ? (fields[0] ?? "") : fields.join(", ");
+    const key = nameOf(name);
+    const state = this.#state;
+    if (key === "set-cookie") {
+      const cookies = state.setCookies;
+      if (cookies === undefined || cookies.length === 0) return null;
+      return cookies.length === 1 ? (cookies[0] ?? "") : cookies.join(", ");
+    }
+    const idx = findHeaderIndex(state.keys, key);
+    return idx < 0 ? null : (state.values[idx] ?? "");
   }
   getSetCookie(): string[] {
-    return this.#entries.get("set-cookie")?.slice() ?? [];
-  }
-  #valuePairs(): Entry[] {
-    const entries = this.#entries;
-    const keys: string[] = [];
-    for (const key of entries.keys()) keys.push(key);
-    if (keys.length > 1) keys.sort();
-    const pairs: Entry[] = [];
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      if (key === undefined) continue;
-      const fields = entries.get(key);
-      if (fields === undefined) continue;
-      if (key === "set-cookie") {
-        for (let j = 0; j < fields.length; j++) {
-          const field = fields[j];
-          if (field !== undefined) pairs.push([key, field]);
-        }
-      } else {
-        pairs.push([
-          key,
-          fields.length === 1 ? (fields[0] ?? "") : fields.join(", "),
-        ]);
-      }
-    }
-    return pairs;
-  }
-  #createIterator<R>(kind: "entries" | "keys" | "values"): IterableIterator<R> {
-    let index = 0;
-    const self = this;
-    let cachedVersion = self.#version;
-    let cachedPairs = self.#valuePairs();
-    const iter = Object.create(headersIteratorPrototype);
-    headersIteratorStates.set(iter, {
-      next(): IteratorResult<unknown> {
-        const currentVersion = self.#version;
-        if (currentVersion !== cachedVersion) {
-          cachedVersion = currentVersion;
-          cachedPairs = self.#valuePairs();
-        }
-        if (index >= cachedPairs.length) {
-          return { value: undefined, done: true };
-        }
-        const pair = cachedPairs[index++];
-        if (pair === undefined) {
-          return { value: undefined, done: true };
-        }
-        const value =
-          kind === "keys" ? pair[0] : kind === "values" ? pair[1] : pair;
-        return { value, done: false };
-      },
-    });
-    return iter;
+    const cookies = this.#state.setCookies;
+    return cookies === undefined ? [] : cookies.slice();
   }
   entries(): IterableIterator<Entry> {
-    return this.#createIterator<Entry>("entries");
+    return new HeadersIteratorImpl<Entry>(this.#state, readHeaderEntry);
   }
   keys(): IterableIterator<string> {
-    return this.#createIterator<string>("keys");
+    return new HeadersIteratorImpl<string>(this.#state, readHeaderKey);
   }
   values(): IterableIterator<string> {
-    return this.#createIterator<string>("values");
+    return new HeadersIteratorImpl<string>(this.#state, readHeaderValue);
   }
   forEach(
     fn: (value: string, key: string, headers: Headers) => void,
@@ -502,11 +606,11 @@ export class Headers implements Iterable<Entry> {
     return this.entries();
   }
   static immutable(headers: Headers): Headers {
-    headers.#guard = "immutable";
+    headers.#state.guard = "immutable";
     return headers;
   }
   static setGuard(headers: Headers, guard: HeadersGuard): Headers {
-    headers.#guard = guard;
+    headers.#state.guard = guard;
     return headers;
   }
 }
