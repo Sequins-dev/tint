@@ -3,7 +3,23 @@ import {
   decodeUTF8,
   encodeUTF8,
 } from "@tint/foundation/text/text-encoding";
+import { latin1Text } from "@tint/foundation/text/latin1";
 import { mapURLDomain, validURLLabel } from "./url-idna.ts";
+
+let urlScratchBuf: Uint8Array | undefined = undefined;
+function getURLScratchBuf(minCap: number): Uint8Array {
+  const existing = urlScratchBuf;
+  if (existing !== undefined && existing.length >= minCap) return existing;
+  let cap = existing !== undefined ? existing.length : 4096;
+  while (cap < minCap) cap *= 2;
+  const created = new Uint8Array(cap);
+  urlScratchBuf = created;
+  return created;
+}
+
+const urlHexAscii = [
+  48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 65, 66, 67, 68, 69, 70,
+];
 
 export interface URLData {
   scheme: string;
@@ -239,6 +255,34 @@ export function percentDecode(text: string, plus: boolean): string {
     }
     if (start < len) chunks.push(text.slice(start, len));
     return chunks.join("");
+  }
+  if (!hasSurrogate) {
+    const buf = getURLScratchBuf(len);
+    let ascii = true;
+    let outCount = 0;
+    for (let i = 0; i < len; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 128) {
+        ascii = false;
+        break;
+      }
+      if (code === 37 && i + 2 < len) {
+        const a = hex(text.charCodeAt(i + 1)),
+          b = hex(text.charCodeAt(i + 2));
+        if (a >= 0 && b >= 0) {
+          const decoded = (a << 4) | b;
+          if (decoded >= 128) {
+            ascii = false;
+            break;
+          }
+          buf[outCount++] = decoded;
+          i += 2;
+          continue;
+        }
+      }
+      buf[outCount++] = code === 43 && plus ? 32 : code;
+    }
+    if (ascii) return latin1Text(buf, 0, outCount);
   }
   const bytes = encodeUTF8(text);
   const output = new Uint8Array(bytes.length);
@@ -598,10 +642,16 @@ function drive(path: string): boolean {
 function schemeEnd(value: string): number {
   if (!alpha(value.charCodeAt(0))) return -1;
   for (let i = 1; i < value.length; i++) {
-    const c = value.charAt(i),
-      code = value.charCodeAt(i);
-    if (c === ":") return i;
-    if (!alpha(code) && !digit(code) && !"+-.".includes(c)) break;
+    const code = value.charCodeAt(i);
+    if (code === 58) return i;
+    if (
+      !alpha(code) &&
+      !digit(code) &&
+      code !== 43 &&
+      code !== 45 &&
+      code !== 46
+    )
+      break;
   }
   return -1;
 }
@@ -762,6 +812,29 @@ function dotSegmentKind(part: string): number {
 }
 
 export function normalizePath(path: string, file: boolean): string {
+  const len = path.length;
+  if (!file && len > 0) {
+    const pathTable = getPathEncodeTable();
+    let clean = true;
+    let atSegStart = path.charCodeAt(0) !== 47;
+    for (let i = 0; i < len; i++) {
+      const code = path.charCodeAt(i);
+      if (code >= 128 || pathTable[code] !== 0) {
+        clean = false;
+        break;
+      }
+      if (code === 47) {
+        atSegStart = true;
+        continue;
+      }
+      if (atSegStart && (code === 46 || code === 37)) {
+        clean = false;
+        break;
+      }
+      atSegStart = false;
+    }
+    if (clean) return path;
+  }
   const parts = path.split("/");
   const output: string[] = [];
   if (path.startsWith("/")) output.push("");
@@ -1026,14 +1099,67 @@ export function readParameters(query: string | undefined): URLParameter[] {
 export function serializeParameters(pairs: readonly URLParameter[]): string {
   const len = pairs.length;
   if (len === 0) return "";
+  const formTable = getFormEncodeTable();
+  let worst = 0;
+  for (let i = 0; i < len; i++) {
+    const pair = pairs[i];
+    if (pair !== undefined)
+      worst += (pair.name.length + pair.value.length) * 3 + 2;
+  }
+  const buf = getURLScratchBuf(worst);
+  let pos = 0;
+  let ascii = true;
+  let first = true;
+  for (let i = 0; i < len; i++) {
+    const pair = pairs[i];
+    if (pair === undefined) continue;
+    if (!first) buf[pos++] = 38;
+    first = false;
+    const name = pair.name;
+    for (let j = 0; j < name.length; j++) {
+      const code = name.charCodeAt(j);
+      if (code >= 128) {
+        ascii = false;
+        break;
+      }
+      const action = formTable[code];
+      if (action === 0) buf[pos++] = code;
+      else if (action === 2) buf[pos++] = 43;
+      else {
+        buf[pos++] = 37;
+        buf[pos++] = urlHexAscii[code >> 4] ?? 48;
+        buf[pos++] = urlHexAscii[code & 15] ?? 48;
+      }
+    }
+    if (!ascii) break;
+    buf[pos++] = 61;
+    const value = pair.value;
+    for (let j = 0; j < value.length; j++) {
+      const code = value.charCodeAt(j);
+      if (code >= 128) {
+        ascii = false;
+        break;
+      }
+      const action = formTable[code];
+      if (action === 0) buf[pos++] = code;
+      else if (action === 2) buf[pos++] = 43;
+      else {
+        buf[pos++] = 37;
+        buf[pos++] = urlHexAscii[code >> 4] ?? 48;
+        buf[pos++] = urlHexAscii[code & 15] ?? 48;
+      }
+    }
+    if (!ascii) break;
+  }
+  if (ascii) return latin1Text(buf, 0, pos);
   const parts: string[] = [];
   for (let i = 0; i < len; i++) {
     const pair = pairs[i];
     if (pair !== undefined)
       parts.push(
-        encodeWithTable(pair.name, getFormEncodeTable()) +
+        encodeWithTable(pair.name, formTable) +
           "=" +
-          encodeWithTable(pair.value, getFormEncodeTable()),
+          encodeWithTable(pair.value, formTable),
       );
   }
   return parts.join("&");
