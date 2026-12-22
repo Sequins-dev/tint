@@ -596,15 +596,19 @@ class EventEmitterBase<Events = unknown> {
   off(name: Name, listener: Listener): EventEmitterBase<Events> {
     return this.removeListener(name, listener);
   }
-  removeAllListeners(name?: Name): EventEmitterBase<Events> {
+  removeAllListeners(
+    ...args: readonly (Name | undefined)[]
+  ): EventEmitterBase<Events> {
     const state = ensureState(this);
-    if (arguments.length === 0) {
+    if (args.length === 0) {
       for (const key of Reflect.ownKeys(state.listeners)) {
         if (key !== "removeListener") removeAllForName(this, state, key);
       }
       removeAllForName(this, state, "removeListener");
-    } else
+    } else {
+      const name = args[0];
       removeAllForName(this, state, name === undefined ? "undefined" : name);
+    }
     return this;
   }
   emit(name: Name, ...args: unknown[]): boolean {

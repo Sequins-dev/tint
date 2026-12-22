@@ -89,8 +89,13 @@ export function asyncRun(
   };
   const box: unknown[] = [undefined];
   let finished = false;
+  const onFulfilled = (resolved: unknown): void => resume(0, resolved);
+  const onRejected = (rejected: unknown): void => resume(1, rejected);
   function resume(kind: number, value: unknown): void {
-    runScriptContext<unknown>(realm.agent, context, (): unknown => {
+    const agent = realm.agent;
+    const previousContext = agent.activeContext;
+    agent.activeContext = context;
+    try {
       try {
         let currentKind = kind;
         let currentValue = value;
@@ -101,13 +106,13 @@ export function asyncRun(
           if (status === 0) {
             finished = true;
             functions.resolve(payload);
-            return undefined;
+            return;
           }
           try {
             awaitScriptValue(
               payload,
-              (resolved): void => resume(0, resolved),
-              (rejected): void => resume(1, rejected),
+              onFulfilled,
+              onRejected,
               realm,
               hooks,
               protocol,
@@ -118,15 +123,16 @@ export function asyncRun(
             currentValue = error;
             continue;
           }
-          return undefined;
+          return;
         }
       } catch (error) {
         finished = true;
         if (isUnsupportedExecutionAbort(error)) throw error;
         functions.reject(error);
       }
-      return undefined;
-    });
+    } finally {
+      agent.activeContext = previousContext;
+    }
   }
   resume(0, undefined);
   return promise;

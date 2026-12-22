@@ -6,6 +6,7 @@ import {
   createObject,
   ensureExoticSlots,
   exoticSlots,
+  getOwnProperty,
   type OrdinaryObject,
   type ObjectHooks,
   getProperty,
@@ -105,6 +106,23 @@ export function promiseResolve(
     promise !== undefined &&
     exoticSlots(promise).internalPromiseData !== undefined
   ) {
+    if (
+      constructor === realm.promiseConstructor &&
+      promise.prototype === realm.promisePrototype &&
+      getOwnProperty<ScriptPropertyKey, unknown>(promise, "constructor") ===
+        undefined
+    ) {
+      const protoCtor = getOwnProperty<ScriptPropertyKey, unknown>(
+        realm.promisePrototype,
+        "constructor",
+      );
+      if (
+        protoCtor !== undefined &&
+        protoCtor.get === undefined &&
+        protoCtor.value === constructor
+      )
+        return value;
+    }
     const actual = getProperty<ScriptPropertyKey, unknown>(
       promise,
       "constructor",
