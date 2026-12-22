@@ -50,6 +50,7 @@ import {
   getProperty,
   hasProperty,
   ownKeys,
+  propertyAccessor,
   propertyEnumerable,
   propertyMapKeys,
   setFastValue,
@@ -2429,12 +2430,295 @@ function deserializeWorkerGraph(
 
 /** Clone inside one realm using the same graph traversal as worker messages.
  * Transfer sources remain live until traversal and decoding both succeed. */
+const fastCloneBail = {};
+let activeDirectClone = false;
+const pooledDirectCloneSeen = new Map<ScriptObject, ScriptObject>();
+
+function clonePlainTypedArrayBuffer(
+  sourceBuffer: ScriptObject,
+  realm: ErrorRealm,
+  seen: Map<ScriptObject, ScriptObject>,
+): ScriptObject | undefined {
+  const existing = seen.get(sourceBuffer);
+  if (existing !== undefined) return existing;
+  const bufShape = sourceBuffer.internalShape;
+  if (
+    sourceBuffer.prototype !== realm.arrayBufferPrototype ||
+    sourceBuffer.internalMethods !== undefined ||
+    (bufShape !== undefined && bufShape.keys.length > 0)
+  )
+    return undefined;
+  const rare = sourceBuffer.internalRareSlots;
+  if (rare === undefined) return undefined;
+  const rareProps = rare.properties;
+  if (rareProps !== undefined && rareProps.size > 0) return undefined;
+  const storage = rare.internalExoticSlots?.internalArrayBufferData;
+  if (storage === undefined || storage.immutable || storage.resizable)
+    return undefined;
+  const storageData = storage.data;
+  if (storageData === undefined) return undefined;
+  const len = storageData.byteLength;
+  const created = createByteStorage(
+    len,
+    len,
+    false,
+    realm.bufferMaxBytes,
+    realm.bufferAllocator,
+  );
+  if (!created.ok) return undefined;
+  const dst = byteStorageData(created.value);
+  if (dst === undefined) return undefined;
+  if (len > 0) dst.set(storageData.subarray(0, len));
+  const target = createObject<ScriptPropertyKey, unknown>(
+    realm.arrayBufferPrototype,
+  );
+  ensureExoticSlots(target).internalArrayBufferData = created.value;
+  seen.set(sourceBuffer, target);
+  return target;
+}
+
+function directCloneValue(
+  value: unknown,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  seen: Map<ScriptObject, ScriptObject>,
+): unknown {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    typeof value === "number" ||
+    typeof value === "string"
+  )
+    return value;
+  const object = viewObjectValue(value, realm.objectPrototype);
+  if (object === undefined) return fastCloneBail;
+  const already = seen.get(object);
+  if (already !== undefined) return already;
+  const rare = object.internalRareSlots;
+  const packed = object.internalArrayElements;
+  if (
+    packed !== undefined &&
+    object.prototype === realm.arrayPrototype &&
+    rare === undefined &&
+    packed.queueMode === 0 &&
+    arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
+  ) {
+    const length = packed.length;
+    if (packed.generalCount === 0) {
+      const numbers = length > 0 ? packed.numbers.slice(0, length) : noNumbers;
+      const elements: ArrayElements<ScriptPropertyKey, unknown> = {
+        keys: realm.arrayHooks,
+        undefinedValue: undefined,
+        numberCount: length,
+        numbers,
+        generalCount: 0,
+        generalTags: noGeneralTags,
+        generalRefs: noGeneralRefs,
+        length,
+        lengthWritable: true,
+        queueHead: 0,
+        queueCount: 0,
+        queueMode: 0,
+      };
+      const target = createMarkedPackedArrayObject(
+        realm.arrayPrototype,
+        realm.arrayChildShape,
+        elements,
+        realm.arrayMethods,
+      );
+      seen.set(object, target);
+      return target;
+    }
+    const capacity = length > firstCapacity ? length : firstCapacity;
+    const generalTags = new Uint8Array(capacity);
+    const generalRefs = allocGeneralRefs(capacity);
+    let numbers: Float64Array = noNumbers;
+    const elements: ArrayElements<ScriptPropertyKey, unknown> = {
+      keys: realm.arrayHooks,
+      undefinedValue: undefined,
+      numberCount: 0,
+      numbers,
+      generalCount: length,
+      generalTags,
+      generalRefs,
+      length,
+      lengthWritable: true,
+      queueHead: 0,
+      queueCount: 0,
+      queueMode: 0,
+    };
+    const target = createMarkedPackedArrayObject(
+      realm.arrayPrototype,
+      realm.arrayChildShape,
+      elements,
+      realm.arrayMethods,
+    );
+    seen.set(object, target);
+    for (let i = 0; i < length; i++) {
+      const elem = directCloneValue(
+        readArrayElement<ScriptPropertyKey, unknown>(packed, i),
+        realm,
+        hooks,
+        seen,
+      );
+      if (elem === fastCloneBail) return fastCloneBail;
+      if (!writeGeneralSlot(generalTags, generalRefs, numbers, i, elem)) {
+        numbers = ensureGeneralNumbers(elements);
+        writeGeneralSlot(generalTags, generalRefs, numbers, i, elem);
+      }
+    }
+    return target;
+  }
+  if (
+    object.prototype === realm.objectPrototype &&
+    object.internalMethods === undefined &&
+    rare === undefined &&
+    packed === undefined &&
+    (object.internalFlags & objectFlagDictionary) === 0
+  ) {
+    const shape = object.internalShape;
+    if (shape === undefined) {
+      const target = createMarkedOrdinaryObject(
+        realm.objectPrototype,
+        undefined,
+        0,
+      );
+      seen.set(object, target);
+      return target;
+    }
+    const keys = shape.keys;
+    const kinds = shape.kinds;
+    const count = keys.length;
+    if (count > 8) return fastCloneBail;
+    for (let i = 0; i < count; i++) {
+      if (typeof keys[i] !== "string") return fastCloneBail;
+      if (
+        ((kinds[i] ?? 0) & (propertyEnumerable | propertyAccessor)) !==
+        propertyEnumerable
+      )
+        return fastCloneBail;
+    }
+    const target = createMarkedOrdinaryObject(realm.objectPrototype, shape, 0);
+    seen.set(object, target);
+    for (let i = 0; i < count; i++) {
+      const raw = storedValue<ScriptPropertyKey, unknown>(object, i);
+      const cloned = directCloneValue(
+        raw === undefined ? shape.undefinedValue : raw,
+        realm,
+        hooks,
+        seen,
+      );
+      if (cloned === fastCloneBail) return fastCloneBail;
+      setFastValue<ScriptPropertyKey, unknown>(target, i, cloned);
+    }
+    return target;
+  }
+  if (rare === undefined) return fastCloneBail;
+  const exotic = rare.internalExoticSlots;
+  if (exotic === undefined) return fastCloneBail;
+  const rareProps = rare.properties;
+  const hasOwnProps = rareProps !== undefined && rareProps.size > 0;
+  const objShape = object.internalShape;
+  const hasOwnShapeKeys = objShape !== undefined && objShape.keys.length > 0;
+  if (
+    exotic.internalDateValue !== undefined &&
+    object.prototype === realm.datePrototype &&
+    object.internalMethods === undefined &&
+    !hasOwnShapeKeys &&
+    !hasOwnProps
+  ) {
+    const date = createObject<ScriptPropertyKey, unknown>(realm.datePrototype);
+    ensureExoticSlots(date).internalDateValue = exotic.internalDateValue;
+    seen.set(object, date);
+    return date;
+  }
+  if (
+    (exotic.internalMapData !== undefined ||
+      exotic.internalSetData !== undefined) &&
+    object.internalMethods === undefined &&
+    !hasOwnShapeKeys &&
+    !hasOwnProps
+  ) {
+    const isMap = exotic.internalMapData !== undefined;
+    const expectedProto = isMap ? realm.mapPrototype : realm.setPrototype;
+    if (object.prototype !== expectedProto) return fastCloneBail;
+    const sourceData = isMap ? exotic.internalMapData : exotic.internalSetData;
+    if (sourceData === undefined) return fastCloneBail;
+    const target = createObject<ScriptPropertyKey, unknown>(expectedProto);
+    const data = createSetData();
+    if (isMap) ensureExoticSlots(target).internalMapData = data;
+    else ensureExoticSlots(target).internalSetData = data;
+    seen.set(object, target);
+    if (sourceData.flatMode) {
+      const keys = sourceData.flatKeys;
+      const vals = sourceData.flatVals;
+      const len = sourceData.flatLen;
+      for (let i = 0; i < len; i++) {
+        const k = keys[i] ?? Number.NaN;
+        if (k !== k) continue;
+        setScriptMap(data, k, isMap ? (vals[i] ?? 0) : k);
+      }
+      return target;
+    }
+    if (sourceData.numDirty) syncScriptMapNumbers(sourceData);
+    let entry = sourceData.head;
+    while (entry !== undefined) {
+      const k = directCloneValue(entry.key, realm, hooks, seen);
+      if (k === fastCloneBail) return fastCloneBail;
+      const v = isMap ? directCloneValue(entry.value, realm, hooks, seen) : k;
+      if (v === fastCloneBail) return fastCloneBail;
+      setScriptMap(data, k, v);
+      entry = entry.next;
+    }
+    return target;
+  }
+  const taData = exotic.internalTypedArrayData;
+  if (
+    taData !== undefined &&
+    object.prototype === realm.typedArrayPrototypes.get(taData.kind) &&
+    !hasOwnShapeKeys &&
+    !hasOwnProps &&
+    typedArrayWindow(taData) !== undefined
+  ) {
+    const clonedBuffer = clonePlainTypedArrayBuffer(taData.buffer, realm, seen);
+    if (clonedBuffer === undefined) return fastCloneBail;
+    const clonedStorage = exoticSlots(clonedBuffer).internalArrayBufferData;
+    if (clonedStorage === undefined) return fastCloneBail;
+    const clonedData: TypedArrayData = {
+      buffer: clonedBuffer,
+      storage: clonedStorage,
+      byteOffset: taData.byteOffset,
+      length: taData.length,
+      kind: taData.kind,
+      endian: taData.endian,
+    };
+    const target = createTypedArrayView(
+      realm.typedArrayPrototypes.get(taData.kind),
+      clonedData,
+      realm,
+      hooks,
+    );
+    seen.set(object, target);
+    return target;
+  }
+  return fastCloneBail;
+}
+
 export function installStructuredClone(
   global: ScriptObject,
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
   realm.constructors.set("web-global", global);
+  const transferCheckSym = registeredSymbol(
+    realm.symbolRegistry,
+    "tint.web.transferCheck",
+  );
+  const transferDetachSym = registeredSymbol(
+    realm.symbolRegistry,
+    "tint.web.transferDetach",
+  );
   const clone = builtinFunction(
     realm.functionPrototype,
     "structuredClone",
@@ -2447,17 +2731,24 @@ export function installStructuredClone(
           "ERR_MISSING_ARGS",
           'The "value" argument must be specified',
         );
+      const options = args[1];
+      if ((options === undefined || options === null) && !activeDirectClone) {
+        activeDirectClone = true;
+        try {
+          const direct = directCloneValue(
+            args[0],
+            realm,
+            hooks,
+            pooledDirectCloneSeen,
+          );
+          if (direct !== fastCloneBail) return direct;
+        } finally {
+          pooledDirectCloneSeen.clear();
+          activeDirectClone = false;
+        }
+      }
       const transfers: ByteStorage[] = [];
       const platformTransfers: ScriptObject[] = [];
-      const transferCheckSym = registeredSymbol(
-        realm.symbolRegistry,
-        "tint.web.transferCheck",
-      );
-      const transferDetachSym = registeredSymbol(
-        realm.symbolRegistry,
-        "tint.web.transferDetach",
-      );
-      const options = args[1];
       if (options !== undefined && options !== null) {
         const object = viewObjectValue(options, global);
         if (object === undefined)

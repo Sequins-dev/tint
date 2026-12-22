@@ -6,6 +6,7 @@ import type * as objects from "../src/objects/index.ts";
 const views = bindHostRecordViews();
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
+const bytes = await import("../src/bytes/index.ts");
 const codec = await import("../src/objects/structured-clone.ts");
 type ObjectValue = objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>;
 
@@ -1293,4 +1294,172 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
   );
   o.createDataProperty(objWithFn, "fn", fn, source.hooks);
   assert.equal(codec.serializeWorkerError(objWithFn, source.realm), undefined);
+});
+
+test("direct in-realm structuredClone preserves graphs, collections, typed arrays, dates, and bails cleanly on non-enumerables", () => {
+  const env = isolate();
+  const global = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  o.installStructuredClone(global, env.realm, env.hooks);
+  const u8Proto = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  env.realm.typedArrayPrototypes.set("Uint8", u8Proto);
+  const cloneFn = o.getProperty(global, "structuredClone", global, env.hooks);
+
+  const bytesMod = bytes.createByteStorage(
+    8,
+    8,
+    false,
+    env.realm.bufferMaxBytes,
+    env.realm.bufferAllocator,
+  );
+  assert.equal(bytesMod.ok, true);
+  if (!bytesMod.ok) throw new Error("storage");
+  const raw = bytes.byteStorageData(bytesMod.value)!;
+  for (let i = 0; i < 8; i++) raw[i] = i + 10;
+  const ab = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.arrayBufferPrototype,
+  );
+  o.ensureExoticSlots(ab).internalArrayBufferData = bytesMod.value;
+  const viewA = o.createTypedArrayView(
+    u8Proto,
+    {
+      buffer: ab,
+      storage: bytesMod.value,
+      byteOffset: 0,
+      length: 4,
+      kind: "Uint8",
+      endian: "little",
+    },
+    env.realm,
+    env.hooks,
+  );
+  const viewB = o.createTypedArrayView(
+    u8Proto,
+    {
+      buffer: ab,
+      storage: bytesMod.value,
+      byteOffset: 4,
+      length: 4,
+      kind: "Uint8",
+      endian: "little",
+    },
+    env.realm,
+    env.hooks,
+  );
+
+  const map = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.mapPrototype,
+  );
+  const mapData = o.createScriptMap();
+  o.scriptMapSet(mapData, "k", 99);
+  o.ensureExoticSlots(map).internalMapData = mapData;
+
+  const set = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.setPrototype,
+  );
+  const setData = o.createScriptMap();
+  o.scriptMapSet(setData, "s", "s");
+  o.ensureExoticSlots(set).internalSetData = setData;
+
+  const date = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.datePrototype,
+  );
+  o.ensureExoticSlots(date).internalDateValue = 1700000000000;
+
+  const shared = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  o.createDataProperty(shared, "n", 7, env.hooks);
+
+  const rootObj = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  o.createDataProperty(rootObj, "self", rootObj, env.hooks);
+  o.createDataProperty(rootObj, "a", shared, env.hooks);
+  o.createDataProperty(rootObj, "b", shared, env.hooks);
+  o.createDataProperty(
+    rootObj,
+    "nums",
+    o.createArray2(1, 2, env.realm),
+    env.hooks,
+  );
+  o.createDataProperty(
+    rootObj,
+    "flags",
+    o.createArray2(true, false, env.realm),
+    env.hooks,
+  );
+  o.createDataProperty(rootObj, "map", map, env.hooks);
+  o.createDataProperty(rootObj, "set", set, env.hooks);
+  o.createDataProperty(rootObj, "date", date, env.hooks);
+
+  const call = o.callObjectValue(cloneFn, undefined, [rootObj], global);
+  assert.equal(call.error, "none");
+  const cloned = call.value as ObjectValue;
+  assert.notEqual(cloned, rootObj);
+  assert.equal(o.getProperty(cloned, "self", cloned, env.hooks), cloned);
+  const ca = o.getProperty(cloned, "a", cloned, env.hooks) as ObjectValue;
+  const cb = o.getProperty(cloned, "b", cloned, env.hooks) as ObjectValue;
+  assert.equal(ca, cb);
+  assert.notEqual(ca, shared);
+  assert.equal(o.getProperty(ca, "n", ca, env.hooks), 7);
+
+  const clonedDate = o.getProperty(
+    cloned,
+    "date",
+    cloned,
+    env.hooks,
+  ) as ObjectValue;
+  assert.notEqual(clonedDate, date);
+  assert.equal(o.exoticSlots(clonedDate).internalDateValue, 1700000000000);
+
+  // Two TypedArray views sharing one ArrayBuffer share the cloned ArrayBuffer.
+  const pair = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  o.createDataProperty(pair, "viewA", viewA, env.hooks);
+  o.createDataProperty(pair, "viewB", viewB, env.hooks);
+  const pairRes = o.callObjectValue(cloneFn, undefined, [pair], global);
+  assert.equal(pairRes.error, "none");
+  const clonedPair = pairRes.value as ObjectValue;
+  const clonedA = o.getProperty(
+    clonedPair,
+    "viewA",
+    clonedPair,
+    env.hooks,
+  ) as ObjectValue;
+  const clonedB = o.getProperty(
+    clonedPair,
+    "viewB",
+    clonedPair,
+    env.hooks,
+  ) as ObjectValue;
+  const taA = o.exoticSlots(clonedA).internalTypedArrayData!;
+  const taB = o.exoticSlots(clonedB).internalTypedArrayData!;
+  assert.equal(taA.buffer, taB.buffer);
+  assert.notEqual(taA.buffer, ab);
+  assert.equal(taA.storage.kind, "ordinary");
+  assert.equal(taB.storage.kind, "ordinary");
+  if (taA.storage.kind !== "ordinary" || taB.storage.kind !== "ordinary")
+    throw new Error("expected ordinary storage");
+  assert.equal(taA.storage.data![0], 10);
+  assert.equal(taB.storage.data![7], 17);
+
+  // Non-enumerable properties bail out cleanly to the full serializer (dropping non-enumerable).
+  const withHidden = o.createObject<objects.ScriptPropertyKey, unknown>(
+    env.realm.objectPrototype,
+  );
+  o.createDataProperty(withHidden, "visible", 1, env.hooks);
+  o.builtinProperty(withHidden, "hidden", 2, true, true, env.hooks);
+  const hiddenRes = o.callObjectValue(cloneFn, undefined, [withHidden], global);
+  assert.equal(hiddenRes.error, "none");
+  const clonedHidden = hiddenRes.value as ObjectValue;
+  assert.equal(
+    o.getProperty(clonedHidden, "visible", clonedHidden, env.hooks),
+    1,
+  );
+  assert.equal(o.getOwnProperty(clonedHidden, "hidden"), undefined);
 });
