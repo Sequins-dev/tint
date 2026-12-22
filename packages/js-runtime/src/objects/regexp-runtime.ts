@@ -11,19 +11,35 @@ import {
 } from "@tint/foundation/regexp/engine";
 import { parseRegExpFlags } from "@tint/foundation/regexp/syntax";
 import {
+  allocOrdinaryObject0,
   ensureExoticSlots,
+  ensureRareSlots,
   exoticSlots,
   createObject,
   createDataProperty,
   getOwnProperty,
   getProperty,
   markPrototype,
+  objectFlagContractObserved,
   objectFlagDictionary,
+  objectFlagUsedAsPrototype,
+  objectFlagsPackedArray0,
+  propertyAccessor,
   propertyEpoch,
+  propertyWritable,
   setProperty,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
+import {
+  allocGeneralRefs,
+  firstCapacity,
+  noNumbers,
+  readGeneralSlot,
+  writeGeneralSlot,
+  type ArrayElements,
+} from "./array-elements.ts";
+import type { Descriptor } from "../descriptors/index.ts";
 import {
   createRuntimeError,
   rejectUnsupportedExecution,
@@ -148,6 +164,17 @@ export function releaseRegExpScratch(
 ): void {
   if (realm.regexpScratch === undefined) realm.regexpScratch = scratch;
 }
+function dataDesc(value: unknown): Descriptor<unknown> {
+  return {
+    accessor: false,
+    value,
+    writable: true,
+    get: undefined,
+    set: undefined,
+    enumerable: true,
+    configurable: true,
+  };
+}
 function matchArrayFromScratch(
   matchStart: number,
   captureCount: number,
@@ -157,14 +184,25 @@ function matchArrayFromScratch(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const values: unknown[] = [];
+  const count = captureCount + 1;
+  const capacity = count > firstCapacity ? count : firstCapacity;
+  const generalTags = new Uint8Array(capacity);
+  const generalRefs = allocGeneralRefs(capacity);
   const hasIndices = data.flags.indices;
   const pairs: unknown[] | undefined = hasIndices ? [] : undefined;
-  for (let i = 0; i <= captureCount; i++) {
+  for (let i = 0; i < count; i++) {
     const from = captures[i * 2] ?? REGEXP_CAPTURE_NONE;
     const to = captures[i * 2 + 1] ?? REGEXP_CAPTURE_NONE;
     const matched = from !== REGEXP_CAPTURE_NONE && to !== REGEXP_CAPTURE_NONE;
-    values.push(matched ? input.slice(from, to) : undefined);
+    if (matched) {
+      writeGeneralSlot(
+        generalTags,
+        generalRefs,
+        noNumbers,
+        i,
+        input.slice(from, to),
+      );
+    }
     if (pairs !== undefined)
       pairs.push(
         matched
@@ -178,20 +216,29 @@ function matchArrayFromScratch(
           : undefined,
       );
   }
-  const result = createArrayFromList(
-    values,
-    0,
+  const elements: ArrayElements<ScriptPropertyKey, unknown> = {
+    keys: realm.arrayHooks,
+    undefinedValue: undefined,
+    numberCount: 0,
+    numbers: noNumbers,
+    generalCount: count,
+    generalTags,
+    generalRefs,
+    length: count,
+    lengthWritable: true,
+    queueHead: 0,
+    queueCount: 0,
+    queueMode: 0,
+  };
+  const result = allocOrdinaryObject0(
+    undefined,
     realm.arrayPrototype,
-    realm,
-    hooks,
+    objectFlagsPackedArray0,
+    0,
+    elements,
+    realm.arrayMethods,
+    undefined,
   );
-  createDataProperty<ScriptPropertyKey, unknown>(
-    result,
-    "index",
-    matchStart,
-    hooks,
-  );
-  createDataProperty<ScriptPropertyKey, unknown>(result, "input", input, hooks);
   const groups =
     data.program === undefined || data.program.names.length === 0
       ? undefined
@@ -205,11 +252,17 @@ function matchArrayFromScratch(
     for (const named of data.program.names) {
       if (named === undefined) throw "REGEXP_NAME_INVARIANT";
       if (assigned.has(named.name)) continue;
-      if (values[named.capture] !== undefined) assigned.add(named.name);
+      const capVal = readGeneralSlot(
+        generalTags,
+        generalRefs,
+        noNumbers,
+        named.capture,
+      );
+      if (capVal !== undefined) assigned.add(named.name);
       createDataProperty<ScriptPropertyKey, unknown>(
         groups,
         named.name,
-        values[named.capture],
+        capVal,
         hooks,
       );
       if (indexGroups !== undefined && pairs !== undefined)
@@ -221,12 +274,10 @@ function matchArrayFromScratch(
         );
     }
   }
-  createDataProperty<ScriptPropertyKey, unknown>(
-    result,
-    "groups",
-    groups,
-    hooks,
-  );
+  const properties = new Map<ScriptPropertyKey, Descriptor<unknown>>();
+  properties.set("index", dataDesc(matchStart));
+  properties.set("input", dataDesc(input));
+  properties.set("groups", dataDesc(groups));
   if (pairs !== undefined) {
     const indices = createArrayFromList(
       pairs,
@@ -241,13 +292,9 @@ function matchArrayFromScratch(
       indexGroups,
       hooks,
     );
-    createDataProperty<ScriptPropertyKey, unknown>(
-      result,
-      "indices",
-      indices,
-      hooks,
-    );
+    properties.set("indices", dataDesc(indices));
   }
+  ensureRareSlots<ScriptPropertyKey, unknown>(result).properties = properties;
   return result;
 }
 /** RegExpBuiltinExec after receiver validation and input ToString. */
@@ -259,31 +306,49 @@ export function executeRegExpObject(
 ): OrdinaryObject<ScriptPropertyKey, unknown> | null {
   if (exoticSlots(object).internalRegExpData === undefined)
     throw createRuntimeError(realm, "type");
-  const lastIndexOwn = getOwnProperty<ScriptPropertyKey, unknown>(
-    object,
-    "lastIndex",
-  );
-  const lastIndexVal =
-    lastIndexOwn !== undefined && lastIndexOwn.get === undefined
-      ? lastIndexOwn.value
-      : undefined;
   let rawLastIndex = 0;
-  if (typeof lastIndexVal === "number") {
-    rawLastIndex = lastIndexVal;
-  } else {
-    const index = numberValue(
-      getProperty<ScriptPropertyKey, unknown>(
-        object,
-        "lastIndex",
-        object,
-        hooks,
-      ),
-      hooks,
-      realm,
+  let fastRead = false;
+  if ((object.internalFlags & objectFlagDictionary) === 0) {
+    const shape = object.internalShape;
+    if (
+      shape !== undefined &&
+      shape.keys[0] === "lastIndex" &&
+      ((shape.kinds[0] ?? 0) & propertyAccessor) === 0
+    ) {
+      const fastVal = object.internalValue0;
+      if (typeof fastVal === "number") {
+        rawLastIndex = fastVal;
+        fastRead = true;
+      }
+    }
+  }
+  if (!fastRead) {
+    const lastIndexOwn = getOwnProperty<ScriptPropertyKey, unknown>(
+      object,
+      "lastIndex",
     );
-    if (index.error === "unsupported") return rejectUnsupportedExecution(realm);
-    if (index.error !== "none") throw createRuntimeError(realm, "type");
-    rawLastIndex = index.value;
+    const lastIndexVal =
+      lastIndexOwn !== undefined && lastIndexOwn.get === undefined
+        ? lastIndexOwn.value
+        : undefined;
+    if (typeof lastIndexVal === "number") {
+      rawLastIndex = lastIndexVal;
+    } else {
+      const index = numberValue(
+        getProperty<ScriptPropertyKey, unknown>(
+          object,
+          "lastIndex",
+          object,
+          hooks,
+        ),
+        hooks,
+        realm,
+      );
+      if (index.error === "unsupported")
+        return rejectUnsupportedExecution(realm);
+      if (index.error !== "none") throw createRuntimeError(realm, "type");
+      rawLastIndex = index.value;
+    }
   }
   // [[OriginalFlags]] and [[RegExpMatcher]] are read after ToLength(lastIndex):
   // a lastIndex valueOf may recompile this RegExp (Annex B compile), which
@@ -380,6 +445,25 @@ export function setRegExpLastIndex(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): void {
+  if (
+    object.internalMethods === undefined &&
+    (object.internalFlags &
+      (objectFlagDictionary |
+        objectFlagUsedAsPrototype |
+        objectFlagContractObserved)) ===
+      0
+  ) {
+    const shape = object.internalShape;
+    if (
+      shape !== undefined &&
+      shape.keys[0] === "lastIndex" &&
+      ((shape.kinds[0] ?? 0) & (propertyWritable | propertyAccessor)) ===
+        propertyWritable
+    ) {
+      object.internalValue0 = value;
+      return;
+    }
+  }
   if (
     !setProperty<ScriptPropertyKey, unknown>(
       object,
