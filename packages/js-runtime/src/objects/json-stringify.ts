@@ -49,6 +49,27 @@ const jsonHexBytes = [
   48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102,
 ];
 
+interface StringifyState {
+  realm: ErrorRealm;
+  hooks: ObjectHooks<unknown>;
+  replacer: unknown;
+  hasReplacer: boolean;
+  propertyList: string[] | undefined;
+  gap: string;
+  initialEpoch: number;
+  objectProtoClean: boolean;
+  arrayProtoClean: boolean;
+  out: string[];
+  stack: ScriptObject[];
+  cleanShape0: ScriptShape | undefined;
+  cleanShape1: ScriptShape | undefined;
+  buf: Uint8Array;
+  bufLen: number;
+  useBuf: boolean;
+}
+
+let cachedStringifyState: StringifyState | undefined = undefined;
+
 function getJsonBufScratch(): Uint8Array {
   const existing = jsonBufScratch;
   if (existing !== undefined) return existing;
@@ -240,6 +261,968 @@ function isSimplePrimitive(value: unknown): boolean {
   );
 }
 
+function flushBuf(s: StringifyState): void {
+  if (s.bufLen > 0) {
+    s.out.push(latin1Text(s.buf, 0, s.bufLen));
+    s.bufLen = 0;
+  }
+}
+
+function emitByte(s: StringifyState, byte: number): void {
+  if (s.useBuf) {
+    if (s.bufLen >= jsonBufCapacity) flushBuf(s);
+    s.buf[s.bufLen++] = byte;
+    return;
+  }
+  s.out.push(String.fromCharCode(byte));
+}
+
+function emitAscii(s: StringifyState, text: string): void {
+  const len = text.length;
+  if (s.useBuf) {
+    if (s.bufLen + len > jsonBufCapacity) flushBuf(s);
+    if (len <= jsonBufCapacity) {
+      const buf = s.buf;
+      let p = s.bufLen;
+      for (let i = 0; i < len; i++) buf[p++] = text.charCodeAt(i);
+      s.bufLen = p;
+      return;
+    }
+  }
+  s.out.push(text);
+}
+
+function emitText(s: StringifyState, text: string): void {
+  const len = text.length;
+  if (s.useBuf) {
+    if (s.bufLen + len > jsonBufCapacity) flushBuf(s);
+    if (len <= jsonBufCapacity) {
+      const buf = s.buf;
+      let p = s.bufLen;
+      let ok = true;
+      for (let i = 0; i < len; i++) {
+        const c = text.charCodeAt(i);
+        if (c > 0xff) {
+          ok = false;
+          break;
+        }
+        buf[p++] = c;
+      }
+      if (ok) {
+        s.bufLen = p;
+        return;
+      }
+    }
+    flushBuf(s);
+  }
+  s.out.push(text);
+}
+
+function emitQuoted(s: StringifyState, text: string): void {
+  const len = text.length;
+  if (s.useBuf) {
+    const worst = len * 6 + 2;
+    if (s.bufLen + worst > jsonBufCapacity) flushBuf(s);
+    if (worst <= jsonBufCapacity) {
+      const buf = s.buf;
+      const startPos = s.bufLen;
+      let p = startPos;
+      buf[p++] = 34;
+      let ok = true;
+      for (let i = 0; i < len; i++) {
+        const u = text.charCodeAt(i);
+        if (u > 0xff) {
+          ok = false;
+          break;
+        }
+        if (u >= 32 && u !== 34 && u !== 92) {
+          buf[p++] = u;
+        } else if (u === 34) {
+          buf[p++] = 92;
+          buf[p++] = 34;
+        } else if (u === 92) {
+          buf[p++] = 92;
+          buf[p++] = 92;
+        } else if (u === 8) {
+          buf[p++] = 92;
+          buf[p++] = 98;
+        } else if (u === 9) {
+          buf[p++] = 92;
+          buf[p++] = 116;
+        } else if (u === 10) {
+          buf[p++] = 92;
+          buf[p++] = 110;
+        } else if (u === 12) {
+          buf[p++] = 92;
+          buf[p++] = 102;
+        } else if (u === 13) {
+          buf[p++] = 92;
+          buf[p++] = 114;
+        } else {
+          buf[p++] = 92;
+          buf[p++] = 117;
+          buf[p++] = 48;
+          buf[p++] = 48;
+          buf[p++] = jsonHexBytes[(u >>> 4) & 15] ?? 48;
+          buf[p++] = jsonHexBytes[u & 15] ?? 48;
+        }
+      }
+      if (ok) {
+        buf[p++] = 34;
+        s.bufLen = p;
+        return;
+      }
+      s.bufLen = startPos;
+    }
+    flushBuf(s);
+  }
+  pushQuotedJSONString(s.out, text);
+}
+
+function emitUintBelow10000(s: StringifyState, val: number): void {
+  const buf = s.buf;
+  let p = s.bufLen;
+  if (val < 10) {
+    buf[p++] = 48 + val;
+  } else if (val < 100) {
+    const tens = (val / 10) | 0;
+    buf[p++] = 48 + tens;
+    buf[p++] = 48 + (val - tens * 10);
+  } else if (val < 1000) {
+    const h = (val / 100) | 0;
+    const r = val - h * 100;
+    const t = (r / 10) | 0;
+    buf[p++] = 48 + h;
+    buf[p++] = 48 + t;
+    buf[p++] = 48 + (r - t * 10);
+  } else {
+    const th = (val / 1000) | 0;
+    const r1 = val - th * 1000;
+    const h = (r1 / 100) | 0;
+    const r2 = r1 - h * 100;
+    const t = (r2 / 10) | 0;
+    buf[p++] = 48 + th;
+    buf[p++] = 48 + h;
+    buf[p++] = 48 + t;
+    buf[p++] = 48 + (r2 - t * 10);
+  }
+  s.bufLen = p;
+}
+
+function emitNumber(s: StringifyState, n: number): void {
+  const intVal = n | 0;
+  if (s.useBuf) {
+    if (intVal === n) {
+      if (s.bufLen + 12 > jsonBufCapacity) flushBuf(s);
+      if (intVal === 0) {
+        s.buf[s.bufLen++] = 48;
+        return;
+      }
+      if (intVal > 0 && intVal < 10000) {
+        emitUintBelow10000(s, intVal);
+        return;
+      }
+      if (intVal < 0 && intVal > -10000) {
+        s.buf[s.bufLen++] = 45;
+        emitUintBelow10000(s, -intVal);
+        return;
+      }
+    } else if (n > 0 && n < 10000) {
+      // Fast direct-to-buffer formatting for 1- and 2-decimal positive
+      // floats (scores, latencies, prices) without intermediate strings.
+      const r1 = Math.round(n * 10);
+      if (r1 % 10 !== 0 && r1 / 10 === n) {
+        if (s.bufLen + 12 > jsonBufCapacity) flushBuf(s);
+        const whole = Math.floor(n);
+        emitUintBelow10000(s, whole);
+        let p = s.bufLen;
+        s.buf[p++] = 46;
+        s.buf[p++] = 48 + (r1 - whole * 10);
+        s.bufLen = p;
+        return;
+      }
+      const r2 = Math.round(n * 100);
+      if (r2 % 10 !== 0 && r2 / 100 === n) {
+        if (s.bufLen + 12 > jsonBufCapacity) flushBuf(s);
+        const whole = Math.floor(n);
+        const frac = r2 - whole * 100;
+        const tens = (frac / 10) | 0;
+        emitUintBelow10000(s, whole);
+        let p = s.bufLen;
+        s.buf[p++] = 46;
+        s.buf[p++] = 48 + tens;
+        s.buf[p++] = 48 + (frac - tens * 10);
+        s.bufLen = p;
+        return;
+      }
+    }
+  }
+  if (intVal === n && intVal >= 0 && intVal < 256)
+    emitAscii(s, indexKey(intVal));
+  else emitAscii(s, Number.isFinite(n) ? String(n) : "null");
+}
+
+function emitPropertyKey(
+  s: StringifyState,
+  key: string,
+  written: boolean,
+  nested: string,
+): void {
+  if (s.useBuf) {
+    if (s.gap === "") {
+      const len = key.length;
+      const worst = len * 6 + 4;
+      if (s.bufLen + worst > jsonBufCapacity) flushBuf(s);
+      if (worst <= jsonBufCapacity) {
+        const buf = s.buf;
+        const startPos = s.bufLen;
+        let p = startPos;
+        if (written) buf[p++] = 44;
+        buf[p++] = 34;
+        let ok = true;
+        for (let i = 0; i < len; i++) {
+          const u = key.charCodeAt(i);
+          if (u > 0xff) {
+            ok = false;
+            break;
+          }
+          if (u >= 32 && u !== 34 && u !== 92) {
+            buf[p++] = u;
+          } else if (u === 34) {
+            buf[p++] = 92;
+            buf[p++] = 34;
+          } else if (u === 92) {
+            buf[p++] = 92;
+            buf[p++] = 92;
+          } else if (u === 8) {
+            buf[p++] = 92;
+            buf[p++] = 98;
+          } else if (u === 9) {
+            buf[p++] = 92;
+            buf[p++] = 116;
+          } else if (u === 10) {
+            buf[p++] = 92;
+            buf[p++] = 110;
+          } else if (u === 12) {
+            buf[p++] = 92;
+            buf[p++] = 102;
+          } else if (u === 13) {
+            buf[p++] = 92;
+            buf[p++] = 114;
+          } else {
+            buf[p++] = 92;
+            buf[p++] = 117;
+            buf[p++] = 48;
+            buf[p++] = 48;
+            buf[p++] = jsonHexBytes[(u >>> 4) & 15] ?? 48;
+            buf[p++] = jsonHexBytes[u & 15] ?? 48;
+          }
+        }
+        if (ok) {
+          buf[p++] = 34;
+          buf[p++] = 58;
+          s.bufLen = p;
+          return;
+        }
+        s.bufLen = startPos;
+      }
+      flushBuf(s);
+      pushJSONPropertyKey(s.out, written ? ',"' : '"', key, '":');
+      return;
+    }
+    emitAscii(s, written ? ",\n" : "\n");
+    emitText(s, nested);
+    emitQuoted(s, key);
+    emitAscii(s, ": ");
+    return;
+  }
+  if (s.gap === "") {
+    pushJSONPropertyKey(s.out, written ? ',"' : '"', key, '":');
+  } else {
+    pushJSONPropertyKey(
+      s.out,
+      (written ? ",\n" : "\n") + nested + '"',
+      key,
+      '": ',
+    );
+  }
+}
+
+function emitNull(s: StringifyState): void {
+  if (s.useBuf) {
+    if (s.bufLen + 4 > jsonBufCapacity) flushBuf(s);
+    const buf = s.buf;
+    let p = s.bufLen;
+    buf[p++] = 110;
+    buf[p++] = 117;
+    buf[p++] = 108;
+    buf[p++] = 108;
+    s.bufLen = p;
+    return;
+  }
+  s.out.push("null");
+}
+
+function emitBoolean(s: StringifyState, value: boolean): void {
+  if (s.useBuf) {
+    if (s.bufLen + 5 > jsonBufCapacity) flushBuf(s);
+    const buf = s.buf;
+    let p = s.bufLen;
+    if (value) {
+      buf[p++] = 116;
+      buf[p++] = 114;
+      buf[p++] = 117;
+      buf[p++] = 101;
+    } else {
+      buf[p++] = 102;
+      buf[p++] = 97;
+      buf[p++] = 108;
+      buf[p++] = 115;
+      buf[p++] = 101;
+    }
+    s.bufLen = p;
+    return;
+  }
+  s.out.push(value ? "true" : "false");
+}
+
+function appendPrimitive(s: StringifyState, current: unknown): boolean {
+  if (current === null) {
+    emitNull(s);
+    return true;
+  }
+  if (typeof current === "boolean") {
+    emitBoolean(s, current);
+    return true;
+  }
+  if (typeof current === "string") {
+    emitQuoted(s, current);
+    return true;
+  }
+  if (typeof current === "number") {
+    emitNumber(s, current);
+    return true;
+  }
+  return false;
+}
+
+function skipsToJSONFast(s: StringifyState, object: ScriptObject): boolean {
+  if (
+    s.objectProtoClean &&
+    propertyEpoch.propertyEpochTick === s.initialEpoch &&
+    object.internalMethods === undefined &&
+    object.internalArrayElements === undefined &&
+    object.internalRareSlots === undefined &&
+    object.prototype === s.realm.objectPrototype &&
+    (object.internalFlags & objectFlagDictionary) === 0
+  ) {
+    const shape = object.internalShape;
+    if (
+      shape === undefined ||
+      shape === s.cleanShape0 ||
+      shape === s.cleanShape1
+    )
+      return true;
+    if (!shapeHasToJSON(shape)) {
+      s.cleanShape1 = s.cleanShape0;
+      s.cleanShape0 = shape;
+      return true;
+    }
+    return false;
+  }
+  return objectSkipsToJSON(
+    object,
+    s.realm,
+    s.objectProtoClean,
+    s.arrayProtoClean,
+    s.initialEpoch,
+  );
+}
+
+function serializeValue(
+  s: StringifyState,
+  key: string,
+  initial: unknown,
+  holder: ScriptObject | undefined,
+  indent: string,
+): boolean {
+  let current = initial;
+  if (!s.hasReplacer && isSimplePrimitive(current)) {
+    if (current === undefined) return false;
+    return appendPrimitive(s, current);
+  }
+  const realm = s.realm;
+  const hooks = s.hooks;
+  const initialObject = viewObjectValue(current, realm.objectPrototype);
+  if (initialObject !== undefined) {
+    if (!skipsToJSONFast(s, initialObject)) {
+      const method = getPropertyChecked(current, "toJSON", realm, hooks);
+      if (isCallable(method, realm))
+        current = callChecked(method, current, [key], realm);
+    }
+  } else if (viewBigIntValue(current) !== undefined) {
+    const method = getPropertyChecked(current, "toJSON", realm, hooks);
+    if (isCallable(method, realm))
+      current = callChecked(method, current, [key], realm);
+  }
+  if (s.hasReplacer) {
+    if (holder === undefined) throw "JSON_HOLDER_INVARIANT";
+    current = callChecked(s.replacer, holder, [key, current], realm);
+  }
+  let object = viewObjectValue(current, realm.objectPrototype);
+  if (object !== undefined) {
+    const exotic = object.internalRareSlots?.internalExoticSlots;
+    const data =
+      exotic === undefined ? undefined : exotic.internalPrimitiveData;
+    if (data !== undefined) {
+      if (data.kind === "number")
+        current = toNumberChecked(current, realm, hooks);
+      else if (data.kind === "string")
+        current = toStringChecked(current, realm, hooks);
+      else if (data.kind === "boolean" || data.kind === "bigint")
+        current = data.value;
+      object = viewObjectValue(current, realm.objectPrototype);
+    }
+  }
+  if (current === null) {
+    emitNull(s);
+    return true;
+  }
+  if (typeof current === "boolean") {
+    emitBoolean(s, current);
+    return true;
+  }
+  if (typeof current === "string") {
+    emitQuoted(s, current);
+    return true;
+  }
+  if (typeof current === "number") {
+    emitNumber(s, current);
+    return true;
+  }
+  if (object === undefined) {
+    if (viewBigIntValue(current) !== undefined)
+      throw createRuntimeError(
+        realm,
+        "type",
+        "Do not know how to serialize a BigInt",
+      );
+    return false;
+  }
+  const exotic = object.internalRareSlots?.internalExoticSlots;
+  const raw = exotic === undefined ? undefined : exotic.internalRawJSON;
+  if (raw !== undefined) {
+    emitText(s, raw);
+    return true;
+  }
+  if (isCallableObject<ScriptPropertyKey, unknown>(object)) return false;
+  const stack = s.stack;
+  for (let i = 0; i < stack.length; i++) {
+    if (stack[i] === object)
+      throw createRuntimeError(
+        realm,
+        "type",
+        "Converting circular structure to JSON",
+      );
+  }
+  stack.push(object);
+  const isArray = isArrayValue(current, realm);
+  const nested = s.gap === "" ? "" : indent + s.gap;
+  if (isArray) {
+    serializeArray(s, object, indent, nested);
+  } else {
+    serializeObject(s, object, indent, nested);
+  }
+  stack.pop();
+  return true;
+}
+
+function serializeArray(
+  s: StringifyState,
+  object: ScriptObject,
+  indent: string,
+  nested: string,
+): void {
+  const realm = s.realm;
+  const hooks = s.hooks;
+  const gap = s.gap;
+  const packed =
+    object.internalArrayElements ??
+    object.internalRareSlots?.internalContractedElements;
+  if (
+    !s.hasReplacer &&
+    packed !== undefined &&
+    object.prototype === realm.arrayPrototype &&
+    s.arrayProtoClean &&
+    propertyEpoch.propertyEpochTick === s.initialEpoch &&
+    arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
+  ) {
+    const length = packed.length;
+    if (length === 0) {
+      emitAscii(s, "[]");
+      return;
+    }
+    if (gap === "") emitByte(s, 91);
+    else {
+      emitAscii(s, "[\n");
+      emitText(s, nested);
+    }
+    if (packed.generalCount === 0 && packed.queueMode === 0) {
+      const numbers = packed.numbers;
+      for (let i = 0; i < length; i++) {
+        if (i > 0) {
+          if (gap === "") emitByte(s, 44);
+          else {
+            emitAscii(s, ",\n");
+            emitText(s, nested);
+          }
+        }
+        const n = numbers[i];
+        if (n === undefined) emitNull(s);
+        else emitNumber(s, n);
+      }
+    } else {
+      for (let i = 0; i < length; i++) {
+        if (i > 0) {
+          if (gap === "") emitByte(s, 44);
+          else {
+            emitAscii(s, ",\n");
+            emitText(s, nested);
+          }
+        }
+        const elem = readArrayElement<ScriptPropertyKey, unknown>(packed, i);
+        if (isSimplePrimitive(elem)) {
+          if (elem === undefined || !appendPrimitive(s, elem)) emitNull(s);
+        } else {
+          if (!serializeValue(s, indexKey(i), elem, object, nested))
+            emitNull(s);
+        }
+      }
+    }
+    if (gap !== "") {
+      emitByte(s, 10);
+      emitText(s, indent);
+    }
+    emitByte(s, 93);
+    return;
+  }
+  const nativeList = object.internalMethods?.nativeListAccess;
+  if (
+    !s.hasReplacer &&
+    nativeList !== undefined &&
+    object.prototype === realm.arrayPrototype &&
+    s.arrayProtoClean &&
+    propertyEpoch.propertyEpochTick === s.initialEpoch
+  ) {
+    const length = nativeList.length();
+    if (length === 0) {
+      emitAscii(s, "[]");
+      return;
+    }
+    if (gap === "") emitByte(s, 91);
+    else {
+      emitAscii(s, "[\n");
+      emitText(s, nested);
+    }
+    for (let i = 0; i < length; i++) {
+      if (i > 0) {
+        if (gap === "") emitByte(s, 44);
+        else {
+          emitAscii(s, ",\n");
+          emitText(s, nested);
+        }
+      }
+      const elem = nativeList.has(i)
+        ? nativeList.read(i)
+        : getPropertyChecked(object, indexKey(i), realm, hooks);
+      if (isSimplePrimitive(elem)) {
+        if (elem === undefined || !appendPrimitive(s, elem)) emitNull(s);
+      } else {
+        if (!serializeValue(s, indexKey(i), elem, object, nested)) emitNull(s);
+      }
+    }
+    if (gap !== "") {
+      emitByte(s, 10);
+      emitText(s, indent);
+    }
+    emitByte(s, 93);
+    return;
+  }
+  const props = object.internalRareSlots?.properties;
+  if (
+    !s.hasReplacer &&
+    packed === undefined &&
+    props !== undefined &&
+    object.prototype === realm.arrayPrototype &&
+    s.arrayProtoClean &&
+    propertyEpoch.propertyEpochTick === s.initialEpoch
+  ) {
+    const lenDesc = props.get("length");
+    const rawLength =
+      lenDesc !== undefined && !lenDesc.accessor ? lenDesc.value : undefined;
+    if (typeof rawLength === "number") {
+      const length = rawLength;
+      if (length === 0) {
+        emitAscii(s, "[]");
+        return;
+      }
+      if (gap === "") emitByte(s, 91);
+      else {
+        emitAscii(s, "[\n");
+        emitText(s, nested);
+      }
+      for (let i = 0; i < length; i++) {
+        if (i > 0) {
+          if (gap === "") emitByte(s, 44);
+          else {
+            emitAscii(s, ",\n");
+            emitText(s, nested);
+          }
+        }
+        const key = indexKey(i);
+        const desc =
+          object.internalRareSlots?.properties === props
+            ? props.get(key)
+            : undefined;
+        let elem: unknown;
+        if (desc !== undefined && !desc.accessor) elem = desc.value;
+        else elem = getPropertyChecked(object, key, realm, hooks);
+        if (isSimplePrimitive(elem)) {
+          if (elem === undefined || !appendPrimitive(s, elem)) emitNull(s);
+        } else {
+          if (!serializeValue(s, key, elem, object, nested)) emitNull(s);
+        }
+      }
+      if (gap !== "") {
+        emitByte(s, 10);
+        emitText(s, indent);
+      }
+      emitByte(s, 93);
+      return;
+    }
+  }
+  const length = lengthOfArrayLike(object, realm, hooks);
+  if (length === 0) {
+    emitAscii(s, "[]");
+    return;
+  }
+  if (gap === "") emitByte(s, 91);
+  else {
+    emitAscii(s, "[\n");
+    emitText(s, nested);
+  }
+  for (let i = 0; i < length; i++) {
+    if (i > 0) {
+      if (gap === "") emitByte(s, 44);
+      else {
+        emitAscii(s, ",\n");
+        emitText(s, nested);
+      }
+    }
+    const key = indexKey(i);
+    const elem = getPropertyChecked(object, key, realm, hooks);
+    if (!serializeValue(s, key, elem, object, nested)) emitNull(s);
+  }
+  if (gap !== "") {
+    emitByte(s, 10);
+    emitText(s, indent);
+  }
+  emitByte(s, 93);
+}
+
+function appendProperty(
+  s: StringifyState,
+  key: string,
+  propValue: unknown,
+  object: ScriptObject,
+  nested: string,
+  written: boolean,
+): boolean {
+  if (!s.hasReplacer && propValue === undefined) return written;
+  if (!s.hasReplacer && isSimplePrimitive(propValue)) {
+    emitPropertyKey(s, key, written, nested);
+    appendPrimitive(s, propValue);
+    return true;
+  }
+  const out = s.out;
+  const markOut = out.length;
+  const markBuf = s.bufLen;
+  emitPropertyKey(s, key, written, nested);
+  if (!serializeValue(s, key, propValue, object, nested)) {
+    if (out.length === markOut) {
+      s.bufLen = markBuf;
+    } else {
+      const flushed = out[markOut];
+      out.length = markOut;
+      s.bufLen = 0;
+      if (markBuf > 0 && flushed !== undefined) {
+        out.push(flushed.slice(0, markBuf));
+      }
+    }
+    return written;
+  }
+  return true;
+}
+
+function serializeObject(
+  s: StringifyState,
+  object: ScriptObject,
+  indent: string,
+  nested: string,
+): void {
+  const realm = s.realm;
+  const hooks = s.hooks;
+  const gap = s.gap;
+  const propertyList = s.propertyList;
+  emitByte(s, 123);
+  let written = false;
+  const rare = object.internalRareSlots;
+  const methods = object.internalMethods;
+  if (!s.hasReplacer && methods !== undefined) {
+    const access = methods.recordViewAccess;
+    if (access !== undefined) {
+      const rareProps = rare === undefined ? undefined : rare.properties;
+      const noExpandos =
+        object.internalShape === undefined &&
+        (rareProps === undefined || rareProps.size === 0);
+      if (
+        propertyList === undefined &&
+        methods.recordViewNoIntegerKeys === true &&
+        noExpandos
+      ) {
+        const keys = access.keys;
+        for (let f = 0; f < keys.length; f++) {
+          const prop = keys[f];
+          if (prop === undefined) throw "JSON_KEY_INVARIANT";
+          written = appendProperty(
+            s,
+            prop,
+            access.read(f),
+            object,
+            nested,
+            written,
+          );
+        }
+        if (written && gap !== "") {
+          emitByte(s, 10);
+          emitText(s, indent);
+        }
+        emitByte(s, 125);
+        return;
+      }
+      const filterList = propertyList;
+      if (filterList !== undefined && noExpandos) {
+        const keys = access.keys;
+        for (let i = 0; i < filterList.length; i++) {
+          const property = filterList[i];
+          if (property === undefined) throw "JSON_KEY_INVARIANT";
+          let field = -1;
+          for (let f = 0; f < keys.length; f++) {
+            if (keys[f] === property) {
+              field = f;
+              break;
+            }
+          }
+          const propValue =
+            field >= 0
+              ? access.read(field)
+              : getPropertyChecked(object, property, realm, hooks);
+          written = appendProperty(
+            s,
+            property,
+            propValue,
+            object,
+            nested,
+            written,
+          );
+        }
+        if (written && gap !== "") {
+          emitByte(s, 10);
+          emitText(s, indent);
+        }
+        emitByte(s, 125);
+        return;
+      }
+    }
+  }
+  const plain =
+    !s.hasReplacer &&
+    propertyList === undefined &&
+    methods === undefined &&
+    (rare === undefined || rare.internalDataAliases === undefined);
+
+  if (plain && (object.internalFlags & objectFlagDictionary) === 0) {
+    const shape = object.internalShape;
+    if (shape !== undefined) {
+      const keys = shape.keys;
+      const kinds = shape.kinds;
+      for (let i = 0; i < keys.length; i++) {
+        const prop = keys[i];
+        if (typeof prop !== "string") continue;
+        const kind = kinds[i] ?? 0;
+        if ((kind & propertyEnumerable) === 0) continue;
+        let propValue: unknown;
+        if ((kind & propertyAccessor) === 0 && object.internalShape === shape) {
+          const raw = storedValue<ScriptPropertyKey, unknown>(object, i);
+          propValue = raw === undefined ? shape.undefinedValue : raw;
+        } else {
+          propValue = getPropertyChecked(object, prop, realm, hooks);
+        }
+        if (isSimplePrimitive(propValue)) {
+          if (propValue === undefined) continue;
+          emitPropertyKey(s, prop, written, nested);
+          appendPrimitive(s, propValue);
+          written = true;
+        } else {
+          written = appendProperty(s, prop, propValue, object, nested, written);
+        }
+      }
+    }
+    if (written && gap !== "") {
+      emitByte(s, 10);
+      emitText(s, indent);
+    }
+    emitByte(s, 125);
+    return;
+  }
+
+  if (plain && (object.internalFlags & objectFlagDictionary) !== 0) {
+    const props = object.internalRareSlots?.properties;
+    if (props === undefined || props.size === 0) {
+      emitByte(s, 125);
+      return;
+    }
+    let fastDict = true;
+    let allPrimitive = true;
+    const snapKeys: string[] = [];
+    const snapVals: unknown[] = [];
+    for (const [k, desc] of props) {
+      if (typeof k !== "string") continue;
+      const firstCode = k.charCodeAt(0);
+      if (
+        desc.accessor ||
+        (firstCode >= 48 &&
+          firstCode <= 57 &&
+          canonicalNumericIndex(k) !== undefined)
+      ) {
+        fastDict = false;
+        break;
+      }
+      if (desc.enumerable) {
+        const v = desc.value;
+        if (!isSimplePrimitive(v)) allPrimitive = false;
+        snapKeys.push(k);
+        snapVals.push(v);
+      }
+    }
+    if (fastDict) {
+      if (allPrimitive) {
+        for (let i = 0; i < snapKeys.length; i++) {
+          const k = snapKeys[i];
+          if (k === undefined) throw "JSON_KEY_INVARIANT";
+          const v = snapVals[i];
+          if (v === undefined) continue;
+          emitPropertyKey(s, k, written, nested);
+          appendPrimitive(s, v);
+          written = true;
+        }
+        if (written && gap !== "") {
+          emitByte(s, 10);
+          emitText(s, indent);
+        }
+        emitByte(s, 125);
+        return;
+      }
+      const objEpoch = object.internalPropertyEpoch;
+      for (let i = 0; i < snapKeys.length; i++) {
+        const prop = snapKeys[i];
+        if (prop === undefined) throw "JSON_KEY_INVARIANT";
+        const propValue =
+          object.internalPropertyEpoch === objEpoch
+            ? snapVals[i]
+            : getPropertyChecked(object, prop, realm, hooks);
+        if (isSimplePrimitive(propValue)) {
+          if (propValue === undefined) continue;
+          emitPropertyKey(s, prop, written, nested);
+          appendPrimitive(s, propValue);
+          written = true;
+        } else {
+          written = appendProperty(s, prop, propValue, object, nested, written);
+        }
+      }
+      if (written && gap !== "") {
+        emitByte(s, 10);
+        emitText(s, indent);
+      }
+      emitByte(s, 125);
+      return;
+    }
+  }
+
+  const list = propertyList;
+  if (
+    !s.hasReplacer &&
+    list !== undefined &&
+    object.internalMethods === undefined &&
+    (rare === undefined || rare.internalDataAliases === undefined) &&
+    (object.internalFlags & objectFlagDictionary) === 0
+  ) {
+    const shape = object.internalShape;
+    for (let i = 0; i < list.length; i++) {
+      const property = list[i];
+      if (property === undefined) throw "JSON_KEY_INVARIANT";
+      let propValue: unknown;
+      if (shape !== undefined && object.internalShape === shape) {
+        const pos = shapeKeyIndex<ScriptPropertyKey, unknown>(shape, property);
+        if (pos >= 0 && ((shape.kinds[pos] ?? 0) & propertyAccessor) === 0) {
+          const raw = storedValue<ScriptPropertyKey, unknown>(object, pos);
+          propValue = raw === undefined ? shape.undefinedValue : raw;
+        } else {
+          propValue = getPropertyChecked(object, property, realm, hooks);
+        }
+      } else {
+        propValue = getPropertyChecked(object, property, realm, hooks);
+      }
+      written = appendProperty(s, property, propValue, object, nested, written);
+    }
+    if (written && gap !== "") {
+      emitByte(s, 10);
+      emitText(s, indent);
+    }
+    emitByte(s, 125);
+    return;
+  }
+
+  let keys = list;
+  if (keys === undefined) {
+    const selected: string[] = [];
+    for (const property of ownKeys<ScriptPropertyKey, unknown>(
+      object,
+      (key): number => scriptPropertyKeyOrder(key),
+    )) {
+      if (typeof property !== "string") continue;
+      const descriptor = getOwnProperty<ScriptPropertyKey, unknown>(
+        object,
+        property,
+      );
+      if (descriptor !== undefined && descriptor.enumerable)
+        selected.push(property);
+    }
+    keys = selected;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const property = keys[i];
+    if (property === undefined) throw "JSON_KEY_INVARIANT";
+    const propValue = getPropertyChecked(object, property, realm, hooks);
+    written = appendProperty(s, property, propValue, object, nested, written);
+  }
+  if (written && gap !== "") {
+    emitByte(s, 10);
+    emitText(s, indent);
+  }
+  emitByte(s, 125);
+}
+
 /** Observable JSON serialization uses the ordinary property/call protocols. */
 export function stringifyJSON(
   value: unknown,
@@ -356,900 +1339,68 @@ export function stringifyJSON(
   const objectProtoClean = cachedObjectProtoClean;
   const arrayProtoClean = cachedArrayProtoClean;
 
-  const out: string[] = [];
-  const stack: ScriptObject[] = [];
-  let cleanShape0: ScriptShape | undefined = undefined;
-  let cleanShape1: ScriptShape | undefined = undefined;
   const ownsScratch = !jsonBufInUse;
-  if (ownsScratch) jsonBufInUse = true;
-  const buf: Uint8Array = ownsScratch ? getJsonBufScratch() : new Uint8Array(0);
-  let bufLen = 0;
-  let useBuf = ownsScratch;
-
-  function flushBuf(): void {
-    if (bufLen > 0) {
-      out.push(latin1Text(buf, 0, bufLen));
-      bufLen = 0;
-    }
-  }
-
-  function emitByte(byte: number): void {
-    if (useBuf) {
-      if (bufLen >= jsonBufCapacity) flushBuf();
-      buf[bufLen++] = byte;
-      return;
-    }
-    out.push(String.fromCharCode(byte));
-  }
-
-  function emitAscii(text: string): void {
-    const len = text.length;
-    if (useBuf) {
-      if (bufLen + len > jsonBufCapacity) flushBuf();
-      if (len <= jsonBufCapacity) {
-        let p = bufLen;
-        for (let i = 0; i < len; i++) buf[p++] = text.charCodeAt(i);
-        bufLen = p;
-        return;
-      }
-    }
-    out.push(text);
-  }
-
-  function emitText(text: string): void {
-    const len = text.length;
-    if (useBuf) {
-      if (bufLen + len > jsonBufCapacity) flushBuf();
-      if (len <= jsonBufCapacity) {
-        let p = bufLen;
-        let ok = true;
-        for (let i = 0; i < len; i++) {
-          const c = text.charCodeAt(i);
-          if (c > 0xff) {
-            ok = false;
-            break;
-          }
-          buf[p++] = c;
-        }
-        if (ok) {
-          bufLen = p;
-          return;
-        }
-      }
-      flushBuf();
-    }
-    out.push(text);
-  }
-
-  function emitQuoted(text: string): void {
-    const len = text.length;
-    if (useBuf) {
-      const worst = len * 6 + 2;
-      if (bufLen + worst > jsonBufCapacity) flushBuf();
-      if (worst <= jsonBufCapacity) {
-        const startPos = bufLen;
-        let p = startPos;
-        buf[p++] = 34;
-        let ok = true;
-        for (let i = 0; i < len; i++) {
-          const u = text.charCodeAt(i);
-          if (u > 0xff) {
-            ok = false;
-            break;
-          }
-          if (u >= 32 && u !== 34 && u !== 92) {
-            buf[p++] = u;
-          } else if (u === 34) {
-            buf[p++] = 92;
-            buf[p++] = 34;
-          } else if (u === 92) {
-            buf[p++] = 92;
-            buf[p++] = 92;
-          } else if (u === 8) {
-            buf[p++] = 92;
-            buf[p++] = 98;
-          } else if (u === 9) {
-            buf[p++] = 92;
-            buf[p++] = 116;
-          } else if (u === 10) {
-            buf[p++] = 92;
-            buf[p++] = 110;
-          } else if (u === 12) {
-            buf[p++] = 92;
-            buf[p++] = 102;
-          } else if (u === 13) {
-            buf[p++] = 92;
-            buf[p++] = 114;
-          } else {
-            buf[p++] = 92;
-            buf[p++] = 117;
-            buf[p++] = 48;
-            buf[p++] = 48;
-            buf[p++] = jsonHexBytes[(u >>> 4) & 15] ?? 48;
-            buf[p++] = jsonHexBytes[u & 15] ?? 48;
-          }
-        }
-        if (ok) {
-          buf[p++] = 34;
-          bufLen = p;
-          return;
-        }
-        bufLen = startPos;
-      }
-      flushBuf();
-    }
-    pushQuotedJSONString(out, text);
-  }
-
-  function emitUintBelow10000(val: number): void {
-    let p = bufLen;
-    if (val < 10) {
-      buf[p++] = 48 + val;
-    } else if (val < 100) {
-      const tens = (val / 10) | 0;
-      buf[p++] = 48 + tens;
-      buf[p++] = 48 + (val - tens * 10);
-    } else if (val < 1000) {
-      const h = (val / 100) | 0;
-      const r = val - h * 100;
-      const t = (r / 10) | 0;
-      buf[p++] = 48 + h;
-      buf[p++] = 48 + t;
-      buf[p++] = 48 + (r - t * 10);
+  let state: StringifyState;
+  if (ownsScratch) {
+    jsonBufInUse = true;
+    const existing = cachedStringifyState;
+    if (existing !== undefined) {
+      state = existing;
+      state.realm = realm;
+      state.hooks = hooks;
+      state.replacer = replacer;
+      state.hasReplacer = hasReplacer;
+      state.propertyList = propertyList;
+      state.gap = gap;
+      state.initialEpoch = initialEpoch;
+      state.objectProtoClean = objectProtoClean;
+      state.arrayProtoClean = arrayProtoClean;
+      state.out.length = 0;
+      state.stack.length = 0;
+      state.cleanShape0 = undefined;
+      state.cleanShape1 = undefined;
+      state.bufLen = 0;
+      state.useBuf = true;
     } else {
-      const th = (val / 1000) | 0;
-      const r1 = val - th * 1000;
-      const h = (r1 / 100) | 0;
-      const r2 = r1 - h * 100;
-      const t = (r2 / 10) | 0;
-      buf[p++] = 48 + th;
-      buf[p++] = 48 + h;
-      buf[p++] = 48 + t;
-      buf[p++] = 48 + (r2 - t * 10);
+      state = {
+        realm,
+        hooks,
+        replacer,
+        hasReplacer,
+        propertyList,
+        gap,
+        initialEpoch,
+        objectProtoClean,
+        arrayProtoClean,
+        out: [],
+        stack: [],
+        cleanShape0: undefined,
+        cleanShape1: undefined,
+        buf: getJsonBufScratch(),
+        bufLen: 0,
+        useBuf: true,
+      };
+      cachedStringifyState = state;
     }
-    bufLen = p;
-  }
-
-  function emitNumber(n: number): void {
-    const intVal = n | 0;
-    if (useBuf) {
-      if (intVal === n) {
-        if (bufLen + 12 > jsonBufCapacity) flushBuf();
-        if (intVal === 0) {
-          buf[bufLen++] = 48;
-          return;
-        }
-        if (intVal > 0 && intVal < 10000) {
-          emitUintBelow10000(intVal);
-          return;
-        }
-        if (intVal < 0 && intVal > -10000) {
-          buf[bufLen++] = 45;
-          emitUintBelow10000(-intVal);
-          return;
-        }
-      } else if (n > 0 && n < 10000) {
-        // Fast direct-to-buffer formatting for 1- and 2-decimal positive
-        // floats (scores, latencies, prices) without intermediate strings.
-        const r1 = Math.round(n * 10);
-        if (r1 % 10 !== 0 && r1 / 10 === n) {
-          if (bufLen + 12 > jsonBufCapacity) flushBuf();
-          const whole = Math.floor(n);
-          emitUintBelow10000(whole);
-          let p = bufLen;
-          buf[p++] = 46;
-          buf[p++] = 48 + (r1 - whole * 10);
-          bufLen = p;
-          return;
-        }
-        const r2 = Math.round(n * 100);
-        if (r2 % 10 !== 0 && r2 / 100 === n) {
-          if (bufLen + 12 > jsonBufCapacity) flushBuf();
-          const whole = Math.floor(n);
-          const frac = r2 - whole * 100;
-          const tens = (frac / 10) | 0;
-          emitUintBelow10000(whole);
-          let p = bufLen;
-          buf[p++] = 46;
-          buf[p++] = 48 + tens;
-          buf[p++] = 48 + (frac - tens * 10);
-          bufLen = p;
-          return;
-        }
-      }
-    }
-    if (intVal === n && intVal >= 0 && intVal < 256)
-      emitAscii(indexKey(intVal));
-    else emitAscii(Number.isFinite(n) ? String(n) : "null");
-  }
-
-  function emitPropertyKey(
-    key: string,
-    written: boolean,
-    nested: string,
-  ): void {
-    if (useBuf && buf !== undefined) {
-      if (gap === "") {
-        if (written) emitByte(44);
-        emitQuoted(key);
-        emitByte(58);
-      } else {
-        emitAscii(written ? ",\n" : "\n");
-        emitText(nested);
-        emitQuoted(key);
-        emitAscii(": ");
-      }
-      return;
-    }
-    if (gap === "") {
-      pushJSONPropertyKey(out, written ? ',"' : '"', key, '":');
-    } else {
-      pushJSONPropertyKey(
-        out,
-        (written ? ",\n" : "\n") + nested + '"',
-        key,
-        '": ',
-      );
-    }
-  }
-
-  function emitNull(): void {
-    if (useBuf) {
-      if (bufLen + 4 > jsonBufCapacity) flushBuf();
-      let p = bufLen;
-      buf[p++] = 110;
-      buf[p++] = 117;
-      buf[p++] = 108;
-      buf[p++] = 108;
-      bufLen = p;
-      return;
-    }
-    out.push("null");
-  }
-
-  function emitBoolean(value: boolean): void {
-    if (useBuf) {
-      if (bufLen + 5 > jsonBufCapacity) flushBuf();
-      let p = bufLen;
-      if (value) {
-        buf[p++] = 116;
-        buf[p++] = 114;
-        buf[p++] = 117;
-        buf[p++] = 101;
-      } else {
-        buf[p++] = 102;
-        buf[p++] = 97;
-        buf[p++] = 108;
-        buf[p++] = 115;
-        buf[p++] = 101;
-      }
-      bufLen = p;
-      return;
-    }
-    out.push(value ? "true" : "false");
-  }
-
-  function appendPrimitive(current: unknown): boolean {
-    if (current === null) {
-      emitNull();
-      return true;
-    }
-    if (typeof current === "boolean") {
-      emitBoolean(current);
-      return true;
-    }
-    if (typeof current === "string") {
-      emitQuoted(current);
-      return true;
-    }
-    if (typeof current === "number") {
-      emitNumber(current);
-      return true;
-    }
-    return false;
-  }
-
-  function skipsToJSONFast(object: ScriptObject): boolean {
-    if (
-      objectProtoClean &&
-      propertyEpoch.propertyEpochTick === initialEpoch &&
-      object.internalMethods === undefined &&
-      object.internalArrayElements === undefined &&
-      object.internalRareSlots === undefined &&
-      object.prototype === realm.objectPrototype &&
-      (object.internalFlags & objectFlagDictionary) === 0
-    ) {
-      const shape = object.internalShape;
-      if (shape === undefined || shape === cleanShape0 || shape === cleanShape1)
-        return true;
-      if (!shapeHasToJSON(shape)) {
-        cleanShape1 = cleanShape0;
-        cleanShape0 = shape;
-        return true;
-      }
-      return false;
-    }
-    return objectSkipsToJSON(
-      object,
+  } else {
+    state = {
       realm,
+      hooks,
+      replacer,
+      hasReplacer,
+      propertyList,
+      gap,
+      initialEpoch,
       objectProtoClean,
       arrayProtoClean,
-      initialEpoch,
-    );
-  }
-
-  function serializeValue(
-    key: string,
-    initial: unknown,
-    holder: ScriptObject | undefined,
-    indent: string,
-  ): boolean {
-    let current = initial;
-    if (!hasReplacer && isSimplePrimitive(current)) {
-      if (current === undefined) return false;
-      return appendPrimitive(current);
-    }
-    const initialObject = viewObjectValue(current, realm.objectPrototype);
-    if (initialObject !== undefined) {
-      if (!skipsToJSONFast(initialObject)) {
-        const method = getPropertyChecked(current, "toJSON", realm, hooks);
-        if (isCallable(method, realm))
-          current = callChecked(method, current, [key], realm);
-      }
-    } else if (viewBigIntValue(current) !== undefined) {
-      const method = getPropertyChecked(current, "toJSON", realm, hooks);
-      if (isCallable(method, realm))
-        current = callChecked(method, current, [key], realm);
-    }
-    if (hasReplacer) {
-      if (holder === undefined) throw "JSON_HOLDER_INVARIANT";
-      current = callChecked(replacer, holder, [key, current], realm);
-    }
-    let object = viewObjectValue(current, realm.objectPrototype);
-    if (object !== undefined) {
-      const exotic = object.internalRareSlots?.internalExoticSlots;
-      const data =
-        exotic === undefined ? undefined : exotic.internalPrimitiveData;
-      if (data !== undefined) {
-        if (data.kind === "number")
-          current = toNumberChecked(current, realm, hooks);
-        else if (data.kind === "string")
-          current = toStringChecked(current, realm, hooks);
-        else if (data.kind === "boolean" || data.kind === "bigint")
-          current = data.value;
-        object = viewObjectValue(current, realm.objectPrototype);
-      }
-    }
-    if (current === null) {
-      emitNull();
-      return true;
-    }
-    if (typeof current === "boolean") {
-      emitBoolean(current);
-      return true;
-    }
-    if (typeof current === "string") {
-      emitQuoted(current);
-      return true;
-    }
-    if (typeof current === "number") {
-      emitNumber(current);
-      return true;
-    }
-    if (object === undefined) {
-      if (viewBigIntValue(current) !== undefined)
-        throw createRuntimeError(
-          realm,
-          "type",
-          "Do not know how to serialize a BigInt",
-        );
-      return false;
-    }
-    const exotic = object.internalRareSlots?.internalExoticSlots;
-    const raw = exotic === undefined ? undefined : exotic.internalRawJSON;
-    if (raw !== undefined) {
-      emitText(raw);
-      return true;
-    }
-    if (isCallableObject<ScriptPropertyKey, unknown>(object)) return false;
-    for (let i = 0; i < stack.length; i++) {
-      if (stack[i] === object)
-        throw createRuntimeError(
-          realm,
-          "type",
-          "Converting circular structure to JSON",
-        );
-    }
-    stack.push(object);
-    const isArray = isArrayValue(current, realm);
-    const nested = gap === "" ? "" : indent + gap;
-    if (isArray) {
-      serializeArray(object, indent, nested);
-    } else {
-      serializeObject(object, indent, nested);
-    }
-    stack.pop();
-    return true;
-  }
-
-  function serializeArray(
-    object: ScriptObject,
-    indent: string,
-    nested: string,
-  ): void {
-    const packed =
-      object.internalArrayElements ??
-      object.internalRareSlots?.internalContractedElements;
-    if (
-      !hasReplacer &&
-      packed !== undefined &&
-      object.prototype === realm.arrayPrototype &&
-      arrayProtoClean &&
-      propertyEpoch.propertyEpochTick === initialEpoch &&
-      arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
-    ) {
-      const length = packed.length;
-      if (length === 0) {
-        emitAscii("[]");
-        return;
-      }
-      if (gap === "") emitByte(91);
-      else {
-        emitAscii("[\n");
-        emitText(nested);
-      }
-      if (packed.generalCount === 0 && packed.queueMode === 0) {
-        const numbers = packed.numbers;
-        for (let i = 0; i < length; i++) {
-          if (i > 0) {
-            if (gap === "") emitByte(44);
-            else {
-              emitAscii(",\n");
-              emitText(nested);
-            }
-          }
-          const n = numbers[i];
-          if (n === undefined) emitAscii("null");
-          else emitNumber(n);
-        }
-      } else {
-        for (let i = 0; i < length; i++) {
-          if (i > 0) {
-            if (gap === "") emitByte(44);
-            else {
-              emitAscii(",\n");
-              emitText(nested);
-            }
-          }
-          const elem = readArrayElement<ScriptPropertyKey, unknown>(packed, i);
-          if (isSimplePrimitive(elem)) {
-            if (elem === undefined || !appendPrimitive(elem)) emitAscii("null");
-          } else {
-            if (!serializeValue(indexKey(i), elem, object, nested))
-              emitAscii("null");
-          }
-        }
-      }
-      if (gap !== "") {
-        emitByte(10);
-        emitText(indent);
-      }
-      emitByte(93);
-      return;
-    }
-    const nativeList = object.internalMethods?.nativeListAccess;
-    if (
-      !hasReplacer &&
-      nativeList !== undefined &&
-      object.prototype === realm.arrayPrototype &&
-      arrayProtoClean &&
-      propertyEpoch.propertyEpochTick === initialEpoch
-    ) {
-      const length = nativeList.length();
-      if (length === 0) {
-        emitAscii("[]");
-        return;
-      }
-      if (gap === "") emitByte(91);
-      else {
-        emitAscii("[\n");
-        emitText(nested);
-      }
-      for (let i = 0; i < length; i++) {
-        if (i > 0) {
-          if (gap === "") emitByte(44);
-          else {
-            emitAscii(",\n");
-            emitText(nested);
-          }
-        }
-        const elem = nativeList.has(i)
-          ? nativeList.read(i)
-          : getPropertyChecked(object, indexKey(i), realm, hooks);
-        if (isSimplePrimitive(elem)) {
-          if (elem === undefined || !appendPrimitive(elem)) emitAscii("null");
-        } else {
-          if (!serializeValue(indexKey(i), elem, object, nested))
-            emitAscii("null");
-        }
-      }
-      if (gap !== "") {
-        emitByte(10);
-        emitText(indent);
-      }
-      emitByte(93);
-      return;
-    }
-    const props = object.internalRareSlots?.properties;
-    if (
-      !hasReplacer &&
-      packed === undefined &&
-      props !== undefined &&
-      object.prototype === realm.arrayPrototype &&
-      arrayProtoClean &&
-      propertyEpoch.propertyEpochTick === initialEpoch
-    ) {
-      const lenDesc = props.get("length");
-      const rawLength =
-        lenDesc !== undefined && !lenDesc.accessor ? lenDesc.value : undefined;
-      if (typeof rawLength === "number") {
-        const length = rawLength;
-        if (length === 0) {
-          emitAscii("[]");
-          return;
-        }
-        if (gap === "") emitByte(91);
-        else {
-          emitAscii("[\n");
-          emitText(nested);
-        }
-        for (let i = 0; i < length; i++) {
-          if (i > 0) {
-            if (gap === "") emitByte(44);
-            else {
-              emitAscii(",\n");
-              emitText(nested);
-            }
-          }
-          const key = indexKey(i);
-          const desc =
-            object.internalRareSlots?.properties === props
-              ? props.get(key)
-              : undefined;
-          let elem: unknown;
-          if (desc !== undefined && !desc.accessor) elem = desc.value;
-          else elem = getPropertyChecked(object, key, realm, hooks);
-          if (isSimplePrimitive(elem)) {
-            if (elem === undefined || !appendPrimitive(elem)) emitAscii("null");
-          } else {
-            if (!serializeValue(key, elem, object, nested)) emitAscii("null");
-          }
-        }
-        if (gap !== "") {
-          emitByte(10);
-          emitText(indent);
-        }
-        emitByte(93);
-        return;
-      }
-    }
-    const length = lengthOfArrayLike(object, realm, hooks);
-    if (length === 0) {
-      emitAscii("[]");
-      return;
-    }
-    if (gap === "") emitByte(91);
-    else {
-      emitAscii("[\n");
-      emitText(nested);
-    }
-    for (let i = 0; i < length; i++) {
-      if (i > 0) {
-        if (gap === "") emitByte(44);
-        else {
-          emitAscii(",\n");
-          emitText(nested);
-        }
-      }
-      const key = indexKey(i);
-      const elem = getPropertyChecked(object, key, realm, hooks);
-      if (!serializeValue(key, elem, object, nested)) emitAscii("null");
-    }
-    if (gap !== "") {
-      emitByte(10);
-      emitText(indent);
-    }
-    emitByte(93);
-  }
-
-  function appendProperty(
-    key: string,
-    propValue: unknown,
-    object: ScriptObject,
-    nested: string,
-    written: boolean,
-  ): boolean {
-    if (!hasReplacer && propValue === undefined) return written;
-    if (!hasReplacer && isSimplePrimitive(propValue)) {
-      emitPropertyKey(key, written, nested);
-      appendPrimitive(propValue);
-      return true;
-    }
-    const markOut = out.length;
-    const markBuf = bufLen;
-    emitPropertyKey(key, written, nested);
-    if (!serializeValue(key, propValue, object, nested)) {
-      if (out.length === markOut) {
-        bufLen = markBuf;
-      } else {
-        const flushed = out[markOut];
-        out.length = markOut;
-        bufLen = 0;
-        if (markBuf > 0 && flushed !== undefined) {
-          out.push(flushed.slice(0, markBuf));
-        }
-      }
-      return written;
-    }
-    return true;
-  }
-
-  function serializeObject(
-    object: ScriptObject,
-    indent: string,
-    nested: string,
-  ): void {
-    emitByte(123);
-    let written = false;
-    const rare = object.internalRareSlots;
-    const methods = object.internalMethods;
-    if (!hasReplacer && methods !== undefined) {
-      const access = methods.recordViewAccess;
-      if (access !== undefined) {
-        const rareProps = rare === undefined ? undefined : rare.properties;
-        const noExpandos =
-          object.internalShape === undefined &&
-          (rareProps === undefined || rareProps.size === 0);
-        if (
-          propertyList === undefined &&
-          methods.recordViewNoIntegerKeys === true &&
-          noExpandos
-        ) {
-          const keys = access.keys;
-          for (let f = 0; f < keys.length; f++) {
-            const prop = keys[f];
-            if (prop === undefined) throw "JSON_KEY_INVARIANT";
-            written = appendProperty(
-              prop,
-              access.read(f),
-              object,
-              nested,
-              written,
-            );
-          }
-          if (written && gap !== "") {
-            emitByte(10);
-            emitText(indent);
-          }
-          emitByte(125);
-          return;
-        }
-        const filterList = propertyList;
-        if (filterList !== undefined && noExpandos) {
-          const keys = access.keys;
-          for (let i = 0; i < filterList.length; i++) {
-            const property = filterList[i];
-            if (property === undefined) throw "JSON_KEY_INVARIANT";
-            let field = -1;
-            for (let f = 0; f < keys.length; f++) {
-              if (keys[f] === property) {
-                field = f;
-                break;
-              }
-            }
-            const propValue =
-              field >= 0
-                ? access.read(field)
-                : getPropertyChecked(object, property, realm, hooks);
-            written = appendProperty(
-              property,
-              propValue,
-              object,
-              nested,
-              written,
-            );
-          }
-          if (written && gap !== "") {
-            emitByte(10);
-            emitText(indent);
-          }
-          emitByte(125);
-          return;
-        }
-      }
-    }
-    const plain =
-      !hasReplacer &&
-      propertyList === undefined &&
-      methods === undefined &&
-      (rare === undefined || rare.internalDataAliases === undefined);
-
-    if (plain && (object.internalFlags & objectFlagDictionary) === 0) {
-      const shape = object.internalShape;
-      if (shape !== undefined) {
-        const keys = shape.keys;
-        const kinds = shape.kinds;
-        for (let i = 0; i < keys.length; i++) {
-          const prop = keys[i];
-          if (typeof prop !== "string") continue;
-          const kind = kinds[i] ?? 0;
-          if ((kind & propertyEnumerable) === 0) continue;
-          let propValue: unknown;
-          if (
-            (kind & propertyAccessor) === 0 &&
-            object.internalShape === shape
-          ) {
-            const raw = storedValue<ScriptPropertyKey, unknown>(object, i);
-            propValue = raw === undefined ? shape.undefinedValue : raw;
-          } else {
-            propValue = getPropertyChecked(object, prop, realm, hooks);
-          }
-          if (isSimplePrimitive(propValue)) {
-            if (propValue === undefined) continue;
-            emitPropertyKey(prop, written, nested);
-            appendPrimitive(propValue);
-            written = true;
-          } else {
-            written = appendProperty(prop, propValue, object, nested, written);
-          }
-        }
-      }
-      if (written && gap !== "") {
-        emitByte(10);
-        emitText(indent);
-      }
-      emitByte(125);
-      return;
-    }
-
-    if (plain && (object.internalFlags & objectFlagDictionary) !== 0) {
-      const props = object.internalRareSlots?.properties;
-      if (props === undefined || props.size === 0) {
-        emitByte(125);
-        return;
-      }
-      let fastDict = true;
-      let allPrimitive = true;
-      const snapKeys: string[] = [];
-      const snapVals: unknown[] = [];
-      for (const [k, desc] of props) {
-        if (typeof k !== "string") continue;
-        const firstCode = k.charCodeAt(0);
-        if (
-          desc.accessor ||
-          (firstCode >= 48 &&
-            firstCode <= 57 &&
-            canonicalNumericIndex(k) !== undefined)
-        ) {
-          fastDict = false;
-          break;
-        }
-        if (desc.enumerable) {
-          const v = desc.value;
-          if (!isSimplePrimitive(v)) allPrimitive = false;
-          snapKeys.push(k);
-          snapVals.push(v);
-        }
-      }
-      if (fastDict) {
-        if (allPrimitive) {
-          for (let i = 0; i < snapKeys.length; i++) {
-            const k = snapKeys[i];
-            if (k === undefined) throw "JSON_KEY_INVARIANT";
-            const v = snapVals[i];
-            if (v === undefined) continue;
-            emitPropertyKey(k, written, nested);
-            appendPrimitive(v);
-            written = true;
-          }
-          if (written && gap !== "") {
-            emitByte(10);
-            emitText(indent);
-          }
-          emitByte(125);
-          return;
-        }
-        const objEpoch = object.internalPropertyEpoch;
-        for (let i = 0; i < snapKeys.length; i++) {
-          const prop = snapKeys[i];
-          if (prop === undefined) throw "JSON_KEY_INVARIANT";
-          const propValue =
-            object.internalPropertyEpoch === objEpoch
-              ? snapVals[i]
-              : getPropertyChecked(object, prop, realm, hooks);
-          if (isSimplePrimitive(propValue)) {
-            if (propValue === undefined) continue;
-            emitPropertyKey(prop, written, nested);
-            appendPrimitive(propValue);
-            written = true;
-          } else {
-            written = appendProperty(prop, propValue, object, nested, written);
-          }
-        }
-        if (written && gap !== "") {
-          emitByte(10);
-          emitText(indent);
-        }
-        emitByte(125);
-        return;
-      }
-    }
-
-    const list = propertyList;
-    if (
-      !hasReplacer &&
-      list !== undefined &&
-      object.internalMethods === undefined &&
-      (rare === undefined || rare.internalDataAliases === undefined) &&
-      (object.internalFlags & objectFlagDictionary) === 0
-    ) {
-      const shape = object.internalShape;
-      for (let i = 0; i < list.length; i++) {
-        const property = list[i];
-        if (property === undefined) throw "JSON_KEY_INVARIANT";
-        let propValue: unknown;
-        if (shape !== undefined && object.internalShape === shape) {
-          const pos = shapeKeyIndex<ScriptPropertyKey, unknown>(
-            shape,
-            property,
-          );
-          if (pos >= 0 && ((shape.kinds[pos] ?? 0) & propertyAccessor) === 0) {
-            const raw = storedValue<ScriptPropertyKey, unknown>(object, pos);
-            propValue = raw === undefined ? shape.undefinedValue : raw;
-          } else {
-            propValue = getPropertyChecked(object, property, realm, hooks);
-          }
-        } else {
-          propValue = getPropertyChecked(object, property, realm, hooks);
-        }
-        written = appendProperty(property, propValue, object, nested, written);
-      }
-      if (written && gap !== "") {
-        emitByte(10);
-        emitText(indent);
-      }
-      emitByte(125);
-      return;
-    }
-
-    let keys = list;
-    if (keys === undefined) {
-      const selected: string[] = [];
-      for (const property of ownKeys<ScriptPropertyKey, unknown>(
-        object,
-        (key): number => scriptPropertyKeyOrder(key),
-      )) {
-        if (typeof property !== "string") continue;
-        const descriptor = getOwnProperty<ScriptPropertyKey, unknown>(
-          object,
-          property,
-        );
-        if (descriptor !== undefined && descriptor.enumerable)
-          selected.push(property);
-      }
-      keys = selected;
-    }
-    for (let i = 0; i < keys.length; i++) {
-      const property = keys[i];
-      if (property === undefined) throw "JSON_KEY_INVARIANT";
-      const propValue = getPropertyChecked(object, property, realm, hooks);
-      written = appendProperty(property, propValue, object, nested, written);
-    }
-    if (written && gap !== "") {
-      emitByte(10);
-      emitText(indent);
-    }
-    emitByte(125);
+      out: [],
+      stack: [],
+      cleanShape0: undefined,
+      cleanShape1: undefined,
+      buf: new Uint8Array(0),
+      bufLen: 0,
+      useBuf: false,
+    };
   }
 
   let holder: ScriptObject | undefined = undefined;
@@ -1268,11 +1419,20 @@ export function stringifyJSON(
         throw "JSON_WRAPPER_INVARIANT";
       rootValue = getPropertyChecked(holder, "", realm, hooks);
     }
-    if (!serializeValue("", rootValue, holder, "")) return undefined;
-    if (useBuf && out.length === 0) return latin1Text(buf, 0, bufLen);
-    flushBuf();
-    return out.join("");
+    if (!serializeValue(state, "", rootValue, holder, "")) return undefined;
+    if (state.useBuf && state.out.length === 0)
+      return latin1Text(state.buf, 0, state.bufLen);
+    flushBuf(state);
+    return state.out.join("");
   } finally {
-    if (ownsScratch) jsonBufInUse = false;
+    if (ownsScratch) {
+      state.replacer = undefined;
+      state.propertyList = undefined;
+      state.out.length = 0;
+      state.stack.length = 0;
+      state.cleanShape0 = undefined;
+      state.cleanShape1 = undefined;
+      jsonBufInUse = false;
+    }
   }
 }
