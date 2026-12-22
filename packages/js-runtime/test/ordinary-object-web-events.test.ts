@@ -246,8 +246,8 @@ test("aborting one source unlinks composite from sibling sources and preserves a
   f.call(c1, "abort", ["first"]);
   assert.deepEqual(order, ["src:true:true", "d1", "d2"]);
   assert.equal(f.signalState(sig2).pinned?.has(d1), false);
-  assert.equal(f.signalState(d1).weakSources.length, 0);
-  assert.equal(f.signalState(d2).weakSources.length, 0);
+  assert.equal(f.signalState(d1).weakSources?.length ?? 0, 0);
+  assert.equal(f.signalState(d2).weakSources?.length ?? 0, 0);
 });
 
 test("AbortSignal.any([]) and dead-source composites are never linked as plain sources", () => {
@@ -256,7 +256,7 @@ test("AbortSignal.any([]) and dead-source composites are never linked as plain s
   const wrappedEmpty = f.anySignal([empty]);
   assert.equal(f.signalState(empty).composite, true);
   assert.equal(f.signalState(empty).weakDependents, undefined);
-  assert.equal(f.signalState(wrappedEmpty).weakSources.length, 0);
+  assert.equal(f.signalState(wrappedEmpty).weakSources?.length ?? 0, 0);
 
   const ephemeral = f.make("AbortController");
   const ephemeralSignal = f.get(ephemeral, "signal") as Obj;
@@ -264,7 +264,7 @@ test("AbortSignal.any([]) and dead-source composites are never linked as plain s
   f.weak!.collect(new Set([ephemeralSignal]));
   const wrappedDead = f.anySignal([nested]);
   assert.equal(f.signalState(nested).weakDependents, undefined);
-  assert.equal(f.signalState(wrappedDead).weakSources.length, 0);
+  assert.equal(f.signalState(wrappedDead).weakSources?.length ?? 0, 0);
 });
 
 test("AbortSignal.any falls back cleanly when weakStorage is absent", () => {
