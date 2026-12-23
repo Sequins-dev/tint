@@ -13,7 +13,7 @@ import {
 } from "./operations.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import type { ErrorRealm } from "./errors.ts";
-import { enqueueScriptJobDirect } from "./jobs.ts";
+import { enqueueScriptJobDirectArg } from "./jobs.ts";
 
 /** Intrinsic Await reactions bypass mutable .then and allocate no chained
  * Promise. A synchronous PromiseResolve failure belongs to the suspension site. */
@@ -42,11 +42,10 @@ export function awaitScriptValue(
   if (object === undefined && !agent.asyncHooksActive) {
     const active = agent.activeContext;
     const jobRealm = active === undefined ? realm : active.realm;
-    enqueueScriptJobDirect(
+    enqueueScriptJobDirectArg(
       agent,
-      (): void => {
-        fulfilled(value);
-      },
+      fulfilled,
+      value,
       jobRealm,
       agent.asyncContext,
     );
@@ -67,11 +66,10 @@ export function awaitScriptValue(
     const settled = record.result;
     if (record.state === "fulfilled") {
       record.handled = true;
-      enqueueScriptJobDirect(
+      enqueueScriptJobDirectArg(
         agent,
-        (): void => {
-          fulfilled(settled);
-        },
+        fulfilled,
+        settled,
         jobRealm,
         agent.asyncContext,
       );
@@ -79,11 +77,10 @@ export function awaitScriptValue(
     }
     if (!record.handled) protocol.rejectionTracker(record, "handle");
     record.handled = true;
-    enqueueScriptJobDirect(
+    enqueueScriptJobDirectArg(
       agent,
-      (): void => {
-        rejected(settled);
-      },
+      rejected,
+      settled,
       jobRealm,
       agent.asyncContext,
     );
