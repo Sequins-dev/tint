@@ -64,7 +64,13 @@ export type Instruction =
       readonly captures: readonly number[];
       readonly next: number;
     }
-  | { readonly kind: "split"; readonly first: number; readonly second: number }
+  | {
+      readonly kind: "split";
+      readonly first: number;
+      readonly second: number;
+      readonly firstChar?: number;
+      readonly disjoint?: boolean;
+    }
   | {
       readonly kind: "repeat-unit";
       readonly body: number;
@@ -86,6 +92,8 @@ export type Instruction =
       readonly greedy: boolean;
       readonly body: number;
       readonly exit: number;
+      readonly firstChar?: number;
+      readonly disjoint?: boolean;
     }
   | {
       readonly kind: "repeat-body";

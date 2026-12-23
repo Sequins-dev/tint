@@ -379,7 +379,18 @@ function run(
         scratch.resultPosition = position;
         scratch.resultCaptures = captures;
         return;
-      case "split":
+      case "split": {
+        const fc = instruction.firstChar;
+        if (fastForward && fc !== undefined) {
+          if (position >= inputLength || input.charCodeAt(position) !== fc) {
+            pc = instruction.second;
+            break;
+          }
+          if (instruction.disjoint === true) {
+            pc = instruction.first;
+            break;
+          }
+        }
         frameTop = pushFrame(
           scratch,
           frameTop,
@@ -393,6 +404,7 @@ function run(
         );
         pc = instruction.first;
         break;
+      }
       case "save":
         captures[instruction.slot] = position;
         pc = instruction.next;
@@ -703,6 +715,17 @@ function run(
         if (count < instruction.min) pc = instruction.body;
         else if (count >= instruction.max) pc = instruction.exit;
         else {
+          const fc = instruction.firstChar;
+          if (fastForward && instruction.greedy && fc !== undefined) {
+            if (position >= inputLength || input.charCodeAt(position) !== fc) {
+              pc = instruction.exit;
+              break;
+            }
+            if (instruction.disjoint === true) {
+              pc = instruction.body;
+              break;
+            }
+          }
           frameTop = pushFrame(
             scratch,
             frameTop,
