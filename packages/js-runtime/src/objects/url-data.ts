@@ -31,6 +31,7 @@ export interface URLData {
   opaque: boolean;
   query: string | undefined;
   fragment: string | undefined;
+  cachedHref: string | undefined;
 }
 
 export function specialPort(scheme: string): string | undefined {
@@ -667,6 +668,7 @@ function newData(scheme: string): URLData {
     opaque: false,
     query: undefined,
     fragment: undefined,
+    cachedHref: undefined,
   };
 }
 function copyURL(base: URLData): URLData {
@@ -680,6 +682,7 @@ function copyURL(base: URLData): URLData {
     opaque: base.opaque,
     query: base.query,
     fragment: undefined,
+    cachedHref: undefined,
   };
 }
 
@@ -689,6 +692,7 @@ export function updateHost(
   hostnameOnly: boolean,
   setter: boolean = false,
 ): boolean {
+  data.cachedHref = undefined;
   const special = specialPort(data.scheme) !== undefined;
   let host = input,
     port = "";
@@ -750,6 +754,7 @@ export function updateHost(
 }
 
 function updatePort(data: URLData, value: string): boolean {
+  data.cachedHref = undefined;
   if (value === "") {
     data.port = "";
     return true;
@@ -892,10 +897,182 @@ export function stripURLTabs(text: string): string {
   return chunks.join("");
 }
 
+function tryParseHttpFast(input: string): URLData | undefined {
+  const len = input.length;
+  let i = 0;
+  let scheme: string;
+  let defaultPort: number;
+  if (
+    len >= 9 &&
+    input.charCodeAt(0) === 104 && // h
+    input.charCodeAt(1) === 116 && // t
+    input.charCodeAt(2) === 116 && // t
+    input.charCodeAt(3) === 112 // p
+  ) {
+    if (
+      input.charCodeAt(4) === 115 && // s
+      input.charCodeAt(5) === 58 && // :
+      input.charCodeAt(6) === 47 && // /
+      input.charCodeAt(7) === 47 // /
+    ) {
+      scheme = "https";
+      defaultPort = 443;
+      i = 8;
+    } else if (
+      input.charCodeAt(4) === 58 && // :
+      input.charCodeAt(5) === 47 && // /
+      input.charCodeAt(6) === 47 // /
+    ) {
+      scheme = "http";
+      defaultPort = 80;
+      i = 7;
+    } else {
+      return undefined;
+    }
+  } else {
+    return undefined;
+  }
+
+  const hostStart = i;
+  let hostEnd = -1;
+  let lastLabelStart = i;
+  let lastLabelHasAlpha = false;
+  let prevDot = false;
+  let hasPort = false;
+  let portStart = -1;
+  let portVal = 0;
+  let portDigits = 0;
+
+  while (i < len) {
+    const c = input.charCodeAt(i);
+    if (c === 47 || c === 63 || c === 35) break;
+    if (c === 64 || c === 92 || c === 91 || c === 37 || c <= 32 || c >= 127) {
+      return undefined;
+    }
+    if (!hasPort) {
+      if (c === 58) {
+        hostEnd = i;
+        hasPort = true;
+        portStart = i + 1;
+      } else if (c >= 97 && c <= 122) {
+        lastLabelHasAlpha = true;
+        prevDot = false;
+      } else if (c >= 48 && c <= 57) {
+        prevDot = false;
+      } else if (c === 45) {
+        if (i === lastLabelStart || prevDot) return undefined;
+        if (
+          i === lastLabelStart + 2 &&
+          input.charCodeAt(lastLabelStart) === 120 &&
+          input.charCodeAt(lastLabelStart + 1) === 110 &&
+          i + 1 < len &&
+          input.charCodeAt(i + 1) === 45
+        ) {
+          return undefined;
+        }
+        prevDot = false;
+      } else if (c === 46) {
+        if (prevDot || i === hostStart) return undefined;
+        lastLabelStart = i + 1;
+        lastLabelHasAlpha = false;
+        prevDot = true;
+      } else {
+        return undefined;
+      }
+    } else {
+      if (c < 48 || c > 57) return undefined;
+      portVal = portVal * 10 + (c - 48);
+      if (portVal > 65535) return undefined;
+      portDigits++;
+    }
+    i++;
+  }
+  if (!hasPort) hostEnd = i;
+  if (hostEnd <= hostStart || !lastLabelHasAlpha || prevDot) return undefined;
+  if (hasPort) {
+    if (
+      portDigits === 0 ||
+      portVal === defaultPort ||
+      (portDigits > 1 && input.charCodeAt(portStart) === 48)
+    ) {
+      return undefined;
+    }
+  }
+
+  let hasPath = false;
+  let pathStart = i;
+  let pathEnd = i;
+  if (i < len && input.charCodeAt(i) === 47) {
+    hasPath = true;
+    pathStart = i;
+    const pathTable = getPathEncodeTable();
+    let atSegStart = false;
+    i++;
+    while (i < len) {
+      const c = input.charCodeAt(i);
+      if (c === 63 || c === 35) break;
+      if (c >= 128 || c === 92 || pathTable[c] !== 0) return undefined;
+      if (c === 47) {
+        atSegStart = true;
+      } else if (atSegStart && (c === 46 || c === 37)) {
+        return undefined;
+      } else {
+        atSegStart = false;
+      }
+      i++;
+    }
+    pathEnd = i;
+  }
+
+  let query: string | undefined = undefined;
+  if (i < len && input.charCodeAt(i) === 63) {
+    i++;
+    const queryStart = i;
+    const qTable = getSpecialQueryEncodeTable();
+    while (i < len) {
+      const c = input.charCodeAt(i);
+      if (c === 35) break;
+      if (c >= 128 || qTable[c] !== 0) return undefined;
+      i++;
+    }
+    query = input.slice(queryStart, i);
+  }
+
+  let fragment: string | undefined = undefined;
+  if (i < len && input.charCodeAt(i) === 35) {
+    i++;
+    const fragStart = i;
+    const fTable = getFragmentEncodeTable();
+    while (i < len) {
+      const c = input.charCodeAt(i);
+      if (c >= 128 || fTable[c] !== 0) return undefined;
+      i++;
+    }
+    fragment = input.slice(fragStart, i);
+  }
+
+  return {
+    scheme,
+    username: "",
+    password: "",
+    hostname: input.slice(hostStart, hostEnd),
+    port: hasPort ? input.slice(portStart, portStart + portDigits) : "",
+    path: hasPath ? input.slice(pathStart, pathEnd) : "/",
+    opaque: false,
+    query,
+    fragment,
+    cachedHref: hasPath ? input : undefined,
+  };
+}
+
 export function parseURL(
   input: string,
   base: URLData | undefined,
 ): URLData | undefined {
+  if (base === undefined) {
+    const fast = tryParseHttpFast(input);
+    if (fast !== undefined) return fast;
+  }
   const source = clean(input),
     colon = schemeEnd(source);
   const scheme =
@@ -993,6 +1170,8 @@ export function parseURL(
 }
 
 export function serializeURL(data: URLData): string {
+  const cached = data.cachedHref;
+  if (cached !== undefined) return cached;
   let result = data.scheme + ":";
   const hostname = data.hostname;
   if (hostname !== undefined) {
@@ -1030,6 +1209,7 @@ export function origin(data: URLData): string {
 }
 
 export function setSearch(data: URLData, value: string): void {
+  data.cachedHref = undefined;
   if (value === "") data.query = undefined;
   else
     data.query = encodeQuery(
@@ -1038,6 +1218,7 @@ export function setSearch(data: URLData, value: string): void {
     );
 }
 export function setHash(data: URLData, value: string): void {
+  data.cachedHref = undefined;
   if (value === "") data.fragment = undefined;
   else
     data.fragment = encodeWithTable(
@@ -1046,6 +1227,7 @@ export function setHash(data: URLData, value: string): void {
     );
 }
 export function setProtocol(data: URLData, value: string): void {
+  data.cachedHref = undefined;
   const text = stripURLTabs(value) + ":";
   const end = schemeEnd(text);
   if (end < 0) return;
