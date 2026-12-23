@@ -92,3 +92,134 @@ export function currentDirectory(): string {
   }
   throw cwdFailure(lastErrno);
 }
+
+function isCleanPosixHost(path: string): boolean {
+  const len = path.length;
+  if (len === 0) return false;
+  if (path.indexOf("//") !== -1) return false;
+  const dot = path.indexOf(".");
+  if (dot !== -1) {
+    let idx = dot;
+    while (idx !== -1) {
+      const prevIsStartOrSlash = idx === 0 || path.charCodeAt(idx - 1) === 47;
+      if (prevIsStartOrSlash) {
+        const next = idx + 1;
+        if (next === len || path.charCodeAt(next) === 47) return false;
+        if (
+          path.charCodeAt(next) === 46 &&
+          (next + 1 === len || path.charCodeAt(next + 1) === 47)
+        )
+          return false;
+      }
+      idx = path.indexOf(".", idx + 1);
+    }
+  }
+  return true;
+}
+
+function reducePosixHost(path: string, absolute: boolean): string {
+  const parts: string[] = [];
+  const len = path.length;
+  let start = 0;
+  while (start <= len) {
+    const slash = path.indexOf("/", start);
+    const end = slash === -1 ? len : slash;
+    const segLen = end - start;
+    if (segLen === 0) {
+      // skip empty segment
+    } else if (segLen === 1 && path.charCodeAt(start) === 46) {
+      // skip "."
+    } else if (
+      segLen === 2 &&
+      path.charCodeAt(start) === 46 &&
+      path.charCodeAt(start + 1) === 46
+    ) {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") parts.pop();
+      else if (!absolute) parts.push("..");
+    } else {
+      parts.push(path.slice(start, end));
+    }
+    if (slash === -1) break;
+    start = slash + 1;
+  }
+  return parts.join("/");
+}
+
+export function posixNormalizeHost(path: string): string {
+  const len = path.length;
+  if (len === 0) return ".";
+  if (isCleanPosixHost(path)) return path;
+  const isAbs = path.charCodeAt(0) === 47;
+  const trailingSep = path.charCodeAt(len - 1) === 47;
+  let body = reducePosixHost(isAbs ? path.slice(1) : path, isAbs);
+  if (body === "" && !isAbs) body = ".";
+  if (body !== "" && trailingSep) body += "/";
+  return (isAbs ? "/" : "") + body;
+}
+
+export function posixResolveHost(resolved: string, absolute: boolean): string {
+  if (absolute && isCleanPosixHost(resolved)) {
+    return resolved.length > 1 &&
+      resolved.charCodeAt(resolved.length - 1) === 47
+      ? resolved.slice(0, resolved.length - 1)
+      : resolved;
+  }
+  const body = reducePosixHost(
+    absolute ? resolved.slice(1) : resolved,
+    absolute,
+  );
+  const out = (absolute ? "/" : "") + body;
+  return out === "" ? "." : out;
+}
+
+function resolveSinglePosixHost(path: string): string {
+  const len = path.length;
+  if (len > 0 && path.charCodeAt(0) === 47) {
+    if (isCleanPosixHost(path)) {
+      return len > 1 && path.charCodeAt(len - 1) === 47
+        ? path.slice(0, len - 1)
+        : path;
+    }
+    return posixResolveHost(path, true);
+  }
+  const cwd = currentDirectory();
+  const combined = len === 0 ? cwd : cwd + "/" + path;
+  return posixResolveHost(combined, combined.charCodeAt(0) === 47);
+}
+
+export function posixRelativeHost(from: string, to: string): string {
+  if (from === to) return "";
+  const a = resolveSinglePosixHost(from);
+  const b = resolveSinglePosixHost(to);
+  if (a === b) return "";
+  const aLen = a.length;
+  const bLen = b.length;
+  if (aLen === 1) return b.slice(1);
+  if (bLen > aLen && b.charCodeAt(aLen) === 47 && b.startsWith(a)) {
+    return b.slice(aLen + 1);
+  }
+  let commonEnd = 0;
+  const minLen = aLen < bLen ? aLen : bLen;
+  let i = 1;
+  for (; i < minLen; i++) {
+    const ca = a.charCodeAt(i);
+    if (ca !== b.charCodeAt(i)) break;
+    if (ca === 47) commonEnd = i;
+  }
+  if (i === minLen) {
+    if (aLen === bLen) return "";
+    if (aLen < bLen && b.charCodeAt(i) === 47) commonEnd = i;
+    else if (bLen < aLen && a.charCodeAt(i) === 47) commonEnd = i;
+  }
+  let out = "";
+  for (let k = commonEnd + 1; k <= aLen; k++) {
+    if (k === aLen || a.charCodeAt(k) === 47) {
+      out = out === "" ? ".." : out + "/..";
+    }
+  }
+  if (commonEnd + 1 < bLen) {
+    const tail = b.slice(commonEnd + 1);
+    return out === "" ? tail : out + "/" + tail;
+  }
+  return out;
+}
