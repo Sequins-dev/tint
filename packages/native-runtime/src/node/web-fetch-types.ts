@@ -1,5 +1,9 @@
 import { Buffer } from "node:buffer";
 import { codedError } from "./coded-errors.ts";
+import {
+  normalizeHeaderNameHost,
+  normalizeHeaderValueHost,
+} from "./scheduling.ts";
 import { ReadableStream } from "./stream-web-core.ts";
 import { isReadableStreamDisturbed } from "./stream-web-disturbance.ts";
 export { URLPattern } from "./url-pattern.ts";
@@ -115,23 +119,24 @@ function throwByteStringError(index: number, code: number): never {
 }
 function nameOf(input: unknown): string {
   const raw = typeof input === "string" ? input : String(input);
+  const fast = normalizeHeaderNameHost(raw);
+  if (fast.length !== 0) return fast;
   const len = raw.length;
   if (len === 0) throw new TypeError("Invalid header name");
-  let hasUpper = false;
   for (let i = 0; i < len; i++) {
     const code = raw.charCodeAt(i);
     if (code > 255) throwByteStringError(i, code);
     if (code >= 128 || tokenTable[code] !== 1) {
       throw new TypeError("Invalid header name");
     }
-    if (code >= 65 && code <= 90) hasUpper = true;
   }
-  return hasUpper ? raw.toLowerCase() : raw;
+  throw new TypeError("Invalid header name");
 }
 function valueOf(input: unknown): string {
   const raw = typeof input === "string" ? input : String(input);
+  const fast = normalizeHeaderValueHost(raw);
+  if (fast !== undefined) return fast;
   const len = raw.length;
-  if (len === 0) return raw;
   let start = 0;
   while (start < len) {
     const c = raw.charCodeAt(start);
@@ -150,7 +155,7 @@ function valueOf(input: unknown): string {
     if (code === 0 || code === 10 || code === 13)
       throw new TypeError("Invalid header value");
   }
-  return start === 0 && end === len ? raw : raw.slice(start, end);
+  throw new TypeError("Invalid header value");
 }
 function statusTextOf(input: unknown): string {
   const value = String(input);

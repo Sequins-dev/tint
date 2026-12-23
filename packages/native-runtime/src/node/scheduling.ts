@@ -1,3 +1,5 @@
+import { latin1Text } from "@tint/foundation/text/latin1";
+
 /** Host-created callables, stored in isolate-local program state. */
 interface NodeScheduling {
   readonly watchFD: unknown;
@@ -237,4 +239,61 @@ export function schedulingFunction(name: string): unknown {
       return drainGcEntriesHost;
   }
   return undefined;
+}
+
+const headerTokenTable: Uint8Array = (() => {
+  const table = new Uint8Array(128);
+  const chars =
+    "!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  for (let i = 0; i < chars.length; i++) table[chars.charCodeAt(i)] = 1;
+  return table;
+})();
+
+const headerLowerScratch = new Uint8Array(256);
+
+/** Fast typed-host HTTP header name validator & ASCII lowercaser.
+ * Returns "" when `raw` is empty or invalid so the JS caller throws the exact
+ * WHATWG TypeError. */
+export function normalizeHeaderNameHost(raw: string): string {
+  const len = raw.length;
+  if (len === 0) return "";
+  let hasUpper = false;
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 128 || headerTokenTable[code] !== 1) return "";
+    if (code >= 65 && code <= 90) hasUpper = true;
+  }
+  if (!hasUpper) return raw;
+  const out = len <= 256 ? headerLowerScratch : new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const code = raw.charCodeAt(i);
+    out[i] = code >= 65 && code <= 90 ? code + 32 : code;
+  }
+  return latin1Text(out, 0, len);
+}
+
+/** Fast typed-host HTTP header value trimmer & validator.
+ * Returns undefined when `raw` contains NUL/CR/LF or > 0xFF so the JS caller
+ * throws the exact WHATWG TypeError. */
+export function normalizeHeaderValueHost(raw: string): string | undefined {
+  const len = raw.length;
+  if (len === 0) return raw;
+  let start = 0;
+  while (start < len) {
+    const c = raw.charCodeAt(start);
+    if (c === 32 || c === 9 || c === 10 || c === 13) start++;
+    else break;
+  }
+  let end = len;
+  while (end > start) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 32 || c === 9 || c === 10 || c === 13) end--;
+    else break;
+  }
+  for (let i = start; i < end; i++) {
+    const code = raw.charCodeAt(i);
+    if (code > 255 || code === 0 || code === 10 || code === 13)
+      return undefined;
+  }
+  return start === 0 && end === len ? raw : raw.slice(start, end);
 }
