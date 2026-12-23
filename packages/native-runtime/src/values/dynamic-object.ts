@@ -16,7 +16,10 @@ import {
   collectScriptIterator,
   closeScriptIterator,
   type ScriptIterator,
+  arrayElementCount,
   callObjectValue,
+  callRegisterObjectValue,
+  readArrayElement,
   isArrayValue,
   copyObjectProperties,
   enumerateObjectValue,
@@ -780,6 +783,44 @@ export function invoke(
   values: unknown,
 ): unknown {
   const core = programRealmCore();
+  const valuesObj = viewObjectValue(values, core.realm.objectPrototype);
+  const packed =
+    valuesObj === undefined ? undefined : valuesObj.internalArrayElements;
+  if (
+    packed !== undefined &&
+    arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
+  ) {
+    const length = packed.length;
+    if (length <= 2) {
+      const first =
+        length > 0
+          ? readArrayElement<ScriptPropertyKey, unknown>(packed, 0)
+          : undefined;
+      const second =
+        length > 1
+          ? readArrayElement<ScriptPropertyKey, unknown>(packed, 1)
+          : undefined;
+      return callRegisterObjectValue(
+        core.realm,
+        length,
+        callee,
+        receiver,
+        first,
+        second,
+      );
+    }
+    const args: unknown[] = [];
+    for (let index = 0; index < length; index++)
+      args.push(readArrayElement<ScriptPropertyKey, unknown>(packed, index));
+    const result = callObjectValue(
+      callee,
+      receiver,
+      args,
+      core.realm.objectPrototype,
+    );
+    if (result.error !== "none") throw createRuntimeError(core.realm, "type");
+    return result.value;
+  }
   const length = read(values, "length");
   if (typeof length !== "number") throw "dynamic call argument count invariant";
   const args: unknown[] = [];

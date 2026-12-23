@@ -68,6 +68,120 @@ interface StringifyState {
   useBuf: boolean;
 }
 
+interface ShapeJSONPlan {
+  readonly shape: ScriptShape;
+  readonly count: number;
+  readonly keyBytes: Uint8Array;
+  readonly keyOffsets: Uint32Array;
+  readonly totalKeyBytes: number;
+  readonly keys: readonly string[];
+}
+
+const maxShapePlans = 8;
+const shapePlanCache: ShapeJSONPlan[] = [];
+let shapePlanNextSlot = 0;
+
+function findShapeJSONPlan(shape: ScriptShape): ShapeJSONPlan | undefined {
+  for (let i = 0; i < shapePlanCache.length; i++) {
+    const entry = shapePlanCache[i];
+    if (entry !== undefined && entry.shape === shape) return entry;
+  }
+  return undefined;
+}
+
+function buildShapeJSONPlan(shape: ScriptShape): ShapeJSONPlan | undefined {
+  const keys = shape.keys;
+  const kinds = shape.kinds;
+  const count = keys.length;
+  if (count === 0 || count > 32) return undefined;
+  let totalBytes = 0;
+  const stringKeys: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const key = keys[i];
+    if (typeof key !== "string") return undefined;
+    const kind = kinds[i] ?? 0;
+    if ((kind & propertyEnumerable) === 0 || (kind & propertyAccessor) !== 0)
+      return undefined;
+    const len = key.length;
+    for (let j = 0; j < len; j++) {
+      const u = key.charCodeAt(j);
+      if (u < 32 || u > 0xff || u === 34 || u === 92) return undefined;
+    }
+    stringKeys.push(key);
+    // Format per key: `,"<key>":` (length + 4 bytes; skip leading comma when first)
+    totalBytes += len + 4;
+  }
+  const keyBytes = new Uint8Array(totalBytes);
+  const keyOffsets = new Uint32Array(count + 1);
+  let p = 0;
+  for (let i = 0; i < count; i++) {
+    keyOffsets[i] = p;
+    const key = stringKeys[i];
+    if (key === undefined) throw "JSON_KEY_INVARIANT";
+    keyBytes[p++] = 44; // ','
+    keyBytes[p++] = 34; // '"'
+    for (let j = 0; j < key.length; j++) keyBytes[p++] = key.charCodeAt(j);
+    keyBytes[p++] = 34; // '"'
+    keyBytes[p++] = 58; // ':'
+  }
+  keyOffsets[count] = p;
+  const plan: ShapeJSONPlan = {
+    shape,
+    count,
+    keyBytes,
+    keyOffsets,
+    totalKeyBytes: totalBytes,
+    keys: stringKeys,
+  };
+  if (shapePlanCache.length < maxShapePlans) {
+    shapePlanCache.push(plan);
+  } else {
+    shapePlanCache[shapePlanNextSlot] = plan;
+    shapePlanNextSlot = (shapePlanNextSlot + 1) & (maxShapePlans - 1);
+  }
+  return plan;
+}
+
+function readInlineSlot(
+  object: ScriptObject,
+  index: number,
+  inlineCap: number,
+  undefinedValue: unknown,
+): unknown {
+  if (index < inlineCap) {
+    let raw: unknown;
+    switch (index) {
+      case 0:
+        raw = object.internalValue0;
+        break;
+      case 1:
+        raw = object.internalValue1;
+        break;
+      case 2:
+        raw = object.internalValue2;
+        break;
+      case 3:
+        raw = object.internalValue3;
+        break;
+      case 4:
+        raw = object.internalValue4;
+        break;
+      case 5:
+        raw = object.internalValue5;
+        break;
+      case 6:
+        raw = object.internalValue6;
+        break;
+      default:
+        raw = object.internalValue7;
+        break;
+    }
+    return raw === undefined ? undefinedValue : raw;
+  }
+  const raw = storedValue<ScriptPropertyKey, unknown>(object, index);
+  return raw === undefined ? undefinedValue : raw;
+}
+
 let cachedStringifyState: StringifyState | undefined = undefined;
 
 function getJsonBufScratch(): Uint8Array {
@@ -1054,6 +1168,65 @@ function serializeObject(
   if (plain && (object.internalFlags & objectFlagDictionary) === 0) {
     const shape = object.internalShape;
     if (shape !== undefined) {
+      if (gap === "" && s.useBuf) {
+        let plan = findShapeJSONPlan(shape);
+        if (plan === undefined) plan = buildShapeJSONPlan(shape);
+        if (plan !== undefined) {
+          const count = plan.count;
+          const keyBytes = plan.keyBytes;
+          const keyOffsets = plan.keyOffsets;
+          const planKeys = plan.keys;
+          const inlineCap = 8 - ((object.internalFlags >>> 9) & 15);
+          const undefinedValue = shape.undefinedValue;
+          for (let i = 0; i < count; i++) {
+            const propValue =
+              object.internalShape === shape
+                ? readInlineSlot(object, i, inlineCap, undefinedValue)
+                : getPropertyChecked(object, planKeys[i] ?? "", realm, hooks);
+            if (propValue === undefined) continue;
+            const rawStart = keyOffsets[i] ?? 0;
+            const end = keyOffsets[i + 1] ?? rawStart;
+            const start = written ? rawStart : rawStart + 1;
+            const klen = end - start;
+            if (isSimplePrimitive(propValue)) {
+              if (s.bufLen + klen > jsonBufCapacity) flushBuf(s);
+              const buf = s.buf;
+              let p = s.bufLen;
+              for (let j = start; j < end; j++) buf[p++] = keyBytes[j] ?? 0;
+              s.bufLen = p;
+              appendPrimitive(s, propValue);
+              written = true;
+            } else {
+              const out = s.out;
+              const markOut = out.length;
+              const markBuf = s.bufLen;
+              if (s.bufLen + klen > jsonBufCapacity) flushBuf(s);
+              const buf = s.buf;
+              let p = s.bufLen;
+              for (let j = start; j < end; j++) buf[p++] = keyBytes[j] ?? 0;
+              s.bufLen = p;
+              if (
+                !serializeValue(s, planKeys[i] ?? "", propValue, object, nested)
+              ) {
+                if (out.length === markOut) {
+                  s.bufLen = markBuf;
+                } else {
+                  const flushed = out[markOut];
+                  out.length = markOut;
+                  s.bufLen = 0;
+                  if (markBuf > 0 && flushed !== undefined) {
+                    out.push(flushed.slice(0, markBuf));
+                  }
+                }
+              } else {
+                written = true;
+              }
+            }
+          }
+          emitByte(s, 125);
+          return;
+        }
+      }
       const keys = shape.keys;
       const kinds = shape.kinds;
       for (let i = 0; i < keys.length; i++) {

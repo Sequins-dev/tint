@@ -437,6 +437,7 @@ export {
   deleteObjectValueProperty,
   enumerateObjectValue,
 } from "./values.ts";
+export { arrayElementCount, readArrayElement } from "./array-elements.ts";
 export {
   toPropertyDescriptor,
   fromPropertyDescriptor,
