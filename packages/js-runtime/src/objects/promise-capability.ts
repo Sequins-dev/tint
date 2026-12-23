@@ -7,6 +7,7 @@ import {
   ensureExoticSlots,
   exoticSlots,
   getOwnProperty,
+  objectFlagDictionary,
   type OrdinaryObject,
   type ObjectHooks,
   getProperty,
@@ -109,8 +110,10 @@ export function promiseResolve(
     if (
       constructor === realm.promiseConstructor &&
       promise.prototype === realm.promisePrototype &&
-      getOwnProperty<ScriptPropertyKey, unknown>(promise, "constructor") ===
-        undefined
+      ((promise.internalShape === undefined &&
+        (promise.internalFlags & objectFlagDictionary) === 0) ||
+        getOwnProperty<ScriptPropertyKey, unknown>(promise, "constructor") ===
+          undefined)
     ) {
       const protoCtor = getOwnProperty<ScriptPropertyKey, unknown>(
         realm.promisePrototype,
