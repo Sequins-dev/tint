@@ -3,6 +3,8 @@ import { codedError } from "./coded-errors.ts";
 import { disturbReadableStream } from "./stream-web-disturbance.ts";
 
 const origPromiseThen = Promise.prototype.then;
+const origFunctionCall = origPromiseThen.call;
+const noop = (): void => {};
 const AsyncGeneratorPrototype: object | null = Object.getPrototypeOf(
   Object.getPrototypeOf((async function* (): AsyncGenerator<never> {})()),
 );
@@ -15,7 +17,14 @@ function safePromiseReact<T>(
   onFulfilled?: ((value: T) => unknown) | null,
   onRejected?: ((error: unknown) => unknown) | null,
 ): void {
-  void Reflect.apply(origPromiseThen, promise, [onFulfilled, onRejected]);
+  if (promise.then === origPromiseThen) {
+    void promise.then(onFulfilled, onRejected);
+  } else {
+    void Reflect.apply(origPromiseThen, promise, [onFulfilled, onRejected]);
+  }
+}
+function resolvedOrPromise(result: unknown): Promise<unknown> {
+  return result === undefined ? resolvedVoid : Promise.resolve(result);
 }
 function isValidAbortSignal(value: unknown): value is AbortSignal {
   if (!(value instanceof AbortSignal)) return false;
@@ -128,6 +137,34 @@ function extractOptionalCallback(
   }
   return (...args: unknown[]): unknown => Reflect.apply(val, obj, args);
 }
+function extractOptionalCallback1(
+  obj: object,
+  key: string,
+): ((a: unknown) => unknown) | undefined {
+  const val: unknown = Reflect.get(obj, key);
+  if (val === undefined) return undefined;
+  if (typeof val !== "function") {
+    throw new TypeError("Property '" + key + "' must be a function");
+  }
+  return (a: unknown): unknown =>
+    val.call === origFunctionCall
+      ? val.call(obj, a)
+      : Reflect.apply(val, obj, [a]);
+}
+function extractOptionalCallback2(
+  obj: object,
+  key: string,
+): ((a: unknown, b: unknown) => unknown) | undefined {
+  const val: unknown = Reflect.get(obj, key);
+  if (val === undefined) return undefined;
+  if (typeof val !== "function") {
+    throw new TypeError("Property '" + key + "' must be a function");
+  }
+  return (a: unknown, b: unknown): unknown =>
+    val.call === origFunctionCall
+      ? val.call(obj, a, b)
+      : Reflect.apply(val, obj, [a, b]);
+}
 function sizeOf<T>(chunk: T | undefined, strategy: Strategy<T>): number {
   const size =
     strategy.size === undefined
@@ -144,9 +181,10 @@ interface Deferred {
   isSettled(): boolean;
 }
 function deferred(): Deferred {
-  let resolveFn = (): void => {};
-  let rejectFn = (_error: unknown): void => {};
+  let resolveFn: (() => void) | undefined;
+  let rejectFn: ((error: unknown) => void) | undefined;
   let settled = false;
+  let promiseRef: Promise<void> | undefined;
   const promise = new Promise<void>((complete, fail) => {
     resolveFn = () => {
       if (!settled) {
@@ -157,11 +195,14 @@ function deferred(): Deferred {
     rejectFn = (error: unknown) => {
       if (!settled) {
         settled = true;
+        if (promiseRef !== undefined) safePromiseReact(promiseRef, null, noop);
         fail(error);
       }
     };
   });
-  safePromiseReact(promise, null, () => {});
+  promiseRef = promise;
+  if (resolveFn === undefined || rejectFn === undefined)
+    throw new Error("Deferred initialization invariant");
   return {
     promise,
     resolve: resolveFn,
@@ -1336,6 +1377,17 @@ export class ReadableStream<T = unknown> {
   #started = false;
   #pulling = false;
   #pullAgain = false;
+  readonly #onPullFulfilled = (): void => {
+    this.#pulling = false;
+    if (this.#pullAgain) {
+      this.#pullAgain = false;
+      this.#pull();
+    }
+  };
+  readonly #onPullRejected = (error: unknown): void => {
+    this.#pulling = false;
+    this.errorSource(error);
+  };
   constructor(source: UnderlyingByteSource, strategy?: Strategy<Uint8Array>);
   constructor(source?: UnderlyingSource<T>, strategy?: Strategy<T>);
   constructor(
@@ -1464,15 +1516,15 @@ export class ReadableStream<T = unknown> {
     const startFn =
       sourceObj === undefined
         ? undefined
-        : extractOptionalCallback(sourceObj, "start");
+        : extractOptionalCallback1(sourceObj, "start");
     const pullFn =
       sourceObj === undefined
         ? undefined
-        : extractOptionalCallback(sourceObj, "pull");
+        : extractOptionalCallback1(sourceObj, "pull");
     const cancelFn =
       sourceObj === undefined
         ? undefined
-        : extractOptionalCallback(sourceObj, "cancel");
+        : extractOptionalCallback1(sourceObj, "cancel");
     const mark = highWater(hwmNumber, 1);
     this.#strategy =
       typeof rawSize === "function"
@@ -1483,9 +1535,9 @@ export class ReadableStream<T = unknown> {
           }
         : { highWaterMark: mark };
     this.#source = {
-      ...(startFn === undefined ? {} : { start: (c) => startFn(c) }),
-      ...(pullFn === undefined ? {} : { pull: (c) => pullFn(c) }),
-      ...(cancelFn === undefined ? {} : { cancel: (r) => cancelFn(r) }),
+      ...(startFn === undefined ? {} : { start: startFn }),
+      ...(pullFn === undefined ? {} : { pull: pullFn }),
+      ...(cancelFn === undefined ? {} : { cancel: cancelFn }),
     };
     this.#mark = mark;
     const defaultController = new ReadableStreamDefaultController<T>(this);
@@ -1747,18 +1799,9 @@ export class ReadableStream<T = unknown> {
       return;
     }
     safePromiseReact(
-      Promise.resolve(result),
-      (): void => {
-        this.#pulling = false;
-        if (this.#pullAgain) {
-          this.#pullAgain = false;
-          this.#pull();
-        }
-      },
-      (error: unknown): void => {
-        this.#pulling = false;
-        this.errorSource(error);
-      },
+      resolvedOrPromise(result),
+      this.#onPullFulfilled,
+      this.#onPullRejected,
     );
   }
   enqueue(chunk: T): void {
@@ -1857,8 +1900,8 @@ export class ReadableStream<T = unknown> {
     }
     this.#pendingReads.push({
       reader,
-      resolve: () => {},
-      reject: () => {},
+      resolve: noop,
+      reject: noop,
       internal: callbacks,
     });
     this.#pull();
@@ -2482,37 +2525,35 @@ export class ReadableStream<T = unknown> {
       });
     }
 
+    const readCallbacks: InternalReadCallbacks<T> = {
+      onChunk: (chunk: T): void => {
+        if (shuttingDown) return;
+        currentWrite = destination.writeSink(chunk);
+        if (
+          destination._state() !== "writable" ||
+          destination._closeQueuedOrInFlight()
+        ) {
+          safePromiseReact(currentWrite, null, noop);
+        }
+        pumpNext();
+      },
+      onDone: noop,
+      onError: noop,
+    };
+    const stepAfterReady = (): void => {
+      if (shuttingDown) return;
+      this._readInternal(reader, readCallbacks);
+    };
     const pumpNext = (): void => {
       if (shuttingDown) return;
-      const stepAfterReady = (): void => {
-        if (shuttingDown) return;
-        this._readInternal(reader, {
-          onChunk: (chunk: T): void => {
-            if (shuttingDown) return;
-            currentWrite = destination.writeSink(chunk);
-            safePromiseReact(currentWrite, null, () => {});
-            pumpNext();
-          },
-          onDone: (): void => {
-            // Closed event handled via reader.closed / onSourceClosed
-          },
-          onError: (): void => {
-            // Error event handled via reader.closed / onSourceErrored
-          },
-        });
-      };
       if (destination._isPressured()) {
-        safePromiseReact(
-          writer.ready,
-          () => stepAfterReady(),
-          () => {},
-        );
+        safePromiseReact(writer.ready, stepAfterReady, noop);
       } else {
-        safePromiseReact(resolvedVoid, () => stepAfterReady(), null);
+        safePromiseReact(resolvedVoid, stepAfterReady, null);
       }
     };
     if (!shuttingDown) {
-      safePromiseReact(resolvedVoid, () => pumpNext(), null);
+      safePromiseReact(resolvedVoid, pumpNext, null);
     }
     return done.promise;
   }
@@ -2724,6 +2765,12 @@ export class WritableStreamDefaultController<T = unknown> {
 
 export class WritableStream<T = unknown> {
   readonly #sink: UnderlyingSink<T>;
+  readonly #writeFn:
+    | ((
+        chunk: T | undefined,
+        controller: WritableStreamDefaultController<T>,
+      ) => unknown)
+    | undefined;
   readonly #controller: WritableStreamDefaultController<T>;
   readonly #strategy: Strategy<T>;
   readonly #mark: number;
@@ -2747,6 +2794,13 @@ export class WritableStream<T = unknown> {
   #backpressure = false;
   readonly #onErroringListeners: ((error: unknown) => void)[] = [];
   readonly #onClosingListeners: (() => void)[] = [];
+  readonly #onWriteFulfilled = (): void => {
+    this.#finishInFlightWrite();
+    this.#advanceQueueIfNeeded();
+  };
+  readonly #onWriteRejected = (error: unknown): void => {
+    this.#finishInFlightWriteWithError(error);
+  };
 
   constructor(sink?: UnderlyingSink<T>, strategy?: Strategy<T>) {
     const extractedStrategy = extractStrategy<T>(strategy, 1, false);
@@ -2765,11 +2819,11 @@ export class WritableStream<T = unknown> {
     const startFn =
       sinkObj === undefined
         ? undefined
-        : extractOptionalCallback(sinkObj, "start");
+        : extractOptionalCallback1(sinkObj, "start");
     const writeFn =
       sinkObj === undefined
         ? undefined
-        : extractOptionalCallback(sinkObj, "write");
+        : extractOptionalCallback2(sinkObj, "write");
     const closeFn =
       sinkObj === undefined
         ? undefined
@@ -2777,7 +2831,8 @@ export class WritableStream<T = unknown> {
     const abortFn =
       sinkObj === undefined
         ? undefined
-        : extractOptionalCallback(sinkObj, "abort");
+        : extractOptionalCallback1(sinkObj, "abort");
+    this.#writeFn = writeFn;
     this.#sink = {
       ...(startFn === undefined ? {} : { start: (c) => startFn(c) }),
       ...(writeFn === undefined ? {} : { write: (ch, c) => writeFn(ch, c) }),
@@ -3058,26 +3113,19 @@ export class WritableStream<T = unknown> {
     this.#inFlightWriteRequest = req;
     let result: unknown;
     try {
+      const writeFn = this.#writeFn;
       result =
-        this.#sink.write === undefined
+        writeFn === undefined
           ? undefined
-          : Reflect.apply(this.#sink.write, this.#sink, [
-              req.chunk,
-              this.#controller,
-            ]);
+          : writeFn(req.chunk, this.#controller);
     } catch (error) {
       this.#finishInFlightWriteWithError(error);
       return;
     }
     safePromiseReact(
-      Promise.resolve(result),
-      (): void => {
-        this.#finishInFlightWrite();
-        this.#advanceQueueIfNeeded();
-      },
-      (error: unknown): void => {
-        this.#finishInFlightWriteWithError(error);
-      },
+      resolvedOrPromise(result),
+      this.#onWriteFulfilled,
+      this.#onWriteRejected,
     );
   }
   errorSink(error: unknown): void {
@@ -3399,17 +3447,21 @@ export class TransformStream<I = unknown, O = I> {
     const readableStratExtracted = extractStrategy<O>(readableStrategy, 0);
     const writableStratExtracted = extractStrategy<I>(writableStrategy, 1);
     const startFn =
-      txObj === undefined ? undefined : extractOptionalCallback(txObj, "start");
+      txObj === undefined
+        ? undefined
+        : extractOptionalCallback1(txObj, "start");
     const transformFn =
       txObj === undefined
         ? undefined
-        : extractOptionalCallback(txObj, "transform");
+        : extractOptionalCallback2(txObj, "transform");
     const flushFn =
-      txObj === undefined ? undefined : extractOptionalCallback(txObj, "flush");
+      txObj === undefined
+        ? undefined
+        : extractOptionalCallback1(txObj, "flush");
     const cancelFn =
       txObj === undefined
         ? undefined
-        : extractOptionalCallback(txObj, "cancel");
+        : extractOptionalCallback1(txObj, "cancel");
 
     const startDef = deferred();
     let backpressure = false;
@@ -3531,6 +3583,31 @@ export class TransformStream<I = unknown, O = I> {
       terminate,
     );
 
+    const runTransform = (chunk: I): Promise<void> => {
+      let res: unknown;
+      try {
+        if (transformFn === undefined) {
+          Reflect.apply(controller.enqueue, controller, [chunk]);
+          return resolvedVoid;
+        }
+        res = transformFn(chunk, controller);
+      } catch (error) {
+        errorBoth(error);
+        return Promise.reject(error);
+      }
+      if (res === undefined) return resolvedVoid;
+      return new Promise<void>((resolve, reject) => {
+        safePromiseReact(
+          Promise.resolve(res),
+          () => resolve(),
+          (err: unknown) => {
+            errorBoth(err);
+            reject(err);
+          },
+        );
+      });
+    };
+
     const writable = new WritableStream<I>(
       {
         start(c): Promise<void> {
@@ -3538,32 +3615,9 @@ export class TransformStream<I = unknown, O = I> {
           return startDef.promise;
         },
         write(chunk: I): Promise<void> {
-          const runTransform = (): Promise<void> => {
-            let res: unknown;
-            try {
-              if (transformFn === undefined) {
-                Reflect.apply(controller.enqueue, controller, [chunk]);
-                return resolvedVoid;
-              }
-              res = transformFn(chunk, controller);
-            } catch (error) {
-              errorBoth(error);
-              return Promise.reject(error);
-            }
-            return new Promise<void>((resolve, reject) => {
-              safePromiseReact(
-                Promise.resolve(res),
-                () => resolve(),
-                (err: unknown) => {
-                  errorBoth(err);
-                  reject(err);
-                },
-              );
-            });
-          };
-          if (!backpressure) return runTransform();
+          if (!backpressure) return runTransform(chunk);
           const waitBp = backpressureChangeDef;
-          if (waitBp === undefined) return runTransform();
+          if (waitBp === undefined) return runTransform(chunk);
           return new Promise<void>((resolve, reject) => {
             safePromiseReact(
               waitBp.promise,
@@ -3572,13 +3626,14 @@ export class TransformStream<I = unknown, O = I> {
                   reject(writable._reason());
                   return;
                 }
-                safePromiseReact(
-                  runTransform(),
-                  () => resolve(),
-                  (err: unknown) => reject(err),
-                );
+                const txPromise = runTransform(chunk);
+                if (txPromise === resolvedVoid) {
+                  resolve();
+                  return;
+                }
+                safePromiseReact(txPromise, resolve, reject);
               },
-              (err: unknown) => reject(err),
+              reject,
             );
           });
         },
