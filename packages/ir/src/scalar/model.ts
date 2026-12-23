@@ -645,6 +645,14 @@ export type Instruction = Span &
         readonly begin: number;
         readonly limit: number;
       }
+    /** The two-byte string of UTF-16 code units [begin, limit). */
+    | {
+        readonly kind: "string-from-utf16";
+        readonly id: number;
+        readonly bytes: number;
+        readonly begin: number;
+        readonly limit: number;
+      }
     /** Copies code units [begin, limit) of `string` into `bytes` at `offset`,
      * one byte each: limit - begin when every unit is at most 0xFF, else -1
      * (bytes may be partly written). */

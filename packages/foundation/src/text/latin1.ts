@@ -37,6 +37,27 @@ export function latin1Text(
   return text;
 }
 
+/** The two-byte string whose UTF-16 code units are units [begin, limit)
+ * (`string-from-utf16`). */
+export function utf16Text(
+  units: Uint16Array,
+  begin: number,
+  limit: number,
+): string {
+  checkRange(begin, limit, units.length);
+  let text = "",
+    index = begin;
+  for (; index + 4 <= limit; index += 4)
+    text += String.fromCharCode(
+      units[index] ?? 0,
+      units[index + 1] ?? 0,
+      units[index + 2] ?? 0,
+      units[index + 3] ?? 0,
+    );
+  for (; index < limit; index++) text += String.fromCharCode(units[index] ?? 0);
+  return text;
+}
+
 /** Copies code units [begin, limit) of `text` into `bytes` from `offset`,
  * one byte each: limit - begin when every unit is at most 0xFF, else -1,
  * with the bytes then partly written (`string-copy-latin1`). */

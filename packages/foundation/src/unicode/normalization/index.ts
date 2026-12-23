@@ -516,7 +516,9 @@ export function normalizeUnicode(
       let quickDone = true;
       let failAt = length;
       for (let i = firstNonAscii; i < length; i++) {
-        if (!isNfcQuickSafe(text.charCodeAt(i))) {
+        const code = text.charCodeAt(i);
+        if (code < 0x0300 || (code >= 0x30a0 && code <= 0xa66e)) continue;
+        if (!isNfcQuickSafe(code)) {
           quickDone = false;
           failAt = i;
           break;

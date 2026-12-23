@@ -7279,6 +7279,34 @@ export function emitModule(
           bytesOperation(move);
           return;
         }
+        case "string-from-utf16": {
+          if (host === undefined) break;
+          const move = host.symbolPrefix + "memmove";
+          latin1Range(op.bytes, op.begin, op.limit, nativeArrayLengthOffset);
+          emit({ op: "mov", dst: frame(home(op.id)), src: r8 });
+          emit({ op: "mov", dst: r8, src: imm(0) });
+          allocateString(op.id, block, index);
+          emit({ op: "mov", dst: context, src: rax });
+          emit({ op: "mov", dst: environment, src: frame(home(op.bytes)) });
+          emit({ op: "mov", dst: r8, src: frame(home(op.id)) });
+          define(op.id, "string");
+          emit({ op: "mov", dst: rdx, src: frame(home(op.id) + 8) });
+          emit({
+            op: "mov",
+            dst: environment,
+            src: mem(6, nativeArrayDataOffset),
+          });
+          emit({ op: "add", dst: r8, src: r8 });
+          emit({ op: "add", dst: environment, src: r8 });
+          emit({ op: "add", dst: rdx, src: rdx });
+          emit({
+            op: "lea",
+            dst: context,
+            src: mem(7, nativeStringDataOffset),
+          });
+          bytesOperation(move);
+          return;
+        }
         case "string-ascii-case": {
           if (host === undefined) break;
           const site = fnLabel + ":ascii-case:" + String(op.id);
@@ -11849,6 +11877,7 @@ export function emitModule(
               op.kind === "string-slice" ||
               op.kind === "string-from-code-units" ||
               op.kind === "string-from-latin1" ||
+              op.kind === "string-from-utf16" ||
               op.kind === "string-from-utf8" ||
               op.kind === "string-ascii-case" ||
               op.kind === "string-value" ||

@@ -2199,6 +2199,84 @@ export function emitStringCacheOp(
       callHelper("bytes-copy");
       break;
     }
+    case "string-from-utf16": {
+      allocate(
+        () => {
+          latin1Index(op.begin, 11);
+          latin1Index(op.limit, 12);
+          rawValue(9, op.bytes);
+          latin1Range(nativeArrayLengthOffset);
+          rawStore(11, allocationOffset + 8);
+          emit({
+            op: "sub-reg",
+            width: 64,
+            rd: 11,
+            rn: 12,
+            rm: 11,
+            shift: "lsl",
+            amount: 0,
+            setFlags: false,
+          });
+          rawStore(11, allocationOffset + 16);
+          imm(14, 0);
+          prepareStringSize(14);
+        },
+        (rd) => rawLoad(rd, allocationOffset),
+      );
+      saveRaw(9, op.id);
+      rawLoad(10, allocationOffset + 24);
+      emit({ op: "str", width: 64, rt: 10, rn: 9, offset: 0 });
+      rawLoad(15, allocationOffset + 16);
+      emit({
+        op: "str",
+        width: 64,
+        rt: 15,
+        rn: 9,
+        offset: nativeStringLengthOffset,
+      });
+      emit({
+        op: "add-imm",
+        width: 64,
+        rd: 14,
+        rn: 9,
+        immediate: nativeStringDataOffset,
+        shift: 0,
+        setFlags: false,
+      });
+      // The units array may have moved at the allocation safepoint:
+      // reload its rooted slot.
+      rawValue(10, op.bytes);
+      emit({
+        op: "ldr",
+        width: 64,
+        rt: 13,
+        rn: 10,
+        offset: nativeArrayDataOffset,
+      });
+      rawLoad(11, allocationOffset + 8);
+      emit({
+        op: "add-reg",
+        width: 64,
+        rd: 13,
+        rn: 13,
+        rm: 11,
+        shift: "lsl",
+        amount: 1,
+        setFlags: false,
+      });
+      emit({
+        op: "add-reg",
+        width: 64,
+        rd: 15,
+        rn: 15,
+        rm: 15,
+        shift: "lsl",
+        amount: 0,
+        setFlags: false,
+      });
+      callHelper("bytes-copy");
+      break;
+    }
     case "string-from-utf8": {
       // Measures the valid prefix (its units and kind), allocates,
       // then decodes it; with `whole`, a prefix short of the range

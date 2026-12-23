@@ -217,6 +217,7 @@ export function visitInstructionOperands(
       visit(op.position);
       return;
     case "string-from-latin1":
+    case "string-from-utf16":
     case "bytes-ascii-prefix":
     case "string-from-utf8":
       visit(op.bytes);

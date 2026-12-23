@@ -294,6 +294,7 @@ export function substituteInstructionValues(
         : { ...op, string, index };
     }
     case "string-from-latin1":
+    case "string-from-utf16":
     case "bytes-ascii-prefix":
     case "string-from-utf8": {
       const bytes = substitutedValue(values, op.bytes),

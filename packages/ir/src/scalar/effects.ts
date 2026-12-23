@@ -161,6 +161,7 @@ export function instructionEffects(op: Instruction): number {
     case "string-from-code-units":
     case "string-allocate":
     case "string-from-latin1":
+    case "string-from-utf16":
     case "string-from-utf8":
     case "string-ascii-case":
       return effectThrow | effectAllocate | effectReadHeap;

@@ -5,6 +5,7 @@ import {
   asciiEndOfText,
   asciiLowercase,
   asciiUppercase,
+  utf16Text,
 } from "../../text/latin1.ts";
 
 const lowerPoints =
@@ -157,10 +158,245 @@ function followingCased(text: string, offset: number): boolean {
   return false;
 }
 
+function convertLong(text: string, upper: boolean): string {
+  const length = text.length;
+  let out = new Uint16Array(length + 16);
+  let outCap = out.length;
+  let outLen = 0;
+  let changed = false;
+  if (!upper) {
+    for (let offset = 0; offset < length;) {
+      const unit = text.charCodeAt(offset);
+      if (unit < 0x80) {
+        if (unit >= 65 && unit <= 90) {
+          out[outLen++] = unit + 32;
+          changed = true;
+        } else {
+          out[outLen++] = unit;
+        }
+        offset++;
+        continue;
+      }
+      if (unit < 0x100) {
+        if ((unit >= 0xc0 && unit <= 0xd6) || (unit >= 0xd8 && unit <= 0xde)) {
+          out[outLen++] = unit + 32;
+          changed = true;
+        } else {
+          out[outLen++] = unit;
+        }
+        offset++;
+        continue;
+      }
+      if (
+        (unit >= 0x3040 && unit <= 0xa63f) ||
+        (unit >= 0x03ac && unit <= 0x03ce) ||
+        (unit >= 0xac00 && unit <= 0xd7ff) ||
+        (unit >= 0x2000 && unit <= 0x20ff) ||
+        (unit >= 0x2e00 && unit <= 0x303f)
+      ) {
+        out[outLen++] = unit;
+        offset++;
+        continue;
+      }
+      if (outLen + 4 > outCap) {
+        const nextBuf = new Uint16Array(outCap * 2);
+        nextBuf.set(out.subarray(0, outLen));
+        out = nextBuf;
+        outCap = nextBuf.length;
+      }
+      let next = offset + 1;
+      if (unit <= 0x03ce) {
+        const c0 =
+          unit === 0x03a3 &&
+          precedingCased(text, offset) &&
+          !followingCased(text, next)
+            ? 0x03c2
+            : quickBmpCase(unit, false);
+        if (c0 === 0) {
+          out[outLen++] = unit;
+          offset = next;
+          continue;
+        }
+        if (c0 > 0) {
+          out[outLen++] = c0;
+          changed = true;
+          offset = next;
+          continue;
+        }
+        if (unit === 0x0130) {
+          if (outLen + (length - next) + 6 > outCap) {
+            const grown = new Uint16Array(
+              Math.max(outCap * 2, outLen + (length - next) + 16),
+            );
+            grown.set(out.subarray(0, outLen));
+            out = grown;
+            outCap = grown.length;
+          }
+          out[outLen++] = 105;
+          out[outLen++] = 0x0307;
+          changed = true;
+          offset = next;
+          continue;
+        }
+      }
+      let point = unit;
+      let surrogate = false;
+      let low = 0;
+      if (unit >= 0xd800 && unit <= 0xdbff && next < length) {
+        low = text.charCodeAt(next);
+        if (low >= 0xdc00 && low <= 0xdfff) {
+          next++;
+          surrogate = true;
+          point = ((unit - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+          if (point >= 0x10400 && point <= 0x1044f) {
+            if (point <= 0x10427) {
+              const adjusted = point + 0x28 - 0x10000;
+              out[outLen++] = 0xd800 + (adjusted >> 10);
+              out[outLen++] = 0xdc00 + (adjusted & 0x3ff);
+              changed = true;
+            } else {
+              out[outLen++] = unit;
+              out[outLen++] = low;
+            }
+            offset = next;
+            continue;
+          }
+        }
+      }
+      const converted = lookup(point, lowerPoints, lowerOffsets, lowerText);
+      if (converted !== undefined) {
+        const clen = converted.length;
+        if (outLen + clen + (length - next) + 4 > outCap) {
+          const grown = new Uint16Array(
+            Math.max(outCap * 2, outLen + clen + (length - next) + 16),
+          );
+          grown.set(out.subarray(0, outLen));
+          out = grown;
+          outCap = grown.length;
+        }
+        for (let k = 0; k < clen; k++) out[outLen++] = converted.charCodeAt(k);
+        changed = true;
+      } else {
+        out[outLen++] = unit;
+        if (surrogate) out[outLen++] = low;
+      }
+      offset = next;
+    }
+    if (!changed) return text;
+    return utf16Text(out, 0, outLen);
+  }
+  for (let offset = 0; offset < length;) {
+    const unit = text.charCodeAt(offset);
+    if (outLen + 4 > outCap) {
+      const next = new Uint16Array(outCap * 2);
+      next.set(out.subarray(0, outLen));
+      out = next;
+      outCap = next.length;
+    }
+    if (unit < 0x80) {
+      if (unit >= 97 && unit <= 122) {
+        out[outLen++] = unit - 32;
+        changed = true;
+      } else {
+        out[outLen++] = unit;
+      }
+      offset++;
+      continue;
+    }
+    if (unit < 0x100) {
+      if ((unit >= 0xe0 && unit <= 0xf6) || (unit >= 0xf8 && unit <= 0xfe)) {
+        out[outLen++] = unit - 32;
+        changed = true;
+        offset++;
+        continue;
+      }
+      if (unit !== 0xdf && unit !== 0xb5 && unit !== 0xff) {
+        out[outLen++] = unit;
+        offset++;
+        continue;
+      }
+    }
+    if (
+      (unit >= 0x2e00 && unit <= 0xa63f) ||
+      (unit >= 0xac00 && unit <= 0xd7ff) ||
+      (unit >= 0x2000 && unit <= 0x20ff)
+    ) {
+      out[outLen++] = unit;
+      offset++;
+      continue;
+    }
+    let next = offset + 1;
+    if (unit <= 0x03ce) {
+      const c0 = quickBmpCase(unit, true);
+      if (c0 === 0) {
+        out[outLen++] = unit;
+        offset = next;
+        continue;
+      }
+      if (c0 > 0) {
+        out[outLen++] = c0;
+        changed = true;
+        offset = next;
+        continue;
+      }
+      if (unit === 0xdf) {
+        out[outLen++] = 83;
+        out[outLen++] = 83;
+        changed = true;
+        offset = next;
+        continue;
+      }
+    }
+    let point = unit;
+    let surrogate = false;
+    let low = 0;
+    if (unit >= 0xd800 && unit <= 0xdbff && next < length) {
+      low = text.charCodeAt(next);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        next++;
+        surrogate = true;
+        point = ((unit - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+        if (point >= 0x10400 && point <= 0x1044f) {
+          if (point >= 0x10428) {
+            const adjusted = point - 0x28 - 0x10000;
+            out[outLen++] = 0xd800 + (adjusted >> 10);
+            out[outLen++] = 0xdc00 + (adjusted & 0x3ff);
+            changed = true;
+          } else {
+            out[outLen++] = unit;
+            out[outLen++] = low;
+          }
+          offset = next;
+          continue;
+        }
+      }
+    }
+    const converted = lookup(point, upperPoints, upperOffsets, upperText);
+    if (converted !== undefined) {
+      const clen = converted.length;
+      if (outLen + clen > outCap) {
+        const grown = new Uint16Array(Math.max(outCap * 2, outLen + clen + 16));
+        grown.set(out.subarray(0, outLen));
+        out = grown;
+        outCap = grown.length;
+      }
+      for (let k = 0; k < clen; k++) out[outLen++] = converted.charCodeAt(k);
+      changed = true;
+    } else {
+      out[outLen++] = unit;
+      if (surrogate) out[outLen++] = low;
+    }
+    offset = next;
+  }
+  if (!changed) return text;
+  return utf16Text(out, 0, outLen);
+}
+
 function convert(text: string, upper: boolean): string {
   const length = text.length;
   if (asciiEndOfText(text, 0, length) === length)
     return upper ? asciiUppercase(text) : asciiLowercase(text);
+  if (length > 128) return convertLong(text, upper);
   let out = "";
   let runStart = 0;
   let changed = false;

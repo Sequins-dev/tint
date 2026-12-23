@@ -92,6 +92,7 @@ export function parseHostOperation(name: string): HostOperation | undefined {
     case "shared-compare-exchange-word64":
     case "sha256-rounds":
     case "string-from-latin1":
+    case "string-from-utf16":
     case "string-copy-latin1":
     case "string-ascii-prefix":
     case "bytes-ascii-prefix":

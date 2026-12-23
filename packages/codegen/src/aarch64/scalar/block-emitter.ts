@@ -4255,6 +4255,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         case "string-allocate":
         case "string-write":
         case "string-from-latin1":
+        case "string-from-utf16":
         case "string-from-utf8":
         case "string-index-cached":
         case "string-hash":

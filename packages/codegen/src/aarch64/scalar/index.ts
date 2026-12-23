@@ -6732,6 +6732,7 @@ function emitModuleForms(
                   op.kind === "string-slice" ||
                   op.kind === "string-allocate" ||
                   op.kind === "string-from-latin1" ||
+                  op.kind === "string-from-utf16" ||
                   op.kind === "string-from-utf8" ||
                   op.kind === "string-ascii-case" ||
                   op.kind === "number-string-cache" ||
@@ -7187,6 +7188,7 @@ function emitModuleForms(
                 // Latin-1 and ASCII primitives take exact uint32 indices
                 // from either representation (latin1Index).
                 op.kind === "string-from-latin1" ||
+                op.kind === "string-from-utf16" ||
                 op.kind === "string-copy-latin1" ||
                 op.kind === "string-ascii-prefix" ||
                 op.kind === "bytes-ascii-prefix" ||
@@ -8484,6 +8486,7 @@ function emitModuleForms(
                 op.kind === "string-slice" ||
                 op.kind === "string-allocate" ||
                 op.kind === "string-from-latin1" ||
+                op.kind === "string-from-utf16" ||
                 op.kind === "string-from-utf8" ||
                 op.kind === "string-ascii-case" ||
                 op.kind === "number-string-cache" ||
@@ -9011,6 +9014,7 @@ function emitModuleForms(
               case "string-slice":
               case "string-allocate":
               case "string-from-latin1":
+              case "string-from-utf16":
               case "string-from-utf8":
               case "string-ascii-case":
               case "number-string-cached":

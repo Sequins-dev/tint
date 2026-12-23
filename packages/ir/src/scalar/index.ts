@@ -236,6 +236,7 @@ export function instructionMayThrow(op: Instruction): boolean {
     case "string-from-code-units":
     case "string-allocate":
     case "string-from-latin1":
+    case "string-from-utf16":
     case "string-from-utf8":
     case "string-ascii-case":
     case "number-string-cache":
@@ -2062,6 +2063,12 @@ export function verify(
             case "string-from-latin1":
             case "string-from-utf8":
               equal(use(op.bytes), "Uint8Array");
+              equal(use(op.begin), "number");
+              equal(use(op.limit), "number");
+              define(op.id, "string");
+              break;
+            case "string-from-utf16":
+              equal(use(op.bytes), "Uint16Array");
               equal(use(op.begin), "number");
               equal(use(op.limit), "number");
               define(op.id, "string");
