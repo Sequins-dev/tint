@@ -415,7 +415,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   // add one list anchor/class (+8 list operations).
   // Zero-closure `ObjectExecutionContext.call` (`arguments_: readonly Value[]`)
   // adds one list anchor.
-  assert.equal(census.value.anchors.length, 157);
+  // Native Web `Headers` state (`WebHeadersState.keys`, `values`, `setCookies`,
+  // `WebHeadersIteratorState.cachedKeys`, `cachedValues`) adds five list anchors.
+  assert.equal(census.value.anchors.length, 162);
   assert.equal(census.value.collections.length, 68);
   assert.deepEqual(
     ["list", "set", "map"].map(
