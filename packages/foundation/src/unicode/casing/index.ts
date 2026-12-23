@@ -13,6 +13,7 @@ import {
   asciiEndOfText,
   asciiLowercase,
   asciiUppercase,
+  utf16Text,
 } from "../../text/latin1.ts";
 export const unicodeVersion = "17.0.0";
 
@@ -349,6 +350,14 @@ function convertShort(text: string, upper: boolean): string {
   if (runStart < length) out += text.slice(runStart, length);
   return out;
 }
+let casingScratch: Uint16Array | undefined = undefined;
+function getCasingScratch(minCapacity: number): Uint16Array {
+  if (minCapacity <= 4096) {
+    if (casingScratch === undefined) casingScratch = new Uint16Array(4096);
+    return casingScratch;
+  }
+  return new Uint16Array(minCapacity);
+}
 function convert(text: string, upper: boolean): string {
   // ASCII text maps letter by letter (no special or contextual casing),
   // through the bulk primitives.
@@ -358,51 +367,71 @@ function convert(text: string, upper: boolean): string {
   if (length <= 128) return convertShort(text, upper);
   const points = upper ? upperPoints : lowerPoints,
     values = upper ? upperMappings : lowerMappings;
-  const pieces: string[] = [];
-  let runStart = 0;
+  let out = getCasingScratch(length + 16);
+  let outCap = out.length;
+  let outLen = 0;
   let changed = false;
   for (let offset = 0; offset < length;) {
-    let point = text.charCodeAt(offset);
-    if (point < 0x80) {
-      if (upper ? point >= 97 && point <= 122 : point >= 65 && point <= 90) {
-        if (offset > runStart) pieces.push(text.slice(runStart, offset));
-        const nextUnit = offset + 1 < length ? text.charCodeAt(offset + 1) : -1;
-        if (
-          nextUnit >= 0 &&
-          (upper
-            ? nextUnit >= 97 && nextUnit <= 122
-            : nextUnit >= 65 && nextUnit <= 90)
-        ) {
-          const asciiEnd = asciiEndOfText(text, offset + 2, length);
-          const span = text.slice(offset, asciiEnd);
-          pieces.push(upper ? asciiUppercase(span) : asciiLowercase(span));
-          runStart = asciiEnd;
-          offset = asciiEnd;
-        } else {
-          pieces.push(String.fromCharCode(upper ? point - 32 : point + 32));
-          runStart = offset + 1;
-          offset++;
-        }
+    const unit = text.charCodeAt(offset);
+    if (outLen + 4 > outCap) {
+      const next = new Uint16Array(outCap * 2);
+      next.set(out.subarray(0, outLen));
+      out = next;
+      outCap = next.length;
+    }
+    if (unit < 0x80) {
+      if (upper ? unit >= 97 && unit <= 122 : unit >= 65 && unit <= 90) {
+        out[outLen++] = upper ? unit - 32 : unit + 32;
         changed = true;
       } else {
-        offset++;
+        out[outLen++] = unit;
       }
-      continue;
-    }
-    if (
-      (point >= 0x2e00 && point <= 0xa63f) ||
-      (point >= 0xac00 && point <= 0xd7ff) ||
-      (point >= 0x2000 && point <= 0x20ff)
-    ) {
       offset++;
       continue;
     }
+    if (unit < 0x100) {
+      if (!upper) {
+        if ((unit >= 0xc0 && unit <= 0xd6) || (unit >= 0xd8 && unit <= 0xde)) {
+          out[outLen++] = unit + 32;
+          changed = true;
+        } else {
+          out[outLen++] = unit;
+        }
+        offset++;
+        continue;
+      }
+      if ((unit >= 0xe0 && unit <= 0xf6) || (unit >= 0xf8 && unit <= 0xfe)) {
+        out[outLen++] = unit - 32;
+        changed = true;
+        offset++;
+        continue;
+      }
+      if (unit !== 0xdf && unit !== 0xb5 && unit !== 0xff) {
+        out[outLen++] = unit;
+        offset++;
+        continue;
+      }
+    }
+    if (
+      (!upper && unit >= 0x03ac && unit <= 0x03ce) ||
+      (unit >= 0x2e00 && unit <= 0xa63f) ||
+      (unit >= 0xac00 && unit <= 0xd7ff) ||
+      (unit >= 0x2000 && unit <= 0x20ff)
+    ) {
+      out[outLen++] = unit;
+      offset++;
+      continue;
+    }
+    let point = unit;
     let next = offset + 1;
-    if (point >= 0xd800 && point <= 0xdbff && next < length) {
-      const low = text.charCodeAt(next);
+    let surrogate = false;
+    let low = 0;
+    if (unit >= 0xd800 && unit <= 0xdbff && next < length) {
+      low = text.charCodeAt(next);
       if (low >= 0xdc00 && low <= 0xdfff) {
         next++;
-        point = ((point - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
+        surrogate = true;
+        point = ((unit - 0xd800) << 10) + (low - 0xdc00) + 0x10000;
       }
     }
     const converted = mapCodePoint(
@@ -415,16 +444,23 @@ function convert(text: string, upper: boolean): string {
       values,
     );
     if (converted !== undefined) {
-      if (offset > runStart) pieces.push(text.slice(runStart, offset));
-      pieces.push(converted);
+      const clen = converted.length;
+      if (outLen + clen > outCap) {
+        const grown = new Uint16Array(Math.max(outCap * 2, outLen + clen + 16));
+        grown.set(out.subarray(0, outLen));
+        out = grown;
+        outCap = grown.length;
+      }
+      for (let k = 0; k < clen; k++) out[outLen++] = converted.charCodeAt(k);
       changed = true;
-      runStart = next;
+    } else {
+      out[outLen++] = unit;
+      if (surrogate) out[outLen++] = low;
     }
     offset = next;
   }
   if (!changed) return text;
-  if (runStart < length) pieces.push(text.slice(runStart, length));
-  return pieces.join("");
+  return utf16Text(out, 0, outLen);
 }
 /** Unicode default full lowercase, including context-dependent final sigma. */
 export function unicodeLowercase(text: string): string {

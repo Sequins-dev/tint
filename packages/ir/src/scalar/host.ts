@@ -170,6 +170,7 @@ export type HostOperation =
    * name (hostInstruction), never a host call; see the instructions'
    * contracts in model.ts. */
   | "string-from-latin1"
+  | "string-from-utf16"
   | "string-copy-latin1"
   | "string-ascii-prefix"
   | "bytes-ascii-prefix"
@@ -354,6 +355,8 @@ export function hostParameters(
     case "string-from-utf8":
     case "string-from-utf8-whole":
       return ["Uint8Array", "number", "number"];
+    case "string-from-utf16":
+      return ["Uint16Array", "number", "number"];
     case "string-copy-latin1":
     case "string-write-utf8":
     case "string-write-utf8-bytes":
@@ -393,6 +396,16 @@ export function hostInstruction(
     case "string-from-latin1":
       return {
         kind: "string-from-latin1",
+        id,
+        bytes: first,
+        begin: second,
+        limit: third,
+        start: 0,
+        end: 0,
+      };
+    case "string-from-utf16":
+      return {
+        kind: "string-from-utf16",
         id,
         bytes: first,
         begin: second,
@@ -561,6 +574,7 @@ export function hostReturnType(
   if (hostParameters(operation) === undefined) return undefined;
   if (
     operation === "string-from-latin1" ||
+    operation === "string-from-utf16" ||
     operation === "string-from-utf8" ||
     operation === "string-from-utf8-whole" ||
     operation === "number-string-cached" ||

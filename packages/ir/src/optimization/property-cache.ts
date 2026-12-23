@@ -3251,6 +3251,7 @@ function cacheOpResultType(
     case "string-slice":
     case "string-from-code-units":
     case "string-from-latin1":
+    case "string-from-utf16":
     case "string-from-utf8":
     case "string-ascii-case":
     case "number-string-cached":

@@ -558,6 +558,7 @@ const hostOps: readonly HostOperation[] = [
   "shared-compare-exchange-word64",
   "sha256-rounds",
   "string-from-latin1",
+  "string-from-utf16",
   "string-copy-latin1",
   "string-ascii-prefix",
   "bytes-ascii-prefix",

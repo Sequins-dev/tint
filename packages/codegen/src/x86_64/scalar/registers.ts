@@ -136,6 +136,7 @@ function inferOpType(
     case "string-concat":
     case "string-slice":
     case "string-from-latin1":
+    case "string-from-utf16":
     case "string-ascii-case":
     case "string-from-utf8":
     case "number-string-cached":

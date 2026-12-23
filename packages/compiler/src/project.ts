@@ -347,6 +347,7 @@ export function projectBuildRequest(
       operation: "target-architecture",
     },
     { module: latin1, name: "latin1Text", operation: "string-from-latin1" },
+    { module: latin1, name: "utf16Text", operation: "string-from-utf16" },
     { module: latin1, name: "copyLatin1", operation: "string-copy-latin1" },
     {
       module: latin1,

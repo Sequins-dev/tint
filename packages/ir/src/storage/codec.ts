@@ -862,8 +862,14 @@ export function encodeInstruction(
       writeSigned(writer, op.position);
       return true;
     case "string-from-latin1":
+    case "string-from-utf16":
     case "bytes-ascii-prefix":
-      writePrefix(writer, op.kind === "string-from-latin1" ? 87 : 90, op, 0);
+      writePrefix(
+        writer,
+        op.kind === "bytes-ascii-prefix" ? 90 : 87,
+        op,
+        bit(op.kind === "string-from-utf16", 2),
+      );
       writeSigned(writer, op.id);
       writeSigned(writer, op.bytes);
       writeSigned(writer, op.begin);
@@ -3343,18 +3349,8 @@ export function decodeInstruction(
         bytes = readSigned(reader),
         begin = readSigned(reader),
         limit = readSigned(reader);
-      return opcode === 87
+      return opcode === 90
         ? {
-            kind: "string-from-latin1",
-            id,
-            bytes,
-            begin,
-            limit,
-            start,
-            end,
-            ...(inline === undefined ? {} : { inline }),
-          }
-        : {
             kind: "bytes-ascii-prefix",
             id,
             bytes,
@@ -3363,7 +3359,28 @@ export function decodeInstruction(
             start,
             end,
             ...(inline === undefined ? {} : { inline }),
-          };
+          }
+        : (flags & 2) !== 0
+          ? {
+              kind: "string-from-utf16",
+              id,
+              bytes,
+              begin,
+              limit,
+              start,
+              end,
+              ...(inline === undefined ? {} : { inline }),
+            }
+          : {
+              kind: "string-from-latin1",
+              id,
+              bytes,
+              begin,
+              limit,
+              start,
+              end,
+              ...(inline === undefined ? {} : { inline }),
+            };
     }
     case 88: {
       const id = readSigned(reader),

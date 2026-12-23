@@ -838,6 +838,7 @@ function functionFlows(
           case "string-starts-with":
           case "string-index-of":
           case "string-from-latin1":
+          case "string-from-utf16":
           case "string-copy-latin1":
           case "string-ascii-prefix":
           case "string-ascii-case":
