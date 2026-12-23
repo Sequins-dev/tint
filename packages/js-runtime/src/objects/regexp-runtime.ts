@@ -56,6 +56,7 @@ export function regexpString(
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
 ): string {
+  if (typeof value === "string") return value;
   const converted = stringValue(value, hooks, realm);
   if (converted.error === "unsupported")
     return rejectUnsupportedExecution(realm);

@@ -17,6 +17,7 @@ import {
   builtinFunctionMetadata,
   builtinFunction,
   builtinProperty,
+  builtinRegisterFunction,
 } from "./intrinsics.ts";
 import { constructorPrototype } from "./functions.ts";
 import {
@@ -257,8 +258,9 @@ export function installRegExpIntrinsics(
     true,
     hooks,
   );
-  const execMethod = builtinFunction(
+  const execMethod = builtinRegisterFunction(
     realm.functionPrototype,
+    realm,
     "exec",
     1,
     (receiver, args): unknown => {
@@ -272,6 +274,17 @@ export function installRegExpIntrinsics(
         hooks,
       );
     },
+    (_callee, receiver, _newTarget, count, first, _second): unknown => {
+      const object = requireObject(receiver);
+      if (exoticSlots(object).internalRegExpData === undefined)
+        throw createRuntimeError(realm, "type");
+      return executeRegExpObject(
+        object,
+        regexpString(count >= 1 ? first : undefined, realm, hooks),
+        realm,
+        hooks,
+      );
+    },
     hooks,
   );
   realm.regexpPrototypeExec = execMethod;
@@ -279,13 +292,20 @@ export function installRegExpIntrinsics(
   builtinProperty(
     prototype,
     "test",
-    builtinFunction(
+    builtinRegisterFunction(
       realm.functionPrototype,
+      realm,
       "test",
       1,
       (receiver, args): unknown => {
         const object = requireObject(receiver),
           input = regexpString(args[0], realm, hooks);
+        const result = regexpExec(object, input, realm, hooks);
+        return result !== null;
+      },
+      (_callee, receiver, _newTarget, count, first, _second): unknown => {
+        const object = requireObject(receiver),
+          input = regexpString(count >= 1 ? first : undefined, realm, hooks);
         const result = regexpExec(object, input, realm, hooks);
         return result !== null;
       },
