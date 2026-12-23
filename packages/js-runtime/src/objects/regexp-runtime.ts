@@ -414,6 +414,111 @@ export function executeRegExpObject(
   return array;
 }
 
+/** RegExpBuiltinExec boolean-only fast path for RegExp.prototype.test: skips
+ * allocating the match array, Map, descriptors, and capture slices. */
+export function executeRegExpTest(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  input: string,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+): boolean {
+  if (exoticSlots(object).internalRegExpData === undefined)
+    throw createRuntimeError(realm, "type");
+  let rawLastIndex = 0;
+  let fastRead = false;
+  if ((object.internalFlags & objectFlagDictionary) === 0) {
+    const shape = object.internalShape;
+    if (
+      shape !== undefined &&
+      shape.keys[0] === "lastIndex" &&
+      ((shape.kinds[0] ?? 0) & propertyAccessor) === 0
+    ) {
+      const fastVal = object.internalValue0;
+      if (typeof fastVal === "number") {
+        rawLastIndex = fastVal;
+        fastRead = true;
+      }
+    }
+  }
+  if (!fastRead) {
+    const lastIndexOwn = getOwnProperty<ScriptPropertyKey, unknown>(
+      object,
+      "lastIndex",
+    );
+    const lastIndexVal =
+      lastIndexOwn !== undefined && lastIndexOwn.get === undefined
+        ? lastIndexOwn.value
+        : undefined;
+    if (typeof lastIndexVal === "number") {
+      rawLastIndex = lastIndexVal;
+    } else {
+      const index = numberValue(
+        getProperty<ScriptPropertyKey, unknown>(
+          object,
+          "lastIndex",
+          object,
+          hooks,
+        ),
+        hooks,
+        realm,
+      );
+      if (index.error === "unsupported")
+        return rejectUnsupportedExecution(realm);
+      if (index.error !== "none") throw createRuntimeError(realm, "type");
+      rawLastIndex = index.value;
+    }
+  }
+  const data = exoticSlots(object).internalRegExpData;
+  if (data === undefined) throw createRuntimeError(realm, "type");
+  const updates = data.flags.global || data.flags.sticky;
+  const start =
+    updates && rawLastIndex > 0
+      ? Math.min(Math.floor(rawLastIndex), 9007199254740991)
+      : 0;
+  if (start > input.length) {
+    if (updates) setRegExpLastIndex(object, 0, realm, hooks);
+    return false;
+  }
+  const program = data.program;
+  if (program === undefined) return rejectUnsupportedExecution(realm);
+  const scratch = borrowRegExpScratch(realm);
+  const kind = executeRegExpInto(
+    program,
+    input,
+    start,
+    data.flags.sticky,
+    realm.regexpMaxSteps,
+    scratch,
+  );
+  if (kind === "limit" || kind === "invalid") {
+    releaseRegExpScratch(realm, scratch);
+    return rejectUnsupportedExecution(realm);
+  }
+  if (kind === "no-match") {
+    releaseRegExpScratch(realm, scratch);
+    if (updates) setRegExpLastIndex(object, 0, realm, hooks);
+    return false;
+  }
+  const matchStart = scratch.matchStart;
+  const matchEnd = scratch.matchEnd;
+  const resultCaptures = scratch.resultCaptures;
+  if (updates) setRegExpLastIndex(object, matchEnd, realm, hooks);
+  if (data.legacyState === realm.regexpLegacyState) {
+    if (data.legacyEnabled)
+      updateRegExpLegacyStateFromCaptures(
+        realm.regexpLegacyState,
+        input,
+        matchStart,
+        matchEnd,
+        program.captures,
+        resultCaptures,
+      );
+    else invalidateRegExpLegacyState(realm.regexpLegacyState);
+  }
+  releaseRegExpScratch(realm, scratch);
+  return true;
+}
+
 /** RegExpExec honors an overridden exec before requiring the RegExp brand. */
 export function regexpExec(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
@@ -427,6 +532,8 @@ export function regexpExec(
     object,
     hooks,
   );
+  if (method === realm.regexpPrototypeExec)
+    return executeRegExpObject(object, input, realm, hooks);
   const callable = viewObjectValue(method, realm.objectPrototype);
   if (
     callable === undefined ||
@@ -438,6 +545,33 @@ export function regexpExec(
   const result = viewObjectValue(value, realm.objectPrototype);
   if (result === undefined) throw createRuntimeError(realm, "type");
   return result;
+}
+
+export function regexpTest(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  input: string,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+): boolean {
+  const method = getProperty<ScriptPropertyKey, unknown>(
+    object,
+    "exec",
+    object,
+    hooks,
+  );
+  if (method === realm.regexpPrototypeExec)
+    return executeRegExpTest(object, input, realm, hooks);
+  const callable = viewObjectValue(method, realm.objectPrototype);
+  if (
+    callable === undefined ||
+    callable.internalRareSlots?.internalCall === undefined
+  )
+    return executeRegExpTest(object, input, realm, hooks);
+  const value = hooks.call(method, object, [input]);
+  if (value === null) return false;
+  const result = viewObjectValue(value, realm.objectPrototype);
+  if (result === undefined) throw createRuntimeError(realm, "type");
+  return true;
 }
 
 export function setRegExpLastIndex(
