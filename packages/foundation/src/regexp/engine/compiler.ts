@@ -439,45 +439,108 @@ export function compileRegExp(
     const entry = emit(syntax.body, accept, syntax.flags, 1);
     const unicode = syntax.flags.unicode || syntax.flags.unicodeSets;
     if (!unicode) {
-      for (let i = 0; i < instructions.length; i++) {
-        const ins = instructions[i];
-        if (ins === undefined || ins.kind !== "repeat-unit") continue;
-        if (ins.min === ins.max) continue;
-        const body = instructions[ins.body];
-        if (body === undefined || body.kind !== "class") continue;
-        let followPc = ins.next;
-        let possessive = false;
-        for (let steps = 0; steps < 32; steps++) {
-          const follow = instructions[followPc];
-          if (follow === undefined) break;
-          if (follow.kind === "save") {
-            followPc = follow.next;
+      function leadingAsciiChar(startPc: number): number {
+        let cur = startPc;
+        for (let step = 0; step < 16; step++) {
+          const ins = instructions[cur];
+          if (ins === undefined) return -1;
+          if (ins.kind === "save" || ins.kind === "repeat-body") {
+            cur = ins.next;
             continue;
           }
-          if (follow.kind === "accept") {
+          if (ins.kind === "character")
+            return !ins.ignoreCase && ins.value < 128 ? ins.value : -1;
+          if (ins.kind === "literal") {
+            if (ins.text.length === 0) return -1;
+            const c = ins.text.charCodeAt(0);
+            return c < 128 ? c : -1;
+          }
+          return -1;
+        }
+        return -1;
+      }
+      function cannotStartWithAscii(
+        startPc: number,
+        code: number,
+        depth: number,
+      ): boolean {
+        if (depth > 8) return false;
+        let cur = startPc;
+        for (let step = 0; step < 16; step++) {
+          const ins = instructions[cur];
+          if (ins === undefined) return false;
+          if (
+            ins.kind === "save" ||
+            ins.kind === "repeat-body" ||
+            ins.kind === "repeat-enter"
+          ) {
+            cur = ins.next;
+            continue;
+          }
+          if (ins.kind === "assert")
+            return ins.assertion === "end" && !ins.multiline;
+          if (ins.kind === "character")
+            return !ins.ignoreCase && ins.value !== code;
+          if (ins.kind === "literal")
+            return ins.text.length > 0 && ins.text.charCodeAt(0) !== code;
+          if (ins.kind === "class") return ins.ascii[code] === 0;
+          if (ins.kind === "repeat-unit") {
+            if (ins.min >= 1)
+              return cannotStartWithAscii(ins.body, code, depth + 1);
+            return (
+              cannotStartWithAscii(ins.body, code, depth + 1) &&
+              cannotStartWithAscii(ins.next, code, depth + 1)
+            );
+          }
+          if (ins.kind === "split") {
+            return (
+              cannotStartWithAscii(ins.first, code, depth + 1) &&
+              cannotStartWithAscii(ins.second, code, depth + 1)
+            );
+          }
+          if (ins.kind === "repeat") {
+            if (ins.min >= 1)
+              return cannotStartWithAscii(ins.body, code, depth + 1);
+            return (
+              cannotStartWithAscii(ins.body, code, depth + 1) &&
+              cannotStartWithAscii(ins.exit, code, depth + 1)
+            );
+          }
+          return false;
+        }
+        return false;
+      }
+
+      for (let i = 0; i < instructions.length; i++) {
+        const ins = instructions[i];
+        if (ins === undefined) continue;
+        if (ins.kind === "repeat-unit") {
+          if (ins.min === ins.max) continue;
+          const body = instructions[ins.body];
+          if (body === undefined) continue;
+          let possessive = false;
+          let followPc = ins.next;
+          let directAccept = false;
+          for (let steps = 0; steps < 32; steps++) {
+            const follow = instructions[followPc];
+            if (follow === undefined) break;
+            if (follow.kind === "save") {
+              followPc = follow.next;
+              continue;
+            }
+            if (follow.kind === "accept") directAccept = true;
+            break;
+          }
+          if (directAccept) {
             possessive = true;
           } else if (
-            follow.kind === "assert" &&
-            follow.assertion === "end" &&
-            !follow.multiline
+            body.kind === "character" &&
+            !body.ignoreCase &&
+            body.value < 128
           ) {
-            possessive = true;
-          } else if (
-            follow.kind === "character" &&
-            !follow.ignoreCase &&
-            follow.value < 128 &&
-            body.ascii[follow.value] === 0
-          ) {
-            possessive = true;
-          } else if (follow.kind === "literal") {
-            const firstCode = follow.text.charCodeAt(0);
-            if (firstCode < 128 && body.ascii[firstCode] === 0)
+            if (cannotStartWithAscii(ins.next, body.value, 0))
               possessive = true;
-          } else if (
-            !body.inverted &&
-            (follow.kind === "class" ||
-              (follow.kind === "repeat-unit" && follow.min >= 1))
-          ) {
+          } else if (body.kind === "class" && !body.inverted) {
             let bodyAsciiOnly = true;
             for (let e = 0; e < body.entries.length; e++) {
               const entryItem = body.entries[e];
@@ -501,31 +564,79 @@ export function compileRegExp(
               }
             }
             if (bodyAsciiOnly) {
-              const followClass =
-                follow.kind === "class" ? follow : instructions[follow.body];
-              if (followClass !== undefined && followClass.kind === "class") {
-                let disjoint = true;
-                for (let c = 0; c < 128; c++) {
-                  if (body.ascii[c] !== 0 && followClass.ascii[c] !== 0) {
-                    disjoint = false;
-                    break;
-                  }
+              let disjoint = true;
+              for (let c = 0; c < 128; c++) {
+                if (
+                  body.ascii[c] !== 0 &&
+                  !cannotStartWithAscii(ins.next, c, 0)
+                ) {
+                  disjoint = false;
+                  break;
                 }
-                if (disjoint) possessive = true;
+              }
+              if (disjoint) possessive = true;
+            }
+          } else if (body.kind === "class") {
+            const follow = instructions[followPc];
+            if (follow !== undefined) {
+              if (
+                follow.kind === "assert" &&
+                follow.assertion === "end" &&
+                !follow.multiline
+              ) {
+                possessive = true;
+              } else if (
+                follow.kind === "character" &&
+                !follow.ignoreCase &&
+                follow.value < 128 &&
+                body.ascii[follow.value] === 0
+              ) {
+                possessive = true;
+              } else if (follow.kind === "literal") {
+                const firstCode = follow.text.charCodeAt(0);
+                if (firstCode < 128 && body.ascii[firstCode] === 0)
+                  possessive = true;
               }
             }
           }
-          break;
-        }
-        if (possessive) {
-          instructions[i] = {
-            kind: "repeat-unit",
-            body: ins.body,
-            min: ins.min,
-            max: ins.max,
-            next: ins.next,
-            possessive: true,
-          };
+          if (possessive) {
+            instructions[i] = {
+              kind: "repeat-unit",
+              body: ins.body,
+              min: ins.min,
+              max: ins.max,
+              next: ins.next,
+              possessive: true,
+            };
+          }
+        } else if (ins.kind === "split") {
+          const fc = leadingAsciiChar(ins.first);
+          if (fc >= 0) {
+            const disjoint = cannotStartWithAscii(ins.second, fc, 0);
+            instructions[i] = {
+              kind: "split",
+              first: ins.first,
+              second: ins.second,
+              firstChar: fc,
+              disjoint,
+            };
+          }
+        } else if (ins.kind === "repeat" && ins.greedy) {
+          const fc = leadingAsciiChar(ins.body);
+          if (fc >= 0) {
+            const disjoint = cannotStartWithAscii(ins.exit, fc, 0);
+            instructions[i] = {
+              kind: "repeat",
+              slot: ins.slot,
+              min: ins.min,
+              max: ins.max,
+              greedy: true,
+              body: ins.body,
+              exit: ins.exit,
+              firstChar: fc,
+              disjoint,
+            };
+          }
         }
       }
     }
