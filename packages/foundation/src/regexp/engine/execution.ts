@@ -242,6 +242,7 @@ function matchRepeatUnit(
   out: Uint32Array,
 ): number {
   const inputLength = input.length;
+  const startPos = position;
   let count = 0;
   let minimum = position;
   if (!unicode && direction > 0 && body.kind === "class") {
@@ -249,60 +250,95 @@ function matchRepeatUnit(
     const entries = body.entries;
     const inverted = body.inverted;
     const ignoreCase = body.ignoreCase;
-    while (count < maxCount) {
-      if (--budget.remaining < 0) {
+    const remaining = budget.remaining;
+    const avail = inputLength - startPos;
+    const maxMatch = maxCount < avail ? maxCount : avail;
+    const lim = remaining < maxMatch ? remaining : maxMatch;
+    const endPos = startPos + lim;
+    while (position < endPos) {
+      const code = input.charCodeAt(position);
+      if (code < 128) {
+        if (ascii[code] === 0) break;
+      } else if (
+        !matchClassNonAscii(entries, inverted, ignoreCase, code, false, false)
+      ) {
+        break;
+      }
+      position++;
+    }
+    count = position - startPos;
+    if (position < endPos) {
+      budget.remaining = remaining - count - 1;
+    } else if (count < maxCount) {
+      const after = remaining - count - 1;
+      budget.remaining = after;
+      if (after < 0) {
         out[0] = position;
         return -1;
       }
-      if (position >= inputLength) break;
-      const code = input.charCodeAt(position);
-      const matched =
-        code < 128
-          ? ascii[code] !== 0
-          : matchClassNonAscii(
-              entries,
-              inverted,
-              ignoreCase,
-              code,
-              false,
-              false,
-            );
-      if (!matched) break;
-      position++;
-      count++;
-      if (count === minCount) minimum = position;
+    } else {
+      budget.remaining = remaining - count;
     }
+    minimum = count >= minCount ? startPos + minCount : startPos;
   } else if (!unicode && direction > 0 && body.kind === "character") {
     const target = body.value;
     const ignoreCase = body.ignoreCase;
-    while (count < maxCount) {
-      if (--budget.remaining < 0) {
+    const remaining = budget.remaining;
+    const avail = inputLength - startPos;
+    const maxMatch = maxCount < avail ? maxCount : avail;
+    const lim = remaining < maxMatch ? remaining : maxMatch;
+    const endPos = startPos + lim;
+    if (!ignoreCase) {
+      while (position < endPos && input.charCodeAt(position) === target)
+        position++;
+    } else {
+      while (
+        position < endPos &&
+        equalCharacter(input.charCodeAt(position), target, true, false)
+      )
+        position++;
+    }
+    count = position - startPos;
+    if (position < endPos) {
+      budget.remaining = remaining - count - 1;
+    } else if (count < maxCount) {
+      const after = remaining - count - 1;
+      budget.remaining = after;
+      if (after < 0) {
         out[0] = position;
         return -1;
       }
-      if (position >= inputLength) break;
-      const code = input.charCodeAt(position);
-      const matched = ignoreCase
-        ? equalCharacter(code, target, true, false)
-        : code === target;
-      if (!matched) break;
-      position++;
-      count++;
-      if (count === minCount) minimum = position;
+    } else {
+      budget.remaining = remaining - count;
     }
+    minimum = count >= minCount ? startPos + minCount : startPos;
   } else if (!unicode && direction > 0 && body.kind === "dot") {
     const dotAll = body.dotAll;
-    while (count < maxCount) {
-      if (--budget.remaining < 0) {
+    const remaining = budget.remaining;
+    const avail = inputLength - startPos;
+    const maxMatch = maxCount < avail ? maxCount : avail;
+    const lim = remaining < maxMatch ? remaining : maxMatch;
+    const endPos = startPos + lim;
+    if (dotAll) {
+      position = endPos;
+    } else {
+      while (position < endPos && !lineTerminator(input.charCodeAt(position)))
+        position++;
+    }
+    count = position - startPos;
+    if (position < endPos) {
+      budget.remaining = remaining - count - 1;
+    } else if (count < maxCount) {
+      const after = remaining - count - 1;
+      budget.remaining = after;
+      if (after < 0) {
         out[0] = position;
         return -1;
       }
-      if (position >= inputLength) break;
-      if (!dotAll && lineTerminator(input.charCodeAt(position))) break;
-      position++;
-      count++;
-      if (count === minCount) minimum = position;
+    } else {
+      budget.remaining = remaining - count;
     }
+    minimum = count >= minCount ? startPos + minCount : startPos;
   } else {
     while (count < maxCount) {
       if (--budget.remaining < 0) {
