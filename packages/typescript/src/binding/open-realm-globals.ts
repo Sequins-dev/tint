@@ -337,10 +337,8 @@ export const openRealmGlobals: readonly OpenRealmGlobal[] = [
   {
     name: "Headers",
     kind: "callable",
-    installer: "",
+    installer: "installWebHeadersIntrinsics",
     typeName: true,
-    eventLoop: true,
-    prelude: "network",
   },
   {
     name: "Request",

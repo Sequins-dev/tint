@@ -3099,6 +3099,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-runtime",
     },
     {
+      id: "packages/js-runtime/src/objects/web-headers.ts",
+      packageId: "js-runtime",
+    },
+    {
       id: "packages/js-runtime/src/promises/index.ts",
       packageId: "js-runtime",
     },

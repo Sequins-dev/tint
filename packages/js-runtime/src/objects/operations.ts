@@ -1,6 +1,10 @@
 import type { WeakData } from "./weak-storage.ts";
 import type { WebEventSlots } from "./web-events.ts";
 import type {
+  WebHeadersIteratorState,
+  WebHeadersState,
+} from "./web-headers.ts";
+import type {
   URLState,
   ParametersState,
   ParametersIteratorState,
@@ -308,6 +312,8 @@ export interface ExoticObjectSlots {
   internalRawJSON: string | undefined;
   internalTextEncoder: boolean;
   internalWebEvents: WebEventSlots | undefined;
+  internalHeaders: WebHeadersState | undefined;
+  internalHeadersIterator: WebHeadersIteratorState | undefined;
   internalURL: URLState | undefined;
   internalURLParameters: ParametersState | undefined;
   internalURLParametersIterator: ParametersIteratorState | undefined;
@@ -832,6 +838,8 @@ function createExoticSlots(): ExoticObjectSlots {
     internalRawJSON: undefined,
     internalTextEncoder: false,
     internalWebEvents: undefined,
+    internalHeaders: undefined,
+    internalHeadersIterator: undefined,
     internalURL: undefined,
     internalURLParameters: undefined,
     internalURLParametersIterator: undefined,

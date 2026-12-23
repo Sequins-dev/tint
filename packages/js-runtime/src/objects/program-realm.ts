@@ -28,6 +28,7 @@ import { installReflectIntrinsics } from "./reflect-intrinsics.ts";
 import { installURIIntrinsics } from "./uri-intrinsics.ts";
 import { installURLIntrinsics } from "./url-intrinsics.ts";
 import { installWebEventIntrinsics } from "./web-events.ts";
+import { installWebHeadersIntrinsics } from "./web-headers.ts";
 import { installStructuredClone } from "./structured-clone.ts";
 import { installTextEncodingIntrinsics } from "./text-encoding-intrinsics.ts";
 import type { ProgramRealmCore } from "./program-realm-core.ts";
@@ -107,6 +108,12 @@ export function installProgramConstructorGroup(
       installProgramErrorIntrinsics(core);
       installProgramArrayIntrinsics(core);
       installWebEventIntrinsics(object, realm, hooks);
+      break;
+    case "installWebHeadersIntrinsics":
+      installProgramObjectIntrinsics(core);
+      installProgramErrorIntrinsics(core);
+      installProgramArrayIntrinsics(core);
+      installWebHeadersIntrinsics(object, realm, hooks);
       break;
     case "installStructuredClone":
       installProgramObjectIntrinsics(core);
@@ -241,6 +248,9 @@ export function ensureProgramGlobal(
     case "URL":
     case "URLSearchParams":
       group = "installURLIntrinsics";
+      break;
+    case "Headers":
+      group = "installWebHeadersIntrinsics";
       break;
     case "Event":
     case "CustomEvent":

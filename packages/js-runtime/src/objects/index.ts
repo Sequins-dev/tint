@@ -838,3 +838,4 @@ export {
   type WebEventTargetState,
 } from "./web-events.ts";
 export { installURLIntrinsics } from "./url-intrinsics.ts";
+export { installWebHeadersIntrinsics } from "./web-headers.ts";

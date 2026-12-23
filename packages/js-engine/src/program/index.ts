@@ -83,7 +83,6 @@ import {
 } from "./format-literal.ts";
 
 const networkFetchTypeGlobals = [
-  "Headers",
   "Request",
   "Response",
   "Blob",
