@@ -11,12 +11,14 @@ import {
   builtinFunction,
   builtinFunctionMetadata,
   builtinProperty,
+  builtinRegisterFunction,
 } from "./intrinsics.ts";
 import {
   closeScriptIterator,
   getScriptIterator,
   stepScriptIterator,
 } from "./iteration.ts";
+import { createIteratorResult } from "./iterator-intrinsics.ts";
 import {
   createConstructorObject,
   createDataProperty,
@@ -28,6 +30,7 @@ import {
   ownKeys,
   type ObjectCall,
   type ObjectHooks,
+  type ObjectRegisterCall,
   type OrdinaryObject,
 } from "./operations.ts";
 import {
@@ -171,20 +174,43 @@ export function installURLIntrinsics(
       false,
     );
   }
+  const emptyArgs: readonly unknown[] = [];
+  function requireArgCount(actual: number, count: number, name: string): void {
+    if (actual >= count) return;
+    const message =
+      count === 2
+        ? 'The "name" and "value" arguments must be specified'
+        : 'The "' + name + '" argument must be specified';
+    throw createCodedRuntimeError(
+      realm,
+      hooks,
+      "type",
+      message,
+      "ERR_MISSING_ARGS",
+      undefined,
+      false,
+    );
+  }
   function method(
     object: RealmObject,
     key: ScriptPropertyKey,
     name: string,
     length: number,
     call: ObjectCall<unknown>,
+    invoke?: ObjectRegisterCall<unknown>,
   ): RealmObject {
-    const fn = builtinFunction(
-      realm.functionPrototype,
-      name,
-      length,
-      call,
-      hooks,
-    );
+    const fn =
+      invoke !== undefined
+        ? builtinRegisterFunction(
+            realm.functionPrototype,
+            realm,
+            name,
+            length,
+            call,
+            invoke,
+            hooks,
+          )
+        : builtinFunction(realm.functionPrototype, name, length, call, hooks);
     builtinProperty(object, key, fn, true, true, hooks);
     return fn;
   }
@@ -194,19 +220,33 @@ export function installURLIntrinsics(
     get: ObjectCall<unknown>,
     set?: ObjectCall<unknown>,
   ): void {
+    let setterFn: RealmObject | undefined = undefined;
+    if (set !== undefined) {
+      const setter = set;
+      setterFn = builtinRegisterFunction(
+        realm.functionPrototype,
+        realm,
+        "set " + name,
+        1,
+        setter,
+        (_callee, r, _newTarget, count, first): unknown =>
+          setter(r, count >= 1 ? [first] : emptyArgs),
+        hooks,
+      );
+    }
     builtinAccessor(
       object,
       name,
-      builtinFunction(realm.functionPrototype, "get " + name, 0, get, hooks),
-      set === undefined
-        ? undefined
-        : builtinFunction(
-            realm.functionPrototype,
-            "set " + name,
-            1,
-            set,
-            hooks,
-          ),
+      builtinRegisterFunction(
+        realm.functionPrototype,
+        realm,
+        "get " + name,
+        0,
+        get,
+        (_callee, r): unknown => get(r, emptyArgs),
+        hooks,
+      ),
+      setterFn,
       hooks,
     );
   }
@@ -216,17 +256,21 @@ export function installURLIntrinsics(
     prototype: RealmObject,
     init: (object: RealmObject, args: readonly unknown[]) => void,
   ): RealmObject {
-    const ctor = createConstructorObject<ScriptPropertyKey, unknown>(
+    const ctor: RealmObject = createConstructorObject<
+      ScriptPropertyKey,
+      unknown
+    >(
       realm.functionPrototype,
       (_receiver, _args): unknown => typeError(),
       (args, newTarget): unknown => {
-        const parent = viewObjectValue(
-          property(objectOf(newTarget), "prototype"),
-          global,
-        );
-        const object = createObject<ScriptPropertyKey, unknown>(
-          parent ?? prototype,
-        );
+        const parent =
+          newTarget === ctor
+            ? prototype
+            : (viewObjectValue(
+                property(objectOf(newTarget), "prototype"),
+                global,
+              ) ?? prototype);
+        const object = createObject<ScriptPropertyKey, unknown>(parent);
         init(object, args);
         return object;
       },
@@ -572,11 +616,21 @@ export function installURLIntrinsics(
     state.parameters = object;
     return object;
   });
-  method(urlPrototype, "toString", "toString", 0, (r, _a): unknown =>
-    serializeURL(urlState(r).data),
+  method(
+    urlPrototype,
+    "toString",
+    "toString",
+    0,
+    (r, _a): unknown => serializeURL(urlState(r).data),
+    (_callee, r): unknown => serializeURL(urlState(r).data),
   );
-  method(urlPrototype, "toJSON", "toJSON", 0, (r, _a): unknown =>
-    serializeURL(urlState(r).data),
+  method(
+    urlPrototype,
+    "toJSON",
+    "toJSON",
+    0,
+    (r, _a): unknown => serializeURL(urlState(r).data),
+    (_callee, r): unknown => serializeURL(urlState(r).data),
   );
 
   accessor(
@@ -584,13 +638,27 @@ export function installURLIntrinsics(
     "size",
     (r, _a): unknown => paramsState(r).pairs.length,
   );
-  method(paramsPrototype, "append", "append", 2, (r, a): unknown => {
+  function paramsAppend(
+    r: unknown,
+    count: number,
+    rawName: unknown,
+    rawValue: unknown,
+  ): undefined {
     const state = paramsState(r);
-    requireCount(a, 2, "name");
-    state.pairs.push({ name: string(a[0]), value: string(a[1]) });
+    requireArgCount(count, 2, "name");
+    state.pairs.push({ name: string(rawName), value: string(rawValue) });
     sync(state);
     return undefined;
-  });
+  }
+  method(
+    paramsPrototype,
+    "append",
+    "append",
+    2,
+    (r, a): unknown => paramsAppend(r, a.length, a[0], a[1]),
+    (_callee, r, _newTarget, count, first, second): unknown =>
+      paramsAppend(r, count, first, second),
+  );
   function matches(
     pair: URLParameter,
     name: string,
@@ -598,11 +666,16 @@ export function installURLIntrinsics(
   ): boolean {
     return pair.name === name && (value === undefined || pair.value === value);
   }
-  method(paramsPrototype, "delete", "delete", 1, (r, a): unknown => {
+  function paramsDelete(
+    r: unknown,
+    count: number,
+    rawName: unknown,
+    rawValue: unknown,
+  ): undefined {
     const state = paramsState(r);
-    requireCount(a, 1, "name");
-    const name = string(a[0]),
-      value = a[1] === undefined ? undefined : string(a[1]);
+    requireArgCount(count, 1, "name");
+    const name = string(rawName),
+      value = rawValue === undefined ? undefined : string(rawValue);
     for (let i = state.pairs.length - 1; i >= 0; i--) {
       const pair = state.pairs[i];
       if (pair !== undefined && matches(pair, name, value))
@@ -610,15 +683,37 @@ export function installURLIntrinsics(
     }
     sync(state);
     return undefined;
-  });
-  method(paramsPrototype, "get", "get", 1, (r, a): unknown => {
+  }
+  method(
+    paramsPrototype,
+    "delete",
+    "delete",
+    1,
+    (r, a): unknown => paramsDelete(r, a.length, a[0], a[1]),
+    (_callee, r, _newTarget, count, first, second): unknown =>
+      paramsDelete(r, count, first, second),
+  );
+  function paramsGet(
+    r: unknown,
+    count: number,
+    rawName: unknown,
+  ): string | null {
     const state = paramsState(r);
-    requireCount(a, 1, "name");
-    const name = string(a[0]);
+    requireArgCount(count, 1, "name");
+    const name = string(rawName);
     for (const pair of state.pairs)
       if (pair !== undefined && pair.name === name) return pair.value;
     return null;
-  });
+  }
+  method(
+    paramsPrototype,
+    "get",
+    "get",
+    1,
+    (r, a): unknown => paramsGet(r, a.length, a[0]),
+    (_callee, r, _newTarget, count, first): unknown =>
+      paramsGet(r, count, first),
+  );
   method(paramsPrototype, "getAll", "getAll", 1, (r, a): unknown => {
     const state = paramsState(r);
     requireCount(a, 1, "name");
@@ -628,20 +723,39 @@ export function installURLIntrinsics(
       if (pair !== undefined && pair.name === name) values.push(pair.value);
     return createArrayFromList(values, 0, realm.arrayPrototype, realm, hooks);
   });
-  method(paramsPrototype, "has", "has", 1, (r, a): unknown => {
+  function paramsHas(
+    r: unknown,
+    count: number,
+    rawName: unknown,
+    rawValue: unknown,
+  ): boolean {
     const state = paramsState(r);
-    requireCount(a, 1, "name");
-    const name = string(a[0]),
-      value = a[1] === undefined ? undefined : string(a[1]);
+    requireArgCount(count, 1, "name");
+    const name = string(rawName),
+      value = rawValue === undefined ? undefined : string(rawValue);
     for (const pair of state.pairs)
       if (pair !== undefined && matches(pair, name, value)) return true;
     return false;
-  });
-  method(paramsPrototype, "set", "set", 2, (r, a): unknown => {
+  }
+  method(
+    paramsPrototype,
+    "has",
+    "has",
+    1,
+    (r, a): unknown => paramsHas(r, a.length, a[0], a[1]),
+    (_callee, r, _newTarget, count, first, second): unknown =>
+      paramsHas(r, count, first, second),
+  );
+  function paramsSet(
+    r: unknown,
+    count: number,
+    rawName: unknown,
+    rawValue: unknown,
+  ): undefined {
     const state = paramsState(r);
-    requireCount(a, 2, "name");
-    const name = string(a[0]),
-      value = string(a[1]);
+    requireArgCount(count, 2, "name");
+    const name = string(rawName),
+      value = string(rawValue);
     let found = false;
     for (let i = 0; i < state.pairs.length; i++) {
       const pair = state.pairs[i];
@@ -657,8 +771,17 @@ export function installURLIntrinsics(
     if (!found) state.pairs.push({ name, value });
     sync(state);
     return undefined;
-  });
-  method(paramsPrototype, "sort", "sort", 0, (r, _a): unknown => {
+  }
+  method(
+    paramsPrototype,
+    "set",
+    "set",
+    2,
+    (r, a): unknown => paramsSet(r, a.length, a[0], a[1]),
+    (_callee, r, _newTarget, count, first, second): unknown =>
+      paramsSet(r, count, first, second),
+  );
+  function paramsSort(r: unknown): undefined {
     const state = paramsState(r);
     const pairs = state.pairs;
     const len = pairs.length;
@@ -722,7 +845,15 @@ export function installURLIntrinsics(
     }
     sync(state);
     return undefined;
-  });
+  }
+  method(
+    paramsPrototype,
+    "sort",
+    "sort",
+    0,
+    (r, _a): unknown => paramsSort(r),
+    (_callee, r): unknown => paramsSort(r),
+  );
   method(paramsPrototype, "forEach", "forEach", 1, (r, a): unknown => {
     const state = paramsState(r);
     const callback = viewObjectValue(a[0], global);
@@ -752,8 +883,13 @@ export function installURLIntrinsics(
     }
     return undefined;
   });
-  method(paramsPrototype, "toString", "toString", 0, (r, _a): unknown =>
-    serializeParameters(paramsState(r).pairs),
+  method(
+    paramsPrototype,
+    "toString",
+    "toString",
+    0,
+    (r, _a): unknown => serializeParameters(paramsState(r).pairs),
+    (_callee, r): unknown => serializeParameters(paramsState(r).pairs),
   );
   function iterator(receiver: unknown, mode: string): RealmObject {
     const parameters = paramsState(receiver);
@@ -765,7 +901,7 @@ export function installURLIntrinsics(
     };
     return object;
   }
-  method(iteratorPrototype, "next", "next", 0, (r, _a): unknown => {
+  function nextStep(r: unknown): RealmObject {
     const state = exoticSlots(objectOf(r)).internalURLParametersIterator;
     if (state === undefined) return typeError();
     const pair = state.parameters.pairs[state.index];
@@ -785,35 +921,39 @@ export function installURLIntrinsics(
                 hooks,
               );
     }
-    const result = createObject<ScriptPropertyKey, unknown>(
-      realm.objectPrototype,
-    );
-    createDataProperty<ScriptPropertyKey, unknown>(
-      result,
-      "value",
-      value,
-      hooks,
-    );
-    createDataProperty<ScriptPropertyKey, unknown>(
-      result,
-      "done",
-      pair === undefined,
-      hooks,
-    );
-    return result;
-  });
+    return createIteratorResult(value, pair === undefined, realm, hooks);
+  }
+  method(
+    iteratorPrototype,
+    "next",
+    "next",
+    0,
+    (r, _a): unknown => nextStep(r),
+    (_callee, r): unknown => nextStep(r),
+  );
   const entries = method(
     paramsPrototype,
     "entries",
     "entries",
     0,
     (r, _a): unknown => iterator(r, "entries"),
+    (_callee, r): unknown => iterator(r, "entries"),
   );
   builtinProperty(paramsPrototype, iteratorKey, entries, true, true, hooks);
-  method(paramsPrototype, "keys", "keys", 0, (r, _a): unknown =>
-    iterator(r, "keys"),
+  method(
+    paramsPrototype,
+    "keys",
+    "keys",
+    0,
+    (r, _a): unknown => iterator(r, "keys"),
+    (_callee, r): unknown => iterator(r, "keys"),
   );
-  method(paramsPrototype, "values", "values", 0, (r, _a): unknown =>
-    iterator(r, "values"),
+  method(
+    paramsPrototype,
+    "values",
+    "values",
+    0,
+    (r, _a): unknown => iterator(r, "values"),
+    (_callee, r): unknown => iterator(r, "values"),
   );
 }
