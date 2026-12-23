@@ -18,9 +18,9 @@ import {
   rejectEngineAbort,
   type ErrorRealm,
 } from "./errors.ts";
-import { builtinFunction } from "./intrinsics.ts";
-import { callObject, isCallableObject } from "./call.ts";
-import { viewObjectValue } from "./values.ts";
+import { builtinRegisterFunction } from "./intrinsics.ts";
+import { isCallableObject } from "./call.ts";
+import { callRegisterObjectValue, viewObjectValue } from "./values.ts";
 import { enqueueScriptJobDirect, enqueueScriptJobWithContext } from "./jobs.ts";
 import { getFunctionRealm } from "./function-realms.ts";
 
@@ -47,22 +47,32 @@ export function createScriptResolvingFunctions(
   hooks: ObjectHooks<unknown>,
 ): ScriptResolvingFunctions {
   return {
-    resolve: builtinFunction(
+    resolve: builtinRegisterFunction(
       realm.functionPrototype,
+      realm,
       "",
       1,
       (receiver, args): unknown => {
         functions.resolve(args[0]);
         return undefined;
       },
+      (callee, receiver, newTarget, count, first, second): unknown => {
+        functions.resolve(count > 0 ? first : undefined);
+        return undefined;
+      },
       hooks,
     ),
-    reject: builtinFunction(
+    reject: builtinRegisterFunction(
       realm.functionPrototype,
+      realm,
       "",
       1,
       (receiver, args): unknown => {
         functions.reject(args[0]);
+        return undefined;
+      },
+      (callee, receiver, newTarget, count, first, second): unknown => {
+        functions.reject(count > 0 ? first : undefined);
         return undefined;
       },
       hooks,
@@ -101,21 +111,25 @@ export function createScriptPromiseHooks(
   function typeError(): unknown {
     return createRuntimeError(currentRealm(), "type");
   }
-  function invoke(
+  function invokeRegister(
     method: unknown,
     receiver: unknown,
-    args: readonly unknown[],
+    count: number,
+    first: unknown,
+    second: unknown,
   ): PromiseCompletion<unknown> {
     try {
-      const object = viewObjectValue(method, realm.objectPrototype);
-      const result = callObject<ScriptPropertyKey, unknown>(
-        object,
-        receiver,
-        args,
-        undefined,
-      );
-      if (result.error !== "none") return { kind: "throw", value: typeError() };
-      return { kind: "normal", value: result.value };
+      return {
+        kind: "normal",
+        value: callRegisterObjectValue(
+          currentRealm(),
+          count,
+          method,
+          receiver,
+          first,
+          second,
+        ),
+      };
     } catch (value) {
       return { kind: "throw", value: rejectEngineAbort(currentRealm(), value) };
     }
@@ -154,10 +168,10 @@ export function createScriptPromiseHooks(
         currentRealm(),
         hooks,
       );
-      return invoke(method, receiver, [pair.resolve, pair.reject]);
+      return invokeRegister(method, receiver, 2, pair.resolve, pair.reject);
     },
     callHandler: (handler, value): PromiseCompletion<unknown> =>
-      invoke(handler, undefined, [value]),
+      invokeRegister(handler, undefined, 1, value, undefined),
     typeError,
     captureAsyncContext: () => realm.agent.asyncContext,
     enqueue: (job, callback, asyncContext): void => {

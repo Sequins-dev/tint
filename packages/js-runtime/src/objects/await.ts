@@ -1,7 +1,9 @@
-import { performPromiseThen, type PromiseHooks } from "../promises/index.ts";
+import {
+  performInternalPromiseThen,
+  type PromiseHooks,
+} from "../promises/index.ts";
 import { promiseResolve } from "./promise-capability.ts";
 import { viewObjectValue } from "./values.ts";
-import { builtinFunction } from "./intrinsics.ts";
 import {
   createObject,
   ensureExoticSlots,
@@ -87,33 +89,7 @@ export function awaitScriptValue(
     );
     return;
   }
-  const onFulfilled = builtinFunction(
-    realm.functionPrototype,
-    "",
-    1,
-    (receiver, args): unknown => {
-      fulfilled(args[0]);
-      return undefined;
-    },
-    hooks,
-  );
-  const onRejected = builtinFunction(
-    realm.functionPrototype,
-    "",
-    1,
-    (receiver, args): unknown => {
-      rejected(args[0]);
-      return undefined;
-    },
-    hooks,
-  );
-  performPromiseThen<unknown>(
-    record,
-    onFulfilled,
-    onRejected,
-    undefined,
-    protocol,
-  );
+  performInternalPromiseThen<unknown>(record, fulfilled, rejected, protocol);
 }
 
 interface NativeAwaitState {
