@@ -48,9 +48,16 @@ function letter(code: number): boolean {
   return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
 }
 
+export interface PosixPathHost {
+  readonly normalize: (path: string) => string;
+  readonly resolve: (resolved: string, absolute: boolean) => string;
+  readonly relative: (from: string, to: string) => string;
+}
+
 export function createPath(
   windows: boolean,
   currentDirectory: () => string,
+  posixHost?: PosixPathHost,
 ): PathAPI {
   const sep = windows ? "\\" : "/";
   function isSepCode(code: number): boolean {
@@ -174,6 +181,7 @@ export function createPath(
         resolved = resolved === "" ? path : path + "/" + resolved;
         absolute = path.charCodeAt(0) === 47;
       }
+      if (posixHost !== undefined) return posixHost.resolve(resolved, absolute);
       if (absolute && isCleanPosix(resolved)) {
         return resolved.length > 1 &&
           resolved.charCodeAt(resolved.length - 1) === 47
@@ -253,6 +261,7 @@ export function createPath(
     const len = path.length;
     if (len === 0) return ".";
     if (!windows) {
+      if (posixHost !== undefined) return posixHost.normalize(path);
       if (isCleanPosix(path)) return path;
       const isAbs = path.charCodeAt(0) === 47;
       const trailingSep = path.charCodeAt(len - 1) === 47;
@@ -321,6 +330,7 @@ export function createPath(
     to = check(to, "to");
     if (from === to) return "";
     if (!windows) {
+      if (posixHost !== undefined) return posixHost.relative(from, to);
       const a =
         from.length > 0 && from.charCodeAt(0) === 47 && isCleanPosix(from)
           ? from.length > 1 && from.charCodeAt(from.length - 1) === 47
