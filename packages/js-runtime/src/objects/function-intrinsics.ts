@@ -1,4 +1,5 @@
 import { stringValue } from "./coercion.ts";
+import { arrayElementCount, readArrayElement } from "./array-elements.ts";
 import { arrayLikeValues } from "./array-like.ts";
 import { callObject } from "./call.ts";
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
@@ -16,9 +17,14 @@ import {
   builtinFunctionMetadata,
   builtinFunction,
   builtinProperty,
+  builtinRegisterFunction,
 } from "./intrinsics.ts";
 import { createBoundFunction } from "./bound-functions.ts";
-import { viewObjectValue } from "./values.ts";
+import {
+  callRegisterObjectValue,
+  callWideRegisterObjectValue,
+  viewObjectValue,
+} from "./values.ts";
 import {
   createRuntimeError,
   rejectUnsupportedExecution,
@@ -149,8 +155,9 @@ export function installFunctionIntrinsics(
     true,
     hooks,
   );
-  const call = builtinFunction(
+  const call = builtinRegisterFunction(
     realm.functionPrototype,
+    realm,
     "call",
     1,
     (receiver, args): unknown => {
@@ -164,10 +171,94 @@ export function installFunctionIntrinsics(
       if (result.error !== "none") throw "CALLABLE_INVARIANT";
       return result.value;
     },
+    (_callee, receiver, _newTarget, count, first, second): unknown => {
+      const target = callable(receiver);
+      if (count <= 0)
+        return callRegisterObjectValue(
+          realm,
+          0,
+          target,
+          undefined,
+          undefined,
+          undefined,
+        );
+      if (count === 1)
+        return callRegisterObjectValue(
+          realm,
+          0,
+          target,
+          first,
+          undefined,
+          undefined,
+        );
+      return callRegisterObjectValue(
+        realm,
+        1,
+        target,
+        first,
+        second,
+        undefined,
+      );
+    },
     hooks,
+    (
+      _callee,
+      receiver,
+      _newTarget,
+      count,
+      first,
+      second,
+      third,
+      fourth,
+      fifth,
+      sixth,
+    ): unknown => {
+      const target = callable(receiver);
+      if (count === 3)
+        return callRegisterObjectValue(realm, 2, target, first, second, third);
+      if (count === 4)
+        return callWideRegisterObjectValue(
+          realm,
+          3,
+          target,
+          first,
+          second,
+          third,
+          fourth,
+          undefined,
+          undefined,
+          undefined,
+        );
+      if (count === 5)
+        return callWideRegisterObjectValue(
+          realm,
+          4,
+          target,
+          first,
+          second,
+          third,
+          fourth,
+          fifth,
+          undefined,
+          undefined,
+        );
+      return callWideRegisterObjectValue(
+        realm,
+        5,
+        target,
+        first,
+        second,
+        third,
+        fourth,
+        fifth,
+        sixth,
+        undefined,
+      );
+    },
   );
-  const apply = builtinFunction(
+  const apply = builtinRegisterFunction(
     realm.functionPrototype,
+    realm,
     "apply",
     2,
     (receiver, args): unknown => {
@@ -180,6 +271,75 @@ export function installFunctionIntrinsics(
       const result = callObject<ScriptPropertyKey, unknown>(
         target,
         args[0],
+        values,
+        undefined,
+      );
+      if (result.error !== "none") throw "CALLABLE_INVARIANT";
+      return result.value;
+    },
+    (_callee, receiver, _newTarget, count, first, second): unknown => {
+      const target = callable(receiver);
+      if (count <= 1 || second === undefined || second === null)
+        return callRegisterObjectValue(
+          realm,
+          0,
+          target,
+          first,
+          undefined,
+          undefined,
+        );
+      const listObj = viewObjectValue(second, realm.objectPrototype);
+      const elements =
+        listObj === undefined ? undefined : listObj.internalArrayElements;
+      if (elements !== undefined) {
+        const len = elements.length;
+        if (len === arrayElementCount<ScriptPropertyKey, unknown>(elements)) {
+          if (len === 0)
+            return callRegisterObjectValue(
+              realm,
+              0,
+              target,
+              first,
+              undefined,
+              undefined,
+            );
+          if (len === 1)
+            return callRegisterObjectValue(
+              realm,
+              1,
+              target,
+              first,
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 0),
+              undefined,
+            );
+          if (len === 2)
+            return callRegisterObjectValue(
+              realm,
+              2,
+              target,
+              first,
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 0),
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 1),
+            );
+          if (len === 3)
+            return callWideRegisterObjectValue(
+              realm,
+              3,
+              target,
+              first,
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 0),
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 1),
+              readArrayElement<ScriptPropertyKey, unknown>(elements, 2),
+              undefined,
+              undefined,
+              undefined,
+            );
+        }
+      }
+      const values = arrayLikeValues(second, realm, hooks);
+      const result = callObject<ScriptPropertyKey, unknown>(
+        target,
+        first,
         values,
         undefined,
       );
