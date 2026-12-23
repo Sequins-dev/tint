@@ -1,4 +1,7 @@
-import type { ScriptIterator } from "./iteration.ts";
+import {
+  materializePackedArrayIterator,
+  type ScriptIterator,
+} from "./iteration.ts";
 import {
   createAsyncGeneratorRecord,
   createAsyncYieldDelegate,
@@ -327,6 +330,7 @@ export function createAsyncDelegatingContinuation(
   realm?: ErrorRealm,
   yieldContract: number = 0,
 ): AsyncGeneratorStep<unknown> {
+  materializePackedArrayIterator(iterator);
   const resume = createAsyncYieldDelegate<unknown>(
     iterator.record,
     iterator.hooks,

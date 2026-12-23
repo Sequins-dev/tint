@@ -36,7 +36,10 @@ import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import { constructorPrototype } from "./functions.ts";
 import { makeMethod } from "./methods.ts";
-import type { ScriptIterator } from "./iteration.ts";
+import {
+  materializePackedArrayIterator,
+  type ScriptIterator,
+} from "./iteration.ts";
 
 export type GeneratorContinuation = (
   kind: GeneratorResumeKind,
@@ -57,6 +60,7 @@ export function createDelegatingContinuation(
   realm?: ErrorRealm,
   yieldContract: number = 0,
 ): GeneratorStep<unknown> {
+  materializePackedArrayIterator(iterator);
   return (kind, value): GeneratorStepOutcome<unknown> => {
     const outcome = resumeYieldDelegate<unknown>(
       iterator.record,

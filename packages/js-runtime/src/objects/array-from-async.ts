@@ -239,6 +239,9 @@ export function installArrayFromAsync(
               iteratorHooks,
             ),
             hooks: iteratorHooks,
+            packedArray: undefined,
+            packedIndex: 0,
+            realm: undefined,
           };
         else {
           const syncMethod = iteratorMethod(

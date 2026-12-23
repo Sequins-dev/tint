@@ -157,6 +157,9 @@ export function installArraySyncFactories(
             iteratorHooks,
           ),
           hooks: iteratorHooks,
+          packedArray: undefined,
+          packedIndex: 0,
+          realm: undefined,
         };
         let index = 0;
         while (true) {
