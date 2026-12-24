@@ -306,6 +306,7 @@ export function createNativeSourceFunction(
     callerPolicy,
     constructible,
     forwardingTag: 0,
+    keepsCallerScript: false,
     invoke: undefined,
     invokeWide: undefined,
     scriptInvoke,
@@ -416,6 +417,7 @@ export function createRegisterSourceFunction(
     callerPolicy,
     constructible,
     forwardingTag: 0,
+    keepsCallerScript: false,
     invokeWide: undefined,
     scriptInvoke: undefined,
     invoke: (callee, receiver, newTarget, count, first, second): unknown => {
@@ -523,6 +525,7 @@ export function createWideRegisterSourceFunction(
     callerPolicy,
     constructible,
     forwardingTag: 0,
+    keepsCallerScript: false,
     invoke: (callee, receiver, newTarget, count, first, second): unknown =>
       invoke(
         callee,
@@ -537,6 +540,84 @@ export function createWideRegisterSourceFunction(
         undefined,
       ),
     invokeWide: invoke,
+    scriptInvoke: undefined,
+  };
+  return fn;
+}
+
+/** The general view of a typed module's exported function. `body` checks its
+ * first two arguments and calls the typed function; positional calls reach it
+ * without an argument list. The function runs in its caller's Script or module
+ * (`ErrorRealm.executionContext`), entering the realm only from another one. */
+export function createTypedExportFunction(
+  realm: ErrorRealm,
+  name: string,
+  body: ObjectRegisterCall<unknown>,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const fn = createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    (receiver, args): unknown =>
+      body(undefined, receiver, undefined, args.length, args[0], args[1]),
+    realm.executionContext,
+  );
+  fn.internalRegisterCall = {
+    context: { realm, scriptOrModule: undefined },
+    traceName: name,
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: true,
+    invoke: body,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+  };
+  return fn;
+}
+
+/** As createTypedExportFunction, for three to six parameters. */
+export function createWideTypedExportFunction(
+  realm: ErrorRealm,
+  name: string,
+  body: ObjectWideRegisterCall<unknown>,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const fn = createCallableObject<ScriptPropertyKey, unknown>(
+    realm.functionPrototype,
+    (receiver, args): unknown =>
+      body(
+        undefined,
+        receiver,
+        undefined,
+        args.length,
+        args[0],
+        args[1],
+        args[2],
+        args[3],
+        args[4],
+        args[5],
+      ),
+    realm.executionContext,
+  );
+  fn.internalRegisterCall = {
+    context: { realm, scriptOrModule: undefined },
+    traceName: name,
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: true,
+    invoke: (callee, receiver, newTarget, count, first, second): unknown =>
+      body(
+        callee,
+        receiver,
+        newTarget,
+        count,
+        first,
+        second,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ),
+    invokeWide: body,
     scriptInvoke: undefined,
   };
   return fn;

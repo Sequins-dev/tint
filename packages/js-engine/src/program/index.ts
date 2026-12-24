@@ -1118,6 +1118,10 @@ function lowerGeneralProgram(
             ");";
           continue;
         }
+        const arity = item.parameters.length;
+        const positional = arity <= typedExportRegisters;
+        const argument = (p: number): string =>
+          positional ? "a" + p : "args[" + p + "]";
         const checks: string[] = [];
         for (let p = 0; p < item.parameters.length; p++) {
           const classes = item.parameters[p];
@@ -1125,18 +1129,21 @@ function lowerGeneralProgram(
           const use = item.records?.parameters[p];
           if (use !== undefined && use.dynamic !== undefined)
             dynamicDeclarations.add(use.dynamic.declarations);
-          checks.push(
-            fromGeneral("args[" + p + "]", classes, use, adapters.index),
-          );
+          checks.push(fromGeneral(argument(p), classes, use, adapters.index));
         }
-        value =
-          "createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>{try{return " +
+        const call =
+          "{try{return " +
           toGeneral(
             local + "(" + checks.join(",") + ")",
             item.records?.result,
             adapters.index,
           ) +
-          ";}catch(error){throw toRealmError(error);}},realm.executionContext)";
+          ";}catch(error){throw toRealmError(error);}}";
+        value = positional
+          ? typedExportFunction(item.name, arity, call)
+          : "createCallableObject<ScriptPropertyKey,unknown>(realm.functionPrototype,(receiver:unknown,args:readonly unknown[]):unknown=>" +
+            call +
+            ",realm.executionContext)";
         const view = "view" + i;
         body += "const " + view + ":unknown=" + value + ";";
         callableViews.set(item.local, view);
@@ -2130,8 +2137,13 @@ ${lookup}return value;
 }\n`;
   return {
     imports: `import {${imports.join(",")}} from "views";\nimport {${factories}} from "objects";\n`,
-    functions: `function toRealmError(value:unknown):unknown {
+    // Only objects are errors: other values, such as most results of typed
+    // exports, skip the class tests.
+    functions: `function publishRealmError(value:unknown):unknown {
 ${publish}return value;
+}
+function toRealmError(value:unknown):unknown {
+return typeof value==="object"&&value!==null?publishRealmError(value):value;
 }
 function fromRealmError(value:unknown):unknown {
  const program=programRealm();
@@ -2329,22 +2341,67 @@ function fromGeneral(
     : "fromGeneral" + i + "(" + value + ")";
 }
 
+/** Most parameters a typed export's view takes positionally
+ * (ObjectWideRegisterCall). */
+const typedExportRegisters = 6;
+
+/** The general view of a typed export: `body`, over the actuals `a0`, `a1`, …,
+ * in the narrowest register call form holding `arity` parameters. */
+function typedExportFunction(
+  name: string,
+  arity: number,
+  body: string,
+): string {
+  const wide = arity > 2;
+  let parameters = "";
+  for (let p = 0; p < (wide ? typedExportRegisters : 2); p++)
+    parameters += ",a" + p + ":unknown";
+  return (
+    (wide ? "createWideTypedExportFunction" : "createTypedExportFunction") +
+    "(realm," +
+    quoteString(name) +
+    ",(callee:unknown,receiver:unknown,newTarget:unknown,count:number" +
+    parameters +
+    "):unknown=>" +
+    body +
+    ")"
+  );
+}
+
 /** A checked argument: the value narrowed to its declared primitive
  * classes, or a TypeError. */
 function checkedArgument(value: string, classes: number): string {
   // `unknown` parameters take any value unchanged, keeping its identity.
   if ((classes & boundaryUnknown) !== 0) return value;
+  // A variable is tested in place; a list element is bound first.
+  const operand = value.endsWith("]") ? "a" : value;
   let expression = "rejectArgument(realm)";
   const tests: readonly {
     readonly bit: number;
     readonly test: string;
     readonly result: string;
   }[] = [
-    { bit: boundaryNull, test: "a===null", result: "null" },
-    { bit: boundaryUndefined, test: "a===undefined", result: "undefined" },
-    { bit: boundaryBoolean, test: 'typeof a==="boolean"', result: "a" },
-    { bit: boundaryString, test: 'typeof a==="string"', result: "a" },
-    { bit: boundaryNumber, test: 'typeof a==="number"', result: "a" },
+    { bit: boundaryNull, test: operand + "===null", result: "null" },
+    {
+      bit: boundaryUndefined,
+      test: operand + "===undefined",
+      result: "undefined",
+    },
+    {
+      bit: boundaryBoolean,
+      test: "typeof " + operand + '==="boolean"',
+      result: operand,
+    },
+    {
+      bit: boundaryString,
+      test: "typeof " + operand + '==="string"',
+      result: operand,
+    },
+    {
+      bit: boundaryNumber,
+      test: "typeof " + operand + '==="number"',
+      result: operand,
+    },
   ];
   const types: string[] = [];
   for (const item of tests) {
@@ -2365,6 +2422,7 @@ function checkedArgument(value: string, classes: number): string {
       );
     }
   }
+  if (operand === value) return "(" + expression + ")";
   return (
     "((a:unknown):" + types.join("|") + "=>" + expression + ")(" + value + ")"
   );
@@ -3491,7 +3549,7 @@ export function $tintCallUnit(${signature}):number {
  }`;
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createDataProperty,builtinProperty,wellKnownSymbol,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
+import {createObject,createCallableObject,createTypedExportFunction,createWideTypedExportFunction,createDataProperty,builtinProperty,wellKnownSymbol,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}

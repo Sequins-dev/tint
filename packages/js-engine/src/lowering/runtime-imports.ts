@@ -235,6 +235,9 @@ export function scriptRuntimeImports(
               "sourceArgument",
               "resolveScriptCallEntry",
               "resolveScriptConstructEntry",
+              "resolveCrossContextEntry",
+              "enterScriptCallContext",
+              "leaveScriptCallContext",
             ]
           : []),
         ...(usesRegisterCalls || declarations === "all"

@@ -28,6 +28,7 @@ import {
  * or by the leader file kept in the cross-build pool (`node-http2`, `node-events`).
  * None of these files may trigger a fresh native build on macOS CI. */
 export const crossBuildExcludedFollowers = new Set<string>([
+  "tools/native-general-cross-module-calls.test.ts",
   "tools/native-general-elements.test.ts",
   "tools/native-general-intrinsics.test.ts",
   "tools/native-general-numbers.test.ts",

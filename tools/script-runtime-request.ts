@@ -178,6 +178,9 @@ export function createScriptRuntimeRequest(
       "sourceArgument",
       "resolveScriptCallEntry",
       "resolveScriptConstructEntry",
+      "resolveCrossContextEntry",
+      "enterScriptCallContext",
+      "leaveScriptCallContext",
       // Inline element access, builtin intrinsics, and object literal sites (step 5a).
       "packedNumberElement",
       "absentElementValue",

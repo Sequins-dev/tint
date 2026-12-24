@@ -46,6 +46,7 @@
   "tools/native-gc-nursery-fallback.test.ts": 14,
   "tools/native-gc-release.test.ts": 11,
   "tools/native-gc-stack-maps.test.ts": 17,
+  "tools/native-general-cross-module-calls.test.ts": 1,
   "tools/native-general-elements.test.ts": 1,
   "tools/native-general-intrinsics.test.ts": 1,
   "tools/native-general-numbers.test.ts": 1,

@@ -2800,6 +2800,112 @@ process.exitCode = checkBufferToStringErrorsPoolSize();
 `;
 }
 
+/** The callee module of `crossModuleCallsSource`. `meta` reads the running
+ * module's `import.meta`, so it observes the execution context a call enters. */
+export const crossModuleLibrarySource = `export function count() { return arguments.length + ":" + Array.prototype.join.call(arguments, "|"); }
+export function three(a, b = "d", ...rest) { return a + "," + b + "," + rest.length + "," + rest.join("+"); }
+export function seven(a, b, c, d, e, f, g) { return [a, b, c, d, e, f, g].map(String).join(","); }
+export function self() { return this; }
+export const lexicalSelf = () => typeof this;
+export function meta() { return import.meta; }
+export function raise(value) { throw value; }
+export function raiseThrough(callback, value) { try { return callback(value); } finally { raised.push(import.meta === meta()); } }
+export const raised = [];
+export function relay(callback, ...args) { const before = import.meta; const result = callback(...args); return [result, before === import.meta]; }
+export function tail(callback, value) { return callback(value); }
+export function bounce(other, n) { return n === 0 ? "done" : other(bounce, n - 1); }
+export function descend(other, n) { return n === 0 ? import.meta : (other(descend, n - 1), import.meta); }
+export function trace() { return new Error("trace").stack; }
+export class Base { constructor(value) { this.value = value; } read(extra) { return this.value + extra; } static make(value) { return new this(value); } }
+export function* generate(callback) { yield callback(1); yield import.meta; }
+export async function later(callback) { const first = callback(1); await undefined; return [first, import.meta === meta()]; }
+`;
+
+/** Calls between modules enter the callee's native entry in the callee's own
+ * execution context and restore the caller's on every completion. */
+export const crossModuleCallsSource = `import { count, three, seven, self, lexicalSelf, meta, raise, raiseThrough, raised, relay, tail, bounce, descend, trace, Base, generate, later } from "./cross-module-library.mjs";
+const mine = import.meta;
+function own() { return import.meta === mine; }
+function calls() {
+  const o = { count, three, seven, self };
+  return [count(), count(1), count(1, 2), count(1, 2, 3), count(1, 2, 3, 4, 5, 6), count(1, 2, 3, 4, 5, 6, 7, 8),
+    three(1), three(1, undefined, 3), three(1, 2, 3, 4, 5), seven(1, 2), seven(1, 2, 3, 4, 5, 6, 7), o.count(1, 2, 3), o.three("m"), o.seven(1),
+    count(...[1, 2, 3]), count.call(null), count.call(null, 1), count.call(null, 1, 2, 3, 4), count.apply(null, [1, 2]), count.bind(null, 1)(2), three.length].join(" ");
+}
+function receivers() {
+  const o = { self }, results = [self() === undefined, o.self() === o, self.call(o) === o, self.call(5) === 5, lexicalSelf()];
+  const inherited = Object.create(o);
+  results.push(inherited.self() === inherited, (0, o.self)() === undefined, new Proxy(self, {}).call(o) === o, self.bind(o)() === o);
+  return results.join(" ");
+}
+function contexts() {
+  const theirs = meta(), results = [theirs !== mine, meta() === theirs, own(), import.meta === mine];
+  const [inner, kept] = relay(own);
+  results.push(inner, kept, relay(meta)[0] === theirs, tail(own), own());
+  results.push(descend((f, n) => { const before = import.meta === mine; f(descendBack, n); return before && import.meta === mine; }, 6) === theirs, own());
+  return results.join(" ");
+}
+function descendBack(f, n) { if (n > 0) f(descendBack, n - 1); return import.meta; }
+function abrupt() {
+  const thrown = { tag: 1 }, results = [];
+  for (const call of [() => raise(thrown), () => relay(raise, thrown), () => tail(raise, thrown), () => raise.call(null, thrown), () => raiseThrough((v) => { throw v; }, thrown), () => relay((v) => raise(v), thrown), () => ({ raise }).raise(thrown)]) {
+    let caught;
+    try { call(); } catch (error) { caught = error; }
+    results.push(caught === thrown && own() && import.meta === mine);
+  }
+  results.push(raised.join());
+  return results.join(" ");
+}
+function classes() {
+  class Derived extends Base { read(extra) { return "d" + super.read(extra); } }
+  const base = new Base(1), derived = new Derived(2), results = [base.read(1), derived.read("x"), Base.make(3).value, Derived.make(4) instanceof Derived, own()];
+  let rejected = false;
+  try { Base(1); } catch (error) { rejected = error instanceof TypeError; }
+  results.push(rejected, own());
+  return results.join(" ");
+}
+function failures() {
+  const results = [];
+  for (const [value, args] of [[undefined, [1]], [{}, [1, 2, 3]], [5, []]]) {
+    let caught;
+    try { args.length === 0 ? value() : args.length === 1 ? value(args[0]) : value(args[0], args[1], args[2]); } catch (error) { caught = error; }
+    results.push(caught instanceof TypeError);
+  }
+  return results.join(" ");
+}
+function traces() {
+  function outer() { return trace(); }
+  const names = outer().split("\\n").map((line) => /at (?:Module\\.)?([A-Za-z]+)/.exec(line)).filter((match) => match !== null).map((match) => match[1]);
+  return names.slice(0, 3).join(" ");
+}
+function depth() {
+  const back = (other, n) => other(back, n);
+  let overflow = false;
+  const forever = () => relay(forever);
+  try { forever(); } catch { overflow = true; }
+  return [bounce(back, 500), overflow, own(), import.meta === mine].join(" ");
+}
+function suspended() {
+  const it = generate(own), first = it.next().value;
+  return [first, own(), it.next().value === meta(), own(), it.next().done].join(" ");
+}
+function patched() {
+  const original = Function.prototype.call;
+  Function.prototype.call = function (...args) { return "patched" + args.length; };
+  try { return count.call(null, 1, 2); } finally { Function.prototype.call = original; }
+}
+function hot() {
+  let total = 0;
+  const base = new Base(3), o = { three };
+  for (let i = 0; i < 20000; i++) { total += count(i, i).length + base.read(i) + o.three(i, 1, 2).length; if (i % 5000 === 0 && !own()) return "lost"; }
+  return String(total);
+}
+export function sections() {
+  return [calls(), receivers(), contexts(), abrupt(), classes(), failures(), traces(), depth(), suspended(), patched(), hot()];
+}`;
+
+const crossModuleLibrary = "fixture:general-cross-module-library";
+
 const bufferOversizeRangeErrorSource = `
 import process from "node:process";
 if (typeof Reflect !== "object") {
@@ -2815,6 +2921,7 @@ export type GeneralRealmCaseName =
   | "intrinsics"
   | "numbers"
   | "property-caches"
+  | "cross-module-calls"
   | "buffer-identity"
   | "buffer-window-operations"
   | "buffer-tostring-errors-poolsize"
@@ -2823,11 +2930,14 @@ export type GeneralRealmCaseName =
 export async function computeNodeSections(
   source: string,
   prefix: string,
+  library?: { readonly name: string; readonly source: string },
 ): Promise<string[]> {
   const directory = mkdtempSync(join(tmpdir(), prefix));
   try {
     const file = join(directory, "fixture.mjs");
     writeFileSync(file, source);
+    if (library !== undefined)
+      writeFileSync(join(directory, library.name), library.source);
     const module = (await import(pathToFileURL(file).href)) as {
       sections(): string[];
     };
@@ -2861,22 +2971,35 @@ let cachedExpected:
       readonly intrinsics: readonly string[];
       readonly numbers: readonly string[];
       readonly propertyCaches: readonly string[];
+      readonly crossModuleCalls: readonly string[];
     }
   | undefined;
 
 async function allNodeExpectations() {
   if (cachedExpected !== undefined) return cachedExpected;
-  const [elements, intrinsics, numbers, propertyCaches] = await Promise.all([
-    computeNodeSections(elementsSource, "tint-general-elements-"),
-    computeNodeSections(intrinsicsSource, "tint-general-intrinsics-"),
-    computeNodeSections(numbersSource, "tint-general-numbers-"),
-    computeNodeSections(propertyCachesSource, "tint-property-caches-"),
-  ]);
+  const [elements, intrinsics, numbers, propertyCaches, crossModuleCalls] =
+    await Promise.all([
+      computeNodeSections(elementsSource, "tint-general-elements-"),
+      computeNodeSections(intrinsicsSource, "tint-general-intrinsics-"),
+      computeNodeSections(numbersSource, "tint-general-numbers-"),
+      computeNodeSections(propertyCachesSource, "tint-property-caches-"),
+      computeNodeSections(crossModuleCallsSource, "tint-cross-module-calls-", {
+        name: "cross-module-library.mjs",
+        source: crossModuleLibrarySource,
+      }),
+    ]);
   assert.equal(elements.length, 14);
   assert.equal(intrinsics.length, 6);
   assert.equal(numbers.length, 12);
   assert.equal(propertyCaches.length, 23);
-  cachedExpected = { elements, intrinsics, numbers, propertyCaches };
+  assert.equal(crossModuleCalls.length, 11);
+  cachedExpected = {
+    elements,
+    intrinsics,
+    numbers,
+    propertyCaches,
+    crossModuleCalls,
+  };
   return cachedExpected;
 }
 
@@ -2925,6 +3048,19 @@ export async function runGeneralRealmSuiteCase(
       deps: [["node:process", nodeProcessModule]] as [string, string][],
     },
     {
+      name: "cross-module-calls",
+      specifier: "./cross-module-calls.ts",
+      id: "fixture:general-cross-module-calls",
+      text: sectionRunnerModule(
+        crossModuleCallsSource,
+        expected.crossModuleCalls,
+      ),
+      deps: [
+        ["node:process", nodeProcessModule],
+        ["./cross-module-library.mjs", crossModuleLibrary],
+      ] as [string, string][],
+    },
+    {
       name: "buffer-identity",
       specifier: "./buffer-identity.ts",
       id: "fixture:ffi-buffer-identity",
@@ -2965,7 +3101,7 @@ export async function runGeneralRealmSuiteCase(
   const dispatcher = generalImportDispatcher(cases);
   const binary = sharedFixtureImage(
     "general-realm-suite",
-    [dispatcher, ...cases.map((entry) => entry.text)],
+    [dispatcher, crossModuleLibrarySource, ...cases.map((entry) => entry.text)],
     () => {
       let general: readonly string[] | undefined;
       const built = prepareHostedFixture(
@@ -2978,7 +3114,12 @@ export async function runGeneralRealmSuiteCase(
             id,
           ]),
         ],
-        cases.map(({ id, text, deps }) => parseFixtureModule(id, text, deps)),
+        [
+          parseFixtureModule(crossModuleLibrary, crossModuleLibrarySource, []),
+          ...cases.map(({ id, text, deps }) =>
+            parseFixtureModule(id, text, deps),
+          ),
+        ],
         [],
         [
           {
