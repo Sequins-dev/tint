@@ -7,6 +7,7 @@ import {
   nativeIdentityGcWriteSeqOffset,
 } from "@tint/abi/host";
 import {
+  allocOrdinaryObject0,
   bigIntToString,
   builtinFunction,
   builtinProperty,
@@ -26,6 +27,7 @@ import {
   markWebEventTrusted,
   newPromiseCapability,
   numberValue,
+  objectFlagExtensible,
   readGeneralSlot,
   readPropertyValueSlot,
   registeredSymbol,
@@ -949,6 +951,7 @@ export function installNodeEventLoopGlobals(
   const timeoutPrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
+  createObject<ScriptPropertyKey, unknown>(timeoutPrototype);
   const timeoutConstructor = builtinFunction(
     realm.functionPrototype,
     "Timeout",
@@ -1096,6 +1099,7 @@ export function installNodeEventLoopGlobals(
   const immediatePrototype = createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
   );
+  createObject<ScriptPropertyKey, unknown>(immediatePrototype);
   const immediateConstructor = builtinFunction(
     realm.functionPrototype,
     "Immediate",
@@ -1158,6 +1162,7 @@ export function installNodeEventLoopGlobals(
       immediateDispose(receiver),
   );
 
+  const timeoutHandleFlags = objectFlagExtensible | (8 << 9);
   function scheduleTimer(
     kind: TimerKind,
     fnArg: unknown,
@@ -1169,9 +1174,6 @@ export function installNodeEventLoopGlobals(
     const immediate = kind === "immediate";
     const interval = kind === "interval";
     const delay = immediate ? 0 : delayOf(delayArg);
-    const handle = createObject<ScriptPropertyKey, unknown>(
-      immediate ? immediatePrototype : timeoutPrototype,
-    );
     const slot = allocSlot();
     const slab = slabs[slot >>> slabShift];
     if (slab === undefined) throw "NODE_EVENT_LOOP_SLAB";
@@ -1179,7 +1181,20 @@ export function installNodeEventLoopGlobals(
     const id = nextTimerId++;
     const asyncId = realm.agent.nextAsyncId++;
     const triggerAsyncId = realm.agent.executionAsyncId;
-    setTimerTag(handle, slot);
+    const proto = immediate ? immediatePrototype : timeoutPrototype;
+    const handle =
+      slot >= timerTagMin && slot <= timerTagMax
+        ? allocOrdinaryObject0(
+            undefined,
+            proto,
+            timeoutHandleFlags | (slot << timerTagShift),
+            0,
+            undefined,
+            undefined,
+            undefined,
+          )
+        : createObject<ScriptPropertyKey, unknown>(proto);
+    if (slot < timerTagMin || slot > timerTagMax) setTimerTag(handle, slot);
     slab.id[off] = id;
     slab.asyncId[off] = asyncId;
     slab.triggerAsyncId[off] = triggerAsyncId;
