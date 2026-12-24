@@ -12,6 +12,7 @@ import {
 import { parseRegExpFlags } from "@tint/foundation/regexp/syntax";
 import {
   allocOrdinaryObject0,
+  createFastPackedArray3,
   ensureExoticSlots,
   ensureRareSlots,
   exoticSlots,
@@ -231,15 +232,6 @@ function matchArrayFromScratch(
     queueCount: 0,
     queueMode: 0,
   };
-  const result = allocOrdinaryObject0(
-    undefined,
-    realm.arrayPrototype,
-    objectFlagsPackedArray0,
-    0,
-    elements,
-    realm.arrayMethods,
-    undefined,
-  );
   const groups =
     data.program === undefined || data.program.names.length === 0
       ? undefined
@@ -275,26 +267,81 @@ function matchArrayFromScratch(
         );
     }
   }
+  if (pairs === undefined) {
+    const cachedShape = realm.regexpMatchShape;
+    if (cachedShape !== undefined) {
+      return createFastPackedArray3(
+        cachedShape,
+        realm.arrayPrototype,
+        elements,
+        realm.arrayMethods,
+        matchStart,
+        input,
+        groups,
+      );
+    }
+    const result = createFastPackedArray3(
+      undefined,
+      realm.arrayPrototype,
+      elements,
+      realm.arrayMethods,
+      undefined,
+      undefined,
+      undefined,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      result,
+      "index",
+      matchStart,
+      hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      result,
+      "input",
+      input,
+      hooks,
+    );
+    createDataProperty<ScriptPropertyKey, unknown>(
+      result,
+      "groups",
+      groups,
+      hooks,
+    );
+    if (
+      (result.internalFlags & objectFlagDictionary) === 0 &&
+      result.internalShape !== undefined
+    ) {
+      realm.regexpMatchShape = result.internalShape;
+    }
+    return result;
+  }
+  const result = allocOrdinaryObject0(
+    undefined,
+    realm.arrayPrototype,
+    objectFlagsPackedArray0,
+    0,
+    elements,
+    realm.arrayMethods,
+    undefined,
+  );
   const properties = new Map<ScriptPropertyKey, Descriptor<unknown>>();
   properties.set("index", dataDesc(matchStart));
   properties.set("input", dataDesc(input));
   properties.set("groups", dataDesc(groups));
-  if (pairs !== undefined) {
-    const indices = createArrayFromList(
-      pairs,
-      0,
-      realm.arrayPrototype,
-      realm,
-      hooks,
-    );
-    createDataProperty<ScriptPropertyKey, unknown>(
-      indices,
-      "groups",
-      indexGroups,
-      hooks,
-    );
-    properties.set("indices", dataDesc(indices));
-  }
+  const indices = createArrayFromList(
+    pairs,
+    0,
+    realm.arrayPrototype,
+    realm,
+    hooks,
+  );
+  createDataProperty<ScriptPropertyKey, unknown>(
+    indices,
+    "groups",
+    indexGroups,
+    hooks,
+  );
+  properties.set("indices", dataDesc(indices));
   ensureRareSlots<ScriptPropertyKey, unknown>(result).properties = properties;
   return result;
 }

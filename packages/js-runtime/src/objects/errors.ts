@@ -294,6 +294,8 @@ export interface ErrorRealm {
   iteratorResultShape:
     OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
   iteratorResultFlags: number;
+  regexpMatchShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
   cleanArrayIteratorEpoch: number;
   /** Builtins generated calls may perform inline (see intrinsic-functions.ts). */
   readonly intrinsicFunctions: IntrinsicFunctions;
@@ -713,6 +715,7 @@ export function createErrorRealm(
     scriptIteratorHooks: undefined,
     iteratorResultShape: undefined,
     iteratorResultFlags: 0,
+    regexpMatchShape: undefined,
     cleanArrayIteratorEpoch: -1,
     intrinsicFunctions: createIntrinsicFunctions(),
     symbolRegistry,
