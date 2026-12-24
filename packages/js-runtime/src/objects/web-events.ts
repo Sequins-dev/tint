@@ -30,6 +30,7 @@ import {
   writableField,
 } from "../descriptors/index.ts";
 import {
+  allocOrdinaryObject1,
   createConstructorObject,
   createObject,
   defineOwnProperty,
@@ -37,9 +38,11 @@ import {
   exoticSlots,
   getProperty,
   hasProperty,
+  objectFlagDictionary,
   type ObjectCall,
   type ObjectHooks,
   type OrdinaryObject,
+  type OrdinaryPropertyShape,
 } from "./operations.ts";
 import {
   registeredSymbol,
@@ -425,25 +428,40 @@ export function installWebEventIntrinsics(
       hooks,
     );
   }
+  const emptyArgs: readonly unknown[] = [];
   function getter(
     prototype: RealmObject,
     name: string,
     get: ObjectCall<unknown>,
     set?: ObjectCall<unknown>,
   ): void {
+    let setterFn: RealmObject | undefined = undefined;
+    if (set !== undefined) {
+      const setter = set;
+      setterFn = builtinRegisterFunction(
+        realm.functionPrototype,
+        realm,
+        "set " + name,
+        1,
+        setter,
+        (_callee, r, _newTarget, count, first): unknown =>
+          setter(r, count >= 1 ? [first] : emptyArgs),
+        hooks,
+      );
+    }
     builtinAccessor(
       prototype,
       name,
-      builtinFunction(realm.functionPrototype, "get " + name, 0, get, hooks),
-      set === undefined
-        ? undefined
-        : builtinFunction(
-            realm.functionPrototype,
-            "set " + name,
-            1,
-            set,
-            hooks,
-          ),
+      builtinRegisterFunction(
+        realm.functionPrototype,
+        realm,
+        "get " + name,
+        0,
+        get,
+        (_callee, r): unknown => get(r, emptyArgs),
+        hooks,
+      ),
+      setterFn,
       hooks,
     );
   }
@@ -452,18 +470,26 @@ export function installWebEventIntrinsics(
     length: number,
     prototype: RealmObject,
     init: (object: RealmObject, args: readonly unknown[]) => void,
+    alloc?: (parent: RealmObject) => RealmObject,
   ): RealmObject {
-    const result = createConstructorObject<ScriptPropertyKey, unknown>(
+    const result: RealmObject = createConstructorObject<
+      ScriptPropertyKey,
+      unknown
+    >(
       realm.functionPrototype,
       (_receiver, _args): unknown => typeError(),
       (args, newTarget): unknown => {
-        const parent = viewObjectValue(
-          property(objectOf(newTarget), "prototype"),
-          global,
-        );
-        const instance = createObject<ScriptPropertyKey, unknown>(
-          parent ?? prototype,
-        );
+        const parent =
+          newTarget === result
+            ? prototype
+            : (viewObjectValue(
+                property(objectOf(newTarget), "prototype"),
+                global,
+              ) ?? prototype);
+        const instance =
+          alloc !== undefined
+            ? alloc(parent)
+            : createObject<ScriptPropertyKey, unknown>(parent);
         init(instance, args);
         return instance;
       },
@@ -831,6 +857,35 @@ export function installWebEventIntrinsics(
       hooks,
     );
   }
+  let eventIsTrustedShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined = undefined;
+  let eventIsTrustedFlags = 0;
+  let eventIsTrustedSlot0: unknown = undefined;
+  function createEventInstance(parent: RealmObject): RealmObject {
+    const cachedShape = eventIsTrustedShape;
+    if (parent === eventPrototype && cachedShape !== undefined) {
+      return allocOrdinaryObject1(
+        cachedShape,
+        eventPrototype,
+        eventIsTrustedFlags,
+        0,
+        eventIsTrustedSlot0,
+      );
+    }
+    const instance = createObject<ScriptPropertyKey, unknown>(parent);
+    defineIsTrustedOwn(instance);
+    if (
+      parent === eventPrototype &&
+      eventIsTrustedShape === undefined &&
+      (instance.internalFlags & objectFlagDictionary) === 0 &&
+      instance.internalShape !== undefined
+    ) {
+      eventIsTrustedShape = instance.internalShape;
+      eventIsTrustedFlags = instance.internalFlags;
+      eventIsTrustedSlot0 = instance.internalValue0;
+    }
+    return instance;
+  }
   const eventConstructor = constructor(
     "Event",
     1,
@@ -843,8 +898,8 @@ export function installWebEventIntrinsics(
         false,
         false,
       );
-      defineIsTrustedOwn(object);
     },
+    createEventInstance,
   );
   realm.constructors.set("event", eventConstructor);
   realm.prototypes.set("event", eventPrototype);
@@ -1663,9 +1718,8 @@ export function installWebEventIntrinsics(
       unlinkFromSources(object, state);
     else state.isPinned = false;
     if (target(object).listeners.length === 0) return;
-    const abortEvent = createObject<ScriptPropertyKey, unknown>(eventPrototype);
+    const abortEvent = createEventInstance(eventPrototype);
     eventSlots(abortEvent).event = eventRecord("abort", undefined, false, true);
-    defineIsTrustedOwn(abortEvent);
     dispatch(object, abortEvent);
   }
   function abort(
