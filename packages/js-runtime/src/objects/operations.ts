@@ -3178,7 +3178,10 @@ export function hasProperty<Key, Value>(
   while (cursor !== undefined) {
     const method = cursor.internalMethods?.hasProperty;
     if (method !== undefined) return method(cursor, key);
-    if ((cursor.internalFlags & objectFlagDictionary) === 0) {
+    if (
+      (cursor.internalFlags & (objectFlagDictionary | objectFlagArrayData)) ===
+      0
+    ) {
       const shape = cursor.internalShape;
       if (shape !== undefined && shapeKeyIndex<Key, Value>(shape, key) >= 0)
         return true;
@@ -3740,15 +3743,15 @@ export function ordinaryHasOwnProperty<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   key: Key,
 ): boolean {
-  if ((object.internalFlags & objectFlagDictionary) === 0) {
-    const shape = object.internalShape;
-    return shape !== undefined && shapeKeyIndex<Key, Value>(shape, key) >= 0;
-  }
   const elements = readableArrayElements<Key, Value>(object);
   if (elements !== undefined) {
     if (key === elements.keys.lengthKey) return true;
     const index = elements.keys.index(key);
     if (index >= 0) return index < arrayElementCount<Key, Value>(elements);
+  }
+  if ((object.internalFlags & objectFlagDictionary) === 0) {
+    const shape = object.internalShape;
+    return shape !== undefined && shapeKeyIndex<Key, Value>(shape, key) >= 0;
   }
   const properties = object.internalRareSlots?.properties;
   return properties !== undefined && properties.has(key);
@@ -4976,8 +4979,10 @@ export function getProperty<Key, Value>(
           ? hooks.undefinedValue
           : hooks.call(getter, receiver, []);
       }
-      cursor = cursor.prototype;
-      continue;
+      if ((cursor.internalFlags & objectFlagArrayData) === 0) {
+        cursor = cursor.prototype;
+        continue;
+      }
     }
     const elements = readableArrayElements<Key, Value>(cursor);
     if (
@@ -5022,46 +5027,50 @@ export function setProperty<Key, Value>(
       const index =
         shape === undefined ? -1 : shapeKeyIndex<Key, Value>(shape, key);
       if (shape === undefined || index < 0) {
-        cursor = cursor.prototype;
-        continue;
-      }
-      const kind = shape.kinds[index] ?? 0;
-      if ((kind & propertyAccessor) !== 0) {
-        const setter = fastAccessor<Key, Value>(cursor, shape, index).set;
-        if (hooks.sameValue(setter, hooks.undefinedValue))
-          return failPropertyOperation(2, key);
-        hooks.call(setter, receiver.value, [value]);
-        return true;
-      }
-      if ((kind & propertyWritable) === 0) return failPropertyOperation(1, key);
-      // OrdinarySetWithOwnDescriptor on the receiver redefines only [[Value]].
-      if (cursor !== object || receiver.object !== object) break;
-      if ((object.internalFlags & objectFlagContracted) !== 0) {
-        const rare = object.internalRareSlots;
-        const contract =
-          rare === undefined ? undefined : rare.internalPropertyContract;
-        if (contract === undefined) {
-          noteObservedObjectMutation<Key, Value>(object);
-          object.internalFlags &= ~objectFlagContracted;
-          if (shape.uncontractedShape !== undefined) {
-            object.internalShape = shape.uncontractedShape;
-            noteStructureChange<Key, Value>(object);
-          }
-          setFastValue<Key, Value>(object, index, value);
+        if ((cursor.internalFlags & objectFlagArrayData) === 0) {
+          cursor = cursor.prototype;
+          continue;
+        }
+      } else {
+        const kind = shape.kinds[index] ?? 0;
+        if ((kind & propertyAccessor) !== 0) {
+          const setter = fastAccessor<Key, Value>(cursor, shape, index).set;
+          if (hooks.sameValue(setter, hooks.undefinedValue))
+            return failPropertyOperation(2, key);
+          hooks.call(setter, receiver.value, [value]);
           return true;
         }
-        const beforeSetValue = contract.beforeSetValue;
-        if (beforeSetValue === undefined) break;
-        beforeSetValue(key, value);
+        if ((kind & propertyWritable) === 0)
+          return failPropertyOperation(1, key);
+        // OrdinarySetWithOwnDescriptor on the receiver redefines only [[Value]].
+        if (cursor !== object || receiver.object !== object) break;
+        if ((object.internalFlags & objectFlagContracted) !== 0) {
+          const rare = object.internalRareSlots;
+          const contract =
+            rare === undefined ? undefined : rare.internalPropertyContract;
+          if (contract === undefined) {
+            noteObservedObjectMutation<Key, Value>(object);
+            object.internalFlags &= ~objectFlagContracted;
+            if (shape.uncontractedShape !== undefined) {
+              object.internalShape = shape.uncontractedShape;
+              noteStructureChange<Key, Value>(object);
+            }
+            setFastValue<Key, Value>(object, index, value);
+            return true;
+          }
+          const beforeSetValue = contract.beforeSetValue;
+          if (beforeSetValue === undefined) break;
+          beforeSetValue(key, value);
+          setFastValue<Key, Value>(object, index, value);
+          if ((object.internalFlags & objectFlagContractObserved) !== 0)
+            noteObservedObjectMutation<Key, Value>(object);
+          if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
+            propertyEpoch.propertyEpochTick++;
+          return true;
+        }
         setFastValue<Key, Value>(object, index, value);
-        if ((object.internalFlags & objectFlagContractObserved) !== 0)
-          noteObservedObjectMutation<Key, Value>(object);
-        if ((object.internalFlags & objectFlagUsedAsPrototype) !== 0)
-          propertyEpoch.propertyEpochTick++;
         return true;
       }
-      setFastValue<Key, Value>(object, index, value);
-      return true;
     }
     const elements = cursor.internalArrayElements;
     if (
