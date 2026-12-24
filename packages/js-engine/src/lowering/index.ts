@@ -9717,6 +9717,74 @@ function lowerScriptEntry(
     ];
     for (const actual of actuals)
       if (actual !== undefined) operands.push(actual);
+    const callStatement: Statement = returned({
+      ...generated,
+      kind: "call",
+      scriptCall: true,
+      callee: id("$entry"),
+      arguments: operands,
+    });
+    const tryBody: BlockStatement = {
+      ...generated,
+      kind: "block",
+      statements: [callStatement],
+    };
+    const leaveStatement: Statement = {
+      ...generated,
+      kind: "expression",
+      expression: runtimeCall(
+        "leaveScriptCallContext",
+        [realm, id("$previous")],
+        generated,
+      ),
+    };
+    const tryFinalizer: BlockStatement = {
+      ...generated,
+      kind: "block",
+      statements: [leaveStatement],
+    };
+    const tryStatement: Statement = {
+      ...generated,
+      kind: "try",
+      body: tryBody,
+      handler: undefined,
+      finalizer: tryFinalizer,
+    };
+    const fallbackCheck: Statement = {
+      ...generated,
+      kind: "if",
+      test: {
+        ...generated,
+        kind: "binary",
+        operator: "===",
+        left: id("$entry"),
+        right: id("undefined"),
+      },
+      consequent: returned(
+        runtimeCall(
+          count > 2 ? "callWideRegisterObjectValue" : "callRegisterObjectValue",
+          positional,
+          generated,
+        ),
+      ),
+      alternate: undefined,
+    };
+    const fnBody: BlockStatement = {
+      ...generated,
+      kind: "block",
+      statements: [
+        constant(
+          "$entry",
+          runtimeCall("resolveCrossContextEntry", [callee, realm], generated),
+        ),
+        fallbackCheck,
+        constant(
+          "$previous",
+          runtimeCall("enterScriptCallContext", [callee, realm], generated),
+        ),
+        tryStatement,
+      ],
+    };
     return {
       ...generated,
       kind: "function",
@@ -9724,74 +9792,7 @@ function lowerScriptEntry(
       exported: false,
       parameters,
       returnType: named("unknown"),
-      body: {
-        ...generated,
-        kind: "block",
-        statements: [
-          constant(
-            "$entry",
-            runtimeCall("resolveCrossContextEntry", [callee, realm], generated),
-          ),
-          {
-            ...generated,
-            kind: "if",
-            test: {
-              ...generated,
-              kind: "binary",
-              operator: "===",
-              left: id("$entry"),
-              right: id("undefined"),
-            },
-            consequent: returned(
-              runtimeCall(
-                count > 2
-                  ? "callWideRegisterObjectValue"
-                  : "callRegisterObjectValue",
-                positional,
-                generated,
-              ),
-            ),
-            alternate: undefined,
-          },
-          constant(
-            "$previous",
-            runtimeCall("enterScriptCallContext", [callee, realm], generated),
-          ),
-          {
-            ...generated,
-            kind: "try",
-            body: {
-              ...generated,
-              kind: "block",
-              statements: [
-                returned({
-                  ...generated,
-                  kind: "call",
-                  scriptCall: true,
-                  callee: id("$entry"),
-                  arguments: operands,
-                }),
-              ],
-            },
-            handler: undefined,
-            finalizer: {
-              ...generated,
-              kind: "block",
-              statements: [
-                {
-                  ...generated,
-                  kind: "expression",
-                  expression: runtimeCall(
-                    "leaveScriptCallContext",
-                    [realm, id("$previous")],
-                    generated,
-                  ),
-                },
-              ],
-            },
-          },
-        ],
-      },
+      body: fnBody,
     };
   }
   /** `evaluated`, when given, holds `args` already evaluated in order (no

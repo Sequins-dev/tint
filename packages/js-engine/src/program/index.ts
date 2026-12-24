@@ -2343,7 +2343,7 @@ function fromGeneral(
 
 /** Most parameters a typed export's view takes positionally
  * (ObjectWideRegisterCall). */
-const typedExportRegisters = 6;
+const typedExportRegisters: number = 6;
 
 /** The general view of a typed export: `body`, over the actuals `a0`, `a1`, …,
  * in the narrowest register call form holding `arity` parameters. */
