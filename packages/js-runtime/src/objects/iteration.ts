@@ -1,4 +1,10 @@
-import { scriptBoolean } from "./values.ts";
+import {
+  callRegisterObjectValue,
+  scriptBoolean,
+  viewObjectValue,
+  getObjectValueProperty,
+  callObjectValue,
+} from "./values.ts";
 import {
   getIteratorFromMethod,
   iteratorStep,
@@ -8,18 +14,19 @@ import {
   type IteratorHooks,
   type IteratorStep,
 } from "../iterators/index.ts";
+import { arrayElementCount, readArrayElement } from "./array-elements.ts";
 import {
   createDataProperty,
   defineOwnProperty,
+  exoticSlots,
+  getOwnProperty,
+  getProperty,
+  propertyEpoch,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
 import { createArrayFromList } from "./array-like.ts";
-import {
-  viewObjectValue,
-  getObjectValueProperty,
-  callObjectValue,
-} from "./values.ts";
+import { createArrayIterator } from "./iterator-intrinsics.ts";
 import { isCallableObject } from "./call.ts";
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import {
@@ -30,8 +37,11 @@ import {
 } from "./errors.ts";
 
 export interface ScriptIterator {
-  readonly record: IteratorRecord<unknown>;
+  record: IteratorRecord<unknown>;
   readonly hooks: IteratorHooks<unknown>;
+  packedArray: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  packedIndex: number;
+  realm: ErrorRealm | undefined;
 }
 /** Validate a receiver before arguments, without observing its next property. */
 export function getScriptIteratorUnstarted(
@@ -45,6 +55,9 @@ export function getScriptIteratorUnstarted(
   return {
     record: { iterator: value, nextMethod: undefined, done: false },
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 /** Capture a direct iterator without consulting its iterable method. */
@@ -63,6 +76,9 @@ export function getScriptIteratorDirect(
       done: false,
     },
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 /** Callback validation precedes GetIteratorDirect and closes on failure. */
@@ -90,6 +106,9 @@ export function getScriptCallbackIterator(
       done: false,
     },
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 
@@ -97,7 +116,11 @@ export function createScriptIteratorHooks(
   realm: ErrorRealm,
   objectHooks: ObjectHooks<unknown>,
 ): IteratorHooks<unknown> {
-  return {
+  const cached = realm.scriptIteratorHooks;
+  if (cached !== undefined && objectHooks === realm.objectHooks) {
+    return cached;
+  }
+  const built: IteratorHooks<unknown> = {
     undefinedValue: undefined,
     get: (object, key): unknown => {
       const result = getObjectValueProperty(object, key, objectHooks, realm);
@@ -116,6 +139,15 @@ export function createScriptIteratorHooks(
       return result.value;
     },
     call: (method, receiver, args): unknown => {
+      if (args.length === 0)
+        return callRegisterObjectValue(
+          realm,
+          0,
+          method,
+          receiver,
+          undefined,
+          undefined,
+        );
       const result = callObjectValue(
         method,
         receiver,
@@ -140,13 +172,101 @@ export function createScriptIteratorHooks(
       rejectEngineAbort(realm, error);
     },
   };
+  if (objectHooks === realm.objectHooks) {
+    realm.scriptIteratorHooks = built;
+  }
+  return built;
 }
+
+function isCleanArrayIterator(realm: ErrorRealm): boolean {
+  const arrayValues = realm.arrayValues;
+  const arrayIteratorNext = realm.arrayIteratorNext;
+  if (arrayValues === undefined || arrayIteratorNext === undefined)
+    return false;
+  const epoch = propertyEpoch.propertyEpochTick;
+  if (realm.cleanArrayIteratorEpoch === epoch) return true;
+  const arrProto = realm.arrayPrototype;
+  const arrIterProto = realm.arrayIteratorPrototype;
+  const iterProto = realm.iteratorPrototype;
+  const objProto = realm.objectPrototype;
+  if (
+    arrProto.prototype !== objProto ||
+    arrIterProto.prototype !== iterProto ||
+    iterProto.prototype !== objProto
+  ) {
+    return false;
+  }
+  const iterKey = wellKnownSymbol(realm.symbolRegistry, "iterator");
+  const iterDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+    arrProto,
+    iterKey,
+  );
+  if (
+    iterDesc === undefined ||
+    iterDesc.accessor ||
+    iterDesc.value !== arrayValues
+  )
+    return false;
+  const nextDesc = getOwnProperty<ScriptPropertyKey, unknown>(
+    arrIterProto,
+    "next",
+  );
+  if (
+    nextDesc === undefined ||
+    nextDesc.accessor ||
+    nextDesc.value !== arrayIteratorNext
+  )
+    return false;
+  if (
+    getOwnProperty<ScriptPropertyKey, unknown>(arrIterProto, "return") !==
+      undefined ||
+    getOwnProperty<ScriptPropertyKey, unknown>(iterProto, "return") !==
+      undefined ||
+    getOwnProperty<ScriptPropertyKey, unknown>(objProto, "return") !== undefined
+  ) {
+    return false;
+  }
+  realm.cleanArrayIteratorEpoch = epoch;
+  return true;
+}
+
+export function materializePackedArrayIterator(iterator: ScriptIterator): void {
+  const array = iterator.packedArray;
+  const realm = iterator.realm;
+  if (array === undefined || realm === undefined) return;
+  const iterObj = createArrayIterator(array, "value", realm);
+  const state = exoticSlots(iterObj).internalArrayIteratorData;
+  if (state !== undefined) state.index = iterator.packedIndex ?? 0;
+  iterator.record = {
+    iterator: iterObj,
+    nextMethod: iterator.hooks.get(iterObj, "next"),
+    done: false,
+  };
+  iterator.packedArray = undefined;
+}
+
 export function getScriptIterator(
   value: unknown,
   realm: ErrorRealm,
   objectHooks: ObjectHooks<unknown>,
 ): ScriptIterator {
   const hooks = createScriptIteratorHooks(realm, objectHooks);
+  const obj = viewObjectValue(value, realm.objectPrototype);
+  if (
+    obj !== undefined &&
+    obj.internalArrayElements !== undefined &&
+    obj.prototype === realm.arrayPrototype &&
+    obj.internalRareSlots?.properties === undefined &&
+    isCleanArrayIterator(realm)
+  ) {
+    return {
+      record: { iterator: undefined, nextMethod: undefined, done: false },
+      hooks,
+      packedArray: obj,
+      packedIndex: 0,
+      realm,
+    };
+  }
   const method = getObjectValueProperty(
     value,
     wellKnownSymbol(realm.symbolRegistry, "iterator"),
@@ -163,6 +283,9 @@ export function getScriptIterator(
   return {
     record: getIteratorFromMethod<unknown>(value, method.value, hooks),
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 /** GetIteratorFlattenable accepts direct iterator objects as well as iterables. */
@@ -195,6 +318,9 @@ export function getScriptIteratorFlattenable(
     return {
       record: getIteratorFromMethod<unknown>(value, method.value, hooks),
       hooks,
+      packedArray: undefined,
+      packedIndex: 0,
+      realm: undefined,
     };
   if (!hooks.isObject(value))
     throw createRuntimeError(realm, "type", "Iterator must be an object");
@@ -205,17 +331,61 @@ export function getScriptIteratorFlattenable(
       done: false,
     },
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 export function stepScriptIterator(
   iterator: ScriptIterator,
 ): IteratorStep<unknown> {
   if (iterator.record.done) return { done: true, value: undefined };
+  const array = iterator.packedArray;
+  if (array !== undefined) {
+    const elements = array.internalArrayElements;
+    const idx = iterator.packedIndex ?? 0;
+    if (
+      elements !== undefined &&
+      elements.length ===
+        arrayElementCount<ScriptPropertyKey, unknown>(elements)
+    ) {
+      if (idx >= elements.length) {
+        iterator.record.done = true;
+        iterator.packedArray = undefined;
+        return { done: true, value: undefined };
+      }
+      iterator.packedIndex = idx + 1;
+      return {
+        done: false,
+        value: readArrayElement<ScriptPropertyKey, unknown>(elements, idx),
+      };
+    }
+    materializePackedArrayIterator(iterator);
+  }
   return iteratorStepValue<unknown>(iterator.record, iterator.hooks);
 }
 export function skipScriptIterator(iterator: ScriptIterator): void {
-  if (!iterator.record.done)
-    iteratorStep<unknown>(iterator.record, iterator.hooks);
+  if (iterator.record.done) return;
+  const array = iterator.packedArray;
+  if (array !== undefined) {
+    const elements = array.internalArrayElements;
+    const idx = iterator.packedIndex ?? 0;
+    if (
+      elements !== undefined &&
+      elements.length ===
+        arrayElementCount<ScriptPropertyKey, unknown>(elements)
+    ) {
+      if (idx >= elements.length) {
+        iterator.record.done = true;
+        iterator.packedArray = undefined;
+      } else {
+        iterator.packedIndex = idx + 1;
+      }
+      return;
+    }
+    materializePackedArrayIterator(iterator);
+  }
+  iteratorStep<unknown>(iterator.record, iterator.hooks);
 }
 /** Consume the remaining values into a fresh array. The enclosing syntax owns
  * IteratorClose if creating a property completes abruptly. */
@@ -248,6 +418,14 @@ export function closeScriptIterator(
 ): void {
   if (iterator.record.done) return;
   iterator.record.done = true;
+  if (iterator.packedArray !== undefined) {
+    const realm = iterator.realm;
+    if (realm !== undefined && isCleanArrayIterator(realm)) {
+      iterator.packedArray = undefined;
+      return;
+    }
+    materializePackedArrayIterator(iterator);
+  }
   iteratorClose<unknown>(iterator.record, throwing, iterator.hooks);
 }
 

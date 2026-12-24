@@ -69,5 +69,8 @@ export function getScriptSetKeys(
   return {
     record: getIteratorFromMethod<unknown>(record.object, record.keys, hooks),
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }

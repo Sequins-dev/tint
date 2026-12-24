@@ -16,6 +16,7 @@ import {
 } from "./regexp-legacy-state.ts";
 import { getFunctionRealm } from "./function-realms.ts";
 import type { PromiseRecord } from "../promises/index.ts";
+import type { IteratorHooks } from "../iterators/index.ts";
 import { getScriptIterator, collectScriptIterator } from "./iteration.ts";
 import {
   activeExecutionFrames,
@@ -289,6 +290,11 @@ export interface ErrorRealm {
   arrayValues: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   arrayIteratorNext: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   typedArrayValues: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  scriptIteratorHooks: IteratorHooks<unknown> | undefined;
+  iteratorResultShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
+  iteratorResultFlags: number;
+  cleanArrayIteratorEpoch: number;
   /** Builtins generated calls may perform inline (see intrinsic-functions.ts). */
   readonly intrinsicFunctions: IntrinsicFunctions;
   readonly symbolRegistry: SymbolRegistry;
@@ -704,6 +710,10 @@ export function createErrorRealm(
     arrayValues: undefined,
     arrayIteratorNext: undefined,
     typedArrayValues: undefined,
+    scriptIteratorHooks: undefined,
+    iteratorResultShape: undefined,
+    iteratorResultFlags: 0,
+    cleanArrayIteratorEpoch: -1,
     intrinsicFunctions: createIntrinsicFunctions(),
     symbolRegistry,
     intlFallbackSymbol: createSymbolValue("IntlLegacyConstructedSymbol"),

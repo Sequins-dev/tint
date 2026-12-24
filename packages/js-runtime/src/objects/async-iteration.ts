@@ -9,6 +9,7 @@ import { createResolvingFunctions } from "../promises/index.ts";
 import {
   createScriptIteratorHooks,
   getScriptIterator,
+  materializePackedArrayIterator,
   type ScriptIterator,
 } from "./iteration.ts";
 import {
@@ -48,12 +49,16 @@ export function getScriptAsyncIterator(
   if (method.error !== "none") throw createRuntimeError(realm, "type");
   if (method.value === undefined || method.value === null) {
     const sync = getScriptIterator(value, realm, objectHooks);
+    materializePackedArrayIterator(sync);
     return createAsyncFromSyncIterator(sync.record, realm, objectHooks);
   }
   const hooks = createScriptIteratorHooks(realm, objectHooks);
   return {
     record: getIteratorFromMethod<unknown>(value, method.value, hooks),
     hooks,
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 
@@ -78,6 +83,9 @@ export function createAsyncFromSyncIterator(
       done: false,
     },
     hooks: createScriptIteratorHooks(realm, objectHooks),
+    packedArray: undefined,
+    packedIndex: 0,
+    realm: undefined,
   };
 }
 
