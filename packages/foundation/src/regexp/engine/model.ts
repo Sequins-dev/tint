@@ -114,6 +114,18 @@ export type Instruction =
       readonly negative: boolean;
       readonly next: number;
     };
+/** Flat Uint32Array bytecode for non-unicode, case-sensitive forward patterns.
+ * Fixed stride = 6 uint32s per instruction; jump targets are pre-multiplied by 6. */
+export interface FastRegExpCode {
+  readonly code: Uint32Array;
+  readonly entryIp: number;
+  readonly asciiData: Uint8Array;
+  readonly classInstructions: readonly Instruction[];
+  readonly literals: readonly string[];
+  readonly clearCaptures: Uint32Array;
+  readonly repeatFirstChar: Uint32Array;
+  readonly repeatFlags: Uint8Array;
+}
 /** Ordered control-flow program; addresses are instruction indices, not host pointers. */
 export interface RegExpProgram {
   readonly instructions: readonly Instruction[];
@@ -127,6 +139,7 @@ export interface RegExpProgram {
   readonly firstAsciiClass: Uint8Array | undefined;
   readonly requiredChar: string;
   readonly minMatchLength: number;
+  readonly fast: FastRegExpCode | undefined;
 }
 export interface CaptureRange {
   readonly start: number;

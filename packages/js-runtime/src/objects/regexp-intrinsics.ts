@@ -28,6 +28,7 @@ import {
   initializeRegExpObject,
   executeRegExpObject,
   regexpExec,
+  regexpTest,
   setRegExpLastIndex,
 } from "./regexp-runtime.ts";
 /** IsRegExp observes @@match before inspecting the internal brand. */
@@ -300,14 +301,12 @@ export function installRegExpIntrinsics(
       (receiver, args): unknown => {
         const object = requireObject(receiver),
           input = regexpString(args[0], realm, hooks);
-        const result = regexpExec(object, input, realm, hooks);
-        return result !== null;
+        return regexpTest(object, input, realm, hooks);
       },
       (_callee, receiver, _newTarget, count, first, _second): unknown => {
         const object = requireObject(receiver),
           input = regexpString(count >= 1 ? first : undefined, realm, hooks);
-        const result = regexpExec(object, input, realm, hooks);
-        return result !== null;
+        return regexpTest(object, input, realm, hooks);
       },
       hooks,
     ),

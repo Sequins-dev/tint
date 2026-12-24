@@ -417,7 +417,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   // adds one list anchor.
   // Native Web `Headers` state (`WebHeadersState.keys`, `values`, `setCookies`,
   // `WebHeadersIteratorState.cachedKeys`, `cachedValues`) adds five list anchors.
-  assert.equal(census.value.anchors.length, 162);
+  // Flat RegExp fast bytecode (`FastRegExpCode.classInstructions`, `literals`)
+  // adds two list anchors.
+  assert.equal(census.value.anchors.length, 164);
   assert.equal(census.value.collections.length, 68);
   assert.deepEqual(
     ["list", "set", "map"].map(
