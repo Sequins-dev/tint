@@ -1,22 +1,3 @@
-type HeadersInit =
-  Headers | Iterable<readonly string[]> | Record<string, string>;
-declare class Headers implements Iterable<[string, string]> {
-  constructor(init?: HeadersInit);
-  append(name: string, value: string): void;
-  set(name: string, value: string): void;
-  delete(name: string): void;
-  get(name: string): string | null;
-  getSetCookie(): string[];
-  has(name: string): boolean;
-  entries(): IterableIterator<[string, string]>;
-  keys(): IterableIterator<string>;
-  values(): IterableIterator<string>;
-  forEach(
-    fn: (value: string, key: string, parent: Headers) => void,
-    receiver?: unknown,
-  ): void;
-  [Symbol.iterator](): IterableIterator<[string, string]>;
-}
 type BlobPart = Blob | ArrayBuffer | ArrayBufferView | string;
 declare class Blob {
   constructor(

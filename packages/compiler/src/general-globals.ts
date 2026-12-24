@@ -50,7 +50,6 @@ export const streamGlobals: readonly string[] = [
 
 export const networkGlobals: readonly string[] = [
   "fetch",
-  "Headers",
   "Request",
   "Response",
   "WebSocket",

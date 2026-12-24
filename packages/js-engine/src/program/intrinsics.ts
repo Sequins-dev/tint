@@ -29,6 +29,7 @@ export const intrinsicInstallers: readonly string[] = [
   "installWebEventIntrinsics",
   "installStructuredClone",
   "installURLIntrinsics",
+  "installWebHeadersIntrinsics",
   "installObjectIntrinsics",
   "installFunctionIntrinsics",
   "installEvalIntrinsic",
@@ -159,6 +160,7 @@ const byGlobal: ReadonlyMap<string, readonly string[]> = stringListMap([
   },
   { key: "URL", value: ["installURLIntrinsics"] },
   { key: "URLSearchParams", value: ["installURLIntrinsics"] },
+  { key: "Headers", value: ["installWebHeadersIntrinsics"] },
   { key: "Atomics", value: ["installAtomicsIntrinsics"] },
   {
     key: "DataView",

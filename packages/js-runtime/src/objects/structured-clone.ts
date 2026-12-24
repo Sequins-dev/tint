@@ -292,6 +292,8 @@ function unsupportedObject(object: ScriptObject): boolean {
     exotic.internalProxyData !== undefined ||
     exotic.internalURL !== undefined ||
     exotic.internalURLParameters !== undefined ||
+    exotic.internalHeaders !== undefined ||
+    exotic.internalHeadersIterator !== undefined ||
     exotic.internalWeakData !== undefined ||
     exotic.internalGeneratorData !== undefined ||
     exotic.internalAsyncGeneratorData !== undefined ||
