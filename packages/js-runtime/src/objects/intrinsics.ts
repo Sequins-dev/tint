@@ -8,6 +8,7 @@ import {
   type ObjectHooks,
   type ObjectCall,
   type ObjectRegisterCall,
+  type ObjectWideRegisterCall,
 } from "./operations.ts";
 
 /** Standard non-enumerable intrinsic property on an embedding-owned object. */
@@ -83,6 +84,7 @@ export function builtinRegisterFunction(
   implementation: ObjectCall<unknown>,
   invoke: ObjectRegisterCall<unknown>,
   hooks: ObjectHooks<unknown>,
+  invokeWide?: ObjectWideRegisterCall<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const fn = builtinFunction(prototype, name, length, implementation, hooks);
   fn.internalRegisterCall = {
@@ -91,7 +93,7 @@ export function builtinRegisterFunction(
     callerPolicy: "opaque",
     constructible: false,
     invoke,
-    invokeWide: undefined,
+    invokeWide,
     scriptInvoke: undefined,
     forwardingTag: 0,
   };
