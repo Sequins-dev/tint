@@ -338,6 +338,7 @@ export function installURLIntrinsics(
     if (url === undefined) return;
     const serialized = serializeParameters(state.pairs);
     url.data.query = serialized === "" ? undefined : serialized;
+    url.data.cachedHref = undefined;
   }
   function initParameters(value: unknown): URLParameter[] {
     if (value === undefined) return [];
@@ -487,8 +488,10 @@ export function installURLIntrinsics(
     (r, a): unknown => {
       const data = urlState(r).data,
         value = string(a[0]);
-      if (credentials(data))
+      if (credentials(data)) {
         data.username = urlEncode(value, userInfoEncodeSet);
+        data.cachedHref = undefined;
+      }
       return undefined;
     },
   );
@@ -499,8 +502,10 @@ export function installURLIntrinsics(
     (r, a): unknown => {
       const data = urlState(r).data,
         value = string(a[0]);
-      if (credentials(data))
+      if (credentials(data)) {
         data.password = urlEncode(value, userInfoEncodeSet);
+        data.cachedHref = undefined;
+      }
       return undefined;
     },
   );
@@ -548,8 +553,10 @@ export function installURLIntrinsics(
       const data = urlState(r).data,
         raw = string(a[0]);
       if (credentials(data)) {
-        if (raw === "") data.port = "";
-        else {
+        if (raw === "") {
+          data.port = "";
+          data.cachedHref = undefined;
+        } else {
           const value = stripURLTabs(raw);
           if (value !== "") setPort(data, value);
         }
@@ -574,6 +581,7 @@ export function installURLIntrinsics(
                 value.startsWith("/") ? value : "/" + value,
                 data.scheme === "file",
               );
+        data.cachedHref = undefined;
       }
       return undefined;
     },
