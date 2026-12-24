@@ -2874,7 +2874,7 @@ function failures() {
   return results.join(" ");
 }
 function traces() {
-  function outer() { return trace(); }
+  function outer() { const s = trace(); return s; }
   const names = outer().split("\\n").map((line) => /at (?:Module\\.)?([A-Za-z]+)/.exec(line)).filter((match) => match !== null).map((match) => match[1]);
   return names.slice(0, 3).join(" ");
 }
