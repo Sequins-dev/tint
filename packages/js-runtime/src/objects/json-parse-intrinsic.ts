@@ -16,7 +16,11 @@ import {
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
-import { builtinFunction, builtinProperty } from "./intrinsics.ts";
+import {
+  builtinFunction,
+  builtinProperty,
+  builtinRegisterFunction,
+} from "./intrinsics.ts";
 import {
   wellKnownSymbol,
   scriptPropertyKeyOrder,
@@ -116,11 +120,19 @@ export function installJSONParseMethod(
   builtinProperty(
     json,
     "parse",
-    builtinFunction(
+    builtinRegisterFunction(
       realm.functionPrototype,
+      realm,
       "parse",
       2,
       (receiver, args): unknown => parseJSON(args[0], args[1], realm, hooks),
+      (_callee, _receiver, _newTarget, count, first, second): unknown =>
+        parseJSON(
+          count > 0 ? first : undefined,
+          count > 1 ? second : undefined,
+          realm,
+          hooks,
+        ),
       hooks,
     ),
     true,
