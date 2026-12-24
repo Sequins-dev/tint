@@ -1918,6 +1918,30 @@ export function callRegisterObjectValue(
       }
     }
   }
+  const scriptInvoke = entry?.scriptInvoke;
+  if (entry !== undefined && scriptInvoke !== undefined) {
+    const runScript = realm.agent.invokeScriptEntry;
+    if (runScript !== undefined) {
+      if (
+        object.internalRareSlots?.internalExecutionContext === undefined ||
+        (active !== undefined &&
+          active.realm === entry.context.realm &&
+          active.scriptOrModule === entry.context.scriptOrModule)
+      )
+        return runScript(scriptInvoke, value, receiver, count, first, second);
+      const agent = entry.context.realm.agent;
+      const previous = agent.activeContext;
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = entry.context;
+      try {
+        return runScript(scriptInvoke, value, receiver, count, first, second);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = previous;
+      }
+    }
+  }
   const args: readonly unknown[] =
     count === 0 ? [] : count === 1 ? [first] : [first, second];
   const result = callObject<ScriptPropertyKey, unknown>(
@@ -1991,6 +2015,53 @@ export function callWideRegisterObjectValue(
           value,
           receiver,
           undefined,
+          count,
+          first,
+          second,
+          third,
+          fourth,
+          fifth,
+          sixth,
+        );
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = previous;
+      }
+    }
+  }
+  const scriptInvoke = entry?.scriptInvoke;
+  if (entry !== undefined && scriptInvoke !== undefined) {
+    const runScript = realm.agent.invokeWideScriptEntry;
+    if (runScript !== undefined) {
+      if (
+        object.internalRareSlots?.internalExecutionContext === undefined ||
+        (active !== undefined &&
+          active.realm === entry.context.realm &&
+          active.scriptOrModule === entry.context.scriptOrModule)
+      ) {
+        return runScript(
+          scriptInvoke,
+          value,
+          receiver,
+          count,
+          first,
+          second,
+          third,
+          fourth,
+          fifth,
+          sixth,
+        );
+      }
+      const agent = entry.context.realm.agent;
+      const previous = agent.activeContext;
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = entry.context;
+      try {
+        return runScript(
+          scriptInvoke,
+          value,
+          receiver,
           count,
           first,
           second,

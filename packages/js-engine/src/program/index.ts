@@ -1548,6 +1548,7 @@ function lowerGeneralProgram(
     channelsIndex,
     typedEventLoopEntry,
     typedStartVoid,
+    options.nativeScriptCalls === true,
   );
   const parsed = parseModule(createSourceTextView(text));
   if (!parsed.ok)
@@ -1559,6 +1560,53 @@ function lowerGeneralProgram(
         " at " +
         String(parsed.error.start),
     };
+  const hostModule: Module =
+    options.nativeScriptCalls === true
+      ? rewriteModule(parsed.value, {
+          expression: (mapped: Expression): Expression => {
+            if (mapped.kind === "call") {
+              const callee = mapped.callee;
+              if (
+                callee.kind === "identifier" &&
+                callee.name === "__tintScriptCall"
+              ) {
+                const entryArg = mapped.arguments[0];
+                const calleeArg = mapped.arguments[1];
+                const receiverArg = mapped.arguments[2];
+                if (
+                  entryArg === undefined ||
+                  calleeArg === undefined ||
+                  receiverArg === undefined
+                )
+                  throw "HOST_SCRIPT_CALL_INVARIANT";
+                const undef: Expression = {
+                  kind: "identifier",
+                  name: "undefined",
+                  start: mapped.start,
+                  end: mapped.end,
+                };
+                const callArgs: Expression[] = [
+                  calleeArg,
+                  receiverArg,
+                  undef,
+                  undef,
+                ];
+                for (let i = 3; i < mapped.arguments.length; i++) {
+                  const arg = mapped.arguments[i];
+                  if (arg !== undefined) callArgs.push(arg);
+                }
+                return {
+                  ...mapped,
+                  callee: entryArg,
+                  scriptCall: true,
+                  arguments: callArgs,
+                };
+              }
+            }
+            return mapped;
+          },
+        })
+      : parsed.value;
   const hostDependencies = stringMap([
     { key: "objects", value: runtime.objects },
     { key: "modules", value: runtime.modules },
@@ -1864,7 +1912,7 @@ function lowerGeneralProgram(
     hostDependencies.set("views", viewsId);
   generated.push({
     id: hostId,
-    module: parsed.value,
+    module: hostModule,
     dependencies: hostDependencies,
   });
   const records = request.records ?? [];
@@ -2539,6 +2587,7 @@ function generalHostSource(
   channelsIndex: number = -1,
   typedEventLoopEntry: boolean = false,
   typedStartVoid: boolean = false,
+  nativeScriptCalls: boolean = false,
 ): string {
   let installs = "";
   let installedWeakStorage = false;
@@ -3549,7 +3598,7 @@ export function $tintCallUnit(${signature}):number {
  }`;
   return `${imports}import {createGlobalEnvironment,type GlobalEnvironment} from "global";
 import {createSyntheticModule,setSyntheticModuleExport,loadRequestedModules,finishLoadingImportedModule,finishCustomizedDynamicImport,linkModule,evaluateModule,settledModulePromise,getModuleNamespace,type ModuleRecord,type ModuleRequest,type ModuleReferrer,type ModuleLoadPayload} from "modules";
-import {createObject,createCallableObject,createTypedExportFunction,createWideTypedExportFunction,createDataProperty,builtinProperty,wellKnownSymbol,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord} from "objects";
+import {createObject,createCallableObject,createTypedExportFunction,createWideTypedExportFunction,createDataProperty,builtinProperty,wellKnownSymbol,programRealmCore,installProgramObjectIntrinsics,createRuntimeError,createUnhandledRejectionError,formatUncaughtError,isEngineAbort,isUnsupportedExecutionAbort,rejectEngineAbort,getProperty,callObjectValue,stringValue,drainScriptJobs,installGlobalProperties,createRecordView,typedRecordOf,viewObjectValue${lazyPreludeImports},${programInstallers.join(",")}${evalObjectImports},type ErrorRealm,type ScriptPropertyKey,type ObjectHooks,type OrdinaryObject,type PromiseRecord${nativeScriptCalls ? ",type ObjectScriptCall" : ""}} from "objects";
 ${output ? 'import {write as writeOutput} from "output";' : ""}
 ${capabilityImports}${eventImports}
 ${moduleHooksImport}
@@ -3559,7 +3608,27 @@ ${nodeVmImport}
 ${scriptServiceImport}
 ${evalImports}${write}${sharedScriptService}
 function rejectArgument(realm:ErrorRealm):never{throw createRuntimeError(realm,"type");}
-function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{
+${
+  nativeScriptCalls
+    ? `function $invokeScriptEntry(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,count:number,a0:unknown,a1:unknown):unknown{
+ if(count===0)return __tintScriptCall(entry,callee,receiver);
+ if(count===1)return __tintScriptCall(entry,callee,receiver,a0);
+ return __tintScriptCall(entry,callee,receiver,a0,a1);
+}
+function $invokeWideScriptEntry(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,count:number,a0:unknown,a1:unknown,a2:unknown,a3:unknown,a4:unknown,a5:unknown):unknown{
+ if(count<=2){
+  if(count===0)return __tintScriptCall(entry,callee,receiver);
+  if(count===1)return __tintScriptCall(entry,callee,receiver,a0);
+  return __tintScriptCall(entry,callee,receiver,a0,a1);
+ }
+ if(count===3)return __tintScriptCall(entry,callee,receiver,a0,a1,a2);
+ if(count===4)return __tintScriptCall(entry,callee,receiver,a0,a1,a2,a3);
+ if(count===5)return __tintScriptCall(entry,callee,receiver,a0,a1,a2,a3,a4);
+ return __tintScriptCall(entry,callee,receiver,a0,a1,a2,a3,a4,a5);
+}
+`
+    : ""
+}function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{
  try{const converted=stringValue(value,hooks,realm);if(converted.error==="none")return converted.value;}catch(error){}
  return "<unprintable value>";
 }
@@ -3570,7 +3639,7 @@ let current:ProgramRealm|undefined=undefined;
 export function programRealm():ProgramRealm{
  if(current!==undefined)return current;
  const core=programRealmCore(${workers === undefined ? "" : "true"}),object=core.object,hooks=core.hooks,realm=core.realm;
- realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;
+ realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;${nativeScriptCalls ? "\n realm.agent.invokeScriptEntry=$invokeScriptEntry;\n realm.agent.invokeWideScriptEntry=$invokeWideScriptEntry;" : ""}
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
 ${installs}${evalSetup} const consoleProto=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);

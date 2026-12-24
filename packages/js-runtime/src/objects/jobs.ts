@@ -16,6 +16,7 @@ import {
   createScriptPropertyStubCache,
   type ObjectExecutionContext,
   type ObjectRegisterEntry,
+  type ObjectScriptCall,
   type OrdinaryObject,
   type ScriptPropertyStubCache,
 } from "./operations.ts";
@@ -186,6 +187,34 @@ export interface ScriptAgent {
   nextObjectIdentity: number;
   /** Bounded map from ScriptRecord identity to script origin metadata for stack traces. */
   readonly scriptOrigins: Map<unknown, ScriptOrigin>;
+  /** Native script-entry invokers installed by the program host on architectures
+   * with compiled script entries (e.g. aarch64), allowing runtime callbacks
+   * (Promises, EventEmitter, EventTarget, Array methods, Function.call/apply)
+   * to enter compiled script entries directly without allocating argument lists. */
+  invokeScriptEntry:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        count: number,
+        first: unknown,
+        second: unknown,
+      ) => unknown)
+    | undefined;
+  invokeWideScriptEntry:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        count: number,
+        first: unknown,
+        second: unknown,
+        third: unknown,
+        fourth: unknown,
+        fifth: unknown,
+        sixth: unknown,
+      ) => unknown)
+    | undefined;
   readonly jobs: ScriptJobQueue;
 }
 /** Reusable caller-reflection frame. Frames form a chain from the agent's
@@ -270,6 +299,8 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     moduleAsyncEvaluationCount: 0,
     nextObjectIdentity: 1,
     scriptOrigins: new Map<unknown, ScriptOrigin>(),
+    invokeScriptEntry: undefined,
+    invokeWideScriptEntry: undefined,
     jobs: {
       head: undefined,
       tail: undefined,
