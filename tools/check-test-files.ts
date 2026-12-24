@@ -162,6 +162,7 @@ export function parseCheckTestShard(value: string): CheckTestShard {
  * rebuilding the same full-realm image independently on every shard runner. */
 const sharedFixtureGroups: readonly (readonly string[])[] = [
   [
+    "tools/native-general-cross-module-calls.test.ts",
     "tools/native-general-elements.test.ts",
     "tools/native-general-intrinsics.test.ts",
     "tools/native-general-numbers.test.ts",

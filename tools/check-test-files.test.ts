@@ -143,6 +143,7 @@ test("shards keep shared-image suites on the same shard", () => {
   const { native } = classifiedCheckTests();
   const groups = [
     [
+      "tools/native-general-cross-module-calls.test.ts",
       "tools/native-general-elements.test.ts",
       "tools/native-general-intrinsics.test.ts",
       "tools/native-general-numbers.test.ts",

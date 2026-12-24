@@ -558,6 +558,10 @@ export interface ObjectRegisterEntry<Value> {
   forwardingTag: number;
   readonly invoke: ObjectRegisterCall<Value> | undefined;
   readonly invokeWide: ObjectWideRegisterCall<Value> | undefined;
+  /** Whether a call keeps its caller's Script or module (typed exports): any
+   * active context of the callee's realm runs `invoke` as is, and a call from
+   * another realm takes the list path, which enters the callee's realm. */
+  readonly keepsCallerScript: boolean;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |

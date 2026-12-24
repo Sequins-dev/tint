@@ -96,6 +96,7 @@ export function builtinRegisterFunction(
     invokeWide,
     scriptInvoke: undefined,
     forwardingTag: 0,
+    keepsCallerScript: false,
   };
   return fn;
 }

@@ -1400,6 +1400,79 @@ test("register calls select the callee Script and realm and restore the caller o
   assert.equal(a.realm.agent.activeContext, undefined);
 });
 
+test("typed export views keep the caller's Script and enter their realm only from another", () => {
+  const a = fixture();
+  const b = fixture("indirect-eval", a.realm.agent);
+  const agent = b.realm.agent;
+  const aRecord = runtime.createScriptRecord(a.realm, undefined);
+  const bRecord = runtime.createScriptRecord(b.realm, undefined);
+  const thrown = {};
+  const seen: unknown[][] = [];
+  const observe = (count: number, actuals: readonly unknown[]): unknown => {
+    assert.equal(agent.activeContext?.realm, b.realm);
+    seen.push([agent.activeContext?.scriptOrModule, count, ...actuals]);
+    if (actuals[0] === "abrupt") throw thrown;
+    return actuals[0];
+  };
+  const narrow = runtime.createTypedExportFunction(
+    b.realm,
+    "narrow",
+    (_callee, _receiver, _target, count, first, second) =>
+      observe(count, [first, second]),
+  );
+  const wide = runtime.createWideTypedExportFunction(
+    b.realm,
+    "wide",
+    (_callee, _receiver, _target, count, a0, a1, a2, a3, a4, a5) =>
+      observe(count, [a0, a1, a2, a3, a4, a5]),
+  );
+  const none = undefined;
+  for (const context of [
+    { realm: a.realm, scriptOrModule: aRecord },
+    { realm: b.realm, scriptOrModule: bRecord },
+  ]) {
+    const script = context.scriptOrModule;
+    const two = (fn: unknown, count: number, x: unknown, y: unknown): unknown =>
+      runtime.callRegisterObjectValue(context.realm, count, fn, none, x, y);
+    const three = (fn: unknown, x: unknown): unknown =>
+      runtime.callWideRegisterObjectValue(
+        context.realm,
+        3,
+        fn,
+        none,
+        x,
+        2,
+        3,
+        none,
+        none,
+        none,
+      );
+    runtime.runScriptContext(agent, context, () => {
+      seen.length = 0;
+      assert.equal(two(narrow, 1, 7, none), 7);
+      assert.equal(three(narrow, 8), 8);
+      assert.equal(two(wide, 2, 9, 1), 9);
+      assert.equal(three(wide, 10), 10);
+      assert.deepEqual(seen, [
+        [script, 1, 7, none],
+        [script, 3, 8, 2],
+        [script, 2, 9, 1, none, none, none, none],
+        [script, 3, 10, 2, 3, none, none, none],
+      ]);
+      for (const call of [
+        () => two(narrow, 1, "abrupt", none),
+        () => three(narrow, "abrupt"),
+        () => two(wide, 1, "abrupt", none),
+        () => three(wide, "abrupt"),
+      ])
+        assert.throws(call, (error) => error === thrown);
+      assert.equal(agent.activeContext, context);
+    });
+  }
+  assert.equal(agent.activeContext, undefined);
+  assert.equal(runtime.getFunctionRealm(narrow, a.realm), b.realm);
+});
+
 test("createScriptEvaluator attaches optional hostDefined metadata to the ScriptRecord", () => {
   const f = fixture();
   const evaluate = createScriptEvaluator(

@@ -7,6 +7,7 @@ import {
   compareBigIntValues,
 } from "./bigints.ts";
 import { sameValue } from "./operators.ts";
+import type { ScriptExecutionContext } from "./jobs.ts";
 import { scriptPropertyKeyOrder } from "./symbols.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import type { Descriptor } from "../descriptors/index.ts";
@@ -1360,6 +1361,42 @@ export function resolveScriptCallEntry(
   return entry;
 }
 
+/** The native script entry of a source function of `realm` that belongs to
+ * another Script or module than the caller. Its caller brackets the call with
+ * enterScriptCallContext and leaveScriptCallContext; the entry's activation
+ * record already names the callee for traces and caller reflection. */
+export function resolveCrossContextEntry(
+  callee: unknown,
+  realm: ErrorRealm,
+): ObjectScriptCall<unknown> | undefined {
+  const slot = viewTypeofObject(callee)?.internalRegisterCall;
+  return slot !== undefined && slot.context.realm === realm
+    ? slot.scriptInvoke
+    : undefined;
+}
+/** Make the execution context of `callee`, whose entry
+ * resolveCrossContextEntry returned, active. Returns the caller's context. */
+export function enterScriptCallContext(
+  callee: unknown,
+  realm: ErrorRealm,
+): ScriptExecutionContext | undefined {
+  const slot = viewTypeofObject(callee)?.internalRegisterCall;
+  if (slot === undefined) throw "SCRIPT_CALL_CONTEXT_INVARIANT";
+  const agent = realm.agent,
+    previous = agent.activeContext;
+  agent.executionContextDepth = agent.executionContextDepth + 1;
+  agent.activeContext = slot.context;
+  return previous;
+}
+export function leaveScriptCallContext(
+  realm: ErrorRealm,
+  previous: ScriptExecutionContext | undefined,
+): void {
+  const agent = realm.agent;
+  agent.executionContextDepth = agent.executionContextDepth - 1;
+  agent.activeContext = previous;
+}
+
 /** As resolveScriptCallEntry, requiring an ordinary constructor. */
 export function resolveScriptConstructEntry(
   callee: unknown,
@@ -1863,19 +1900,22 @@ export function callRegisterObjectValue(
       object.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
-        active.scriptOrModule === entry.context.scriptOrModule)
+        (entry.keepsCallerScript ||
+          active.scriptOrModule === entry.context.scriptOrModule))
     )
       return invoke(value, receiver, undefined, count, first, second);
-    const agent = entry.context.realm.agent;
-    const previous = agent.activeContext;
-    const depth = agent.executionContextDepth;
-    agent.executionContextDepth = depth + 1;
-    agent.activeContext = entry.context;
-    try {
-      return invoke(value, receiver, undefined, count, first, second);
-    } finally {
-      agent.executionContextDepth = depth;
-      agent.activeContext = previous;
+    if (!entry.keepsCallerScript) {
+      const agent = entry.context.realm.agent;
+      const previous = agent.activeContext;
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = entry.context;
+      try {
+        return invoke(value, receiver, undefined, count, first, second);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = previous;
+      }
     }
   }
   const args: readonly unknown[] =
@@ -1924,7 +1964,8 @@ export function callWideRegisterObjectValue(
       object.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
-        active.scriptOrModule === entry.context.scriptOrModule)
+        (entry.keepsCallerScript ||
+          active.scriptOrModule === entry.context.scriptOrModule))
     ) {
       return invoke(
         value,
@@ -1939,27 +1980,29 @@ export function callWideRegisterObjectValue(
         sixth,
       );
     }
-    const agent = entry.context.realm.agent;
-    const previous = agent.activeContext;
-    const depth = agent.executionContextDepth;
-    agent.executionContextDepth = depth + 1;
-    agent.activeContext = entry.context;
-    try {
-      return invoke(
-        value,
-        receiver,
-        undefined,
-        count,
-        first,
-        second,
-        third,
-        fourth,
-        fifth,
-        sixth,
-      );
-    } finally {
-      agent.executionContextDepth = depth;
-      agent.activeContext = previous;
+    if (!entry.keepsCallerScript) {
+      const agent = entry.context.realm.agent;
+      const previous = agent.activeContext;
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = entry.context;
+      try {
+        return invoke(
+          value,
+          receiver,
+          undefined,
+          count,
+          first,
+          second,
+          third,
+          fourth,
+          fifth,
+          sixth,
+        );
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = previous;
+      }
     }
   }
   const args: readonly unknown[] =

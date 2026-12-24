@@ -1019,6 +1019,7 @@ function createNodeFfi(core: ProgramRealmCore, suffix: string): NodeFfi {
       invoke,
       invokeWide,
       forwardingTag: 0,
+      keepsCallerScript: false,
     };
   }
   function wrapper(

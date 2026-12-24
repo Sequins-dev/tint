@@ -579,6 +579,7 @@ export function createBaseClass(
       callerPolicy: "opaque",
       constructible: true,
       forwardingTag: 0,
+      keepsCallerScript: false,
       invoke: undefined,
       invokeWide: undefined,
       scriptInvoke,
