@@ -77,66 +77,73 @@ function computes(op: Instruction): boolean {
 
 /** Whether `op` yields what the first iteration's did, given that its
  * operands are the same. */
-function repeatable(op: Instruction, memory: LoopMemory): boolean {
-  if (op.kind === "record-read") return memory.keeps(op.record, op.field);
+function repeatable(
+  module: ModuleIR,
+  op: Instruction,
+  memory: LoopMemory,
+): boolean {
+  if (op.kind === "record-read")
+    return keepsField(module, memory, op.record, op.field);
   if (op.kind === "property-load" || op.kind === "global-cell")
     return !memory.writes;
   return computes(op);
 }
 
 /** The heap writes of a loop that makes no calls. */
-class LoopMemory {
+interface LoopMemory {
   /** Whether anything but typed-array elements is written. */
-  writes: boolean = false;
+  writes: boolean;
   /** Whether any record's fields may be written, whatever its layout. */
-  private unknown: boolean = false;
-  private readonly fields: Set<number> = new Set<number>();
-  private readonly records: Set<number> = new Set<number>();
-  private readonly module: ModuleIR;
-  constructor(module: ModuleIR) {
-    this.module = module;
+  unknown: boolean;
+  readonly fields: Set<number>;
+  readonly records: Set<number>;
+}
+/** Records the writes of `op`; false when it may run other code. */
+function recordWrites(memory: LoopMemory, op: Instruction): boolean {
+  switch (op.kind) {
+    case "array-write":
+    case "array-store":
+    case "array-fill":
+    case "bytes-store":
+      return true;
+    case "property-store":
+      // Writes the value field and, on a transition, the shape.
+      memory.writes = true;
+      memory.records.add(op.record);
+      return true;
   }
-  /** Records the writes of `op`; false when it may run other code. */
-  add(op: Instruction): boolean {
-    switch (op.kind) {
-      case "array-write":
-      case "array-store":
-      case "array-fill":
-      case "bytes-store":
-        return true;
-      case "property-store":
-        // Writes the value field and, on a transition, the shape.
-        this.writes = true;
-        this.records.add(op.record);
-        return true;
-    }
-    const effects = instructionEffects(op);
-    if ((effects & effectInvoke) !== 0) return false;
-    if ((effects & effectWriteHeap) !== 0) {
-      this.writes = true;
-      this.unknown = true;
-    }
-    return true;
-  }
-  addField(record: number, field: number): void {
-    this.writes = true;
-    this.fields.add(record * 1048576 + field);
-  }
-  addUnknown(): void {
-    this.writes = true;
-    this.unknown = true;
-  }
-  /** Whether no iteration changes the field. */
-  keeps(record: number, field: number): boolean {
-    const layout = this.module.records?.[record]?.fields[field];
-    if (layout === undefined) return false;
-    return (
-      !layout.mutable ||
-      (!this.unknown &&
-        !this.records.has(record) &&
-        !this.fields.has(record * 1048576 + field))
-    );
-  }
+  const effects = instructionEffects(op);
+  if ((effects & effectInvoke) !== 0) return false;
+  if ((effects & effectWriteHeap) !== 0) recordUnknownWrite(memory);
+  return true;
+}
+function recordFieldWrite(
+  memory: LoopMemory,
+  record: number,
+  field: number,
+): void {
+  memory.writes = true;
+  memory.fields.add(record * 1048576 + field);
+}
+function recordUnknownWrite(memory: LoopMemory): void {
+  memory.writes = true;
+  memory.unknown = true;
+}
+/** Whether no iteration changes the field. */
+function keepsField(
+  module: ModuleIR,
+  memory: LoopMemory,
+  record: number,
+  field: number,
+): boolean {
+  const layout = module.records?.[record]?.fields[field];
+  if (layout === undefined) return false;
+  return (
+    !layout.mutable ||
+    (!memory.unknown &&
+      !memory.records.has(record) &&
+      !memory.fields.has(record * 1048576 + field))
+  );
 }
 
 /** Whether every iteration that completes passes `block`. */
@@ -212,7 +219,12 @@ function planPeeling(
   loop: NaturalLoop,
   module: ModuleIR,
 ): PeelPlan | undefined {
-  const memory = new LoopMemory(module),
+  const memory: LoopMemory = {
+      writes: false,
+      unknown: false,
+      fields: new Set<number>(),
+      records: new Set<number>(),
+    },
     // The only block writing each slot, or -1.
     writers = new Map<number, number>();
   const write = (slot: number, block: number): void => {
@@ -229,15 +241,15 @@ function planPeeling(
     for (const op of block.instructions) {
       if (op === undefined) throw "loop peeling instruction invariant";
       if (op.kind === "store") write(op.slot, id);
-      if (!memory.add(op)) return undefined;
+      if (!recordWrites(memory, op)) return undefined;
     }
     const term = block.terminator;
     if (term.kind === "record" || term.kind === "record-cell") {
       if (term.operation === "read") write(term.slot, id);
-      else memory.addField(term.record, term.field);
+      else recordFieldWrite(memory, term.record, term.field);
     } else if (term.kind === "cell") {
       if (term.operation === "read") write(term.slot, id);
-      else memory.addUnknown();
+      else recordUnknownWrite(memory);
     }
   }
   const passed = new Map<number, boolean>();
@@ -287,7 +299,7 @@ function planPeeling(
           continue;
         }
         const result = instructionResult(op);
-        if (result === undefined || !repeatable(op, memory)) continue;
+        if (result === undefined || !repeatable(module, op, memory)) continue;
         let operands = true;
         visitInstructionOperands(op, (operand: number): void => {
           if (!same.has(operand)) operands = false;
@@ -315,7 +327,7 @@ function planPeeling(
         !elsewhere &&
         same.has(term.object) &&
         writers.get(term.slot) === id &&
-        memory.keeps(term.record, term.field)
+        keepsField(module, memory, term.record, term.field)
       ) {
         decided.set(id, term.consequent);
         slots.set(term.slot, id);

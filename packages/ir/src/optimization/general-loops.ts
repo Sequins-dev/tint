@@ -204,57 +204,67 @@ function joinsTransfer(term: Terminator): boolean {
 /** Block-local facts, shared by the analysis (which only wants the state on
  * each outgoing edge) and the rewriter. Reloads of a slot count as the value
  * it holds. */
-class BlockFacts {
+interface BlockFacts {
   /** Kind of each general value defined in the block. */
-  readonly kinds: Map<number, number> = new Map<number, number>();
+  readonly kinds: Map<number, number>;
   /** Category of each scalar value defined in the block. */
-  readonly categories: Map<number, number> = new Map<number, number>();
+  readonly categories: Map<number, number>;
   /** The instruction defining each value. */
-  readonly definitions: Map<number, Instruction> = new Map<
-    number,
-    Instruction
-  >();
+  readonly definitions: Map<number, Instruction>;
   /** Slots each value was loaded from or stored to. */
-  readonly holders: Map<number, number[]> = new Map<number, number[]>();
+  readonly holders: Map<number, number[]>;
   /** The value each slot currently holds, when known to this block. */
-  readonly contents: Map<number, number> = new Map<number, number>();
+  readonly contents: Map<number, number>;
   /** The first value of each reload. */
-  readonly originals: Map<number, number> = new Map<number, number>();
-  clear(): void {
-    this.kinds.clear();
-    this.categories.clear();
-    this.definitions.clear();
-    this.holders.clear();
-    this.contents.clear();
-    this.originals.clear();
-  }
-  original(value: number): number {
-    return this.originals.get(value) ?? value;
-  }
-  definition(value: number): Instruction | undefined {
-    return this.definitions.get(this.original(value));
-  }
-  loaded(value: number, slot: number): void {
-    const held = this.contents.get(slot);
-    if (held === undefined) this.hold(value, slot);
-    else this.originals.set(value, held);
-  }
-  hold(value: number, slot: number): void {
-    const held = this.original(value);
-    this.contents.set(slot, held);
-    const slots = this.holders.get(held);
-    if (slots === undefined) this.holders.set(held, [slot]);
-    else slots.push(slot);
-  }
-  /** Slots that hold `value` now. */
-  holding(value: number): number[] {
-    const held = this.original(value),
-      result: number[] = [];
-    for (const slot of this.holders.get(held) ?? [])
-      if (this.contents.get(slot) === held && !result.includes(slot))
-        result.push(slot);
-    return result;
-  }
+  readonly originals: Map<number, number>;
+}
+function createBlockFacts(): BlockFacts {
+  return {
+    kinds: new Map<number, number>(),
+    categories: new Map<number, number>(),
+    definitions: new Map<number, Instruction>(),
+    holders: new Map<number, number[]>(),
+    contents: new Map<number, number>(),
+    originals: new Map<number, number>(),
+  };
+}
+function clearFacts(facts: BlockFacts): void {
+  facts.kinds.clear();
+  facts.categories.clear();
+  facts.definitions.clear();
+  facts.holders.clear();
+  facts.contents.clear();
+  facts.originals.clear();
+}
+function originalValue(facts: BlockFacts, value: number): number {
+  return facts.originals.get(value) ?? value;
+}
+function definitionOf(
+  facts: BlockFacts,
+  value: number,
+): Instruction | undefined {
+  return facts.definitions.get(originalValue(facts, value));
+}
+function recordLoad(facts: BlockFacts, value: number, slot: number): void {
+  const held = facts.contents.get(slot);
+  if (held === undefined) recordHeld(facts, value, slot);
+  else facts.originals.set(value, held);
+}
+function recordHeld(facts: BlockFacts, value: number, slot: number): void {
+  const held = originalValue(facts, value);
+  facts.contents.set(slot, held);
+  const slots = facts.holders.get(held);
+  if (slots === undefined) facts.holders.set(held, [slot]);
+  else slots.push(slot);
+}
+/** Slots that hold `value` now. */
+function slotsHolding(facts: BlockFacts, value: number): number[] {
+  const held = originalValue(facts, value),
+    result: number[] = [];
+  for (const slot of facts.holders.get(held) ?? [])
+    if (facts.contents.get(slot) === held && !result.includes(slot))
+      result.push(slot);
+  return result;
 }
 
 /** Whether a `general-is` test of a value of `kind` succeeds, or undefined
@@ -301,7 +311,7 @@ function applyInstruction(
     case "load": {
       const index = indices[op.slot] ?? -1;
       if (index >= 0) facts.kinds.set(op.id, state[index] ?? unknownValue);
-      facts.loaded(op.id, op.slot);
+      recordLoad(facts, op.id, op.slot);
       return;
     }
     case "general-wrap":
@@ -317,7 +327,7 @@ function applyInstruction(
       return;
     case "store": {
       const index = indices[op.slot] ?? -1;
-      facts.hold(op.value, op.slot);
+      recordHeld(facts, op.value, op.slot);
       if (index < 0) return;
       const kind = facts.kinds.get(op.value) ?? unknownValue;
       if (slots[op.slot] === "boolean")
@@ -336,29 +346,27 @@ function applyInstruction(
 }
 
 /** The state on entry to each reached block. */
-class BlockStates {
+interface BlockStates {
   /** The blocks, in the order they were first reached. */
-  readonly ids: number[] = [];
-  private readonly states: Uint8Array[] = [];
-  private readonly positions: Map<number, number> = new Map<number, number>();
-  has(id: number): boolean {
-    return this.positions.has(id);
-  }
-  get(id: number): Uint8Array | undefined {
-    const position = this.positions.get(id);
-    return position === undefined ? undefined : this.states[position];
-  }
-  copy(id: number): Uint8Array {
-    const state = this.get(id);
-    if (state === undefined) throw "general loop state invariant";
-    return state.slice();
-  }
-  /** Records a block not reached before. */
-  add(id: number, state: Uint8Array): void {
-    this.positions.set(id, this.ids.length);
-    this.ids.push(id);
-    this.states.push(state);
-  }
+  readonly ids: number[];
+  readonly entries: Uint8Array[];
+  /** Index of each block in `ids` and `entries`. */
+  readonly positions: Map<number, number>;
+}
+function stateOf(states: BlockStates, id: number): Uint8Array | undefined {
+  const position = states.positions.get(id);
+  return position === undefined ? undefined : states.entries[position];
+}
+function copyState(states: BlockStates, id: number): Uint8Array {
+  const state = stateOf(states, id);
+  if (state === undefined) throw "general loop state invariant";
+  return state.slice();
+}
+/** Records a block not reached before. */
+function addState(states: BlockStates, id: number, state: Uint8Array): void {
+  states.positions.set(id, states.ids.length);
+  states.ids.push(id);
+  states.entries.push(state);
 }
 
 /** A comparison, by result ID, that may use a rounded int32 bound: for an
@@ -404,12 +412,16 @@ function analyzeCopy(
   readonly improved: number;
   readonly visited: number;
 } {
-  const states = new BlockStates(),
+  const states: BlockStates = {
+      ids: [],
+      entries: [],
+      positions: new Map<number, number>(),
+    },
     latch = new Uint8Array(headerState.length),
-    facts = new BlockFacts(),
+    facts = createBlockFacts(),
     pending: number[] = [loop.header],
     queued = new Set<number>();
-  states.add(loop.header, headerState.slice());
+  addState(states, loop.header, headerState.slice());
   queued.add(loop.header);
   let visited = 0;
   function flow(target: number, state: Uint8Array): void {
@@ -422,10 +434,10 @@ function analyzeCopy(
         );
       return;
     }
-    const before = states.get(target);
+    const before = stateOf(states, target);
     let changed = false;
     if (before === undefined) {
-      states.add(target, state.slice());
+      addState(states, target, state.slice());
       changed = true;
     } else
       for (let index = 0; index < state.length; index++) {
@@ -446,11 +458,11 @@ function analyzeCopy(
     if (id === undefined) throw "general loop worklist invariant";
     queued.delete(id);
     const block = fn.blocks[id],
-      entry = states.get(id);
+      entry = stateOf(states, id);
     if (block === undefined || entry === undefined)
       throw "general loop block invariant";
     const state = entry.slice();
-    facts.clear();
+    clearFacts(facts);
     for (const op of block.instructions) {
       if (op === undefined) throw "general loop instruction invariant";
       visited++;
@@ -465,7 +477,7 @@ function analyzeCopy(
       }
       // The copy goes on only as a number; the other edge leaves it.
       if (outcome.tested !== undefined)
-        for (const slot of facts.holding(outcome.tested)) {
+        for (const slot of slotsHolding(facts, outcome.tested)) {
           const index = indices[slot] ?? -1;
           if (index >= 0) state[index] = scalarNumber;
         }
@@ -492,8 +504,8 @@ function analyzeCopy(
   for (const from of states.ids) {
     const block = fn.blocks[from];
     if (block === undefined) throw "general loop block invariant";
-    const state = states.copy(from);
-    facts.clear();
+    const state = copyState(states, from);
+    clearFacts(facts);
     for (const op of block.instructions) {
       if (op === undefined) throw "general loop instruction invariant";
       visited++;
@@ -542,7 +554,7 @@ function branchOutcome(
   indices: Int32Array,
   state: Uint8Array,
 ): BranchOutcome {
-  let condition = facts.definition(term.condition),
+  let condition = definitionOf(facts, term.condition),
     // The condition's value when the resolved operation yields true.
     positive = true;
   while (
@@ -550,7 +562,7 @@ function branchOutcome(
     condition.kind === "unary" &&
     condition.operator === "!"
   ) {
-    condition = facts.definition(condition.operand);
+    condition = definitionOf(facts, condition.operand);
     positive = !positive;
   }
   if (condition === undefined) return undecided;
@@ -590,8 +602,8 @@ function branchOutcome(
         : undecided;
     case "binary": {
       if (condition.operator === "===" || condition.operator === "!==") {
-        const left = facts.definition(condition.left),
-          right = facts.definition(condition.right),
+        const left = definitionOf(facts, condition.left),
+          right = definitionOf(facts, condition.right),
           value =
             left?.kind === "reference-none"
               ? right
@@ -620,10 +632,10 @@ function branchOutcome(
   return undecided;
 }
 function wrapsReference(facts: BlockFacts, value: number): boolean {
-  const wrap = facts.definition(value);
+  const wrap = definitionOf(facts, value);
   return (
     wrap?.kind === "general-wrap" &&
-    facts.definition(wrap.value)?.kind === "reference-value"
+    definitionOf(facts, wrap.value)?.kind === "reference-value"
   );
 }
 /** Leaves on `side` when only that side is bound to make a call. */
@@ -793,7 +805,7 @@ function entryKinds(
   const width = tracked.length,
     kinds = new Uint8Array(fn.blocks.length * width),
     state = new Uint8Array(width),
-    facts = new BlockFacts(),
+    facts = createBlockFacts(),
     pending: number[] = [fn.entry],
     queued = new Uint8Array(fn.blocks.length),
     reached = new Uint8Array(fn.blocks.length);
@@ -809,7 +821,7 @@ function entryKinds(
     if (block === undefined) throw "general loop block invariant";
     for (let index = 0; index < width; index++)
       state[index] = kinds[id * width + index] ?? unknownValue;
-    facts.clear();
+    clearFacts(facts);
     for (const op of block.instructions) {
       if (op === undefined) throw "general loop instruction invariant";
       visited++;
@@ -861,7 +873,11 @@ function everyIteration(
     for (const target of blockSuccessors(source)) {
       if (target === undefined) throw "general loop successor invariant";
       if (target === loop.header) return false;
-      if (target === block || !reached.has(target) || seen.has(target))
+      if (
+        target === block ||
+        !reached.positions.has(target) ||
+        seen.has(target)
+      )
         continue;
       seen.add(target);
       pending.push(target);
@@ -926,7 +942,7 @@ function planLoop(
   // Values entering the loop other than around it.
   const outside = new Uint8Array(tracked.length);
   {
-    const facts = new BlockFacts(),
+    const facts = createBlockFacts(),
       state = new Uint8Array(tracked.length);
     for (const block of fn.blocks) {
       if (block === undefined) throw "general loop block invariant";
@@ -938,7 +954,7 @@ function planLoop(
       for (let index = 0; index < tracked.length; index++)
         state[index] =
           base.kinds[block.id * tracked.length + index] ?? unknownValue;
-      facts.clear();
+      clearFacts(facts);
       for (const op of block.instructions) {
         if (op === undefined) throw "general loop instruction invariant";
         applyInstruction(op, fn.slots, indices, state, facts);
@@ -980,7 +996,7 @@ function planLoop(
   for (;;) {
     // Slots tested as numbers in every iteration, or stored as numbers.
     const wanted = new Uint8Array(tracked.length),
-      facts = new BlockFacts(),
+      facts = createBlockFacts(),
       passed = new Map<number, boolean>();
     const passes = (block: number): boolean => {
       let result = passed.get(block);
@@ -993,15 +1009,15 @@ function planLoop(
     for (const from of analysis.states.ids) {
       const block = fn.blocks[from];
       if (block === undefined) throw "general loop block invariant";
-      const state = analysis.states.copy(from);
-      facts.clear();
+      const state = copyState(analysis.states, from);
+      clearFacts(facts);
       for (const op of block.instructions) {
         if (op === undefined) throw "general loop instruction invariant";
         if (
           (op.kind === "general-is" || op.kind === "general-value") &&
           op.type === "number"
         )
-          for (const slot of facts.holding(op.value)) {
+          for (const slot of slotsHolding(facts, op.value)) {
             const index = indices[slot] ?? -1;
             if (index < 0 || wanted[index] === 1 || candidates[index] !== 1)
               continue;
@@ -1084,12 +1100,12 @@ function integerEntries(
     wanted = true;
   }
   if (!wanted) return { integers, bounds };
-  const facts = new BlockFacts();
+  const facts = createBlockFacts();
   /** The signedness of number or general `value`, or neverInteger. Values
    * known not to be numbers do not count: a comparison reads its operands as
    * numbers, so only stores of numbers reach it. */
   function signOf(value: number): number {
-    const op = facts.definition(value);
+    const op = definitionOf(facts, value);
     if (op === undefined) return neverInteger;
     switch (op.kind) {
       case "load":
@@ -1127,7 +1143,7 @@ function integerEntries(
             return unsignedInteger;
           case "+":
           case "-": {
-            const step = facts.definition(op.right);
+            const step = definitionOf(facts, op.right);
             if (step === undefined || step.kind !== "constant")
               return neverInteger;
             const amount = step.value;
@@ -1146,7 +1162,7 @@ function integerEntries(
     for (const from of states.ids) {
       const block = fn.blocks[from];
       if (block === undefined) throw "general loop block invariant";
-      facts.clear();
+      clearFacts(facts);
       for (const op of block.instructions) {
         if (op === undefined) throw "general loop instruction invariant";
         const id = instructionResult(op);
@@ -1181,17 +1197,17 @@ function integerEntries(
   }
   /** The tracked index of the invariant entry slot number `value` is. */
   function invariant(value: number): number {
-    const op = facts.definition(value);
+    const op = definitionOf(facts, value);
     if (op === undefined || op.kind !== "general-value") return -1;
     if (op.type !== "number") return -1;
-    const source = facts.definition(op.value);
+    const source = definitionOf(facts, op.value);
     if (source === undefined || source.kind !== "load") return -1;
     if (loop.writes.has(source.slot)) return -1;
     const index = indices[source.slot] ?? -1;
     return entry.includes(index) ? index : -1;
   }
   for (const from of states.ids) {
-    facts.clear();
+    clearFacts(facts);
     for (const op of fn.blocks[from]?.instructions ?? []) {
       if (op === undefined) throw "general loop instruction invariant";
       const id = instructionResult(op);
@@ -1305,8 +1321,8 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
   /** The block an edge of the copy enters: its target, through a block that
    * reboxes the live slots the target reads in general form. */
   function route(target: number, state: Uint8Array): number {
-    const inside = loop.body.has(target) && states.has(target),
-      expected = states.get(target),
+    const inside = loop.body.has(target) && states.positions.has(target),
+      expected = stateOf(states, target),
       output: Instruction[] = [];
     const liveSlots = live?.slots[target] ?? [];
     for (const slot of liveSlots) {
@@ -1331,7 +1347,7 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
   // IDs can be sparse: each block clears only the entries it set.
   const substitution = new Uint32Array(firstValue),
     substituted: number[] = [],
-    facts = new BlockFacts();
+    facts = createBlockFacts();
   function rename(from: number, to: number): void {
     substitution[from] = to + 1;
     substituted.push(from);
@@ -1339,11 +1355,11 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
   for (const from of states.ids) {
     const original = fn.blocks[from];
     if (original === undefined) throw "general loop block invariant";
-    const state = states.copy(from),
+    const state = copyState(states, from),
       output: Instruction[] = [],
       // The scalar behind each general value of a known scalar.
       scalars = new Map<number, number>();
-    facts.clear();
+    clearFacts(facts);
     for (const id of substituted) if (id !== undefined) substitution[id] = 0;
     substituted.length = 0;
     const renamed = (id: number): number => {
@@ -1489,7 +1505,9 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
           state,
         );
         const holding =
-          outcome.tested === undefined ? [] : facts.holding(outcome.tested);
+          outcome.tested === undefined
+            ? []
+            : slotsHolding(facts, outcome.tested);
         if (outcome.tested !== undefined && holding.length > 0) {
           // Read ahead of the test: meaningful only where it succeeds.
           const number = nextValue++;
