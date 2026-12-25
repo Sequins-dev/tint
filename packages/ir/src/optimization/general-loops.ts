@@ -1103,7 +1103,7 @@ function integerEntries(
       case "constant": {
         const constant = op.value;
         if (typeof constant === "boolean") return anyInteger;
-        if (Object.is(constant, -0)) return neverInteger;
+        if (constant === 0 && 1 / constant < 0) return neverInteger;
         if ((constant | 0) === constant)
           return constant < 0 ? signedInteger : anyInteger;
         return constant >>> 0 === constant ? unsignedInteger : neverInteger;
