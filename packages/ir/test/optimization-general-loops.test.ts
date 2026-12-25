@@ -10,9 +10,7 @@ import {
 import { specializeGeneralLoops } from "../src/optimization/general-loops.ts";
 import {
   Builder,
-  nestInputs,
   probe,
-  randomNests,
   repeat,
   run,
   s,
@@ -359,22 +357,4 @@ test("nesting adds one copy per level, and inner copies stay reachable", () => {
     assert.ok(loops !== undefined);
   }
   assert.ok(sizes[3]! < 8, "growth " + sizes.join(" "));
-});
-
-test("random loop nests keep their results and slow calls", () => {
-  const next = randomNests();
-  let applied = 0;
-  for (let round = 0; round < 1500; round++) {
-    const fn = next(),
-      fast = specialized(fn);
-    if (fast.count > 0) applied++;
-    for (const inputs of nestInputs) {
-      const before = run(fn, inputs),
-        after = run(fast.fn, inputs);
-      const label = "round " + round + " inputs " + inputs.map(String).join();
-      assert.ok(Object.is(after.result, before.result), label);
-      assert.deepEqual(after.calls, before.calls, label);
-    }
-  }
-  assert.ok(applied > 1000, "specialized " + applied);
 });

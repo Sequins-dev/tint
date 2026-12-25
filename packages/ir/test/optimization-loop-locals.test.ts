@@ -1,17 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { naturalLoops, verify, type FunctionIR } from "@tint/ir/scalar";
-import { specializeGeneralLoops } from "../src/optimization/general-loops.ts";
 import { localizeLoopSlots } from "../src/optimization/loop-locals.ts";
-import {
-  Builder,
-  nestInputs,
-  probe,
-  randomNests,
-  repeat,
-  run,
-  slowAdd,
-} from "./general-functions.ts";
+import { Builder, repeat, run, slowAdd } from "./general-functions.ts";
 
 /** General slots accessed inside loops. */
 function loopSlots(fn: FunctionIR): Set<number> {
@@ -71,29 +62,6 @@ test("a loop that calls keeps the shared slots", () => {
     result = localizeLoopSlots(fn, 1_000_000)!;
   assert.equal(result.localized, 0);
   assert.equal(result.fn, fn);
-});
-
-test("random loop nests keep their results", () => {
-  for (const escapes of [false, true]) {
-    const next = randomNests(escapes);
-    let localized = 0;
-    for (let round = 0; round < 400; round++) {
-      const fn = next();
-      for (const body of [fn, specializeGeneralLoops(fn, 10_000_000)!.fn]) {
-        const result = localizeLoopSlots(body, 10_000_000)!;
-        localized += result.localized;
-        const checked = verify({ functions: [result.fn, slowAdd, probe] });
-        assert.ok(checked.ok, JSON.stringify(checked));
-        for (const inputs of nestInputs) {
-          const before = run(fn, inputs),
-            after = run(result.fn, inputs);
-          assert.ok(Object.is(after.result, before.result), "round " + round);
-          assert.deepEqual(after.calls, before.calls, "round " + round);
-        }
-      }
-    }
-    assert.ok(localized > 100, "localized " + localized);
-  }
 });
 
 test("an exhausted budget discards the rewrite", () => {

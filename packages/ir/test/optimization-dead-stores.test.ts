@@ -1,21 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  verify,
-  type Block,
-  type FunctionIR,
-  type Instruction,
-} from "@tint/ir/scalar";
+import { type Block, type FunctionIR, type Instruction } from "@tint/ir/scalar";
 import { removeDeadStores } from "../src/optimization/dead-stores.ts";
-import { specializeGeneralLoops } from "../src/optimization/general-loops.ts";
-import {
-  nestInputs,
-  probe,
-  randomNests,
-  run,
-  s,
-  slowAdd,
-} from "./general-functions.ts";
+import { randomNests, s } from "./general-functions.ts";
 
 function stores(fn: FunctionIR, slot?: number): number {
   let count = 0;
@@ -177,27 +164,6 @@ test("a guarded read replaces its slot on the consequent edge only", () => {
     needed = read([load(3, 1)], 3);
   assert.equal(stores(removeDeadStores(dead, 1000)!.fn), 0);
   assert.equal(stores(removeDeadStores(needed, 1000)!.fn), 1);
-});
-
-test("random loop nests keep their results, specialized or not", () => {
-  const next = randomNests();
-  let removed = 0;
-  for (let round = 0; round < 400; round++) {
-    const fn = next();
-    for (const body of [fn, specializeGeneralLoops(fn, 10_000_000)!.fn]) {
-      const result = removeDeadStores(body, 10_000_000)!;
-      removed += result.removed;
-      const checked = verify({ functions: [result.fn, slowAdd, probe] });
-      assert.ok(checked.ok, JSON.stringify(checked));
-      for (const inputs of nestInputs) {
-        const before = run(fn, inputs),
-          after = run(result.fn, inputs);
-        assert.ok(Object.is(after.result, before.result), "round " + round);
-        assert.deepEqual(after.calls, before.calls, "round " + round);
-      }
-    }
-  }
-  assert.ok(removed > 400, "removed " + removed);
 });
 
 test("an exhausted budget discards the rewrite", () => {

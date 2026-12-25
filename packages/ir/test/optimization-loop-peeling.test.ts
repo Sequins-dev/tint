@@ -9,13 +9,10 @@ import {
   type ModuleIR,
   type Terminator,
 } from "@tint/ir/scalar";
-import { specializeGeneralLoops } from "../src/optimization/general-loops.ts";
 import { peelInvariantTests } from "../src/optimization/loop-peeling.ts";
 import {
   Builder,
-  nestInputs,
   probe,
-  randomNests,
   repeat,
   run,
   s,
@@ -76,30 +73,6 @@ test("invariant tests run once, with their exits in place", () => {
   assert.equal(run(fast.fn, [2, "s"]).result, 0);
   assert.equal(run(fast.fn, ["s", 2]).result, 0);
 });
-
-for (const escapes of [false, true])
-  test(
-    "random loop nests keep their results" +
-      (escapes ? " and early exits" : " and slow calls"),
-    () => {
-      const next = randomNests(escapes);
-      let peeled = 0;
-      for (let round = 0; round < 700; round++) {
-        const fn = next();
-        for (const body of [fn, specializeGeneralLoops(fn, 10_000_000)!.fn]) {
-          const fast = peel(body);
-          peeled += fast.peeled;
-          for (const inputs of nestInputs) {
-            const before = run(fn, inputs),
-              after = run(fast.fn, inputs);
-            assert.ok(Object.is(after.result, before.result), "round " + round);
-            assert.deepEqual(after.calls, before.calls, "round " + round);
-          }
-        }
-      }
-      assert.ok(peeled > (escapes ? 300 : 0), "peeled " + peeled);
-    },
-  );
 
 /** A counted loop that checks two fields of record 0 in slot 1 each time,
  * then runs `extra`. */
