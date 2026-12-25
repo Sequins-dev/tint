@@ -1644,7 +1644,7 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
     terminator: { kind: "jump", target: copyOf(loop.header), start, end },
   });
   /** Puts a block before `guard` that goes on to it only if `test` holds. */
-  function require(instructions: Instruction[], test: number): void {
+  function enterOnlyIf(instructions: Instruction[], test: number): void {
     const id = blocks.length;
     blocks.push({
       id,
@@ -1672,25 +1672,29 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
       const signed: Instruction[] = [],
         zero = unboxed(signed, slot),
         reciprocal = binary(signed, "/", constant(signed, 1), zero);
-      require(signed, binary(
+      enterOnlyIf(
         signed,
-        "!==",
-        reciprocal,
-        constant(signed, -Infinity),
-      ));
+        binary(signed, "!==", reciprocal, constant(signed, -Infinity)),
+      );
       const kept: Instruction[] = [],
         number = unboxed(kept, slot),
         converted = binary(kept, conversion, number, constant(kept, 0));
-      require(kept, binary(kept, "===", converted, number));
+      enterOnlyIf(kept, binary(kept, "===", converted, number));
     }
     if (bounding.has(index)) {
       // Rounding an int32 range bound stays in range; NaN fails both tests.
       const above: Instruction[] = [],
         upper = unboxed(above, slot);
-      require(above, binary(above, "<=", upper, constant(above, 2147483647)));
+      enterOnlyIf(
+        above,
+        binary(above, "<=", upper, constant(above, 2147483647)),
+      );
       const below: Instruction[] = [],
         lower = unboxed(below, slot);
-      require(below, binary(below, ">=", lower, constant(below, -2147483648)));
+      enterOnlyIf(
+        below,
+        binary(below, ">=", lower, constant(below, -2147483648)),
+      );
     }
     const tested: Instruction[] = [],
       tagged = nextValue++,
@@ -1704,7 +1708,7 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
       start,
       end,
     });
-    require(tested, test);
+    enterOnlyIf(tested, test);
   }
   // Entries of the original loop and its back edges go through the guard.
   for (let id = 0; id < fn.blocks.length; id++) {
