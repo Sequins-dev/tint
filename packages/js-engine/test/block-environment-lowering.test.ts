@@ -658,7 +658,8 @@ test("function vars and hoisted functions use slots shared with closures", () =>
     function add(x) { sum += x; }
   }`;
   assert.equal(runtimeCalls(source, "instantiateFunctionBody"), 0);
-  assert.equal(runtimeCalls(source, "getIdentifierValue"), 1);
+  // `undefined` is a constant, not a global lookup.
+  assert.equal(runtimeCalls(source, "getIdentifierValue"), 0);
   const realm = createLoweredRealm();
   assert.equal(realm.run(source + "print(String(f(4)()));"), "none");
   assert.deepEqual(realm.printed, ["6"]);

@@ -1151,6 +1151,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/ir/src/optimization/dead-stores.ts",
+      packageId: "ir",
+    },
+    {
       id: "packages/ir/src/optimization/element-cache.ts",
       packageId: "ir",
     },
@@ -1160,6 +1164,10 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/ir/src/optimization/function-builder.ts",
+      packageId: "ir",
+    },
+    {
+      id: "packages/ir/src/optimization/general-loops.ts",
       packageId: "ir",
     },
     {
@@ -1180,6 +1188,14 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/ir/src/optimization/list-vectors.ts",
+      packageId: "ir",
+    },
+    {
+      id: "packages/ir/src/optimization/loop-locals.ts",
+      packageId: "ir",
+    },
+    {
+      id: "packages/ir/src/optimization/loop-peeling.ts",
       packageId: "ir",
     },
     {

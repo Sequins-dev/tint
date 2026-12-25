@@ -4,6 +4,10 @@ import { hasScriptOperations, simplifyControlFlow } from "./control-flow.ts";
 import { promoteLoopCells } from "./cell-promotion.ts";
 import { splitOptionalNumbers } from "./optional-split.ts";
 import { shadowGeneralNumbers } from "./general-numbers.ts";
+import { specializeGeneralLoops } from "./general-loops.ts";
+import { removeDeadStores } from "./dead-stores.ts";
+import { localizeLoopSlots } from "./loop-locals.ts";
+import { peelInvariantTests } from "./loop-peeling.ts";
 import { threadBranches } from "./branch-threading.ts";
 import { coalesceOptionalDefaults } from "./coalesce.ts";
 import { compactSlots } from "./slots.ts";
@@ -2879,6 +2883,92 @@ export function optimizeModuleVersion(
     return exhausted("scalarize-loop-records", maxInstructions - used);
   used += loopRecords.visited;
   if (completed("scalarize-loop-records", loopRecords, false)) return stop();
+  // Loops over general values run a copy whose numbers are unboxed, leaving
+  // it where a value is not a number. Before record reads are proven: the
+  // original loop is then entered along the copy's exits.
+  const loopSpecializations: number[] = [];
+  const specializedLoops = rewriteFunctions(
+    version,
+    maxInstructions - used,
+    undefined,
+    loopSpecializations,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = specializeGeneralLoops(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.specialized,
+            refused: false,
+          };
+    },
+  );
+  if (specializedLoops.exhausted)
+    return exhausted("specialize-general-loops", maxInstructions - used);
+  used += specializedLoops.visited;
+  if (completed("specialize-general-loops", specializedLoops, false))
+    return stop();
+  if (specializedLoops.rewritten > 0) {
+    mergeChangedFunctions(sweepChanges, loopSpecializations);
+    const specializedTargets = changedFunctions(
+      loopSpecializations,
+      version.module.functions.length,
+    );
+    const specializedLayouts = stableDescriptors(version.module);
+    for (let phase = 0; phase < 6; phase++) {
+      const pass: PassStatistics["pass"] =
+        phase === 0
+          ? "fold-constants"
+          : phase === 1
+            ? "simplify-control-flow"
+            : phase === 2
+              ? "forward-local-loads"
+              : phase === 3
+                ? "propagate-slot-copies"
+                : phase === 4
+                  ? "remove-unread-stores"
+                  : "remove-dead-scalars";
+      const cleaned = rewriteFunctions(
+        version,
+        maxInstructions - used,
+        specializedTargets,
+        sweepChanges,
+        phase === 0
+          ? foldConstantsRewrite
+          : phase === 1
+            ? controlFlowRewrite
+            : phase === 2
+              ? (fn: FunctionIR, budget: number): FunctionRewrite | undefined =>
+                  forwardLoadsRewrite(fn, budget, undefined)
+              : phase === 3
+                ? (
+                    fn: FunctionIR,
+                    budget: number,
+                  ): FunctionRewrite | undefined => {
+                    const result = propagateSlotCopies(
+                      fn,
+                      budget,
+                      specializedLayouts,
+                    );
+                    return result === undefined
+                      ? undefined
+                      : {
+                          fn: result.fn,
+                          visited: result.visited,
+                          rewritten: result.rewritten,
+                          refused: result.refused,
+                        };
+                  }
+                : phase === 4
+                  ? unreadStoresRewrite
+                  : deadScalarsRewrite,
+      );
+      if (cleaned.exhausted) return exhausted(pass, maxInstructions - used);
+      used += cleaned.visited;
+      if (completed(pass, cleaned, phase === 3)) return stop();
+    }
+  }
   // Repeated reads of one field of an unchanged object reuse the first.
   const reused = reuseModuleUnionReads(
     version,
@@ -3376,6 +3466,33 @@ export function optimizeModuleVersion(
   used += deduplicatedEpochs.visited;
   if (completed("deduplicate-epoch-checks", deduplicatedEpochs, false))
     return stop();
+  // With invariant accesses cached ahead of loops, the guards on them (callee
+  // identities, checked cells, cache hits) repeat what the first iteration
+  // already tested.
+  const peeled = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = peelInvariantTests(fn, version.module, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.peeled,
+            refused: false,
+          };
+    },
+  );
+  if (peeled.exhausted)
+    return exhausted(
+      "peel-invariant-tests",
+      maxInstructions - used - accessVisited,
+    );
+  used += peeled.visited;
+  if (completed("peel-invariant-tests", peeled, false)) return stop();
   // Thread branches on slot-carried booleans before the sweep, which then
   // forwards the copied reloads and removes the carriers' stores.
   const threaded = rewriteFunctions(
@@ -3415,6 +3532,32 @@ export function optimizeModuleVersion(
     );
   used += branches.visited;
   if (completed("simplify-control-flow", branches, false)) return stop();
+  // Shadow slots, cached accesses and loop copies store temporaries on every
+  // path that only some paths read; the sweep drops what computed them.
+  const deadStores = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = removeDeadStores(fn, budget);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.removed,
+            refused: false,
+          };
+    },
+  );
+  if (deadStores.exhausted)
+    return exhausted(
+      "remove-dead-stores",
+      maxInstructions - used - accessVisited,
+    );
+  used += deadStores.visited;
+  if (completed("remove-dead-stores", deadStores, false)) return stop();
   // Record-read lowering, hoisting and access selection leave copies, dead
   // success flags, unread optionals and folded comparisons behind: sweep the
   // functions they changed.
@@ -3534,7 +3677,43 @@ export function optimizeModuleVersion(
       maxInstructions - used - accessVisited - controlVisited - sinkVisited,
     );
   if (completed("compact-slots", compacted, false)) return stop();
-  const compactVisited = compacted.visited;
+  // Loops that never collect get general slots of their own, which codegen
+  // can keep in registers. Copy propagation would merge them again, so no
+  // pass that runs it may follow.
+  const localized = rewriteFunctions(
+    version,
+    maxInstructions -
+      used -
+      accessVisited -
+      controlVisited -
+      sinkVisited -
+      compacted.visited,
+    undefined,
+    undefined,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = localizeLoopSlots(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.localized,
+            refused: false,
+          };
+    },
+  );
+  if (localized.exhausted)
+    return exhausted(
+      "localize-loop-slots",
+      maxInstructions -
+        used -
+        accessVisited -
+        controlVisited -
+        sinkVisited -
+        compacted.visited,
+    );
+  if (completed("localize-loop-slots", localized, false)) return stop();
+  const compactVisited = compacted.visited + localized.visited;
   // Dense list reads in loops read a vector cached ahead of the loop and
   // refreshed after each site that may replace that list's root (codegen
   // trusts that cache, so nothing may move code after this; copying a whole

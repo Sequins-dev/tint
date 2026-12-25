@@ -153,15 +153,13 @@ test("host effects and unknown stores invalidate local facts", () => {
         instructions.find((op) => "id" in op && op.id === 2)?.kind,
         "load",
       );
+      // Nothing reads the last store, so it and its operand are gone; the
+      // call may read the first one.
       assert.deepEqual(
-        instructions.find((op) => "id" in op && op.id === 3),
-        {
-          kind: "constant",
-          id: 3,
-          value: -42,
-          ...span,
-        },
+        instructions.filter((op) => op.kind === "store").map((op) => op.value),
+        [0],
       );
+      assert.ok(!instructions.some((op) => "id" in op && op.id === 3));
     } else {
       // The post-call store establishes a new snapshot, not the old constant.
       assert.equal(instructions.length, 1);

@@ -304,3 +304,22 @@ export function compactReachableBlocks(
     removed,
   };
 }
+/** `term` with each successor `id` replaced by `route(id)`. */
+export function retargetTerminator(
+  term: Terminator,
+  route: (id: number) => number,
+): Terminator {
+  if (term.kind === "jump") return { ...term, target: route(term.target) };
+  if (
+    term.kind === "branch" ||
+    term.kind === "record" ||
+    term.kind === "record-cell" ||
+    term.kind === "cell"
+  )
+    return {
+      ...term,
+      consequent: route(term.consequent),
+      alternate: route(term.alternate),
+    };
+  return term;
+}

@@ -3624,6 +3624,8 @@ interface TransactionState {
   readonly rootBailLabel: string;
   readonly hoistedDecls: Statement[];
   readonly pendingStores: PendingStore[];
+  /** An inlined return hands out a deferred object the caller owns. */
+  returnsCallerObject: boolean;
   conditionalDepth: number;
 }
 
@@ -4980,6 +4982,7 @@ function emitSingleCandidate(
           rootBailLabel: returnLabel,
           hoistedDecls: [],
           pendingStores: [],
+          returnsCallerObject: false,
           conditionalDepth: 0,
         };
   const bailLabel = committed ? returnLabel : tx.rootBailLabel;
@@ -5512,18 +5515,97 @@ function emitSingleCandidate(
 
   // Bind receiver and parameter scalar object views (guarding live flags once
   // up front so every property access inside the candidate body is branchless).
-  let effectiveReceiverScalar: ScalarObjectBinding | undefined = receiverScalar;
-  if (receiverScalar !== undefined) {
-    if (receiverScalar.liveVar !== undefined) {
+  const materializedReads: Statement[][] = [];
+  /** Guard a deferred object's live flag. A body that stores nothing may still
+   * read the object after it was materialized, while it keeps its construct
+   * site's shape: keys then occupy inline slots in order. Those bodies get
+   * private field variables, refilled from the object when it is not live. */
+  function guardScalarBinding(
+    binding: ScalarObjectBinding,
+  ): ScalarObjectBinding {
+    const live = binding.liveVar;
+    if (live === undefined) return binding;
+    const notLive = un("!", ident(live, callSpan), callSpan);
+    const site = binding.constructSite;
+    const object = binding.materializedVar;
+    if (
+      committed ||
+      cand.hasMutation ||
+      constructSpec !== undefined ||
+      site === undefined ||
+      object === undefined
+    ) {
       stmts.push(
-        ifStmt(
-          un("!", ident(receiverScalar.liveVar, callSpan), callSpan),
-          breakTo(bailLabel, callSpan),
-          undefined,
+        ifStmt(notLive, breakTo(bailLabel, callSpan), undefined, callSpan),
+      );
+      return binding;
+    }
+    const matched = ctx.freshName("$smo");
+    const narrowed = ctx.freshName("$smr");
+    const reads: Statement[] = [
+      constVar(
+        matched,
+        callHelper(
+          "matchObjectShape",
+          [
+            ident(object, callSpan),
+            propAccess(site, "constructShape", callSpan),
+          ],
+          callSpan,
+        ),
+        callSpan,
+      ),
+      ifStmt(
+        bin(
+          "===",
+          ident(matched, callSpan),
+          ident("undefined", callSpan),
+          callSpan,
+        ),
+        breakTo(bailLabel, callSpan),
+        undefined,
+        callSpan,
+      ),
+      constVar(narrowed, ident(matched, callSpan), callSpan),
+    ];
+    const fields: string[] = [];
+    for (let k = 0; k < binding.fieldVars.length; k++) {
+      const source = binding.fieldVars[k];
+      if (source === undefined) throw "SCALAR_OBJECT_FIELD_INVARIANT";
+      const field = ctx.freshName("$smf");
+      fields.push(field);
+      stmts.push(
+        letVar(
+          field,
+          ident(source, callSpan),
+          callSpan,
+          namedType("unknown", callSpan),
+        ),
+      );
+      reads.push(
+        assignStmt(
+          field,
+          callHelper(
+            "readInlineSlot",
+            [ident(narrowed, callSpan), num(k, callSpan)],
+            callSpan,
+          ),
           callSpan,
         ),
       );
     }
+    materializedReads.push(reads);
+    stmts.push(ifStmt(notLive, blockOf(reads, callSpan), undefined, callSpan));
+    return {
+      keys: binding.keys,
+      fieldVars: fields,
+      constructSite: site,
+      materializedVar: object,
+    };
+  }
+  let effectiveReceiverScalar: ScalarObjectBinding | undefined = receiverScalar;
+  if (receiverScalar !== undefined) {
+    effectiveReceiverScalar = guardScalarBinding(receiverScalar);
     if (
       receiverScalar.localOwned !== true &&
       cand.hasMutation &&
@@ -5566,16 +5648,7 @@ function emitSingleCandidate(
     const shadowCommit = shadowReceiverCommit;
     const effRecv = effectiveReceiverScalar;
     if (argScalar !== undefined) {
-      if (argScalar.liveVar !== undefined) {
-        stmts.push(
-          ifStmt(
-            un("!", ident(argScalar.liveVar, callSpan), callSpan),
-            breakTo(bailLabel, callSpan),
-            undefined,
-            callSpan,
-          ),
-        );
-      }
+      const guarded = guardScalarBinding(argScalar);
       if (
         shadowCommit !== undefined &&
         effRecv !== undefined &&
@@ -5584,7 +5657,7 @@ function emitSingleCandidate(
       ) {
         scalarBindings.set(pName, effRecv);
       } else {
-        scalarBindings.set(pName, argScalar);
+        scalarBindings.set(pName, guarded);
       }
       continue;
     }
@@ -10328,6 +10401,7 @@ function emitSingleCandidate(
             retScalar !== undefined &&
             keysMatch(retScalar.keys, outSink.keys)
           ) {
+            if (retScalar.localOwned !== true) tx.returnsCallerObject = true;
             commitPendingStores(out, stmt);
             for (let k: number = 0; k < outSink.fieldVars.length; k++) {
               const dstVar = outSink.fieldVars[k];
@@ -10386,6 +10460,7 @@ function emitSingleCandidate(
             retScalar !== undefined &&
             retScalar.constructSite !== undefined
           ) {
+            if (retScalar.localOwned !== true) tx.returnsCallerObject = true;
             const ctorHelper =
               "createConstructedObject" + String(retScalar.fieldVars.length);
             const ctorArgs: Expression[] = [retScalar.constructSite];
@@ -10642,6 +10717,11 @@ function emitSingleCandidate(
   }
 
   function finalizeBody(): Statement[] {
+    // A stored field may alias a materialized object, and a returned one must
+    // keep its identity: only a live deferred object is safe there.
+    if (tx.pendingStores.length > 0 || tx.returnsCallerObject)
+      for (const reads of materializedReads)
+        reads.splice(0, reads.length, breakTo(bailLabel, callSpan));
     let finalBody: Statement[] = stmts;
     if ((isRootTransaction || committed) && tx.hoistedDecls.length > 0) {
       finalBody = [];

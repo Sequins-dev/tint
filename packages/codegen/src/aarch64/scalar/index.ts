@@ -5160,6 +5160,12 @@ function emitModuleForms(
   function quietNumber(rd: number, rn: number): void {
     emit({ op: "fmax", rd, rn, rm: rn });
   }
+  /** The address of a value's or slot's frame word, which must be its home. */
+  function homeAddress(rd: number, offset: number): void {
+    if ((scalarRegisters?.[offset / 8] ?? 0) !== 0)
+      throw "address of a register-homed word";
+    address(rd, offset);
+  }
   function address(rd: number, offset: number): void {
     let high = Math.floor(offset / 4096);
     const low = offset % 4096;
@@ -8334,6 +8340,21 @@ function emitModuleForms(
         function slotRegister(slot: number): number {
           return homes === undefined ? 0 : (homes.registers[slot] ?? 0);
         }
+        /** The payload word's home of a general slot in a register pair. */
+        function slotPayloadRegister(slot: number): number {
+          return homes === undefined ? 0 : (homes.payloads[slot] ?? 0);
+        }
+        /** The register home of each frame word below `bytes`. */
+        function slotHomeWords(bytes: number): Uint8Array {
+          const storage = new Uint8Array(Math.ceil(bytes / 8));
+          for (let slot = 0; slot < fn.slots.length; slot++) {
+            const word = slotOffset(slot) / 8,
+              payload = slotPayloadRegister(slot);
+            storage[word] = slotRegister(slot);
+            if (payload !== 0) storage[word + 1] = payload;
+          }
+          return storage;
+        }
         functionId = fn.id;
         // Debug variables and inline scopes; never changes emitted code.
         const tracker = debugSpans ? createDebugTracker(fn) : undefined;
@@ -8727,8 +8748,11 @@ function emitModuleForms(
                     if (reg !== 0) {
                       const t = fn.slots[slot];
                       return (
-                        (t !== undefined && managed(t) ? "rm" : "rn") +
-                        String(reg)
+                        (t === "general"
+                          ? "rg"
+                          : t !== undefined && managed(t)
+                            ? "rm"
+                            : "rn") + String(reg)
                       );
                     }
                     return integerSlots[slot] === 1
@@ -8796,12 +8820,7 @@ function emitModuleForms(
           return v.type;
         }
         const valuesOffset = cursor;
-        if (homes !== undefined) {
-          const storage = new Uint8Array(Math.ceil(valuesOffset / 8));
-          for (let slot = 0; slot < fn.slots.length; slot++)
-            storage[slotOffset(slot) / 8] = slotRegister(slot);
-          scalarRegisters = storage;
-        }
+        if (homes !== undefined) scalarRegisters = slotHomeWords(valuesOffset);
         let maximumCursor = cursor;
         // Loads whose slot word can serve as their home (see slot-aliases.ts).
         // Two IR slots that share a physical register home or frame word
@@ -9704,12 +9723,8 @@ function emitModuleForms(
             deferredRootBlocks = undefined;
         }
         const rootClearBlocks = deferredRootBlocks;
-        if (transientRegisters !== undefined) {
-          const storage = new Uint8Array(Math.ceil(maximumCursor / 8));
-          for (let slot = 0; slot < fn.slots.length; slot++)
-            storage[slotOffset(slot) / 8] = slotRegister(slot);
-          scalarRegisters = storage;
-        }
+        if (transientRegisters !== undefined)
+          scalarRegisters = slotHomeWords(maximumCursor);
         // Leaf frame words holding only integer slots, booleans and numbers
         // used as integers prefer GP homes (see leafStorageRegisters).
         let integerWords: Uint8Array | undefined;
@@ -10507,7 +10522,8 @@ function emitModuleForms(
             if (home === 0 || filled.has(home) || zeroed.has(home)) continue;
             if (entryLive[slot] !== 1) continue;
             zeroed.add(home);
-            if (home >= 32)
+            if (home >= 32) {
+              const payload = slotPayloadRegister(slot);
               emit({
                 op: "orr-reg",
                 width: 64,
@@ -10515,7 +10531,15 @@ function emitModuleForms(
                 rn: "zr",
                 rm: "zr",
               });
-            else emit({ op: "fmov-d-x", rd: home, rn: "zr" });
+              if (payload !== 0)
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: payload - 32,
+                  rn: "zr",
+                  rm: "zr",
+                });
+            } else emit({ op: "fmov-d-x", rd: home, rn: "zr" });
           }
         }
         function zeroScriptActualSlot(index: number): void {
@@ -14950,7 +14974,7 @@ function emitModuleForms(
             preservedCount,
             resultOffset,
             value,
-            address,
+            address: homeAddress,
             allocate,
             callHelper,
             clearWordCaches,
@@ -14991,7 +15015,7 @@ function emitModuleForms(
           if (cachedCInteropCtx !== undefined) return cachedCInteropCtx;
           const created: CInteropEmitContext = {
             instructions,
-            address,
+            address: homeAddress,
             cTarget,
             callbackThunk,
             compareImmediate,
@@ -17700,7 +17724,7 @@ function emitModuleForms(
           absentNumber,
           accountedLabels,
           activationOffset,
-          address,
+          address: homeAddress,
           allocate,
           allocateIndexed,
           allocationOffset,
