@@ -183,6 +183,52 @@ test("integer counters compare with rounded bounds", () => {
     }
 });
 
+test("comparisons keep fractional values from before the loop", () => {
+  // What the bound is compared with: another invariant slot, a written slot
+  // that receives one, or a slot written only after the comparison.
+  for (const shape of ["invariant", "copied", "late"])
+    for (const operator of ["<", "<=", ">", ">="])
+      for (const swapped of [false, true]) {
+        const b = new Builder(),
+          x = b.slot(),
+          n = b.slot(),
+          held = b.slot(),
+          total = b.slot(),
+          one = b.slot();
+        b.literal(total, 0);
+        b.literal(one, 1);
+        b.store(held, b.load(x));
+        repeat(b, 3, () => {
+          if (shape === "copied") b.store(held, b.load(x));
+          const value = shape === "invariant" ? x : held;
+          b.compare(operator, swapped ? n : value, swapped ? value : n, () =>
+            b.add(total, total, one),
+          );
+          if (shape === "late") b.convert(held, one, "|");
+        });
+        const result = b.load(total);
+        b.blocks[b.at]!.term = { kind: "return", value: result, ...s };
+        const fn = b.finish([x, n]),
+          fast = specialized(fn);
+        assert.equal(fast.count, 1);
+        for (const inputs of [
+          [0.5, 0.2],
+          [0.2, 0.5],
+          [0.5, 0.5],
+          [-0.2, -0.5],
+          [-0.5, -0.2],
+          [1, 0.5],
+          [0.5, 1],
+          [2, 2],
+        ])
+          assert.equal(
+            run(fast.fn, inputs).result,
+            run(fn, inputs).result,
+            [shape, operator, swapped, ...inputs].join(" "),
+          );
+      }
+});
+
 test("a cache miss leaves the copy with its flags intact", () => {
   const b = new Builder(),
     x = b.slot(),

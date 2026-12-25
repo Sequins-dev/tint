@@ -1032,7 +1032,7 @@ function planLoop(
     if (candidates[index] === 1) entry.push(index);
   if (analysis.improved === 0) return { plan: undefined, visited };
   const states = analysis.states,
-    integers = integerEntries(fn, loop, indices, states, entry);
+    integers = integerEntries(fn, loop, indices, states, entry, liveHeader);
   return {
     plan: {
       loop,
@@ -1067,21 +1067,27 @@ function integerEntries(
   indices: Int32Array,
   states: BlockStates,
   entry: readonly number[],
+  liveHeader: ReadonlySet<number>,
 ): IntegerEntries {
   const integers = new Map<number, string>(),
     bounds = new Map<number, IntegerBound>(),
-    // Optimistic: every tracked slot is an integer until a store says not.
+    // Optimistic: a slot the loop writes is an integer until a store says not.
     signs = new Int8Array(fn.slots.length);
+  // The loop may read the value a live slot had before it. Only the entry
+  // guard makes that an integer, and only in entry slots the loop writes.
+  for (const slot of liveHeader) signs[slot] = neverInteger;
   let wanted = false;
   for (const slot of loop.writes) {
     const index = indices[slot] ?? -1;
-    if (index >= 0 && entry.includes(index)) wanted = true;
+    if (index < 0 || !entry.includes(index)) continue;
+    signs[slot] = anyInteger;
+    wanted = true;
   }
   if (!wanted) return { integers, bounds };
   const facts = new BlockFacts();
   /** The signedness of number or general `value`, or neverInteger. Values
-   * known not to be numbers do not count: the copy reads a slot as a number
-   * only where its last store was one. */
+   * known not to be numbers do not count: a comparison reads its operands as
+   * numbers, so only stores of numbers reach it. */
   function signOf(value: number): number {
     const op = facts.definition(value);
     if (op === undefined) return neverInteger;

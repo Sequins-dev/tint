@@ -294,6 +294,40 @@ export class Builder {
       this.op({ kind: "general-wrap", id: this.next, value: sum, ...s }),
     );
   }
+  /** Runs `body` if both slots hold numbers and `left <operator> right`. */
+  compare(
+    operator: string,
+    left: number,
+    right: number,
+    body: () => void,
+  ): void {
+    const second = this.block(),
+      both = this.block(),
+      holds = this.block(),
+      join = this.block();
+    this.number(left, second, join);
+    this.at = second;
+    this.number(right, both, join);
+    this.at = both;
+    const a = this.unwrap(left),
+      b = this.unwrap(right);
+    this.branch(
+      this.op({
+        kind: "binary",
+        id: this.next,
+        operator,
+        left: a,
+        right: b,
+        ...s,
+      }),
+      holds,
+      join,
+    );
+    this.at = holds;
+    body();
+    this.jump(join);
+    this.at = join;
+  }
   /** `target = source <operator> 0` if `source` is a number, else unchanged. */
   convert(target: number, source: number, operator: "|" | ">>>"): void {
     const yes = this.block(),
@@ -449,8 +483,11 @@ export function randomNests(escapes: boolean = false): () => FunctionIR {
     let budget = 14;
     const statement = (depth: number): void => {
       if (budget-- <= 0) return;
-      const kind = random(13);
-      if (kind > 10) {
+      const kind = random(14);
+      if (kind === 13) {
+        const operator = ["<", "<=", ">", ">="][random(4)]!;
+        b.compare(operator, pick(), pick(), () => statement(depth));
+      } else if (kind > 10) {
         const target = pick();
         b.convert(
           target,
@@ -500,6 +537,8 @@ export function randomNests(escapes: boolean = false): () => FunctionIR {
 export const nestInputs: readonly (readonly Value[])[] = [
   [1, 2],
   [0.5, "x"],
+  [0.5, 0.2],
+  [-0.5, -0.25],
   [undefined, 3],
   [true, false],
   [-0, 4294967295],
