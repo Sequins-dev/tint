@@ -5516,6 +5516,7 @@ function emitSingleCandidate(
   // Bind receiver and parameter scalar object views (guarding live flags once
   // up front so every property access inside the candidate body is branchless).
   const materializedReads: Statement[][] = [];
+  const constructing = constructSpec !== undefined;
   /** Guard a deferred object's live flag. A body that stores nothing may still
    * read the object after it was materialized, while it keeps its construct
    * site's shape: keys then occupy inline slots in order. Those bodies get
@@ -5531,7 +5532,7 @@ function emitSingleCandidate(
     if (
       committed ||
       cand.hasMutation ||
-      constructSpec !== undefined ||
+      constructing ||
       site === undefined ||
       object === undefined
     ) {
@@ -10455,15 +10456,13 @@ function emitSingleCandidate(
           return;
         }
         if (retExpr !== undefined) {
-          const retScalar = lookupScalarBinding(retExpr);
-          if (
-            retScalar !== undefined &&
-            retScalar.constructSite !== undefined
-          ) {
+          const retScalar = lookupScalarBinding(retExpr),
+            retSite = retScalar?.constructSite;
+          if (retScalar !== undefined && retSite !== undefined) {
             if (retScalar.localOwned !== true) tx.returnsCallerObject = true;
             const ctorHelper =
               "createConstructedObject" + String(retScalar.fieldVars.length);
-            const ctorArgs: Expression[] = [retScalar.constructSite];
+            const ctorArgs: Expression[] = [retSite];
             for (const fv of retScalar.fieldVars)
               ctorArgs.push(ident(fv, retExpr));
             ctorArgs.push(bool(false, retExpr));
