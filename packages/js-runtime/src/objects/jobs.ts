@@ -127,12 +127,9 @@ interface QueuedScriptJob {
 export interface ScriptJobQueue {
   head: QueuedScriptJob | undefined;
   tail: QueuedScriptJob | undefined;
-  freeHead: QueuedScriptJob | undefined;
-  freeCount: number;
   size: number;
   draining: boolean;
 }
-const maxPooledJobs = 64;
 export interface AsyncHookDispatcher {
   readonly init: (
     asyncId: number,
@@ -309,8 +306,6 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     jobs: {
       head: undefined,
       tail: undefined,
-      freeHead: undefined,
-      freeCount: 0,
       size: 0,
       draining: false,
     },
@@ -662,38 +657,19 @@ function allocScriptJobNode(
   directContext: ScriptExecutionContext | undefined,
   scriptOrModule: unknown,
 ): void {
-  const reused = queue.freeHead;
-  let node: QueuedScriptJob;
-  if (reused !== undefined) {
-    queue.freeHead = reused.next;
-    queue.freeCount--;
-    reused.job = job;
-    reused.jobArg = jobArg;
-    reused.arg = arg;
-    reused.runReaction = runReaction;
-    reused.reaction = reaction;
-    reused.asyncContext = asyncContext;
-    reused.execution = execution;
-    reused.directRealm = directRealm;
-    reused.directContext = directContext;
-    reused.scriptOrModule = scriptOrModule;
-    reused.next = undefined;
-    node = reused;
-  } else {
-    node = {
-      job,
-      jobArg,
-      arg,
-      runReaction,
-      reaction,
-      asyncContext,
-      execution,
-      directRealm,
-      directContext,
-      scriptOrModule,
-      next: undefined,
-    };
-  }
+  const node: QueuedScriptJob = {
+    job,
+    jobArg,
+    arg,
+    runReaction,
+    reaction,
+    asyncContext,
+    execution,
+    directRealm,
+    directContext,
+    scriptOrModule,
+    next: undefined,
+  };
   const tail = queue.tail;
   if (tail === undefined) queue.head = node;
   else tail.next = node;
@@ -839,22 +815,7 @@ export function drainScriptJobs(
       const directRealm = node.directRealm;
       const directContext = node.directContext;
       const scriptOrModule = node.scriptOrModule;
-      node.job = undefined;
-      node.jobArg = undefined;
-      node.arg = undefined;
-      node.runReaction = undefined;
-      node.reaction = undefined;
-      node.execution = undefined;
-      node.directRealm = undefined;
-      node.directContext = undefined;
-      node.scriptOrModule = undefined;
-      if (queue.freeCount < maxPooledJobs) {
-        node.next = queue.freeHead;
-        queue.freeHead = node;
-        queue.freeCount++;
-      } else {
-        node.next = undefined;
-      }
+      node.next = undefined;
 
       const previous = agent.asyncContext;
       agent.asyncContext = jobAsyncContext;
