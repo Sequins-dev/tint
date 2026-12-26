@@ -23,6 +23,7 @@ import {
   type ScalarObjectBinding,
   type ScalarObjectSink,
 } from "./inline-methods.ts";
+import { inlineLocalClosures } from "./local-closures.ts";
 import { collectTailCalls } from "./tail-position.ts";
 import { argumentsForwardingSites } from "./arguments-forwarding.ts";
 import { sourceModuleShape } from "./module-shape.ts";
@@ -99,6 +100,7 @@ import {
 } from "@tint/typescript/syntax";
 import {
   bindScript,
+  type BindingResult,
   bindJavaScriptModule,
   directEvalUnavailable,
   collectModuleDeclarations,
@@ -2614,8 +2616,32 @@ function scriptObservesActivations(script: Module): boolean {
   return observed;
 }
 
-function lowerScriptEntry(
+/** Binds `script`, first inlining local functions that are only called. That
+ * may expose further ones, so it repeats until nothing changes. */
+function bindInlined(
   script: Module,
+  isModule: boolean,
+): { readonly script: Module; readonly bound: BindingResult } {
+  let current = script;
+  let bound = isModule ? bindJavaScriptModule(current) : bindScript(current);
+  for (let round = 0; bound.ok; round++) {
+    const value = bound.value;
+    if (value.containsWith || (value.directEvalOwners ?? []).length !== 0)
+      break;
+    const inlined = inlineLocalClosures(
+      current,
+      value,
+      "$lc" + String(round) + "_",
+    );
+    if (inlined === undefined) break;
+    current = inlined;
+    bound = isModule ? bindJavaScriptModule(current) : bindScript(current);
+  }
+  return { script: current, bound };
+}
+
+function lowerScriptEntry(
+  source: Module,
   sourceText: string | undefined,
   entryKind:
     "script" | "indirect-eval" | "dynamic-function" | "direct-eval" | "module",
@@ -2634,12 +2660,25 @@ function lowerScriptEntry(
   contractPool?: SharedContractRulePool,
   moduleId?: string,
 ): ScriptLoweringResult {
+  const inlined =
+    nativeScriptCalls &&
+    !compactResults &&
+    !checkContracts &&
+    !checkMethodCalls &&
+    numericCalls === undefined &&
+    (entryKind === "script" || entryKind === "module") &&
+    !scriptObservesActivations(source)
+      ? bindInlined(source, entryKind === "module")
+      : undefined;
+  const script = inlined === undefined ? source : inlined.script;
   const bound =
-    entryKind === "module"
-      ? bindJavaScriptModule(script)
-      : directContext === undefined
-        ? bindScript(script)
-        : bindEvalScript(script, directContext);
+    inlined !== undefined
+      ? inlined.bound
+      : entryKind === "module"
+        ? bindJavaScriptModule(script)
+        : directContext === undefined
+          ? bindScript(script)
+          : bindEvalScript(script, directContext);
   if (!bound.ok) {
     const diagnostic = bound.error;
     return {

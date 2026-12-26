@@ -1495,6 +1495,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "js-engine",
     },
     {
+      id: "packages/js-engine/src/lowering/local-closures.ts",
+      packageId: "js-engine",
+    },
+    {
       id: "packages/js-engine/src/lowering/module-shape.ts",
       packageId: "js-engine",
     },
