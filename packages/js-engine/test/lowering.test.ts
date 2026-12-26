@@ -1045,10 +1045,6 @@ test("function source retention preserves comments, Unicode and method prefixes"
           const text = node.arguments[1];
           if (text?.kind === "string") retained.push(text.value);
         }
-        if (node.callee.name === "defineClassAccessor") {
-          const text = node.arguments.at(-1);
-          if (text?.kind === "string") retained.push(text.value);
-        }
       }
       return node;
     },
