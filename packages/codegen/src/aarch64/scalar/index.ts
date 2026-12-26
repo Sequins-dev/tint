@@ -104,6 +104,7 @@ import {
 } from "../../scalar/slot-sharing.ts";
 import { aliasedSlotLoads } from "./slot-aliases.ts";
 import { slotHomes, type SlotHomes } from "./slot-registers.ts";
+import { loopWeight, maxWeightedDepth } from "../../scalar/slot-registers.ts";
 import {
   canUseLeafRegisters,
   canInlineCellRead,
@@ -7265,7 +7266,7 @@ function emitModuleForms(
               if (body < slotLoadDepth.length)
                 slotLoadDepth[body] = Math.min(
                   (slotLoadDepth[body] ?? 0) + 1,
-                  6,
+                  maxWeightedDepth,
                 );
             }
           }
@@ -7286,9 +7287,7 @@ function emitModuleForms(
             floatLoadWeights.fill(0);
             for (const block of fn.blocks) {
               if (block === undefined) throw "integer slot block invariant";
-              const weight =
-                [1, 4, 16, 64, 256, 1024, 4096][slotLoadDepth[block.id] ?? 0] ??
-                4096;
+              const weight = loopWeight(slotLoadDepth[block.id] ?? 0);
               for (const op of block.instructions)
                 if (
                   op !== undefined &&

@@ -37,9 +37,9 @@ function scalar(type: ScalarType): boolean {
     type === "optional-boolean"
   );
 }
-/** The type of a value that crosses an inlined CFG through a slot, when it
- * is known from its definition alone. */
-function crossingType(
+/** The type of a value that crosses an inlined CFG, or a block split in two,
+ * through a slot, when it is known from its definition alone. */
+export function crossingType(
   op: Instruction,
   module: ModuleIR,
 ): ScalarType | undefined {

@@ -1998,8 +1998,10 @@ export function specializeGeneralLoops(
     if (forest === undefined) return undefined;
     visited += forest.visited;
     handlers.clear();
-    for (const block of threaded.fn.blocks)
-      if (block?.exception !== undefined) handlers.add(block.exception.target);
+    for (const block of threaded.fn.blocks) {
+      const handler = block?.exception;
+      if (handler !== undefined) handlers.add(handler.target);
+    }
   }
   // Innermost first; specializing keeps original block IDs, so headers
   // still identify the loops of the rewritten function.

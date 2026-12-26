@@ -15,6 +15,15 @@ import {
   type Terminator,
 } from "@tint/ir/scalar";
 
+/** Deepest loop nesting `loopWeight` tells apart. Copies of specialized loops
+ * nest in the loops they copy, so a hot loop is often deeper than its source:
+ * at a cap it reaches, its cold exits would weigh as much as its body. */
+export const maxWeightedDepth = 14;
+/** How often a block at loop nesting `depth` is taken to run: 4 per level. */
+export function loopWeight(depth: number): number {
+  return 1 << (2 * Math.min(depth, maxWeightedDepth));
+}
+
 /** Register homes for slots. */
 export interface SlotHomes {
   /** Per slot: an FP register (`floatBase..floatBase + floatRegisters - 1`),
@@ -270,10 +279,7 @@ export function planSlotHomes(
     }
     if (!changed) break;
   }
-  // 4 per loop level, capped at six levels.
-  const depthWeights = [1, 4, 16, 64, 256, 1024, 4096];
-  const blockWeight = (block: number): number =>
-    depthWeights[Math.min(depth[block] ?? 0, 6)] ?? 4096;
+  const blockWeight = (block: number): number => loopWeight(depth[block] ?? 0);
   const weights = new Float64Array(count),
     escaped = new Uint8Array(count),
     handlerSlot = new Uint8Array(count);

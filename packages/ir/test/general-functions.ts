@@ -11,7 +11,8 @@ export const s = { start: 0, end: 0 };
 
 /** What an inline cache yields on a miss. */
 const absent = Symbol("absent");
-export type Value = number | boolean | string | undefined | typeof absent;
+export type Value =
+  number | boolean | string | null | undefined | typeof absent;
 /** The slow path of `left + right`: a function the loops call. */
 export const slowAdd: FunctionIR = {
   id: 1,
@@ -42,6 +43,7 @@ export const probe: FunctionIR = {
 
 const operations: Record<string, (left: number, right: number) => Value> = {
   "+": (left, right) => left + right,
+  "-": (left, right) => left - right,
   "/": (left, right) => left / right,
   "|": (left, right) => left | right,
   ">>>": (left, right) => left >>> right,
@@ -97,7 +99,9 @@ export function run(
             op.id,
             op.type === "absent"
               ? get(op.value) === absent
-              : typeof get(op.value) === op.type,
+              : op.type === "null"
+                ? get(op.value) === null
+                : typeof get(op.value) === op.type,
           );
           break;
         case "general-value": {
@@ -187,7 +191,7 @@ export class Builder {
     if (value === undefined)
       this.store(slot, this.op({ kind: "general-none", id: this.next, ...s }));
     else {
-      assert.ok(typeof value !== "symbol");
+      assert.ok(typeof value !== "symbol" && value !== null);
       const scalar =
         typeof value === "string"
           ? this.op({ kind: "string-literal", id: this.next, value, ...s })

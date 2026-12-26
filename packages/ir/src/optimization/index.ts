@@ -8,6 +8,7 @@ import { specializeGeneralLoops } from "./general-loops.ts";
 import { removeDeadStores } from "./dead-stores.ts";
 import { localizeLoopSlots } from "./loop-locals.ts";
 import { peelInvariantTests } from "./loop-peeling.ts";
+import { splitIntegerSums } from "./integer-sums.ts";
 import { threadBranches } from "./branch-threading.ts";
 import { coalesceOptionalDefaults } from "./coalesce.ts";
 import { compactSlots } from "./slots.ts";
@@ -3493,6 +3494,31 @@ export function optimizeModuleVersion(
     );
   used += peeled.visited;
   if (completed("peel-invariant-tests", peeled, false)) return stop();
+  // Integer totals of loops stay integers where the numbers added are.
+  const integerSums = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = splitIntegerSums(fn, version.module, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.split,
+            refused: false,
+          };
+    },
+  );
+  if (integerSums.exhausted)
+    return exhausted(
+      "split-integer-sums",
+      maxInstructions - used - accessVisited,
+    );
+  used += integerSums.visited;
+  if (completed("split-integer-sums", integerSums, false)) return stop();
   // Thread branches on slot-carried booleans before the sweep, which then
   // forwards the copied reloads and removes the carriers' stores.
   const threaded = rewriteFunctions(
