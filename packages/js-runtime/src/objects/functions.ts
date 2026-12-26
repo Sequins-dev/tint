@@ -10,6 +10,7 @@ import {
   projectPropertyContract,
   type ObjectShapeContract,
 } from "./property-contracts.ts";
+import { builtinExecutionContext } from "./intrinsics.ts";
 import {
   createSourceExecutionContext,
   createFunctionRealmContext,
@@ -561,7 +562,7 @@ export function createTypedExportFunction(
     realm.executionContext,
   );
   fn.internalRegisterCall = {
-    context: { realm, scriptOrModule: undefined },
+    context: builtinExecutionContext(realm),
     traceName: name,
     callerPolicy: "opaque",
     constructible: false,
@@ -598,7 +599,7 @@ export function createWideTypedExportFunction(
     realm.executionContext,
   );
   fn.internalRegisterCall = {
-    context: { realm, scriptOrModule: undefined },
+    context: builtinExecutionContext(realm),
     traceName: name,
     callerPolicy: "opaque",
     constructible: false,

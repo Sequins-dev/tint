@@ -1954,3 +1954,29 @@ test("createNodeVm installs dynamicFunctionCompiler on main realm and honors cod
   );
   assert.equal(f.realm.unsupported, false);
 });
+
+test("createNodeVm sets initial names on its own functions without leaking to unrelated functions", async () => {
+  const { createNodeVm } = await import("../src/node-vm.ts");
+  const f = fixture();
+  const unrelatedBefore = runtime.createCallableObject(
+    f.realm.functionPrototype,
+    () => undefined,
+  );
+  const vmObj = createNodeVm({ realm: f.realm, global: f.global }, f.host);
+  const unrelatedAfter = runtime.createCallableObject(
+    f.realm.functionPrototype,
+    () => undefined,
+  );
+  const scriptCtor = runtime.viewObjectValue(
+    runtime.getProperty(vmObj, "Script", vmObj, f.hooks),
+    f.object,
+  )!;
+  const createScriptFn = runtime.viewObjectValue(
+    runtime.getProperty(vmObj, "createScript", vmObj, f.hooks),
+    f.object,
+  )!;
+  assert.equal(runtime.initialName(scriptCtor), "Script");
+  assert.equal(runtime.initialName(createScriptFn), "createScript");
+  assert.equal(runtime.initialName(unrelatedBefore), undefined);
+  assert.equal(runtime.initialName(unrelatedAfter), undefined);
+});

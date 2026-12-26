@@ -1,9 +1,11 @@
 import type { ScriptPropertyKey } from "./symbols.ts";
 import type { ErrorRealm } from "./errors.ts";
+import type { ScriptExecutionContext } from "./jobs.ts";
 import {
-  ensureExoticSlots,
   createCallableObject,
+  defineHiddenProperty,
   defineOwnProperty,
+  ensureRareSlots,
   type OrdinaryObject,
   type ObjectHooks,
   type ObjectCall,
@@ -21,18 +23,12 @@ export function builtinProperty(
   hooks: ObjectHooks<unknown>,
 ): void {
   if (
-    defineOwnProperty<ScriptPropertyKey, unknown>(
+    defineHiddenProperty<ScriptPropertyKey, unknown>(
       object,
       name,
-      {
-        fields: 51,
-        value,
-        writable,
-        enumerable: false,
-        configurable,
-        get: undefined,
-        set: undefined,
-      },
+      value,
+      writable,
+      configurable,
       hooks,
     ) !== "accepted"
   )
@@ -55,7 +51,8 @@ export function builtinFunctionMetadata(
   length: number,
   hooks: ObjectHooks<unknown>,
 ): void {
-  ensureExoticSlots(object).internalInitialName = name;
+  ensureRareSlots<ScriptPropertyKey, unknown>(object).internalInitialName =
+    name;
   functionMetadata(object, name, length, hooks);
 }
 export function builtinFunction(
@@ -76,6 +73,17 @@ export function builtinFunction(
 /** A builtin that also handles 0–2 positional arguments in registers without
  * allocating an arguments array. Calls with more arguments, `.call`/`.apply`,
  * or foreign wrappers still enter `implementation`. */
+/** The execution context built-in functions of `realm` enter with; they keep
+ * their caller's active Script or module. */
+export function builtinExecutionContext(
+  realm: ErrorRealm,
+): ScriptExecutionContext {
+  const existing = realm.builtinContext;
+  if (existing !== undefined) return existing;
+  const context: ScriptExecutionContext = { realm, scriptOrModule: undefined };
+  realm.builtinContext = context;
+  return context;
+}
 export function builtinRegisterFunction(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
@@ -88,7 +96,7 @@ export function builtinRegisterFunction(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const fn = builtinFunction(prototype, name, length, implementation, hooks);
   fn.internalRegisterCall = {
-    context: { realm, scriptOrModule: undefined },
+    context: builtinExecutionContext(realm),
     traceName: name,
     callerPolicy: "opaque",
     constructible: false,

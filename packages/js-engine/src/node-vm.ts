@@ -31,6 +31,7 @@ import {
   deleteProperty,
   drainScriptJobs,
   ecmascriptConstructorGroups,
+  ensureRareSlots,
   exoticSlots,
   promiseData,
   getOwnProperty,
@@ -1073,7 +1074,7 @@ export function createNodeVm(
       body,
       realm.executionContext,
     );
-    exoticSlots(fn).internalInitialName = name;
+    ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalInitialName = name;
     createDataProperty<ScriptPropertyKey, unknown>(fn, "name", name, hooks);
     createDataProperty<ScriptPropertyKey, unknown>(fn, "length", arity, hooks);
     return fn;
@@ -1141,8 +1142,11 @@ export function createNodeVm(
     (args, _newTarget): unknown => constructScript(args[0], args[1], prototype),
     realm.executionContext,
   );
-  exoticSlots(Script).internalInitialName = "Script";
-  exoticSlots(createScript).internalInitialName = "createScript";
+  ensureRareSlots<ScriptPropertyKey, unknown>(Script).internalInitialName =
+    "Script";
+  ensureRareSlots<ScriptPropertyKey, unknown>(
+    createScript,
+  ).internalInitialName = "createScript";
   createDataProperty<ScriptPropertyKey, unknown>(
     createScript,
     "name",

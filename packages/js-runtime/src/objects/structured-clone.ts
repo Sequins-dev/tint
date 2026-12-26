@@ -238,7 +238,7 @@ function unsupportedObjectMessage(object: ScriptObject): string {
       const exotic = rare.internalExoticSlots;
       const source = exotic?.internalSourceText;
       if (source !== undefined) return source + " could not be cloned.";
-      const name = exotic?.internalInitialName;
+      const name = rare.internalInitialName;
       if (name !== undefined) {
         const cleaned = name.startsWith("[") && name.endsWith("]") ? "" : name;
         return (

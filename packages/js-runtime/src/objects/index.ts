@@ -295,6 +295,7 @@ export {
   exoticSlots,
   promiseData,
   ensureRareSlots,
+  initialName,
   useDictionaryProperties,
   ordinaryHasOwnProperty,
   cachedPropertyCell,
