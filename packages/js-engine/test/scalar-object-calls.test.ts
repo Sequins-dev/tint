@@ -144,3 +144,145 @@ function run(n) {
 print(run(9)); print(run(9));
 `);
 });
+
+test("a cold method lookup keeps the object in private fields", () => {
+  const source =
+    point +
+    `function run(n) {
+  const p = new Point(1, 2);
+  let acc = 0;
+  for (let i = 0; i < n; i++) acc = (acc + p.sum()) | 0;
+  return acc;
+}`;
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const lowered = lowerSourceTextModule(
+    parsed.value,
+    source,
+    undefined,
+    false,
+    false,
+    undefined,
+    true,
+  );
+  assert.ok(lowered.ok);
+  const text = lowered.value.statements.map(printStatement).join("\n");
+  assert.match(
+    text,
+    /\.inheritedSlot === \(0\)\)*\) \|\| warmConstructedMethod\([^,]+,"sum",\$errors,/,
+  );
+});
+
+test("cold lookups of changing methods match JavaScript semantics", () => {
+  assertSame(`
+class Counter {
+  constructor() { this.n = 0; }
+  add(k) { this.n = (this.n + k) | 0; }
+}
+function count(n, change) {
+  const c = new Counter();
+  for (let i = 0; i < n; i++) {
+    if (i === change) Counter.prototype.add = function (k) { this.n -= k; };
+    c.add(i & 3);
+  }
+  return c.n;
+}
+print(count(10, -1));
+print(count(10, 5));
+print(count(10, -1));
+delete Counter.prototype.add;
+try { count(3, -1); print("missing"); } catch (e) { print(e instanceof TypeError); }
+let reads = 0;
+Object.defineProperty(Counter.prototype, "add", {
+  configurable: true,
+  get() { reads++; return function (k) { this.n += k * 2; }; },
+});
+print(count(4, -1));
+print(reads);
+`);
+});
+
+test("a method site shared by two shapes matches JavaScript semantics", () => {
+  assertSame(`
+class Base { constructor() { this.n = 1; } get() { return this.n; } }
+function read(o) { return o.get(); }
+function run(k) {
+  const b = new Base();
+  let acc = 0;
+  for (let i = 0; i < k; i++) {
+    acc += b.get();
+    if (i === 3) b.extra = 5;
+    acc += read(b);
+  }
+  return acc + (b.extra ?? 0);
+}
+for (let j = 0; j < 3; j++) print(run(6));
+`);
+});
+
+const counters = `class Counter {
+  constructor() { this.n = 0; }
+  add(k) { if (k === 2) return this; this.n = (this.n + k) | 0; return this; }
+}
+class Log {
+  constructor() { this.last = 0; }
+  add(k) { this.last = k; kept.push(this); return this.last; }
+}
+const kept = [];
+`;
+
+test("an unused `return this` leaves the object in private fields", () => {
+  const source =
+    counters +
+    `function run(n) {
+  const c = new Counter();
+  for (let i = 0; i < n; c.add(1), i++) c.add(i & 3);
+  return c.n;
+}
+new Log().add(1);`;
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok);
+  const lowered = lowerSourceTextModule(
+    parsed.value,
+    source,
+    undefined,
+    false,
+    false,
+    undefined,
+    true,
+  );
+  assert.ok(lowered.ok);
+  const text = lowered.value.statements.map(printStatement).join("\n");
+  assert.equal(text.match(/warmConstructedMethod\([^,]+,"add"/g)?.length, 2);
+});
+
+test("used and unused `return this` match JavaScript semantics", () => {
+  assertSame(`${counters}
+function unused(n) {
+  const c = new Counter();
+  for (let i = 0; i < n; c.add(1), i++) c.add(i & 3);
+  return c.n;
+}
+function used(n) {
+  const c = new Counter();
+  let same = 0;
+  for (let i = 0; i < n; i++) {
+    c.add(1);
+    if (c.add(i & 3) === c) same++;
+    c.add(1).add(3);
+  }
+  return same + ":" + c.n;
+}
+function swapped(n) {
+  const c = new Counter();
+  for (let i = 0; i < n; i++) {
+    if (i === 2) Counter.prototype.add = Log.prototype.add;
+    c.add(i);
+  }
+  return c.n + ":" + c.last + ":" + (kept[kept.length - 1] === c);
+}
+for (let j = 0; j < 3; j++) { print(unused(9)); print(used(9)); }
+print(swapped(5));
+print(kept.length);
+`);
+});

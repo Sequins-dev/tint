@@ -8,6 +8,7 @@ import {
   analyzeScalarReturnConstructor,
   candidateEscapesParam,
   candidateEscapesReceiver,
+  scalarCallCandidates,
   candidatesAlwaysReturnBoolean,
   collectInlineCandidates,
   countInlineAstNodes,
@@ -1883,6 +1884,7 @@ function analyzeScalarObjectCandidates(
   inlineCandidatePlan: InlineCandidatePlan | undefined,
   scalarObjectCandidates: Map<number, ScalarObjectCandidateInfo>,
   deadScalarCopyDecls: Set<number>,
+  discardedCalls: Set<number>,
 ): void {
   const varInitCounts = new Map<number, number>();
   for (const target of varInitializerTargets ?? []) {
@@ -1907,6 +1909,12 @@ function analyzeScalarObjectCandidates(
   const deadCopySourceRefs = new Map<number, number>();
   const pendingObjStmts: Statement[] = [];
   const pendingObjExprs: Expression[] = [];
+  function noteDiscarded(expr: Expression): void {
+    const raw = unwrapObjGroupExpr(expr);
+    if (raw.kind === "call") discardedCalls.add(raw.end);
+    else if (raw.kind === "binary" && raw.operator === ",")
+      noteDiscarded(raw.right);
+  }
   for (const stmt of script.statements) {
     if (stmt !== undefined) pendingObjStmts.push(stmt);
   }
@@ -1948,6 +1956,7 @@ function analyzeScalarObjectCandidates(
           break;
         }
         case "binary":
+          if (expr.operator === ",") noteDiscarded(expr.left);
           pendingObjExprs.push(expr.left);
           pendingObjExprs.push(expr.right);
           break;
@@ -2142,6 +2151,7 @@ function analyzeScalarObjectCandidates(
         ) {
           standaloneAssignTargets.add(rawStmtExpr.target.start);
         }
+        noteDiscarded(stmt.expression);
         pendingObjExprs.push(stmt.expression);
         break;
       }
@@ -2227,7 +2237,10 @@ function analyzeScalarObjectCandidates(
         const forTest = stmt.test;
         if (forTest !== undefined) pendingObjExprs.push(forTest);
         const forUpdate = stmt.update;
-        if (forUpdate !== undefined) pendingObjExprs.push(forUpdate);
+        if (forUpdate !== undefined) {
+          noteDiscarded(forUpdate);
+          pendingObjExprs.push(forUpdate);
+        }
         pendingObjStmts.push(stmt.body);
         break;
       }
@@ -2389,7 +2402,12 @@ function analyzeScalarObjectCandidates(
         );
         if (list !== undefined && list.length > 0) {
           nonEscaping = true;
-          for (const sc of list) {
+          for (const sc of scalarCallCandidates(
+            inlineCandidatePlan,
+            list,
+            candCtor.ctor.slotIndex,
+            discardedCalls.has(allowedCall.end),
+          )) {
             if (
               sc === undefined ||
               candidateEscapesReceiver(inlineCandidatePlan, sc, true)
@@ -2938,6 +2956,9 @@ function lowerScriptEntry(
   const scalarObjectSlots = new Map<number, ScalarObjectSlot>();
   const scalarObjectCandidates = new Map<number, ScalarObjectCandidateInfo>();
   const deadScalarCopyDecls = new Set<number>();
+  // Calls whose result nothing uses, by end offset: a call shares its start
+  // with its callee's object, but no two calls end at the same parenthesis.
+  const discardedCalls = new Set<number>();
   const frameLexicals = new Set<number>();
   const sloppySelfBindings = new Set<number>();
 
@@ -3538,6 +3559,7 @@ function lowerScriptEntry(
       inlineCandidatePlan,
       scalarObjectCandidates,
       deadScalarCopyDecls,
+      discardedCalls,
     );
   }
   // Fixed record fields work in AOT and managed entries. Each closure
@@ -8564,45 +8586,52 @@ function lowerScriptEntry(
         if (fnTemp.kind !== "identifier") throw "SCALAR_METHOD_FN_INVARIANT";
         const cache = propertyCache(propName, targetSpan, true, false);
         const cShape = temporary(member(cSite, "constructShape", targetSpan));
-        const fastOk = scalarBinary(
+        const cached = scalarBinary(
           "&&",
-          id(so.liveVar, targetSpan),
+          scalarBinary("!==", cShape, id("undefined", targetSpan), targetSpan),
           scalarBinary(
             "&&",
             scalarBinary(
-              "!==",
+              "===",
               cShape,
-              id("undefined", targetSpan),
+              member(cache, "inheritedShape", targetSpan),
               targetSpan,
             ),
             scalarBinary(
               "&&",
               scalarBinary(
                 "===",
-                cShape,
-                member(cache, "inheritedShape", targetSpan),
+                member(
+                  member(cache, "inheritedEpochs", targetSpan),
+                  "propertyEpochTick",
+                  targetSpan,
+                ),
+                member(cache, "inheritedEpoch", targetSpan),
                 targetSpan,
               ),
               scalarBinary(
-                "&&",
-                scalarBinary(
-                  "===",
-                  member(
-                    member(cache, "inheritedEpochs", targetSpan),
-                    "propertyEpochTick",
-                    targetSpan,
-                  ),
-                  member(cache, "inheritedEpoch", targetSpan),
-                  targetSpan,
-                ),
-                scalarBinary(
-                  "===",
-                  member(cache, "inheritedSlot", targetSpan),
-                  scalarNumber(0, targetSpan),
-                  targetSpan,
-                ),
+                "===",
+                member(cache, "inheritedSlot", targetSpan),
+                scalarNumber(0, targetSpan),
                 targetSpan,
               ),
+              targetSpan,
+            ),
+            targetSpan,
+          ),
+          targetSpan,
+        );
+        // A miss fills the cache from the constructed shape: materializing the
+        // object for the lookup would leave it on the heap for good.
+        const fastOk = scalarBinary(
+          "&&",
+          id(so.liveVar, targetSpan),
+          scalarBinary(
+            "||",
+            cached,
+            call(
+              "warmConstructedMethod",
+              [cSite, text(propName, targetSpan), id("$errors"), cache],
               targetSpan,
             ),
             targetSpan,
@@ -18668,6 +18697,7 @@ function lowerScriptEntry(
           );
           if (scalarCandidates !== undefined && scalarCandidates.length > 0) {
             let hasScalarOperand = false;
+            let receiverCtorSlot = -1;
             if (
               target.kind === "member" &&
               !target.optional &&
@@ -18683,15 +18713,19 @@ function lowerScriptEntry(
                   so !== undefined &&
                   so.constructSite !== undefined &&
                   !so.keys.includes(target.property)
-                )
+                ) {
                   hasScalarOperand = true;
+                  receiverCtorSlot = so.ctorSlotIndex;
+                }
               } else if (rawRecv.kind === "call" || rawRecv.kind === "new") {
                 const resolvedRecv = resolveScalarExprCtor(rawRecv);
                 if (
                   resolvedRecv !== undefined &&
                   !resolvedRecv.keys.includes(target.property)
-                )
+                ) {
                   hasScalarOperand = true;
+                  receiverCtorSlot = resolvedRecv.ctor.slotIndex;
+                }
               }
             }
             if (!hasScalarOperand) {
@@ -18718,7 +18752,12 @@ function lowerScriptEntry(
               const scalarCallRes = emitScalarInlineCall(
                 node,
                 target,
-                scalarCandidates,
+                scalarCallCandidates(
+                  inlineCandidatePlan,
+                  scalarCandidates,
+                  receiverCtorSlot,
+                  functionDepth > 0 && discardedCalls.has(node.end),
+                ),
                 undefined,
               );
               if (scalarCallRes !== undefined) return scalarCallRes;

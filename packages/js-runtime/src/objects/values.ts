@@ -38,6 +38,7 @@ import {
   deleteProperty,
   setPrototype,
   markPrototype,
+  cacheInheritedFirst,
   lookupCachedScriptProperty,
   lookupCachedStringPrimitiveProperty,
   cachedScriptPropertyValue,
@@ -382,6 +383,30 @@ function readOrdinaryDataAndMark(
   return { ok: false, value: undefined };
 }
 
+/** An object holding `keys` in creation order, as a constructor of `proto`
+ * instances leaves it. Callers have checked that there are at most 8 keys. */
+function constructProbe(
+  proto: OrdinaryObject<ScriptPropertyKey, unknown>,
+  keys: readonly ScriptPropertyKey[],
+  realm: ErrorRealm,
+): OrdinaryObject<ScriptPropertyKey, unknown> | undefined {
+  const probe = createSizedObject(proto, keys.length);
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index];
+    if (key === undefined) throw "CONSTRUCT_SITE_INVARIANT";
+    if (
+      !createDataProperty<ScriptPropertyKey, unknown>(
+        probe,
+        key,
+        undefined,
+        realm.objectHooks,
+      )
+    )
+      return undefined;
+  }
+  return probe;
+}
+
 /** Verify and cache a constructor call site (direct or Prototype.js
  * `this.initialize.apply(this, arguments)` forwarding). Marks the constructor,
  * prototype chain, and (for forwarding) `initialize` / `Function.prototype`
@@ -452,22 +477,10 @@ export function warmConstructSite(
     }
     cursor = cursor.prototype;
   }
-  const capacity = keys.length > 8 ? 8 : keys.length;
-  const probe = createSizedObject(proto, capacity);
-  for (let index = 0; index < keys.length; index++) {
-    const key = keys[index];
-    if (key === undefined) throw "CONSTRUCT_SITE_INVARIANT";
-    if (
-      !createDataProperty<ScriptPropertyKey, unknown>(
-        probe,
-        key,
-        undefined,
-        realm.objectHooks,
-      )
-    )
-      return false;
-  }
+  const probe = constructProbe(proto, keys, realm);
+  if (probe === undefined) return false;
   const reached = probe.internalShape;
+  const capacity = keys.length;
   if (
     (probe.internalFlags & objectFlagDictionary) !== 0 ||
     reached === undefined ||
@@ -484,6 +497,37 @@ export function warmConstructSite(
   );
   site.constructShape = reached;
   site.constructEpoch = propertyEpoch.propertyEpochTick;
+  return true;
+}
+/** Cache the method `key` that instances of a warm construct site inherit, as
+ * the method site's first entry, which is the one generated code compares
+ * with `site.constructShape`. This lets a scalar-replaced instance call the
+ * method without being allocated for the lookup. Returns false, for the caller
+ * to materialize the instance, when the method is absent, an accessor or
+ * otherwise not cacheable. Never invokes user code. */
+export function warmConstructedMethod(
+  site: ConstructSite,
+  key: string,
+  realm: ErrorRealm,
+  cache: ScriptPropertyCache,
+): boolean {
+  const proto = site.constructProto;
+  const shape = site.constructShape;
+  if (proto === undefined || shape === undefined) return false;
+  const probe = constructProbe(proto, site.constructKeys, realm);
+  if (probe === undefined || probe.internalShape !== shape) return false;
+  const holder = lookupCachedScriptProperty(
+    probe,
+    key,
+    cache,
+    false,
+    realm.agent.propertyStubCache,
+    propertySlotWord(realm.objectPrototype),
+  );
+  if (holder === undefined || holder === probe) return false;
+  const method = cache.foundValue;
+  if (cache.foundIndex !== -1 || method === undefined) return false;
+  cacheInheritedFirst(cache, shape, method);
   return true;
 }
 

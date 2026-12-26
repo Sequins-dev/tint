@@ -4069,6 +4069,85 @@ export function analyzeScalarReturnConstructor(
   return undefined;
 }
 
+/** The candidates for a call on, or passing, a scalar-replaced object. A method
+ * of the receiver's own constructor (`ctorSlotIndex`, negative when unknown)
+ * rules out methods other constructors happen to give the same name, and a
+ * discarded result lets `return this` go unused. */
+export function scalarCallCandidates(
+  plan: InlineCandidatePlan,
+  candidates: readonly InlineCandidate[],
+  ctorSlotIndex: number,
+  resultDiscarded: boolean,
+): readonly InlineCandidate[] {
+  let selected = candidates;
+  if (ctorSlotIndex >= 0 && candidates.length > 1) {
+    const owned: InlineCandidate[] = [];
+    for (const cand of candidates) {
+      if (cand === undefined) continue;
+      const owner = plan.methodOwnerBySpan.get(cand.spanStart);
+      if (owner === undefined) continue;
+      const ctors = plan.ctorByIdentifier.get(owner);
+      if (ctors === undefined || ctors.length !== 1) continue;
+      const ctor = ctors[0];
+      if (ctor !== undefined && ctor.slotIndex === ctorSlotIndex)
+        owned.push(cand);
+    }
+    if (owned.length > 0) selected = owned;
+  }
+  if (!resultDiscarded) return selected;
+  const unused: InlineCandidate[] = [];
+  for (const cand of selected) {
+    if (cand === undefined) continue;
+    unused.push(cand.committed ? cand : withoutReceiverResults(cand));
+  }
+  return unused;
+}
+
+/** `cand` for a caller that ignores its result: returning `this` has no effect of
+ * its own, so those returns lose their operand. */
+function withoutReceiverResults(cand: InlineCandidate): InlineCandidate {
+  function rewrite(stmt: Statement): Statement {
+    if (stmt.kind === "return") {
+      const result = stmt.expression;
+      if (result === undefined) return stmt;
+      const raw = unwrapGroup(result);
+      if (raw.kind !== "this") return stmt;
+      return { ...atSpan(stmt), kind: "return", expression: undefined };
+    }
+    if (stmt.kind === "block") return rewriteBlock(stmt);
+    if (stmt.kind === "if") {
+      const alternate = stmt.alternate;
+      return {
+        ...atSpan(stmt),
+        kind: "if",
+        test: stmt.test,
+        consequent: rewrite(stmt.consequent),
+        alternate: alternate === undefined ? undefined : rewrite(alternate),
+      };
+    }
+    return stmt;
+  }
+  function rewriteBlock(block: BlockStatement): BlockStatement {
+    const statements: Statement[] = [];
+    for (const child of block.statements) {
+      if (child !== undefined) statements.push(rewrite(child));
+    }
+    return { ...atSpan(block), kind: "block", statements };
+  }
+  return {
+    spanStart: cand.spanStart,
+    strict: cand.strict,
+    parameters: cand.parameters,
+    body: rewriteBlock(cand.body),
+    usesThis: cand.usesThis,
+    freeIdentifiers: cand.freeIdentifiers,
+    hasMutation: cand.hasMutation,
+    committed: cand.committed,
+    nodeCount: cand.nodeCount,
+    slotIndex: cand.slotIndex,
+  };
+}
+
 /** True when `cand` may escape `this` (or mutate `this` when `!allowMutation`).
  * Returns false only when every occurrence of `this` in `cand.body` is a safe
  * own-property read (or own-property write when `allowMutation`), nullish/truthy
@@ -6454,41 +6533,52 @@ function emitSingleCandidate(
     out.push(
       constVar(shapeName, propAccess(site, "constructShape", span), span),
     );
+    const cached = bin(
+      "&&",
+      bin("!==", ident(shapeName, span), ident("undefined", span), span),
+      bin(
+        "&&",
+        bin(
+          "===",
+          ident(shapeName, span),
+          propAccess(cache, "inheritedShape", span),
+          span,
+        ),
+        bin(
+          "&&",
+          bin(
+            "===",
+            propAccess(
+              propAccess(cache, "inheritedEpochs", span),
+              "propertyEpochTick",
+              span,
+            ),
+            propAccess(cache, "inheritedEpoch", span),
+            span,
+          ),
+          bin(
+            "===",
+            propAccess(cache, "inheritedSlot", span),
+            num(0, span),
+            span,
+          ),
+          span,
+        ),
+        span,
+      ),
+      span,
+    );
+    // Bailing out of a miss would materialize the object for good.
     out.push(
       ifStmt(
         un(
           "!",
           bin(
-            "&&",
-            bin("!==", ident(shapeName, span), ident("undefined", span), span),
-            bin(
-              "&&",
-              bin(
-                "===",
-                ident(shapeName, span),
-                propAccess(cache, "inheritedShape", span),
-                span,
-              ),
-              bin(
-                "&&",
-                bin(
-                  "===",
-                  propAccess(
-                    propAccess(cache, "inheritedEpochs", span),
-                    "propertyEpochTick",
-                    span,
-                  ),
-                  propAccess(cache, "inheritedEpoch", span),
-                  span,
-                ),
-                bin(
-                  "===",
-                  propAccess(cache, "inheritedSlot", span),
-                  num(0, span),
-                  span,
-                ),
-                span,
-              ),
+            "||",
+            cached,
+            callHelper(
+              "warmConstructedMethod",
+              [site, str(propName, span), ident("$errors", span), cache],
               span,
             ),
             span,

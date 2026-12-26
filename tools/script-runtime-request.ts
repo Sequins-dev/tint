@@ -243,6 +243,7 @@ export function createScriptRuntimeRequest(
       "markForwardingConstructor",
       "createConstructSite",
       "warmConstructSite",
+      "warmConstructedMethod",
       "createConstructedObject0",
       "createConstructedObject1",
       "createConstructedObject2",

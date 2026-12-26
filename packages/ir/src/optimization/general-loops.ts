@@ -393,25 +393,29 @@ interface LoopPlan extends IntegerEntries {
   readonly indices: Int32Array;
   /** Tracked indices tested on entry and unboxed for the copy. */
   readonly entry: readonly number[];
+  /** Tracked indices of the boolean slots tested to be set on entry. */
+  readonly flags: readonly number[];
   /** Entry state per block and tracked index of the copy. */
   readonly states: BlockStates;
 }
 
-/** Runs the copy's forward analysis from `headerState`. Returns the entry
- * state of every loop block the copy reaches, and the meet of its latch
- * edges. */
+interface CopyAnalysis {
+  /** Entry state of every loop block the copy reaches. */
+  readonly states: BlockStates;
+  /** The meet of its latch edges. */
+  readonly latch: Uint8Array;
+  /** Number tests decided and cache misses left out of the copy. */
+  readonly improved: number;
+  readonly visited: number;
+}
+
+/** Runs the copy's forward analysis from `headerState`. */
 function analyzeCopy(
   fn: FunctionIR,
   loop: NaturalLoop,
   indices: Int32Array,
   headerState: Uint8Array,
-): {
-  readonly states: BlockStates;
-  readonly latch: Uint8Array;
-  /** Number tests decided and cache misses left out of the copy. */
-  readonly improved: number;
-  readonly visited: number;
-} {
+): CopyAnalysis {
   const states: BlockStates = {
       ids: [],
       entries: [],
@@ -896,11 +900,130 @@ function speculative(op: Instruction): boolean {
   );
 }
 
+/** What analysis found for a loop, and the instructions it visited. */
+interface PlannedLoop {
+  readonly plan: LoopPlan | undefined;
+  readonly visited: number;
+}
+
+/** Plans a further copy of `loop` for the iterations that begin with its
+ * completion flags set, when those make none of the loop's calls. Such a flag
+ * says that a value is still in slots of its own (a scalar-replaced object):
+ * the calls clear it and every iteration after them takes the general path,
+ * which keeps the loop's memory unknown even while the flag is set. */
+function planFlags(
+  fn: FunctionIR,
+  loop: NaturalLoop,
+  handlers: ReadonlySet<number>,
+): PlannedLoop {
+  let visited = 0,
+    calling = false;
+  const indices = new Int32Array(fn.slots.length).fill(-1),
+    tracked: number[] = [],
+    tested = new Set<number>();
+  for (const id of loop.body) {
+    if (id === undefined) throw "general loop body invariant";
+    const block = fn.blocks[id];
+    if (block === undefined) throw "general loop block invariant";
+    if (
+      block.exception !== undefined ||
+      handlers.has(id) ||
+      joinsTransfer(block.terminator)
+    )
+      return { plan: undefined, visited };
+    if (calls(block)) calling = true;
+    const term = block.terminator;
+    for (const op of block.instructions) {
+      if (op === undefined) throw "general loop instruction invariant";
+      visited++;
+      if (op.kind !== "load" && op.kind !== "store") continue;
+      const type = fn.slots[op.slot];
+      if (type !== "general" && type !== "boolean") continue;
+      if (
+        op.kind === "load" &&
+        type === "boolean" &&
+        term.kind === "branch" &&
+        term.condition === op.id
+      )
+        tested.add(op.slot);
+      if (indices[op.slot] !== -1) continue;
+      indices[op.slot] = tracked.length;
+      tracked.push(op.slot);
+    }
+  }
+  if (!calling || tested.size === 0 || visited > maxLoopInstructions)
+    return { plan: undefined, visited };
+  const live = analyzeLiveSlotsPrecisely(fn, Number.MAX_SAFE_INTEGER, tracked);
+  if (live === undefined) return { plan: undefined, visited };
+  visited += live.work;
+  const base = entryKinds(fn, tracked, indices),
+    headerState = new Uint8Array(tracked.length);
+  visited += base.visited;
+  for (let index = 0; index < tracked.length; index++) {
+    const kind =
+      base.kinds[loop.header * tracked.length + index] ?? unknownValue;
+    headerState[index] =
+      kind === scalarNumber
+        ? knownNumber
+        : kind === scalarBoolean
+          ? knownBoolean
+          : kind;
+  }
+  // The flags the loop changes may do alone: assuming more enters the copy
+  // less often.
+  for (const written of [true, false]) {
+    const assumed = headerState.slice(),
+      flags: number[] = [];
+    for (const slot of live.slots[loop.header] ?? []) {
+      const index = indices[slot] ?? -1;
+      if (index < 0 || !tested.has(slot)) continue;
+      if (written && !loop.writes.has(slot)) continue;
+      const kind = headerState[index];
+      if (kind === constantTrue || kind === constantFalse) continue;
+      assumed[index] = constantTrue;
+      flags.push(index);
+    }
+    if (flags.length === 0) continue;
+    const analysis = analyzeCopy(fn, loop, indices, assumed);
+    visited += analysis.visited;
+    if (!staysWithoutCalls(fn, flags, analysis)) continue;
+    return {
+      plan: {
+        loop,
+        tracked,
+        indices,
+        entry: [],
+        flags,
+        integers: new Map<number, string>(),
+        bounds: new Map<number, IntegerBound>(),
+        states: analysis.states,
+      },
+      visited,
+    };
+  }
+  return { plan: undefined, visited };
+}
+/** Whether a copy goes round with its `flags` still set, and never calls. */
+function staysWithoutCalls(
+  fn: FunctionIR,
+  flags: readonly number[],
+  analysis: CopyAnalysis,
+): boolean {
+  for (const index of flags)
+    if (analysis.latch[index] !== constantTrue) return false;
+  for (const id of analysis.states.ids) {
+    const block = fn.blocks[id];
+    if (block === undefined) throw "general loop block invariant";
+    if (calls(block)) return false;
+  }
+  return true;
+}
+
 function planLoop(
   fn: FunctionIR,
   loop: NaturalLoop,
   handlers: ReadonlySet<number>,
-): { readonly plan: LoopPlan | undefined; readonly visited: number } {
+): PlannedLoop {
   let visited = 0,
     instructions = 0,
     tests = 0;
@@ -1055,6 +1178,7 @@ function planLoop(
       tracked,
       indices,
       entry,
+      flags: [],
       integers: integers.integers,
       bounds: integers.bounds,
       states,
@@ -1246,7 +1370,10 @@ function maxValue(fn: FunctionIR): number {
 }
 
 /** Builds the specialized copy of `plan.loop` beside the original. */
-function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
+function specializeLoop(
+  fn: FunctionIR,
+  plan: LoopPlan,
+): { readonly fn: FunctionIR; readonly header: number } {
   const { loop, tracked, indices, states } = plan;
   const blocks: Block[] = fn.blocks.slice(),
     slots: ScalarType[] = fn.slots.slice();
@@ -1728,6 +1855,12 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
     });
     enterOnlyIf(tested, test);
   }
+  for (const index of plan.flags) {
+    const slot = tracked[index];
+    if (slot === undefined) throw "general loop slot invariant";
+    const flag = nextValue++;
+    enterOnlyIf([{ kind: "load", id: flag, slot, start, end }], flag);
+  }
   // Entries of the original loop and its back edges go through the guard.
   for (let id = 0; id < fn.blocks.length; id++) {
     const block = blocks[id];
@@ -1740,7 +1873,10 @@ function specializeLoop(fn: FunctionIR, plan: LoopPlan): FunctionIR {
       ),
     };
   }
-  return { ...fn, slots, blocks: detachUnreachable(fn.entry, blocks) };
+  return {
+    fn: { ...fn, slots, blocks: detachUnreachable(fn.entry, blocks) },
+    header: copyOf(loop.header),
+  };
 }
 
 /** Empties unreachable blocks (an original loop no path leaves for), so the
@@ -1795,6 +1931,9 @@ function detachUnreachable(entry: number, blocks: Block[]): Block[] {
  * numbers around the loop. The original loop's back edges pass the guard
  * too: an iteration that left the copy (a cold inline cache, one odd value)
  * returns to it at the next.
+ *
+ * A copy that still calls, only where a completion flag is clear, gets a copy
+ * of its own for the iterations that begin with the flag set (`planFlags`).
  *
  * Loops are specialized innermost first. An enclosing loop's copy proves the
  * inner guard's tests, so it holds the inner copy alone and leaves into the
@@ -1863,37 +2002,45 @@ export function specializeGeneralLoops(
       }
       break;
     }
-    const loops = naturalLoops(current, Math.max(1, budget - visited));
-    if (loops === undefined) return undefined;
-    visited += loops.visited;
-    let loop: NaturalLoop | undefined;
-    for (const candidate of loops.loops)
-      if (candidate !== undefined && candidate.header === header)
-        loop = candidate;
-    if (loop === undefined) continue;
-    const planned = planLoop(current, loop, handlers),
-      plan = planned.plan;
-    visited += planned.visited;
-    if (visited > budget) return undefined;
-    if (plan === undefined) continue;
-    const before = current.blocks.length;
-    current = specializeLoop(current, plan);
-    specialized++;
-    if (remarks !== undefined) {
-      const term = current.blocks[header]?.terminator;
-      remarks({
-        pass: "specialize-general-loops",
-        outcome: "applied",
-        function: fn.name,
-        start: term?.start ?? 0,
-        end: term?.end ?? 0,
-        message:
-          "numbers in " +
-          String(plan.entry.length) +
-          " entry slots, " +
-          String(current.blocks.length - before) +
-          " blocks added",
-      });
+    let next: number | undefined = header;
+    for (const flags of [false, true]) {
+      const loops = naturalLoops(current, Math.max(1, budget - visited));
+      if (loops === undefined) return undefined;
+      visited += loops.visited;
+      let loop: NaturalLoop | undefined;
+      for (const candidate of loops.loops)
+        if (candidate !== undefined && candidate.header === next)
+          loop = candidate;
+      if (loop === undefined) break;
+      const planned: PlannedLoop = flags
+          ? planFlags(current, loop, handlers)
+          : planLoop(current, loop, handlers),
+        plan = planned.plan;
+      visited += planned.visited;
+      if (visited > budget) return undefined;
+      if (plan === undefined) continue;
+      const before = current.blocks.length,
+        copied = specializeLoop(current, plan);
+      current = copied.fn;
+      // The copy is the loop that runs, so its flags are the ones to assume.
+      next = copied.header;
+      specialized++;
+      if (remarks !== undefined) {
+        const term = current.blocks[header]?.terminator;
+        remarks({
+          pass: "specialize-general-loops",
+          outcome: "applied",
+          function: fn.name,
+          start: term?.start ?? 0,
+          end: term?.end ?? 0,
+          message:
+            (flags
+              ? "assumes " + String(plan.flags.length) + " flags, "
+              : "numbers in " + String(plan.entry.length) + " entry slots, ") +
+            String(current.blocks.length - before) +
+            " blocks added",
+        });
+      }
     }
   }
   if (specialized === 0) return { fn, visited, specialized };

@@ -14,6 +14,7 @@ export {
 export {
   viewWeakRegistryOwner,
   warmConstructSite,
+  warmConstructedMethod,
   cachedGlobalChain,
   absentGlobalChainValue,
   warmGlobalChain,
