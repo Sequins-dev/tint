@@ -2,6 +2,7 @@ import {
   initializePromise,
   rejectOwnedPromise,
   resolveOwnedPromise,
+  type PromiseRecord,
   type PromiseResolvingFunctions,
   type PromiseHooks,
 } from "../promises/index.ts";
@@ -16,19 +17,27 @@ import {
   type ObjectHooks,
 } from "./operations.ts";
 import { builtinProperty } from "./intrinsics.ts";
-import { createSourceExecutionContext } from "./jobs.ts";
+import {
+  createSourceExecutionContext,
+  functionExecutionContext,
+  enterExecutionName,
+  leaveExecutionName,
+} from "./jobs.ts";
 import { makeMethod } from "./methods.ts";
 import type { SourceFunctionCall } from "./functions.ts";
 import { rejectEngineAbort, type ErrorRealm } from "./errors.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import { primitiveContractPredicate } from "./values.ts";
 
+const emptyAsyncArgs: readonly unknown[] = [];
+
 type AsyncBody = (
   receiver: unknown,
   args: readonly unknown[],
   callee: unknown,
-  finish: (normal: boolean, value: unknown) => void,
+  record: PromiseRecord<unknown>,
   protocol: PromiseHooks<unknown>,
+  acceptsFulfillment: ((value: unknown) => boolean) | undefined,
 ) => void;
 
 /** Direct call boundary for an async body proven not to suspend. */
@@ -41,8 +50,13 @@ export function createSourceAsyncFunction(
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, callee, finish, protocol): void => {
-      finish(true, implementation(receiver, args, callee, undefined));
+    (receiver, args, callee, record, protocol, acceptsFulfillment): void => {
+      resolveOwnedPromise<unknown>(
+        record,
+        implementation(receiver, args, callee, undefined),
+        protocol,
+        acceptsFulfillment,
+      );
     },
     realm,
     hooks,
@@ -68,8 +82,13 @@ export function createSourceAsyncDispatchFunction(
   length: number = 0,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, _callee, finish, _protocol): void => {
-      finish(true, implementation(receiver, args));
+    (receiver, args, _callee, record, protocol, acceptsFulfillment): void => {
+      resolveOwnedPromise<unknown>(
+        record,
+        implementation(receiver, args),
+        protocol,
+        acceptsFulfillment,
+      );
     },
     realm,
     hooks,
@@ -97,14 +116,16 @@ export function createSourceAsyncContinuationFunction(
   fulfillmentContract: number = 0,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, callee, finish, protocol): void => {
+    (receiver, args, callee, record, protocol, acceptsFulfillment): void => {
       const active = realm.agent.activeContext;
       const scriptOrModule =
         active === undefined ? undefined : active.scriptOrModule;
       const initial = initialize(receiver, args, callee, undefined);
       driveAsyncContinuation(
         initial,
-        finish,
+        record,
+        undefined,
+        acceptsFulfillment,
         realm,
         hooks,
         protocol,
@@ -133,10 +154,9 @@ export function runAsyncContinuation(
 ): void {
   driveAsyncContinuation(
     initial,
-    (normal, value): void => {
-      if (normal) functions.resolve(value);
-      else functions.reject(value);
-    },
+    undefined,
+    functions,
+    undefined,
     realm,
     hooks,
     protocol,
@@ -146,7 +166,9 @@ export function runAsyncContinuation(
 
 function driveAsyncContinuation(
   initial: GeneratorContinuation,
-  finish: (normal: boolean, value: unknown) => void,
+  record: PromiseRecord<unknown> | undefined,
+  functions: PromiseResolvingFunctions<unknown> | undefined,
+  acceptsFulfillment: ((value: unknown) => boolean) | undefined,
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
   protocol: PromiseHooks<unknown>,
@@ -172,7 +194,14 @@ function driveAsyncContinuation(
         const outcome = segment(kind, value);
         if (outcome.kind === "return") {
           continuation = undefined;
-          finish(true, outcome.value);
+          if (record !== undefined)
+            resolveOwnedPromise<unknown>(
+              record,
+              outcome.value,
+              protocol,
+              acceptsFulfillment,
+            );
+          else if (functions !== undefined) functions.resolve(outcome.value);
           return;
         }
         try {
@@ -193,7 +222,10 @@ function driveAsyncContinuation(
       }
     } catch (error) {
       continuation = undefined;
-      finish(false, rejectEngineAbort(realm, error));
+      const rejected = rejectEngineAbort(realm, error);
+      if (record !== undefined)
+        rejectOwnedPromise<unknown>(record, rejected, protocol);
+      else if (functions !== undefined) functions.reject(rejected);
     } finally {
       agent.executionContextDepth = depth;
       agent.activeContext = previous;
@@ -226,44 +258,77 @@ function createAsyncFunction(
   );
   const identity: { value: unknown } = { value: undefined };
   const acceptsFulfillment = primitiveContractPredicate(fulfillmentContract);
+  const invokeList = (receiver: unknown, args: readonly unknown[]): unknown => {
+    let failed = false;
+    let failure: unknown = undefined;
+    try {
+      if (delegate !== undefined) {
+        const promise = delegate(receiver, args, identity.value);
+        if (promise !== undefined) return promise;
+      }
+    } catch (error) {
+      failed = true;
+      failure = rejectEngineAbort(realm, error);
+    }
+    const promise = createPromiseObject(realm.promisePrototype, realm);
+    const record = promiseData(promise);
+    if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+    initializePromise<unknown>(record, protocol);
+    try {
+      if (failed) rejectOwnedPromise<unknown>(record, failure, protocol);
+      else
+        body(
+          receiver,
+          args,
+          identity.value,
+          record,
+          protocol,
+          acceptsFulfillment,
+        );
+    } catch (error) {
+      rejectOwnedPromise<unknown>(
+        record,
+        rejectEngineAbort(realm, error),
+        protocol,
+      );
+    }
+    return promise;
+  };
   const fn = createCallableObject<ScriptPropertyKey, unknown>(
     realm.asyncFunctionPrototype,
-    (receiver, args): unknown => {
-      let failed = false;
-      let failure: unknown = undefined;
-      try {
-        if (delegate !== undefined) {
-          const promise = delegate(receiver, args, identity.value);
-          if (promise !== undefined) return promise;
-        }
-      } catch (error) {
-        failed = true;
-        failure = rejectEngineAbort(realm, error);
-      }
-      const promise = createPromiseObject(realm.promisePrototype, realm);
-      const record = promiseData(promise);
-      if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
-      initializePromise<unknown>(record, protocol);
-      const finish = (normal: boolean, value: unknown): void => {
-        if (normal)
-          resolveOwnedPromise<unknown>(
-            record,
-            value,
-            protocol,
-            acceptsFulfillment,
-          );
-        else rejectOwnedPromise<unknown>(record, value, protocol);
-      };
-      try {
-        if (failed) finish(false, failure);
-        else body(receiver, args, identity.value, finish, protocol);
-      } catch (error) {
-        finish(false, rejectEngineAbort(realm, error));
-      }
-      return promise;
-    },
+    invokeList,
     createSourceExecutionContext(realm),
   );
+  const entryContext = functionExecutionContext(realm);
+  const agent = realm.agent;
+  fn.internalRegisterCall = {
+    context: entryContext,
+    traceName: name,
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: false,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+    invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
+      const trace = enterExecutionName(
+        agent,
+        name,
+        entryContext.scriptOrModule,
+      );
+      try {
+        const args: readonly unknown[] =
+          count === 0
+            ? emptyAsyncArgs
+            : count === 1
+              ? [first]
+              : [first, second];
+        return invokeList(receiver, args);
+      } finally {
+        leaveExecutionName(agent, trace);
+      }
+    },
+  };
   identity.value = fn;
   if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
   builtinProperty(fn, "length", length, false, true, hooks);
