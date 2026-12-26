@@ -69,7 +69,12 @@ test("invariant tests run once, with their exits in place", () => {
     fast = peel(fn);
   assert.equal(fast.peeled, 1);
   assert.equal(run(fn, [2, 1]).tests, 100);
-  assert.deepEqual(run(fast.fn, [2, 1]), { result: 100, calls: [], tests: 2 });
+  assert.deepEqual(run(fast.fn, [2, 1]), {
+    result: 100,
+    calls: [],
+    tests: 2,
+    reads: 0,
+  });
   assert.equal(run(fast.fn, [2, "s"]).result, 0);
   assert.equal(run(fast.fn, ["s", 2]).result, 0);
 });

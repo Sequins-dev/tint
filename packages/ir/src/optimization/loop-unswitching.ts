@@ -1,20 +1,19 @@
 import {
-  blockSuccessors,
-  instructionEffects,
-  effectInvoke,
   instructionResult,
   naturalLoops,
-  renumberInstructionResult,
-  substituteInstructionValues,
-  substituteTerminatorValues,
   type Block,
   type FunctionIR,
   type GeneralTest,
-  type Instruction,
   type NaturalLoop,
+  type Terminator,
 } from "../scalar/index.ts";
-import { compactReachableBlocks, retargetTerminator } from "./control-flow.ts";
-import { entersAtHeader } from "./loop-locals.ts";
+import { compactReachableBlocks } from "./control-flow.ts";
+import {
+  copyLoop,
+  innermostLoops,
+  redirectEntries,
+  repeatsCheaply,
+} from "./loop-copies.ts";
 import type { RemarkSink } from "./observer.ts";
 
 export interface LoopUnswitching {
@@ -61,21 +60,13 @@ function invariantTest(loop: NaturalLoop, block: Block): TypeTest | undefined {
 
 /** The first test of `loop` worth a loop for each of its outcomes. */
 function findTest(fn: FunctionIR, loop: NaturalLoop): TypeTest | undefined {
-  let instructions = 0,
-    found: TypeTest | undefined;
   for (const id of loop.body) {
     const block = fn.blocks[id];
     if (block === undefined) throw "loop unswitching block invariant";
-    if (block.exception !== undefined) return undefined;
-    instructions += block.instructions.length + 1;
-    if (instructions > maxLoopInstructions) return undefined;
-    for (const op of block.instructions) {
-      if (op === undefined) throw "loop unswitching instruction invariant";
-      if ((instructionEffects(op) & effectInvoke) !== 0) return undefined;
-    }
-    if (found === undefined) found = invariantTest(loop, block);
+    const found = invariantTest(loop, block);
+    if (found !== undefined) return found;
   }
-  return found;
+  return undefined;
 }
 
 /** Enters `loop` through `test`, whose failure goes to a second loop, and
@@ -86,68 +77,32 @@ function unswitch(
   test: TypeTest,
   firstValue: number,
 ): { readonly blocks: Block[]; readonly nextValue: number } {
-  const blocks: Block[] = fn.blocks.slice(),
-    copies = new Map<number, number>(),
-    substitution = new Uint32Array(firstValue);
-  let nextValue = firstValue;
-  for (const id of loop.body) {
-    const block = fn.blocks[id];
-    if (block === undefined) throw "loop unswitching block invariant";
-    copies.set(id, blocks.length);
-    blocks.push(block);
-  }
+  const { blocks, copies, nextValue } = copyLoop(fn, loop, firstValue);
   for (const [id, copy] of copies) {
-    const block = fn.blocks[id];
-    if (block === undefined) throw "loop unswitching block invariant";
+    const block = fn.blocks[id],
+      second = blocks[copy];
+    if (block === undefined || second === undefined)
+      throw "loop unswitching block invariant";
     const term = block.terminator,
-      found = invariantTest(loop, block),
-      inCopy = (target: number): number => copies.get(target) ?? target,
-      instructions: Instruction[] = [];
-    for (const op of block.instructions) {
-      if (op === undefined) throw "loop unswitching instruction invariant";
-      let copied = substituteInstructionValues(op, substitution);
-      const result = instructionResult(op);
-      if (result !== undefined) {
-        substitution[result] = nextValue + 1;
-        copied = renumberInstructionResult(copied, nextValue);
-        nextValue++;
-      }
-      instructions.push(copied);
-    }
+      found = invariantTest(loop, block);
     if (
-      term.kind === "branch" &&
-      found !== undefined &&
-      found.slot === test.slot &&
-      found.type === test.type
-    ) {
-      blocks[id] = {
-        ...block,
-        terminator: {
-          kind: "jump",
-          target: term.consequent,
-          start: term.start,
-          end: term.end,
-        },
-      };
-      blocks[copy] = {
-        id: copy,
-        instructions,
-        terminator: {
-          kind: "jump",
-          target: inCopy(term.alternate),
-          start: term.start,
-          end: term.end,
-        },
-      };
-    } else
-      blocks[copy] = {
-        id: copy,
-        instructions,
-        terminator: retargetTerminator(
-          substituteTerminatorValues(term, substitution),
-          inCopy,
-        ),
-      };
+      term.kind !== "branch" ||
+      found === undefined ||
+      found.slot !== test.slot ||
+      found.type !== test.type
+    )
+      continue;
+    const goTo = (target: number): Terminator => ({
+      kind: "jump",
+      target,
+      start: term.start,
+      end: term.end,
+    });
+    blocks[id] = { ...block, terminator: goTo(term.consequent) };
+    blocks[copy] = {
+      ...second,
+      terminator: goTo(copies.get(term.alternate) ?? term.alternate),
+    };
   }
   const header = fn.blocks[loop.header],
     second = copies.get(loop.header);
@@ -178,17 +133,7 @@ function unswitch(
       end,
     },
   });
-  for (let id = 0; id < fn.blocks.length; id++) {
-    const block = blocks[id];
-    if (block === undefined) throw "loop unswitching block invariant";
-    if (!loop.body.has(id) && blockSuccessors(block).includes(loop.header))
-      blocks[id] = {
-        ...block,
-        terminator: retargetTerminator(block.terminator, (target) =>
-          target === loop.header ? entry : target,
-        ),
-      };
-  }
+  redirectEntries(fn, blocks, loop, entry);
   return { blocks, nextValue: nextValue + 2 };
 }
 
@@ -217,13 +162,10 @@ export function unswitchLoops(
     !fn.slots.includes("general")
   )
     return { fn, visited, unswitched };
-  const handlers = new Set<number>();
   for (let index = 0; index < fn.blocks.length; index++) {
     const block = fn.blocks[index];
     if (block === undefined) throw "loop unswitching block invariant";
     if (block.id !== index) return { fn, visited, unswitched };
-    const handler = block.exception;
-    if (handler !== undefined) handlers.add(handler.target);
     for (const op of block.instructions) {
       if (op === undefined) throw "loop unswitching instruction invariant";
       visited++;
@@ -236,16 +178,11 @@ export function unswitchLoops(
   if (forest === undefined) return undefined;
   visited += forest.visited;
   let current = fn;
-  for (const loop of forest.loops) {
+  for (const loop of innermostLoops(fn, forest.loops)) {
     if (loop === undefined) throw "loop unswitching loop invariant";
-    if (loop.body.has(fn.entry) || handlers.has(loop.header)) continue;
-    let innermost = true;
-    for (const other of forest.loops)
-      if (other !== undefined && other !== loop && loop.body.has(other.header))
-        innermost = false;
-    if (!innermost || !entersAtHeader(current, loop)) continue;
     visited += loop.body.size;
     if (visited > budget) return undefined;
+    if (!repeatsCheaply(current, loop, maxLoopInstructions)) continue;
     const test = findTest(current, loop);
     if (test === undefined) continue;
     // Blocks of other loops keep their IDs: the second loop is appended.

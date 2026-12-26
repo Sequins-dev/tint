@@ -1159,6 +1159,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/ir/src/optimization/element-loops.ts",
+      packageId: "ir",
+    },
+    {
       id: "packages/ir/src/optimization/forward-loads.ts",
       packageId: "ir",
     },
@@ -1192,6 +1196,14 @@ export function projectFiles(): ProjectFile[] {
     },
     {
       id: "packages/ir/src/optimization/list-vectors.ts",
+      packageId: "ir",
+    },
+    {
+      id: "packages/ir/src/optimization/loop-copies.ts",
+      packageId: "ir",
+    },
+    {
+      id: "packages/ir/src/optimization/loop-invariant-types.ts",
       packageId: "ir",
     },
     {
