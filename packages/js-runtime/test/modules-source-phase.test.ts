@@ -69,13 +69,12 @@ test("source import of JavaScript rejects with SyntaxError without linking or ev
   );
   objects.drainScriptJobs(realm.agent, () => assert.fail("job failed"));
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "rejected",
   );
   assert.equal(
     objects.viewObjectValue(
-      promise.internalRareSlots?.internalExoticSlots?.internalPromiseData
-        ?.result,
+      promise.internalRareSlots?.internalPromiseData?.result,
       realm.objectPrototype,
     )?.prototype,
     realm.prototypes.get("syntax"),
@@ -105,13 +104,10 @@ test("source phase reaches the loader after coercion and preserves its host sour
     "source",
   );
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
-  assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.result,
-    source,
-  );
+  assert.equal(promise.internalRareSlots?.internalPromiseData?.result, source);
   assert.deepEqual(log, []);
 });
 test("static source edges load only their target and initialize an immutable source binding", () => {
@@ -147,7 +143,7 @@ test("static source edges load only their target and initialize an immutable sou
   };
   const loading = modules.loadRequestedModules(importer, hooks, undefined);
   assert.equal(
-    loading.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    loading.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
   assert.deepEqual(loads, ["target"]);

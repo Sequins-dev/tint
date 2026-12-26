@@ -2,7 +2,7 @@ import { sysVCallbackFrame } from "@tint/abi/c/sysv";
 import { nodeFfiScalarKind, type CCallLayout } from "@tint/abi/c";
 import {
   callObjectValueOrThrow,
-  exoticSlots,
+  promiseData,
   resolveScriptCallEntry,
   typedRecordOf,
   viewObjectValue,
@@ -289,9 +289,7 @@ export function createFfiCallbacks(
         if (typeof value !== "number") {
           const object = viewObjectValue(value, core.object);
           const promise =
-            object === undefined
-              ? undefined
-              : exoticSlots(object).internalPromiseData;
+            object === undefined ? undefined : promiseData(object);
           return host.abort(
             promise === undefined
               ? "Callback returned invalid value for declared FFI type"
@@ -404,7 +402,7 @@ export function createFfiCallbacks(
       const returnedObject = viewObjectValue(value, core.object);
       if (
         returnedObject !== undefined &&
-        exoticSlots(returnedObject).internalPromiseData !== undefined
+        promiseData(returnedObject) !== undefined
       )
         return host.abort("Callbacks cannot return promises");
       const result = callback.signature.result;

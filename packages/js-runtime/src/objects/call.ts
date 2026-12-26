@@ -87,10 +87,13 @@ export function constructObjectCore<Key, Value>(
   )
     return { error: "type", value: undefinedValue };
   const context = object.internalRareSlots?.internalExecutionContext;
+  const fastConstruct = context === undefined ? undefined : context.construct;
   const value =
     context === undefined
       ? implementation(arguments_, newTarget.value)
-      : context.run((): Value => implementation(arguments_, newTarget.value));
+      : fastConstruct !== undefined
+        ? fastConstruct(implementation, arguments_, newTarget.value)
+        : context.run((): Value => implementation(arguments_, newTarget.value));
   return { error: "none", value };
 }
 

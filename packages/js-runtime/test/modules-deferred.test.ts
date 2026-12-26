@@ -145,7 +145,7 @@ test("deferred edges are linked but synchronous bodies wait until first namespac
   f.link(root);
   const promise = modules.evaluateModule(root, f.hooks);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
   assert.deepEqual(f.log, ["root"]);
@@ -163,14 +163,14 @@ test("a deferred edge eagerly evaluates asynchronous transitive dependencies but
   const promise = modules.evaluateModule(root, f.hooks);
   assert.deepEqual(f.log, ["async:start"]);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "pending",
   );
   f.pending.get("async")!.functions.resolve(undefined);
   f.drain();
   assert.deepEqual(f.log, ["async:start", "root"]);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
   const ns = modules.getModuleNamespace(target, "defer");
@@ -235,12 +235,11 @@ test("import.defer resolves a deferred namespace without assimilating an exporte
   );
   f.drain();
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
   assert.deepEqual(f.log, []);
-  const namespace =
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.result;
+  const namespace = promise.internalRareSlots?.internalPromiseData?.result;
   assert.equal(namespace, modules.getModuleNamespace(target, "defer"));
 });
 
@@ -263,14 +262,14 @@ test("import.defer waits for asynchronous leaves and resolves before executing s
   f.drain();
   assert.deepEqual(f.log, ["leaf:start"]);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "pending",
   );
   f.pending.get("leaf")!.functions.resolve(undefined);
   f.drain();
   assert.deepEqual(f.log, ["leaf:start"]);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
 });
@@ -324,7 +323,7 @@ test("static requests of different phases share one successful load and still tr
   };
   const promise = modules.loadRequestedModules(root, f.hooks, undefined);
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
   assert.equal(loads, 1);

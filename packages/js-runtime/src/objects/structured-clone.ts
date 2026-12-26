@@ -238,7 +238,7 @@ function unsupportedObjectMessage(object: ScriptObject): string {
       const exotic = rare.internalExoticSlots;
       const source = exotic?.internalSourceText;
       if (source !== undefined) return source + " could not be cloned.";
-      const name = exotic?.internalInitialName;
+      const name = rare.internalInitialName;
       if (name !== undefined) {
         const cleaned = name.startsWith("[") && name.endsWith("]") ? "" : name;
         return (
@@ -259,6 +259,8 @@ function unsupportedObjectMessage(object: ScriptObject): string {
       const fnName = typeof ownName === "string" ? ownName : "";
       return "function " + fnName + "() {} could not be cloned.";
     }
+    if (rare.internalPromiseData !== undefined)
+      return "#<Promise> could not be cloned.";
     const exotic = rare.internalExoticSlots;
     if (exotic !== undefined) {
       const weak = exotic.internalWeakData;
@@ -268,8 +270,6 @@ function unsupportedObjectMessage(object: ScriptObject): string {
         if (weak.kind === "ref") return "#<WeakRef> could not be cloned.";
         return "#<FinalizationRegistry> could not be cloned.";
       }
-      if (exotic.internalPromiseData !== undefined)
-        return "#<Promise> could not be cloned.";
       if (exotic.internalProxyData !== undefined)
         return "#<Proxy> could not be cloned.";
     }
@@ -282,13 +282,13 @@ function unsupportedObject(object: ScriptObject): boolean {
   if (
     object.internalRareSlots?.internalCall !== undefined ||
     object.internalRareSlots?.internalConstruct !== undefined ||
-    (rare !== undefined && rare.internalArgumentsData)
+    (rare !== undefined &&
+      (rare.internalArgumentsData || rare.internalPromiseData !== undefined))
   )
     return true;
   const exotic = object.internalRareSlots?.internalExoticSlots;
   if (exotic === undefined) return false;
   return (
-    exotic.internalPromiseData !== undefined ||
     exotic.internalProxyData !== undefined ||
     exotic.internalURL !== undefined ||
     exotic.internalURLParameters !== undefined ||

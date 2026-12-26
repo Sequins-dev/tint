@@ -242,6 +242,11 @@ export interface OrdinaryRareSlots<Key, Value> {
    * internal slots. Undefined on ordinary objects; read via exoticSlots and
    * initialized via ensureExoticSlots. */
   internalExoticSlots: ExoticObjectSlots | undefined;
+  /** [[PromiseState]] and the other promise slots. Kept out of the exotic
+   * slots because promises are allocated far more often than other builtins. */
+  internalPromiseData: PromiseRecord<unknown> | undefined;
+  /** Built-in [[InitialName]], independent of the mutable public name property. */
+  internalInitialName: string | undefined;
   internalImmutablePrototype: boolean;
   /** Presence of [[ParameterMap]], including unmapped arguments objects. */
   internalArgumentsData: boolean;
@@ -288,10 +293,7 @@ export interface FiredTimerData<Key, Value> {
 /** Internal slots present only on specific builtin, exotic, error or host
  * objects. Kept out of OrdinaryObject so ordinary instances stay compact. */
 export interface ExoticObjectSlots {
-  /** Built-in [[InitialName]], independent of the mutable public name property. */
-  internalInitialName: string | undefined;
   internalSourceText: string | undefined;
-  internalPromiseData: PromiseRecord<unknown> | undefined;
   internalAwaitOperation: NativeAwaitOperation<unknown> | undefined;
   /** Agent-unique identity for weak-collection indexing, 0 until first needed.
    * A number, so indexes keyed by it never retain the object. */
@@ -505,6 +507,12 @@ export interface ObjectExecutionContext<Value> {
     implementation: ObjectCall<Value>,
     receiver: Value,
     arguments_: readonly Value[],
+  ) => Value;
+  /** Zero-closure fast path for `constructObjectCore`. */
+  readonly construct?: (
+    implementation: ObjectConstruct<Value>,
+    arguments_: readonly Value[],
+    newTarget: Value,
   ) => Value;
 }
 export type ObjectConstruct<Value> = (
@@ -834,9 +842,7 @@ export interface Receiver<Key, Value> {
 }
 function createExoticSlots(): ExoticObjectSlots {
   return {
-    internalInitialName: undefined,
     internalSourceText: undefined,
-    internalPromiseData: undefined,
     internalAwaitOperation: undefined,
     internalIdentity: 0,
     internalGeneratorData: undefined,
@@ -917,6 +923,20 @@ export function exoticSlots(
   const slots = rare === undefined ? undefined : rare.internalExoticSlots;
   return slots === undefined ? emptyExoticSlots : slots;
 }
+/** The promise slots of `object`, or undefined for any other object. */
+export function promiseData(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+): PromiseRecord<unknown> | undefined {
+  const rare = object.internalRareSlots;
+  return rare === undefined ? undefined : rare.internalPromiseData;
+}
+/** The [[InitialName]] of a built-in function, undefined for any other object. */
+export function initialName(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+): string | undefined {
+  const rare = object.internalRareSlots;
+  return rare === undefined ? undefined : rare.internalInitialName;
+}
 /** The exotic slots of `object` for a write. Neither function is generic:
  * every object with such slots is a script object. */
 export function ensureExoticSlots(
@@ -945,6 +965,8 @@ export function ensureRareSlots<Key, Value>(
     internalCall: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
+    internalPromiseData: undefined,
+    internalInitialName: undefined,
     internalImmutablePrototype: false,
     internalArgumentsData: false,
     internalIndexedProperties: undefined,
@@ -1279,6 +1301,87 @@ export function createCallableObject<Key, Value>(
     context,
   );
 }
+function attachBuiltinCallableSlots(
+  fn: ScriptObject,
+  prototype: ScriptObject,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  fn.internalRegisterCall = internalRegisterCall;
+  const rare: OrdinaryRareSlots<ScriptPropertyKey, unknown> = {
+    properties: undefined,
+    internalChildShape: undefined,
+    internalChildShapes: undefined,
+    internalSlackCount: 8,
+    internalSettledCapacity: -1,
+    internalSlackMaxKeys: 0,
+    internalSlackSample: undefined,
+    internalCall,
+    internalConstruct: undefined,
+    internalExoticSlots: undefined,
+    internalPromiseData: undefined,
+    internalInitialName: name,
+    internalImmutablePrototype: false,
+    internalArgumentsData: false,
+    internalIndexedProperties: undefined,
+    internalPropertyContract: undefined,
+    internalContractView: undefined,
+    internalContractedElements: undefined,
+    internalValidatedEpoch: 0,
+    internalValidatedSchema0: 0,
+    internalValidatedSchema1: 0,
+    internalPrivateElements: undefined,
+    internalTailDispatch: undefined,
+    internalBoundTarget: undefined,
+    internalHomeObject: undefined,
+    internalDataAliases: undefined,
+    internalArrayChildShape: undefined,
+    internalCryptoDigest: undefined,
+    internalTimerId: 0,
+    internalFiredTimer: undefined,
+    internalExecutionContext:
+      prototype.internalRareSlots?.internalExecutionContext,
+  };
+  fn.internalRareSlots = rare;
+  return fn;
+}
+/** Allocate a size-classed callable object whose shape and flags match
+ * `allocOrdinaryObject<capacity>` so cached shapes can be reused safely. */
+export function createSizedCallableObject(
+  prototype: ScriptObject,
+  capacity: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  return attachBuiltinCallableSlots(
+    createSizedObject(prototype, capacity),
+    prototype,
+    name,
+    internalCall,
+    internalRegisterCall,
+  );
+}
+/** Fast-path allocation for a built-in function inheriting from a prototype
+ * whose capacity-2 `(length, name)` shape is already cached. */
+export function createShapedBuiltinFunction(
+  shape: ScriptShape,
+  prototype: ScriptObject,
+  flags: number,
+  length: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  return attachBuiltinCallableSlots(
+    allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
+    prototype,
+    name,
+    internalCall,
+    internalRegisterCall,
+  );
+}
 /** Call and construct capabilities are independent; neither is inferred from properties. */
 export function createConstructorObject<Key, Value>(
   prototype: OrdinaryObject<Key, Value> | undefined,
@@ -1325,6 +1428,8 @@ export function createContractViewObject<Key, Value>(
       internalCall,
       internalConstruct,
       internalExoticSlots: undefined,
+      internalPromiseData: undefined,
+      internalInitialName: undefined,
       internalImmutablePrototype: false,
       internalArgumentsData: false,
       internalIndexedProperties: undefined,
@@ -1406,6 +1511,8 @@ function allocateObject<Key, Value>(
           internalCall,
           internalConstruct,
           internalExoticSlots: undefined,
+          internalPromiseData: undefined,
+          internalInitialName: undefined,
           internalImmutablePrototype: false,
           internalArgumentsData: false,
           internalIndexedProperties: undefined,
@@ -1974,6 +2081,66 @@ export function createParsedDataProperty<Key, Value>(
   }
   return createDataProperty<Key, Value>(object, key, value, hooks);
 }
+/** Append a data property of shape kind `kind` to an object in fast mode;
+ * false, changing nothing, when it cannot take the key. */
+function appendFastProperty<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+  key: Key,
+  kind: number,
+  value: Value,
+  hooks: ObjectHooks<Value>,
+): boolean {
+  const shape = object.internalShape;
+  if (
+    (object.internalFlags & objectFlagExtensible) === 0 ||
+    !fastKey<Key>(key) ||
+    (shape !== undefined && shapeKeyIndex<Key, Value>(shape, key) >= 0)
+  )
+    return false;
+  const base =
+    shape === undefined
+      ? rootPropertyShape<Key, Value>(object, hooks.undefinedValue)
+      : shape;
+  if (base.keys.length >= maxFastKeys) return false;
+  addFastProperty<Key, Value>(object, base, key, kind, value);
+  return true;
+}
+/** Define a non-enumerable data property, as intrinsics have. */
+export function defineHiddenProperty<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+  key: Key,
+  value: Value,
+  writable: boolean,
+  configurable: boolean,
+  hooks: ObjectHooks<Value>,
+): "accepted" | "rejected" | "invalid" {
+  if (
+    object.internalMethods === undefined &&
+    (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) ===
+      0 &&
+    appendFastProperty<Key, Value>(
+      object,
+      key,
+      (writable ? propertyWritable : 0) |
+        (configurable ? propertyConfigurable : 0),
+      value,
+      hooks,
+    )
+  )
+    return "accepted";
+  return defineOwnProperty<Key, Value>(
+    object,
+    key,
+    {
+      ...emptyUpdate<Value>(hooks.undefinedValue),
+      fields: valueField | writableField | enumerableField | configurableField,
+      value,
+      writable,
+      configurable,
+    },
+    hooks,
+  );
+}
 /** Create or replace an own data property, without invoking setters. */
 export function createDataProperty<Key, Value>(
   object: OrdinaryObject<Key, Value>,
@@ -1988,27 +2155,16 @@ export function createDataProperty<Key, Value>(
     (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) ===
     0
   ) {
-    const shape = object.internalShape;
     if (
-      (object.internalFlags & objectFlagExtensible) !== 0 &&
-      fastKey<Key>(key) &&
-      (shape === undefined || shapeKeyIndex<Key, Value>(shape, key) < 0)
-    ) {
-      const base =
-        shape === undefined
-          ? rootPropertyShape<Key, Value>(object, hooks.undefinedValue)
-          : shape;
-      if (base.keys.length < maxFastKeys) {
-        addFastProperty<Key, Value>(
-          object,
-          base,
-          key,
-          propertyWritable | propertyEnumerable | propertyConfigurable,
-          value,
-        );
-        return true;
-      }
-    }
+      appendFastProperty<Key, Value>(
+        object,
+        key,
+        propertyWritable | propertyEnumerable | propertyConfigurable,
+        value,
+        hooks,
+      )
+    )
+      return true;
   } else if (
     object.internalMethods === undefined &&
     object.internalArrayElements === undefined &&

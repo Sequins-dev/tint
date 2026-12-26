@@ -709,7 +709,7 @@ export function createLoweredRealm(
       record.status = "unlinked";
       if (!modules.linkModule(record).ok) throw new Error("link failed");
       const promise = modules.evaluateModule(record, hooks as never)
-        .internalRareSlots?.internalExoticSlots?.internalPromiseData;
+        .internalRareSlots?.internalPromiseData;
       if (promise === undefined) throw "MODULE_PROMISE_INVARIANT";
       return promise.state === "fulfilled" ? "none" : errorName(promise.result);
     },

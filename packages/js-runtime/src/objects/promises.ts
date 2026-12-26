@@ -1,14 +1,18 @@
 import {
   createPromiseRecord,
+  runPromiseReactionJob,
+  type PromiseReaction,
   type PromiseRecord,
   type PromiseHooks,
   type PromiseCompletion,
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
-  createObject,
-  ensureExoticSlots,
+  createSizedObject,
+  createSizedObjectWithRoot,
+  ensureRareSlots,
   getProperty,
+  objectFlagDictionary,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -21,7 +25,11 @@ import {
 import { builtinRegisterFunction } from "./intrinsics.ts";
 import { isCallableObject } from "./call.ts";
 import { callRegisterObjectValue, viewObjectValue } from "./values.ts";
-import { enqueueScriptJobDirect, enqueueScriptJobWithContext } from "./jobs.ts";
+import {
+  enqueueScriptJobDirect,
+  enqueueScriptJobWithContext,
+  enqueueScriptReaction,
+} from "./jobs.ts";
 import { getFunctionRealm } from "./function-realms.ts";
 
 export interface ScriptResolvingFunctions {
@@ -29,15 +37,30 @@ export interface ScriptResolvingFunctions {
   readonly reject: OrdinaryObject<ScriptPropertyKey, unknown>;
 }
 
-/** Only actual Promise allocations carry the private brand; prototypes do not. */
+/** Only actual Promise allocations carry the private brand; prototypes do not.
+ * Promises rarely get own properties, so they reserve no inline slots. */
 export function createPromiseObject(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
+  realm?: ErrorRealm,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const promise = createObject<ScriptPropertyKey, unknown>(prototype);
-  ensureExoticSlots(promise).internalPromiseData = createPromiseRecord<unknown>(
-    promise,
-    undefined,
-  );
+  let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
+  if (realm !== undefined && prototype === realm.promisePrototype) {
+    const shape = realm.promiseObjectShape;
+    if (shape !== undefined) {
+      promise = createSizedObjectWithRoot(prototype, shape, 0);
+    } else {
+      promise = createSizedObject(prototype, 0);
+      if (
+        (promise.internalFlags & objectFlagDictionary) === 0 &&
+        promise.internalShape !== undefined
+      )
+        realm.promiseObjectShape = promise.internalShape;
+    }
+  } else {
+    promise = createSizedObject(prototype, 0);
+  }
+  ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
+    createPromiseRecord<unknown>(promise, undefined);
   return promise;
 }
 
@@ -134,7 +157,7 @@ export function createScriptPromiseHooks(
       return { kind: "throw", value: rejectEngineAbort(currentRealm(), value) };
     }
   }
-  return {
+  const protocol: PromiseHooks<unknown> = {
     sameValue: hooks.sameValue,
     isObject: (value): boolean =>
       viewObjectValue(value, realm.objectPrototype) !== undefined,
@@ -183,6 +206,16 @@ export function createScriptPromiseHooks(
         enqueueScriptJobDirect(realm.agent, job, jobRealm(object), targetAsync);
       }
     },
+    enqueueReaction: (reaction, callback, asyncContext): void => {
+      const object = viewObjectValue(callback, realm.objectPrototype);
+      enqueueScriptReaction(
+        realm.agent,
+        runReaction,
+        reaction,
+        object === undefined ? undefined : jobRealm(object),
+        asyncContext ?? realm.agent.asyncContext,
+      );
+    },
     rejectionTracker,
     checkRejection: (reason): unknown =>
       rejectEngineAbort(currentRealm(), reason),
@@ -229,4 +262,8 @@ export function createScriptPromiseHooks(
       }
     },
   };
+  function runReaction(reaction: PromiseReaction<unknown>): void {
+    runPromiseReactionJob<unknown>(reaction, protocol);
+  }
+  return protocol;
 }

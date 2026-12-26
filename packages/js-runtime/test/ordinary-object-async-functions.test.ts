@@ -134,13 +134,11 @@ test("async dispatch rejects delegate throws and settles profile results", () =>
     assert.ok(value && typeof value === "object");
     const promise = value as OrdinaryObject<ScriptPropertyKey, unknown>;
     assert.equal(
-      promise.internalRareSlots?.internalExoticSlots?.internalPromiseData
-        ?.state,
+      promise.internalRareSlots?.internalPromiseData?.state,
       fail ? "rejected" : "fulfilled",
     );
     assert.equal(
-      promise.internalRareSlots?.internalExoticSlots?.internalPromiseData
-        ?.result,
+      promise.internalRareSlots?.internalPromiseData?.result,
       fail ? marker : 42,
     );
   }

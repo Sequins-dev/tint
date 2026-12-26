@@ -41,7 +41,7 @@ export function run():number{
  const execute=(job:()=>void,context:number):void=>{job();};
  if(drainJobs<number>(queue,execute)!==3||calls!==2||gets!==2)return 2;
  if(p.state!=="fulfilled"||p.result!==42||q.state!=="fulfilled"||q.result!==43)return 3;
- if(p.fulfillReactions!==undefined||p.rejectReactions!==undefined)return 4;
+ if(p.firstReaction!==undefined||p.lastReaction!==undefined)return 4;
  const rejected=createPromiseRecord<number>(10002,-1),forwarded=createPromiseRecord<number>(10003,-1);
  createResolvingFunctions<number>(rejected,hooks).resolve(101);
  if(rejected.state!=="rejected"||rejected.result!==19||rejections!==1)return 5;

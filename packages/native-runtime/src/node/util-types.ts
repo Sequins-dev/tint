@@ -5,6 +5,7 @@ import {
   createArrayFromList,
   createObject,
   exoticSlots,
+  promiseData,
   getProperty,
   hasPrototype,
   objectFlagExtensible,
@@ -248,7 +249,7 @@ export const isNumberObject: unknown = primitiveBoxPredicate(
 
 export const isPromise: unknown = predicate(
   "isPromise",
-  (object): boolean => exoticSlots(object).internalPromiseData !== undefined,
+  (object): boolean => promiseData(object) !== undefined,
 );
 
 export const isProxy: unknown = predicate(
@@ -405,7 +406,7 @@ const getPromiseDetailsFn = builtinFunction(
   (_receiver, args): unknown => {
     const object = viewObjectValue(args[0], core.object);
     if (object === undefined) return undefined;
-    const data = exoticSlots(object).internalPromiseData;
+    const data = promiseData(object);
     if (data === undefined) return undefined;
     const state =
       data.state === "pending" ? 0 : data.state === "fulfilled" ? 1 : 2;

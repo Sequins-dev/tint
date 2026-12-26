@@ -9,17 +9,15 @@ test("promise state is a private capability and does not leak through inheritanc
   );
   const promise = promises.createPromiseObject(prototype);
   assert.ok(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData
-      ?.promise === promise,
+    promise.internalRareSlots?.internalPromiseData?.promise === promise,
   );
   assert.equal(
-    promise.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    promise.internalRareSlots?.internalPromiseData?.state,
     "pending",
   );
   assert.equal(promise.internalRareSlots?.properties?.size ?? 0, 0);
   assert.equal(
-    object.createObject(promise).internalRareSlots?.internalExoticSlots
-      ?.internalPromiseData,
+    object.createObject(promise).internalRareSlots?.internalPromiseData,
     undefined,
   );
 });
@@ -93,8 +91,7 @@ test("Promise intrinsics expose stable constructor and prototype identities", ()
     constructor,
   );
   assert.equal(
-    realm.promisePrototype.internalRareSlots?.internalExoticSlots
-      ?.internalPromiseData,
+    realm.promisePrototype.internalRareSlots?.internalPromiseData,
     undefined,
   );
   for (const name of ["then", "catch", "finally"]) {

@@ -12,7 +12,7 @@ import {
   createScriptPromiseHooks,
 } from "../objects/promises.ts";
 import {
-  exoticSlots,
+  promiseData,
   type ObjectHooks,
   type OrdinaryObject,
 } from "../objects/operations.ts";
@@ -57,7 +57,7 @@ export function createModuleCapability(
   hooks: ObjectHooks<unknown>,
 ): ModuleCapability {
   const promise = createPromiseObject(realm.promisePrototype),
-    record = exoticSlots(promise).internalPromiseData;
+    record = promiseData(promise);
   if (record === undefined) throw "MODULE_PROMISE_INVARIANT";
   const protocol = createScriptPromiseHooks(
     realm,

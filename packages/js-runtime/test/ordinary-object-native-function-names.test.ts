@@ -25,7 +25,7 @@ test("native function initial names survive public name redefinition", () => {
       objects.ScriptPropertyKey,
       unknown
     >;
-    assert.equal(objects.exoticSlots(fn).internalInitialName, name);
+    assert.equal(objects.initialName(fn), name);
     if (fn !== realm.throwTypeError) {
       objects.defineOwnProperty(
         fn,
@@ -41,7 +41,7 @@ test("native function initial names survive public name redefinition", () => {
         },
         hooks,
       );
-      assert.equal(objects.exoticSlots(fn).internalInitialName, name);
+      assert.equal(objects.initialName(fn), name);
     }
   }
 });
@@ -65,7 +65,7 @@ test("source methods retain source text without acquiring a built-in initial nam
     hooks,
     "method /* exact */ () { return 42; }",
   );
-  assert.equal(objects.exoticSlots(method).internalInitialName, undefined);
+  assert.equal(objects.initialName(method), undefined);
   assert.equal(
     method.internalRareSlots?.internalExoticSlots?.internalSourceText,
     "method /* exact */ () { return 42; }",
@@ -97,4 +97,42 @@ test("Function.prototype and the intrinsic thrower create length before name", (
     objects.ownKeys(realm.functionPrototype, () => -1).slice(0, 2),
     ["length", "name"],
   );
+});
+
+test("shaped builtin register functions report capacity 2 and spill extra properties", () => {
+  const hooks: objects.ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => undefined,
+  };
+  const root = objects.createObject<objects.ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = objects.createErrorRealm(root, hooks);
+  const first = objects.builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "first",
+    1,
+    () => 1,
+    () => 1,
+    hooks,
+  );
+  const second = objects.builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "second",
+    2,
+    () => 2,
+    () => 2,
+    hooks,
+  );
+  assert.equal(objects.objectInlineCapacity(first), 2);
+  assert.equal(objects.objectInlineCapacity(second), 2);
+  assert.equal(second.internalShape, first.internalShape);
+  objects.builtinProperty(second, "extra", 99, false, true, hooks);
+  assert.equal(objects.getOwnProperty(second, "extra")?.value, 99);
+  assert.notEqual(second.internalValues, undefined);
+  assert.equal(objects.getOwnProperty(second, "length")?.value, 2);
+  assert.equal(objects.getOwnProperty(second, "name")?.value, "second");
 });

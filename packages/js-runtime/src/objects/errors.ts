@@ -44,7 +44,9 @@ import type { ScriptPropertyKey } from "./symbols.ts";
 import {
   ensureArrayChildShape,
   ensureExoticSlots,
+  ensureRareSlots,
   exoticSlots,
+  initialName,
   createObject,
   createCallableObject,
   createConstructorObject,
@@ -323,6 +325,25 @@ export interface ErrorRealm {
   cleanArraySpeciesCtorEpoch: number;
   /** Intrinsic Array[Symbol.species] getter installed at realm creation. */
   arraySpeciesGetter: unknown;
+  /** Last propertyEpoch at which Promise.prototype.constructor and
+   * Promise[@@species] had their initial values (-1 when unverified). */
+  cleanPromiseSpeciesEpoch: number;
+  /** Promise.internalPropertyEpoch validated with cleanPromiseSpeciesEpoch. */
+  cleanPromiseSpeciesCtorEpoch: number;
+  /** The context all built-in functions of the realm enter with, once one
+   * exists. */
+  builtinContext: ScriptExecutionContext | undefined;
+  /** Cached `(length, name)` shape for built-in functions inheriting from
+   * `functionPrototype`. */
+  builtinFunctionShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
+  builtinFunctionFlags: number;
+  /** Cached 0-slot root shape for Promise instances inheriting from
+   * `promisePrototype`. */
+  promiseObjectShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
+  /** Intrinsic Promise[Symbol.species] getter. */
+  promiseSpeciesGetter: unknown;
   /** Shared property structure epoch cell, exposed on the realm so inlineable
    * fast helpers can validate epochs without capturing module globals. */
   readonly propertyEpoch: PropertyEpoch;
@@ -461,19 +482,37 @@ export function createErrorRealm(
     },
     call: (implementation, receiver, args): unknown => {
       const active = agent.activeContext;
-      const next =
-        active !== undefined && active.realm === realm
-          ? active
-          : {
-              realm,
-              scriptOrModule:
-                active === undefined ? undefined : active.scriptOrModule,
-            };
+      if (active !== undefined && active.realm === realm)
+        return implementation(receiver, args);
+      const next: ScriptExecutionContext = {
+        realm,
+        scriptOrModule:
+          active === undefined ? undefined : active.scriptOrModule,
+      };
       const depth = agent.executionContextDepth;
       agent.executionContextDepth = depth + 1;
       agent.activeContext = next;
       try {
         return implementation(receiver, args);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = active;
+      }
+    },
+    construct: (implementation, args, newTarget): unknown => {
+      const active = agent.activeContext;
+      if (active !== undefined && active.realm === realm)
+        return implementation(args, newTarget);
+      const next: ScriptExecutionContext = {
+        realm,
+        scriptOrModule:
+          active === undefined ? undefined : active.scriptOrModule,
+      };
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = next;
+      try {
+        return implementation(args, newTarget);
       } finally {
         agent.executionContextDepth = depth;
         agent.activeContext = active;
@@ -492,7 +531,9 @@ export function createErrorRealm(
       throw errorFromPrototype(typePrototype, agent, "TypeError");
     },
   );
-  ensureExoticSlots(throwTypeError).internalInitialName = "";
+  ensureRareSlots<ScriptPropertyKey, unknown>(
+    throwTypeError,
+  ).internalInitialName = "";
   builtinProperty(throwTypeError, "length", 0, false, false, hooks);
   builtinProperty(throwTypeError, "name", "", false, false, hooks);
   preventExtensions<ScriptPropertyKey, unknown>(throwTypeError);
@@ -775,6 +816,13 @@ export function createErrorRealm(
     cleanArraySpeciesEpoch: -1,
     cleanArraySpeciesCtorEpoch: -1,
     arraySpeciesGetter: undefined,
+    cleanPromiseSpeciesEpoch: -1,
+    cleanPromiseSpeciesCtorEpoch: -1,
+    builtinContext: undefined,
+    builtinFunctionShape: undefined,
+    builtinFunctionFlags: 0,
+    promiseObjectShape: undefined,
+    promiseSpeciesGetter: undefined,
     propertyEpoch,
     throwTypeError,
     prototypes,
@@ -803,7 +851,7 @@ export function createErrorRealm(
         throw createRuntimeError(realm, "type");
       const source = exoticSlots(fn).internalSourceText;
       if (source !== undefined) return source;
-      const name = exoticSlots(fn).internalInitialName;
+      const name = initialName(fn);
       if (name !== undefined)
         return "function " + nativeFunctionName(name) + "() { [native code] }";
       return "function () { [native code] }";
@@ -847,9 +895,8 @@ export function createRuntimeError(
   if (prototype === undefined) throw "UNKNOWN_RUNTIME_ERROR_KIND";
   const constructor = realm.constructors.get(kind);
   const name =
-    (constructor === undefined
-      ? undefined
-      : exoticSlots(constructor).internalInitialName) ?? "Error";
+    (constructor === undefined ? undefined : initialName(constructor)) ??
+    "Error";
   const error = errorFromPrototype(prototype, realm.agent, name, text ?? "");
   if (text !== undefined && text !== "")
     builtinProperty(error, "message", text, true, true, realm.objectHooks);
@@ -968,9 +1015,7 @@ export function createNativeErrorView(
     const ctor = realm.constructors.get(kind);
     updateErrorStackMessage(
       object,
-      (ctor === undefined
-        ? undefined
-        : exoticSlots(ctor).internalInitialName) ?? "Error",
+      (ctor === undefined ? undefined : initialName(ctor)) ?? "Error",
       message,
     );
   }
@@ -996,8 +1041,7 @@ export function createCodedRuntimeError(
   const ctor = realm.constructors.get(kind);
   updateErrorStackMessage(
     object,
-    (ctor === undefined ? undefined : exoticSlots(ctor).internalInitialName) ??
-      "Error",
+    (ctor === undefined ? undefined : initialName(ctor)) ?? "Error",
     message,
   );
   if (errno !== undefined)
@@ -1700,7 +1744,9 @@ export function installErrorIntrinsics(
         return initialize(args, fallback);
       },
     );
-    ensureExoticSlots(constructor).internalInitialName = name;
+    ensureRareSlots<ScriptPropertyKey, unknown>(
+      constructor,
+    ).internalInitialName = name;
     realm.constructors.set(kind, constructor);
     builtinProperty(
       constructor,
@@ -1772,7 +1818,7 @@ export function installErrorIntrinsics(
           optRare !== undefined &&
           optRare.internalCall !== undefined
         ) {
-          const initial = exoticSlots(opt).internalInitialName;
+          const initial = initialName(opt);
           if (initial !== undefined && initial !== "") {
             skipName = initial;
           } else {
