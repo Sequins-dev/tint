@@ -30,6 +30,7 @@ export interface PassStatistics {
     | "split-optional-numbers"
     | "specialize-general-loops"
     | "peel-invariant-tests"
+    | "split-integer-sums"
     | "remove-dead-stores"
     | "shadow-general-numbers"
     | "lower-proven-record-reads"

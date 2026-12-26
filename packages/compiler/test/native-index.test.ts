@@ -449,6 +449,7 @@ test("basic optimization reports passes and shrinks constant arithmetic with sou
       "forward-dominating-properties",
       "deduplicate-epoch-checks",
       "peel-invariant-tests",
+      "split-integer-sums",
       "thread-branches",
       // Before the late sweep (folded read guards), the sweep of the lowered
       // read's function, then after it.

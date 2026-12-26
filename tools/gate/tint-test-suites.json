@@ -127,6 +127,7 @@
     "packages/ir/test/optimization-element-cache.test.ts",
     "packages/ir/test/optimization-forward-loads.test.ts",
     "packages/ir/test/optimization-general-loops.test.ts",
+    "packages/ir/test/optimization-integer-sums.test.ts",
     "packages/ir/test/optimization-general-numbers.test.ts",
     "packages/ir/test/optimization-index.test.ts",
     "packages/ir/test/optimization-inline.test.ts",

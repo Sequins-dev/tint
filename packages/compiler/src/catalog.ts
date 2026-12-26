@@ -1183,6 +1183,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/ir/src/optimization/integer-sums.ts",
+      packageId: "ir",
+    },
+    {
       id: "packages/ir/src/optimization/licm.ts",
       packageId: "ir",
     },
