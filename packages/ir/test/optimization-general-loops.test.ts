@@ -333,6 +333,88 @@ test("a completion flag set on one path does not make a guard's hit side cold", 
   assert.deepEqual(run(fast.fn, ["a"]).calls, run(fn, ["a"]).calls);
 });
 
+/** A loop adding `x` to a sum inline while `kept` is set and through a call
+ * after iteration `clearAt`, which calls and clears the flag. */
+function keptLoop(clearAt: number): FunctionIR {
+  const b = new Builder(),
+    x = b.slot(),
+    start = b.slot(),
+    sum = b.slot(),
+    kept = b.slot("boolean"),
+    step = b.slot("number"),
+    constant = (value: number) =>
+      b.op({ kind: "constant", id: b.next, value, ...s }),
+    binary = (operator: string, left: number, right: number) =>
+      b.op({ kind: "binary", id: b.next, operator, left, right, ...s });
+  b.literal(sum, 0);
+  b.store(step, constant(0));
+  const set = b.block(),
+    unset = b.block(),
+    entry = b.block();
+  b.number(start, set, unset);
+  b.at = set;
+  b.flag(kept, true);
+  b.jump(entry);
+  b.at = unset;
+  b.flag(kept, false);
+  b.jump(entry);
+  b.at = entry;
+  repeat(b, 40, () => {
+    const clear = b.block(),
+      test = b.block(),
+      inline = b.block(),
+      called = b.block(),
+      join = b.block();
+    b.branch(binary("===", b.load(step), constant(clearAt)), clear, test);
+    b.at = clear;
+    b.call(slowAdd, [sum, x]);
+    b.flag(kept, false);
+    b.jump(test);
+    b.at = test;
+    b.branch(b.load(kept), inline, called);
+    b.at = inline;
+    b.add(sum, sum, x);
+    b.jump(join);
+    b.at = called;
+    b.store(sum, b.call(slowAdd, [sum, x]));
+    b.jump(join);
+    b.at = join;
+    b.store(step, binary("+", b.load(step), constant(1)));
+  });
+  const result = b.load(sum);
+  b.blocks[b.at]!.term = { kind: "return", value: result, ...s };
+  return b.finish([x, start]);
+}
+
+test("a flag set around a loop gives it a copy without the calls of its clear side", () => {
+  const fn = keptLoop(-1),
+    fast = specialized(fn);
+  assert.equal(fast.count, 2);
+  const loops = naturalLoops(fast.fn, 1_000_000);
+  assert.ok(loops !== undefined);
+  const callFree = loops.loops.filter((loop) =>
+    [...loop!.body].every((id) =>
+      fast.fn.blocks[id]!.instructions.every((op) => op.kind !== "call"),
+    ),
+  );
+  assert.equal(callFree.length, 1);
+  assert.equal(run(fast.fn, [2, 1]).result, 80);
+});
+
+test("a flag cleared in the loop, or clear before it, keeps its calls", () => {
+  for (const clearAt of [-1, 0, 7, 39]) {
+    const fn = keptLoop(clearAt),
+      fast = specialized(fn).fn;
+    for (const x of [2, 0.5, "a", undefined])
+      for (const start of [1, "clear"]) {
+        const before = run(fn, [x, start]),
+          after = run(fast, [x, start]);
+        assert.deepEqual(after.result, before.result);
+        assert.deepEqual(after.calls, before.calls);
+      }
+  }
+});
+
 test("nesting adds one copy per level, and inner copies stay reachable", () => {
   const sizes: number[] = [];
   for (let depth = 1; depth <= 4; depth++) {
