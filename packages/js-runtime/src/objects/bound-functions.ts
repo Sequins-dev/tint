@@ -1,5 +1,5 @@
 import {
-  ensureRareSlots,
+  ensureColdSlots,
   getPrototype,
   createCallableObject,
   createConstructorObject,
@@ -47,11 +47,11 @@ export function createBoundFunction<Key, Value>(
             ),
           target.internalRareSlots?.internalExecutionContext,
         );
-  const rare = ensureRareSlots<Key, Value>(bound);
-  rare.internalBoundTarget = target;
+  const cold = ensureColdSlots<Key, Value>(bound);
+  cold.internalBoundTarget = target;
   // A bound call forwards without owning a source execution context. Return
   // the next step so repeated tail calls do not retain a forwarding frame.
-  rare.internalTailDispatch = (
+  cold.internalTailDispatch = (
     ignored,
     args,
   ): ObjectCallDispatch<Key, Value> => ({

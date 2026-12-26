@@ -107,7 +107,7 @@ export function builtinRegisterFunction(
     invokeWide,
     scriptInvoke: undefined,
     forwardingTag: 0,
-    keepsCallerScript: false,
+    keepsCallerScript: true,
   };
   if (prototype === realm.functionPrototype) {
     const shape = realm.builtinFunctionShape;

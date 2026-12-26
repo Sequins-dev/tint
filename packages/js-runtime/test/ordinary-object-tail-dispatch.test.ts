@@ -4,7 +4,7 @@ import { callObject } from "../src/objects/call.ts";
 import {
   createCallableObject,
   createObject,
-  ensureRareSlots,
+  ensureColdSlots,
   type OrdinaryObject,
 } from "../src/objects/operations.ts";
 
@@ -18,7 +18,7 @@ test("internal call transfers run 100,000 mutual steps without growing the host 
     [left, right],
     [right, left],
   ]) {
-    ensureRareSlots(self!).internalTailDispatch = (
+    ensureColdSlots(self!).internalTailDispatch = (
       receiver: number,
       args: readonly number[],
     ) => {
@@ -73,7 +73,7 @@ test("a transfer releases its own context before entering a legacy target", () =
       run: () => assert.fail("the dispatch owns its source context"),
     },
   );
-  ensureRareSlots(source).internalTailDispatch = () => {
+  ensureColdSlots(source).internalTailDispatch = () => {
     assert.equal(active, "caller");
     active = "source";
     try {
@@ -101,7 +101,7 @@ test("returned JavaScript values cannot forge an internal transfer", () => {
   const fn = createCallableObject<string, unknown>(undefined, () =>
     assert.fail("legacy"),
   );
-  ensureRareSlots(fn).internalTailDispatch = () => ({ kind: "return", value });
+  ensureColdSlots(fn).internalTailDispatch = () => ({ kind: "return", value });
   assert.equal(callObject(fn, undefined, [], undefined).value, value);
 });
 
@@ -114,7 +114,7 @@ test("nested dispatches keep their arguments and propagate thrown identity", () 
     assert.fail("legacy"),
   );
   const original = [42];
-  ensureRareSlots(outer).internalTailDispatch = (
+  ensureColdSlots(outer).internalTailDispatch = (
     _receiver: unknown,
     args: readonly unknown[],
   ) => {
@@ -131,7 +131,7 @@ test("nested dispatches keep their arguments and propagate thrown identity", () 
 
 test("dispatch cannot make a non-callable target callable", () => {
   const plain: OrdinaryObject<string, unknown> = createObject(undefined);
-  ensureRareSlots(plain).internalTailDispatch = () =>
+  ensureColdSlots(plain).internalTailDispatch = () =>
     assert.fail("non-callable dispatch");
   assert.deepEqual(callObject(plain, undefined, [], undefined), {
     error: "type",

@@ -4,7 +4,7 @@ import {
   createDataProperty,
   aliasDataProperty,
   defineOwnProperty,
-  ensureRareSlots,
+  ensureColdSlots,
   type OrdinaryObject,
   type ObjectHooks,
   type DataAlias,
@@ -49,7 +49,7 @@ export function createArgumentsObject<Key, Value>(
     parameters === undefined
       ? createObject<Key, Value>(intrinsics.prototype)
       : createAliasedObject<Key, Value>(intrinsics.prototype);
-  ensureRareSlots<Key, Value>(object).internalArgumentsData = true;
+  ensureColdSlots<Key, Value>(object).internalArgumentsData = true;
   function data(key: Key, value: Value): void {
     const result = defineOwnProperty<Key, Value>(
       object,

@@ -4,6 +4,7 @@ import {
 } from "../promises/index.ts";
 import {
   createSizedObject,
+  createSizedObjectWithRoot,
   ensureRareSlots,
   promiseData,
   propertyEpoch,
@@ -168,7 +169,17 @@ export function promiseResolve(
     !realm.agent.asyncHooksActive &&
     promise === undefined
   ) {
-    const resolved = createSizedObject(realm.promisePrototype, 0);
+    const shape = realm.promiseObjectShape;
+    const resolved =
+      shape !== undefined
+        ? createSizedObjectWithRoot(realm.promisePrototype, shape, 0)
+        : createSizedObject(realm.promisePrototype, 0);
+    if (
+      shape === undefined &&
+      (resolved.internalFlags & objectFlagDictionary) === 0 &&
+      resolved.internalShape !== undefined
+    )
+      realm.promiseObjectShape = resolved.internalShape;
     ensureRareSlots<ScriptPropertyKey, unknown>(resolved).internalPromiseData =
       createFulfilledPromiseRecord<unknown>(resolved, value);
     return resolved;

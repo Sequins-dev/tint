@@ -211,15 +211,9 @@ export interface OrdinaryObject<Key, Value> {
   internalValue6: Value | undefined;
   internalValue7: Value | undefined;
 }
-/** Generic internal slots present only on specialized ordinary objects.
- * Allocated lazily via ensureRareSlots so plain instances stay compact. */
-export interface OrdinaryRareSlots<Key, Value> {
-  /** Dictionary-mode own properties. In fast mode, allocated lazily only for
-   * accessor keys' descriptors (data values live in the shape's slots). */
-  properties: Map<Key, Descriptor<Value>> | undefined;
-  /** Root of the shared shapes of objects whose [[Prototype]] is this
-   * object, so equal shapes also imply the same prototype. */
-  internalChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
+/** Infrequently used generic internal slots, allocated lazily behind
+ * `OrdinaryRareSlots.internalColdSlots` so functions and promises stay compact. */
+export interface OrdinaryColdSlots<Key, Value> {
   /** Per-capacity root shapes (`0..7`) for size-classed children whose
    * [[Prototype]] is this object; allocated lazily when a child uses a
    * capacity below 8. */
@@ -235,6 +229,34 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalSlackMaxKeys: number;
   /** Most recently allocated warmup instance for this prototype (cleared once settled). */
   internalSlackSample: OrdinaryObject<Key, Value> | undefined;
+  internalImmutablePrototype: boolean;
+  /** Presence of [[ParameterMap]], including unmapped arguments objects. */
+  internalArgumentsData: boolean;
+  internalPrivateElements: PrivateElement<Value>[] | undefined;
+  /** Compiler/runtime-owned call steps. Each step owns and restores its context
+   * before returning a transfer; JavaScript return values never select a step. */
+  internalTailDispatch: ObjectTailDispatch<Key, Value> | undefined;
+  internalBoundTarget: OrdinaryObject<Key, Value> | undefined;
+  /** Definition-time [[HomeObject]] for super; independent of call receiver. */
+  internalHomeObject: OrdinaryObject<Key, Value> | undefined;
+  /** Shared shape for packed array instances with this prototype and no
+   * expando properties, kept distinct from internalChildShape so numeric/length
+   * sites never conflate plain objects with packed arrays. */
+  internalArrayChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
+  /** Host-owned timer slot (> 0 active slot, < 0 negated public timer ID after close/fire, 0 none). */
+  internalTimerId: number;
+  /** Host-owned state retained on a fired/closed timeout handle for refresh/unref. */
+  internalFiredTimer: FiredTimerData<Key, Value> | undefined;
+}
+/** Generic internal slots present only on specialized ordinary objects.
+ * Allocated lazily via ensureRareSlots so plain instances stay compact. */
+export interface OrdinaryRareSlots<Key, Value> {
+  /** Dictionary-mode own properties. In fast mode, allocated lazily only for
+   * accessor keys' descriptors (data values live in the shape's slots). */
+  properties: Map<Key, Descriptor<Value>> | undefined;
+  /** Root of the shared shapes of objects whose [[Prototype]] is this
+   * object, so equal shapes also imply the same prototype. */
+  internalChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
   /** Internal [[Call]], never a named/inherited JavaScript property. */
   readonly internalCall: ObjectCall<Value> | undefined;
   readonly internalConstruct: ObjectConstruct<Value> | undefined;
@@ -247,9 +269,6 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalPromiseData: PromiseRecord<unknown> | undefined;
   /** Built-in [[InitialName]], independent of the mutable public name property. */
   internalInitialName: string | undefined;
-  internalImmutablePrototype: boolean;
-  /** Presence of [[ParameterMap]], including unmapped arguments objects. */
-  internalArgumentsData: boolean;
   /** Lazy numeric-key view of own descriptor storage. Null is an empty view. */
   internalIndexedProperties: IndexedPropertyLayout<Value> | null | undefined;
   internalPropertyContract: PropertyWriteContract<Key, Value> | undefined;
@@ -263,25 +282,11 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalValidatedEpoch: number;
   internalValidatedSchema0: number;
   internalValidatedSchema1: number;
-  internalPrivateElements: PrivateElement<Value>[] | undefined;
-  /** Compiler/runtime-owned call steps. Each step owns and restores its context
-   * before returning a transfer; JavaScript return values never select a step. */
-  internalTailDispatch: ObjectTailDispatch<Key, Value> | undefined;
-  internalBoundTarget: OrdinaryObject<Key, Value> | undefined;
-  /** Definition-time [[HomeObject]] for super; independent of call receiver. */
-  internalHomeObject: OrdinaryObject<Key, Value> | undefined;
   internalDataAliases: Map<Key, DataAlias<Value>> | undefined;
-  /** Shared shape for packed array instances with this prototype and no
-   * expando properties, kept distinct from internalChildShape so numeric/length
-   * sites never conflate plain objects with packed arrays. */
-  internalArrayChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
-  /** Opaque host-owned digest lifetime slot, read only through a checked view. */
-  internalCryptoDigest: unknown;
-  /** Host-owned timer slot (> 0 active slot, < 0 negated public timer ID after close/fire, 0 none). */
-  internalTimerId: number;
-  /** Host-owned state retained on a fired/closed timeout handle for refresh/unref. */
-  internalFiredTimer: FiredTimerData<Key, Value> | undefined;
   readonly internalExecutionContext: ObjectExecutionContext<Value> | undefined;
+  /** Lazily allocated cold generic slots (slack tracking, private elements,
+   * bound target, home object, timers, etc.). */
+  internalColdSlots: OrdinaryColdSlots<Key, Value> | undefined;
 }
 export interface FiredTimerData<Key, Value> {
   fn: OrdinaryObject<Key, Value> | undefined;
@@ -957,18 +962,11 @@ export function ensureRareSlots<Key, Value>(
   const created: OrdinaryRareSlots<Key, Value> = {
     properties: undefined,
     internalChildShape: undefined,
-    internalChildShapes: undefined,
-    internalSlackCount: 8,
-    internalSettledCapacity: -1,
-    internalSlackMaxKeys: 0,
-    internalSlackSample: undefined,
     internalCall: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalPromiseData: undefined,
     internalInitialName: undefined,
-    internalImmutablePrototype: false,
-    internalArgumentsData: false,
     internalIndexedProperties: undefined,
     internalPropertyContract: undefined,
     internalContractView: undefined,
@@ -976,18 +974,42 @@ export function ensureRareSlots<Key, Value>(
     internalValidatedEpoch: 0,
     internalValidatedSchema0: 0,
     internalValidatedSchema1: 0,
+    internalDataAliases: undefined,
+    internalExecutionContext: undefined,
+    internalColdSlots: undefined,
+  };
+  object.internalRareSlots = created;
+  return created;
+}
+export function coldSlots<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+): OrdinaryColdSlots<Key, Value> | undefined {
+  const rare = object.internalRareSlots;
+  return rare === undefined ? undefined : rare.internalColdSlots;
+}
+export function ensureColdSlots<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+): OrdinaryColdSlots<Key, Value> {
+  const rare = ensureRareSlots<Key, Value>(object);
+  const existing = rare.internalColdSlots;
+  if (existing !== undefined) return existing;
+  const created: OrdinaryColdSlots<Key, Value> = {
+    internalChildShapes: undefined,
+    internalSlackCount: 8,
+    internalSettledCapacity: -1,
+    internalSlackMaxKeys: 0,
+    internalSlackSample: undefined,
+    internalImmutablePrototype: false,
+    internalArgumentsData: false,
     internalPrivateElements: undefined,
     internalTailDispatch: undefined,
     internalBoundTarget: undefined,
     internalHomeObject: undefined,
-    internalDataAliases: undefined,
     internalArrayChildShape: undefined,
-    internalCryptoDigest: undefined,
     internalTimerId: 0,
     internalFiredTimer: undefined,
-    internalExecutionContext: undefined,
   };
-  object.internalRareSlots = created;
+  rare.internalColdSlots = created;
   return created;
 }
 export function createObject<Key, Value>(
@@ -1037,7 +1059,8 @@ export function createPackedArrayObject<Key, Value>(
     internalShape:
       prototype === undefined
         ? undefined
-        : prototype.internalRareSlots?.internalArrayChildShape,
+        : prototype.internalRareSlots?.internalColdSlots
+            ?.internalArrayChildShape,
     prototype,
     internalFlags: objectFlagsPackedArray,
     internalPropertyEpoch: 0,
@@ -1068,7 +1091,7 @@ export function acceptsPropertyContract<Key, Value>(
       object.internalMethods.typedView !== undefined) &&
     (rare === undefined ||
       (rare.internalDataAliases === undefined &&
-        !rare.internalArgumentsData &&
+        !(rare.internalColdSlots?.internalArgumentsData ?? false) &&
         (allowCallable ||
           (rare.internalCall === undefined &&
             rare.internalConstruct === undefined))))
@@ -1301,29 +1324,22 @@ export function createCallableObject<Key, Value>(
     context,
   );
 }
-function attachBuiltinCallableSlots(
+function attachCallableSlots(
   fn: ScriptObject,
-  prototype: ScriptObject,
-  name: string,
+  internalInitialName: string | undefined,
   internalCall: ObjectCall<unknown>,
   internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+  internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
 ): ScriptObject {
   fn.internalRegisterCall = internalRegisterCall;
   const rare: OrdinaryRareSlots<ScriptPropertyKey, unknown> = {
     properties: undefined,
     internalChildShape: undefined,
-    internalChildShapes: undefined,
-    internalSlackCount: 8,
-    internalSettledCapacity: -1,
-    internalSlackMaxKeys: 0,
-    internalSlackSample: undefined,
     internalCall,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalPromiseData: undefined,
-    internalInitialName: name,
-    internalImmutablePrototype: false,
-    internalArgumentsData: false,
+    internalInitialName,
     internalIndexedProperties: undefined,
     internalPropertyContract: undefined,
     internalContractView: undefined,
@@ -1331,17 +1347,9 @@ function attachBuiltinCallableSlots(
     internalValidatedEpoch: 0,
     internalValidatedSchema0: 0,
     internalValidatedSchema1: 0,
-    internalPrivateElements: undefined,
-    internalTailDispatch: undefined,
-    internalBoundTarget: undefined,
-    internalHomeObject: undefined,
     internalDataAliases: undefined,
-    internalArrayChildShape: undefined,
-    internalCryptoDigest: undefined,
-    internalTimerId: 0,
-    internalFiredTimer: undefined,
-    internalExecutionContext:
-      prototype.internalRareSlots?.internalExecutionContext,
+    internalExecutionContext,
+    internalColdSlots: undefined,
   };
   fn.internalRareSlots = rare;
   return fn;
@@ -1355,12 +1363,12 @@ export function createSizedCallableObject(
   internalCall: ObjectCall<unknown>,
   internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
 ): ScriptObject {
-  return attachBuiltinCallableSlots(
+  return attachCallableSlots(
     createSizedObject(prototype, capacity),
-    prototype,
     name,
     internalCall,
     internalRegisterCall,
+    prototype.internalRareSlots?.internalExecutionContext,
   );
 }
 /** Fast-path allocation for a built-in function inheriting from a prototype
@@ -1374,12 +1382,47 @@ export function createShapedBuiltinFunction(
   internalCall: ObjectCall<unknown>,
   internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
 ): ScriptObject {
-  return attachBuiltinCallableSlots(
+  return attachCallableSlots(
     allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
-    prototype,
     name,
     internalCall,
     internalRegisterCall,
+    prototype.internalRareSlots?.internalExecutionContext,
+  );
+}
+/** Size-classed allocation for a non-constructible source function (no
+ * `[[InitialName]]`, explicit execution context). */
+export function createSizedSourceFunction(
+  prototype: ScriptObject,
+  capacity: number,
+  internalCall: ObjectCall<unknown>,
+  internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
+): ScriptObject {
+  return attachCallableSlots(
+    createSizedObject(prototype, capacity),
+    undefined,
+    internalCall,
+    undefined,
+    internalExecutionContext,
+  );
+}
+/** Fast-path allocation for a non-constructible source function inheriting
+ * from a prototype whose capacity-2 `(length, name)` shape is already cached. */
+export function createShapedSourceFunction(
+  shape: ScriptShape,
+  prototype: ScriptObject,
+  flags: number,
+  length: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
+): ScriptObject {
+  return attachCallableSlots(
+    allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
+    undefined,
+    internalCall,
+    undefined,
+    internalExecutionContext,
   );
 }
 /** Call and construct capabilities are independent; neither is inferred from properties. */
@@ -1420,18 +1463,11 @@ export function createContractViewObject<Key, Value>(
     internalRareSlots: {
       properties: undefined,
       internalChildShape: undefined,
-      internalChildShapes: undefined,
-      internalSlackCount: 8,
-      internalSettledCapacity: -1,
-      internalSlackMaxKeys: 0,
-      internalSlackSample: undefined,
       internalCall,
       internalConstruct,
       internalExoticSlots: undefined,
       internalPromiseData: undefined,
       internalInitialName: undefined,
-      internalImmutablePrototype: false,
-      internalArgumentsData: false,
       internalIndexedProperties: undefined,
       internalPropertyContract: undefined,
       internalContractView: { target, schema },
@@ -1439,16 +1475,9 @@ export function createContractViewObject<Key, Value>(
       internalValidatedEpoch: 0,
       internalValidatedSchema0: 0,
       internalValidatedSchema1: 0,
-      internalPrivateElements: undefined,
-      internalTailDispatch: undefined,
-      internalBoundTarget: undefined,
-      internalHomeObject: undefined,
       internalDataAliases: undefined,
-      internalArrayChildShape: undefined,
-      internalCryptoDigest: undefined,
-      internalTimerId: 0,
-      internalFiredTimer: undefined,
       internalExecutionContext: undefined,
+      internalColdSlots: undefined,
     },
     internalValue0: undefined,
     internalValue1: undefined,
@@ -1503,18 +1532,11 @@ function allocateObject<Key, Value>(
             ? new Map<Key, Descriptor<Value>>()
             : undefined,
           internalChildShape: undefined,
-          internalChildShapes: undefined,
-          internalSlackCount: 8,
-          internalSettledCapacity: -1,
-          internalSlackMaxKeys: 0,
-          internalSlackSample: undefined,
           internalCall,
           internalConstruct,
           internalExoticSlots: undefined,
           internalPromiseData: undefined,
           internalInitialName: undefined,
-          internalImmutablePrototype: false,
-          internalArgumentsData: false,
           internalIndexedProperties: undefined,
           internalPropertyContract: undefined,
           internalContractView: undefined,
@@ -1522,16 +1544,9 @@ function allocateObject<Key, Value>(
           internalValidatedEpoch: 0,
           internalValidatedSchema0: 0,
           internalValidatedSchema1: 0,
-          internalPrivateElements: undefined,
-          internalTailDispatch: undefined,
-          internalBoundTarget: undefined,
-          internalHomeObject: undefined,
           internalDataAliases,
-          internalArrayChildShape: undefined,
-          internalCryptoDigest: undefined,
-          internalTimerId: 0,
-          internalFiredTimer: undefined,
           internalExecutionContext,
+          internalColdSlots: undefined,
         };
   return {
     // A fast object starts at its prototype's root shape once one exists.
@@ -2526,7 +2541,7 @@ export function prototypeChildShape<Key, Value>(
   const rare = prototype.internalRareSlots;
   if (rare === undefined) return undefined;
   if (capacity === propertySlots) return rare.internalChildShape;
-  const shapes = rare.internalChildShapes;
+  const shapes = rare.internalColdSlots?.internalChildShapes;
   return shapes === undefined ? undefined : shapes[capacity];
 }
 /** Maximum own key count observed anywhere in a prototype's shared child shape
@@ -3252,8 +3267,9 @@ export function setPrototype<Key, Value>(
   if (method !== undefined) return method(object, prototype);
   if (object.prototype === prototype) return true;
   const rare = object.internalRareSlots;
+  const cold = rare === undefined ? undefined : rare.internalColdSlots;
   if (
-    (rare !== undefined && rare.internalImmutablePrototype) ||
+    (cold !== undefined && cold.internalImmutablePrototype) ||
     (object.internalFlags & objectFlagExtensible) === 0
   )
     return false;
@@ -3316,7 +3332,7 @@ export function setPrototype<Key, Value>(
 export function makePrototypeImmutable<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): void {
-  ensureRareSlots<Key, Value>(object).internalImmutablePrototype = true;
+  ensureColdSlots<Key, Value>(object).internalImmutablePrototype = true;
 }
 /** Ordinary prototype membership excludes the receiver itself. */
 export function hasPrototype<Key, Value>(
@@ -3974,7 +3990,8 @@ function rootPropertyShape<Key, Value>(
     const rare = ensureRareSlots<Key, Value>(prototype);
     if (capacity === propertySlots) rare.internalChildShape = root;
     else {
-      let shapes = rare.internalChildShapes;
+      const cold = ensureColdSlots<Key, Value>(prototype);
+      let shapes = cold.internalChildShapes;
       if (shapes === undefined) {
         shapes = [
           undefined,
@@ -3986,7 +4003,7 @@ function rootPropertyShape<Key, Value>(
           undefined,
           undefined,
         ];
-        rare.internalChildShapes = shapes;
+        cold.internalChildShapes = shapes;
       }
       shapes[capacity] = root;
     }
@@ -4171,8 +4188,8 @@ function hasCustomPropertyGet<Key, Value>(
  * `prototype`. Stored on `prototype.internalRareSlots` so plain objects keep
  * using `prototype.internalChildShape`. */
 export function ensureArrayChildShape(prototype: ScriptObject): ScriptShape {
-  const rare = ensureRareSlots<ScriptPropertyKey, unknown>(prototype);
-  const existing = rare.internalArrayChildShape;
+  const cold = ensureColdSlots<ScriptPropertyKey, unknown>(prototype);
+  const existing = cold.internalArrayChildShape;
   if (existing !== undefined) return existing;
   const created: ScriptShape = {
     keys: [],
@@ -4188,7 +4205,7 @@ export function ensureArrayChildShape(prototype: ScriptObject): ScriptShape {
     uncontractedShape: undefined,
     inlineCapacity: 0,
   };
-  rare.internalArrayChildShape = created;
+  cold.internalArrayChildShape = created;
   return created;
 }
 /** Shared empty shape for packed arrays with `prototype` and no expando

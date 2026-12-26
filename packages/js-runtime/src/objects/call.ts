@@ -26,7 +26,7 @@ export function callObjectCore<Key, Value>(
     if (implementation === undefined)
       return { error: "type", value: undefinedValue };
     const rare = target.internalRareSlots;
-    const dispatch = rare === undefined ? undefined : rare.internalTailDispatch;
+    const dispatch = rare?.internalColdSlots?.internalTailDispatch;
     if (dispatch !== undefined) {
       const step = dispatch(currentReceiver, currentArguments);
       if (step.kind === "return") return { error: "none", value: step.value };

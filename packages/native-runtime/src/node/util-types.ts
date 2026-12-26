@@ -74,7 +74,7 @@ export const isArgumentsObject: unknown = predicate(
   "isArgumentsObject",
   (object): boolean => {
     const rare = object.internalRareSlots;
-    return rare !== undefined && rare.internalArgumentsData;
+    return rare?.internalColdSlots?.internalArgumentsData ?? false;
   },
 );
 
