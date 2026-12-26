@@ -508,6 +508,12 @@ export interface ObjectExecutionContext<Value> {
     receiver: Value,
     arguments_: readonly Value[],
   ) => Value;
+  /** Zero-closure fast path for `constructObjectCore`. */
+  readonly construct?: (
+    implementation: ObjectConstruct<Value>,
+    arguments_: readonly Value[],
+    newTarget: Value,
+  ) => Value;
 }
 export type ObjectConstruct<Value> = (
   arguments_: readonly Value[],

@@ -482,19 +482,37 @@ export function createErrorRealm(
     },
     call: (implementation, receiver, args): unknown => {
       const active = agent.activeContext;
-      const next =
-        active !== undefined && active.realm === realm
-          ? active
-          : {
-              realm,
-              scriptOrModule:
-                active === undefined ? undefined : active.scriptOrModule,
-            };
+      if (active !== undefined && active.realm === realm)
+        return implementation(receiver, args);
+      const next = {
+        realm,
+        scriptOrModule:
+          active === undefined ? undefined : active.scriptOrModule,
+      };
       const depth = agent.executionContextDepth;
       agent.executionContextDepth = depth + 1;
       agent.activeContext = next;
       try {
         return implementation(receiver, args);
+      } finally {
+        agent.executionContextDepth = depth;
+        agent.activeContext = active;
+      }
+    },
+    construct: (implementation, args, newTarget): unknown => {
+      const active = agent.activeContext;
+      if (active !== undefined && active.realm === realm)
+        return implementation(args, newTarget);
+      const next = {
+        realm,
+        scriptOrModule:
+          active === undefined ? undefined : active.scriptOrModule,
+      };
+      const depth = agent.executionContextDepth;
+      agent.executionContextDepth = depth + 1;
+      agent.activeContext = next;
+      try {
+        return implementation(args, newTarget);
       } finally {
         agent.executionContextDepth = depth;
         agent.activeContext = active;
