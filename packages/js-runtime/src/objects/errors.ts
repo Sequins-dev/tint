@@ -484,7 +484,7 @@ export function createErrorRealm(
       const active = agent.activeContext;
       if (active !== undefined && active.realm === realm)
         return implementation(receiver, args);
-      const next = {
+      const next: ScriptExecutionContext = {
         realm,
         scriptOrModule:
           active === undefined ? undefined : active.scriptOrModule,
@@ -503,7 +503,7 @@ export function createErrorRealm(
       const active = agent.activeContext;
       if (active !== undefined && active.realm === realm)
         return implementation(args, newTarget);
-      const next = {
+      const next: ScriptExecutionContext = {
         realm,
         scriptOrModule:
           active === undefined ? undefined : active.scriptOrModule,

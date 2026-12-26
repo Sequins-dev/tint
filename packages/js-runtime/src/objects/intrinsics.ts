@@ -4,6 +4,7 @@ import type { ScriptExecutionContext } from "./jobs.ts";
 import {
   createCallableObject,
   createShapedBuiltinFunction,
+  createSizedCallableObject,
   defineHiddenProperty,
   defineOwnProperty,
   ensureRareSlots,
@@ -121,7 +122,14 @@ export function builtinRegisterFunction(
         registerCall,
       );
     }
-    const fn = builtinFunction(prototype, name, length, implementation, hooks);
+    const fn = createSizedCallableObject(
+      prototype,
+      2,
+      name,
+      implementation,
+      registerCall,
+    );
+    functionMetadata(fn, name, length, hooks);
     if (
       (fn.internalFlags & objectFlagDictionary) === 0 &&
       fn.internalShape !== undefined
@@ -129,7 +137,6 @@ export function builtinRegisterFunction(
       realm.builtinFunctionShape = fn.internalShape;
       realm.builtinFunctionFlags = fn.internalFlags;
     }
-    fn.internalRegisterCall = registerCall;
     return fn;
   }
   const fn = builtinFunction(prototype, name, length, implementation, hooks);

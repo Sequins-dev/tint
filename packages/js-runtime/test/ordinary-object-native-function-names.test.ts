@@ -98,3 +98,41 @@ test("Function.prototype and the intrinsic thrower create length before name", (
     ["length", "name"],
   );
 });
+
+test("shaped builtin register functions report capacity 2 and spill extra properties", () => {
+  const hooks: objects.ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => undefined,
+  };
+  const root = objects.createObject<objects.ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = objects.createErrorRealm(root, hooks);
+  const first = objects.builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "first",
+    1,
+    () => 1,
+    () => 1,
+    hooks,
+  );
+  const second = objects.builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "second",
+    2,
+    () => 2,
+    () => 2,
+    hooks,
+  );
+  assert.equal(objects.objectInlineCapacity(first), 2);
+  assert.equal(objects.objectInlineCapacity(second), 2);
+  assert.equal(second.internalShape, first.internalShape);
+  objects.builtinProperty(second, "extra", 99, false, true, hooks);
+  assert.equal(objects.getOwnProperty(second, "extra")?.value, 99);
+  assert.notEqual(second.internalValues, undefined);
+  assert.equal(objects.getOwnProperty(second, "length")?.value, 2);
+  assert.equal(objects.getOwnProperty(second, "name")?.value, "second");
+});

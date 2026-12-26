@@ -1301,20 +1301,15 @@ export function createCallableObject<Key, Value>(
     context,
   );
 }
-/** Fast-path allocation for a built-in function inheriting from a prototype
- * whose `(length, name)` shape is already cached. */
-export function createShapedBuiltinFunction(
-  shape: ScriptShape,
+function attachBuiltinCallableSlots(
+  fn: ScriptObject,
   prototype: ScriptObject,
-  flags: number,
-  length: number,
   name: string,
   internalCall: ObjectCall<unknown>,
   internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
 ): ScriptObject {
-  const fn = allocOrdinaryObject2(shape, prototype, flags, 0, length, name);
   fn.internalRegisterCall = internalRegisterCall;
-  fn.internalRareSlots = {
+  const rare: OrdinaryRareSlots<ScriptPropertyKey, unknown> = {
     properties: undefined,
     internalChildShape: undefined,
     internalChildShapes: undefined,
@@ -1348,7 +1343,44 @@ export function createShapedBuiltinFunction(
     internalExecutionContext:
       prototype.internalRareSlots?.internalExecutionContext,
   };
+  fn.internalRareSlots = rare;
   return fn;
+}
+/** Allocate a size-classed callable object whose shape and flags match
+ * `allocOrdinaryObject<capacity>` so cached shapes can be reused safely. */
+export function createSizedCallableObject(
+  prototype: ScriptObject,
+  capacity: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  return attachBuiltinCallableSlots(
+    createSizedObject(prototype, capacity),
+    prototype,
+    name,
+    internalCall,
+    internalRegisterCall,
+  );
+}
+/** Fast-path allocation for a built-in function inheriting from a prototype
+ * whose capacity-2 `(length, name)` shape is already cached. */
+export function createShapedBuiltinFunction(
+  shape: ScriptShape,
+  prototype: ScriptObject,
+  flags: number,
+  length: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  return attachBuiltinCallableSlots(
+    allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
+    prototype,
+    name,
+    internalCall,
+    internalRegisterCall,
+  );
 }
 /** Call and construct capabilities are independent; neither is inferred from properties. */
 export function createConstructorObject<Key, Value>(
