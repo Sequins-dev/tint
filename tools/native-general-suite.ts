@@ -2916,12 +2916,363 @@ if (typeof Reflect !== "object") {
 }
 `;
 
+/** Every kind of annotated parameter and local, each given values inside and
+ * outside its type. Annotations are contracts, which Node does not check, so
+ * the expected outcomes are written out. */
+export const bindingContractsSource = `import process from "node:process";
+interface Point {
+  x: number;
+  y?: string;
+}
+const bad: any = JSON.parse('{"x":"no"}');
+const good: any = JSON.parse('{"x":1}');
+const str: any = JSON.parse('"text"');
+const failures: string[] = [];
+function accepts(name: string, expected: string, run: () => unknown): void {
+  let actual: string;
+  try {
+    actual = String(run());
+  } catch (error) {
+    actual = "threw " + String(error);
+  }
+  if (actual !== expected) failures.push(name + ": " + actual);
+}
+function rejects(name: string, run: () => unknown): void {
+  try {
+    failures.push(name + ": " + String(run()));
+  } catch (error) {
+    if (!(error instanceof TypeError))
+      failures.push(name + ": threw " + String(error));
+  }
+}
+function objParam(p: Point) {
+  return p.x;
+}
+function twoParams(p: Point, n: number) {
+  return p.x + n;
+}
+function twoPrims(a: number, b: number) {
+  return a + b;
+}
+function writtenParam(n: number, v: any) {
+  n = v;
+  return n;
+}
+function writtenObj(p: Point, v: any) {
+  p = v;
+  return p.x;
+}
+function optional(p?: Point) {
+  return p === undefined ? "none" : p.x;
+}
+function defaulted(p: Point = { x: 7 }) {
+  return p.x;
+}
+function defaultBad(n: number = bad) {
+  return n;
+}
+function rest(...n: number[]) {
+  return n.length;
+}
+function restObj(...p: Point[]) {
+  return p.length;
+}
+function restUnknown(...p: unknown[]) {
+  return p.length;
+}
+function generic<T>(v: T, o: Point): T {
+  const kept: T = v;
+  return o.x > 0 ? kept : v;
+}
+function localConst(v: any) {
+  const p: Point = v;
+  return p.x;
+}
+function localLet(v: any) {
+  let n: number = 1;
+  n = v;
+  return n;
+}
+function localLate(v: any) {
+  let n: number;
+  n = v;
+  return n;
+}
+function localLoop(v: any) {
+  let t: number = 0;
+  for (let i: number = 0; i < 3; i++) t += i;
+  for (const x of [1, v]) {
+    const n: number = x;
+    t += n;
+  }
+  return t;
+}
+function captured(v: any) {
+  let n: number = 1;
+  const set = () => {
+    n = v;
+  };
+  set();
+  return n;
+}
+function capturedParam(p: Point) {
+  return (() => p.x)();
+}
+function capturedWritten(n: number, v: any) {
+  const set = () => {
+    n = v;
+  };
+  set();
+  return n;
+}
+function pattern({ x }: Point) {
+  return x;
+}
+function localPattern(v: any) {
+  const { x }: Point = v;
+  return x;
+}
+function tdz() {
+  const read = () => late;
+  const early: any = (() => {
+    try {
+      return read();
+    } catch (e) {
+      return e instanceof ReferenceError ? "tdz" : "?";
+    }
+  })();
+  const late: number = 3;
+  return early + read();
+}
+function shadow(n: number): number {
+  {
+    const n: string = "s";
+    if (n !== "s") return -1;
+  }
+  return n;
+}
+function usesArguments(p: Point) {
+  return arguments.length + p.x;
+}
+function update(n: number) {
+  n++;
+  n += 2;
+  return n;
+}
+function nullish(p: Point | null) {
+  return p === null ? "null" : p.x;
+}
+function fnType(f: (n: number) => number) {
+  return f(2);
+}
+class C {
+  v: number = 1;
+  m(p: Point, d: any) {
+    let k: Point = p;
+    k = d;
+    return k.x + this.v;
+  }
+  static s(n: number) {
+    return n * 2;
+  }
+}
+class Box {
+  x: any;
+  constructor(x: any) {
+    this.x = x;
+  }
+  number(): number {
+    return this.x;
+  }
+  self(): Box {
+    return this.x;
+  }
+  get value(): number {
+    return this.x;
+  }
+  static make(x: any): Box {
+    return x;
+  }
+  #hidden(): number {
+    return this.x;
+  }
+  hidden() {
+    return this.#hidden();
+  }
+}
+const shorthand = {
+  read(o): number {
+    return o.x;
+  },
+  point(o): Point {
+    return o;
+  },
+  get text(): string {
+    return bad.x === "no" ? bad : "";
+  },
+};
+function resultOf(o): number {
+  return o.x;
+}
+function pointOf(o): Point {
+  return o;
+}
+function finallyPoint(o): Point {
+  try {
+    return o;
+  } finally {
+    o.seen = true;
+  }
+}
+async function asyncFn(p: Point, v: any) {
+  const a: number = await v;
+  return a + p.x;
+}
+function* gen(p: Point, v: any): any {
+  const a: number = yield p.x;
+  yield a;
+  let b: number = 0;
+  b = v;
+  yield b;
+}
+const calls: any = {
+  objParam,
+  twoParams,
+  twoPrims,
+  writtenParam,
+  writtenObj,
+  optional,
+  defaulted,
+  rest,
+  restObj,
+  generic,
+  pattern,
+  usesArguments,
+  update,
+  nullish,
+  fnType,
+};
+for (let round = 0; round < 2; round++) {
+  accepts("objParam+", "1", () => calls.objParam(good));
+  rejects("objParam-", () => calls.objParam(bad));
+  rejects("objParam-s", () => calls.objParam(str));
+  rejects("objParam-u", () => calls.objParam());
+  accepts("two+", "3", () => calls.twoParams(good, 2));
+  rejects("two-1", () => calls.twoParams(bad, 2));
+  rejects("two-2", () => calls.twoParams(good, str));
+  accepts("prims+", "3", () => calls.twoPrims(1, 2));
+  rejects("prims-1", () => calls.twoPrims(str, 2));
+  rejects("prims-2", () => calls.twoPrims(1, str));
+  rejects("prims-u", () => calls.twoPrims(1));
+  accepts("written+", "5", () => calls.writtenParam(1, 5));
+  rejects("written-", () => calls.writtenParam(1, str));
+  accepts("writtenObj+", "1", () => calls.writtenObj(good, good));
+  rejects("writtenObj-", () => calls.writtenObj(good, bad));
+  accepts("optional", "none", () => calls.optional());
+  accepts("optional+", "1", () => calls.optional(good));
+  rejects("optional-", () => calls.optional(bad));
+  rejects("optional-n", () => calls.optional(null));
+  accepts("defaulted", "7", () => calls.defaulted());
+  rejects("defaulted-", () => calls.defaulted(bad));
+  rejects("defaultBad", () => defaultBad());
+  accepts("rest+", "2", () => calls.rest(1, 2));
+  rejects("rest-", () => calls.rest(1, str));
+  accepts("restObj+", "1", () => calls.restObj(good));
+  rejects("restObj-", () => calls.restObj(good, bad));
+  accepts("restUnknown", "2", () => restUnknown(1, "a"));
+  accepts("generic+", "v", () => calls.generic("v", good));
+  rejects("generic-", () => calls.generic("v", bad));
+  accepts("const+", "1", () => localConst(good));
+  rejects("const-", () => localConst(bad));
+  accepts("let+", "4", () => localLet(4));
+  rejects("let-", () => localLet(str));
+  accepts("late+", "4", () => localLate(4));
+  rejects("late-", () => localLate(str));
+  accepts("loop+", "8", () => localLoop(4));
+  rejects("loop-", () => localLoop(str));
+  accepts("captured+", "4", () => captured(4));
+  rejects("captured-", () => captured(str));
+  accepts("capturedParam+", "1", () => capturedParam(good));
+  rejects("capturedWritten-", () => capturedWritten(1, str));
+  accepts("capturedWritten+", "9", () => capturedWritten(1, 9));
+  accepts("pattern+", "1", () => calls.pattern(good));
+  rejects("pattern-", () => calls.pattern(bad));
+  rejects("localPattern-", () => localPattern(bad));
+  accepts("localPattern+", "1", () => localPattern(good));
+  accepts("tdz", "tdz3", tdz);
+  accepts("shadow", "3", () => shadow(3));
+  accepts("arguments+", "3", () => calls.usesArguments(good, 1));
+  rejects("arguments-", () => calls.usesArguments(bad));
+  accepts("update", "6", () => calls.update(3));
+  rejects("update-", () => calls.update(str));
+  accepts("nullish", "null", () => calls.nullish(null));
+  rejects("nullish-u", () => calls.nullish(undefined));
+  accepts("fnType+", "3", () => calls.fnType((n: number) => n + 1));
+  rejects("fnType-", () => calls.fnType(3));
+  accepts("method+", "2", () => new C().m(good, good));
+  rejects("method-", () => new C().m(good, bad));
+  rejects("static-", () => (C as any).s(str));
+  accepts("gen", "1,2,5", () => {
+    const g = gen(good, 5);
+    return [g.next().value, g.next(2).value, g.next().value].join();
+  });
+  rejects("gen-1", () => {
+    const g = gen(good, 5);
+    g.next();
+    return g.next(str).value;
+  });
+  rejects("gen-2", () => {
+    const g = gen(good, str);
+    g.next();
+    g.next(1);
+    return g.next().value;
+  });
+  accepts("result+", "1", () => resultOf(good));
+  rejects("result-", () => resultOf(bad));
+  rejects("resultPoint-", () => pointOf(bad));
+  accepts("resultPoint+", "1", () => pointOf(good).x);
+  rejects("resultFinally-", () => finallyPoint(bad));
+  accepts("shorthand+", "1", () => shorthand.read(good));
+  rejects("shorthand-", () => shorthand.read(bad));
+  rejects("shorthandPoint-", () => shorthand.point(bad));
+  rejects("shorthandGetter-", () => shorthand.text);
+  accepts("box+", "3", () => new Box(3).number());
+  rejects("box-", () => new Box("no").number());
+  rejects("boxSelf-", () => new Box(3).self());
+  accepts("boxSelf+", "4", () => new Box(new Box(4)).self().x);
+  rejects("boxGetter-", () => new Box("no").value);
+  rejects("boxStatic-", () => Box.make(3));
+  rejects("boxPrivate-", () => new Box("no").hidden());
+  accepts("boxPrivate+", "5", () => new Box(5).hidden());
+}
+async function checkAsync(): Promise<void> {
+  const accepted = await asyncFn(good, 1);
+  if (accepted !== 2) failures.push("async+: " + String(accepted));
+  for (const [argument, awaited] of [
+    [good, str],
+    [bad, 1],
+  ]) {
+    let outcome = "accepted";
+    try {
+      await (asyncFn as any)(argument, awaited);
+    } catch (error) {
+      outcome = error instanceof TypeError ? "TypeError" : String(error);
+    }
+    if (outcome !== "TypeError") failures.push("async-: " + outcome);
+  }
+  for (const failure of failures) console.error(failure);
+  process.exitCode = failures.length === 0 ? 42 : 1;
+}
+checkAsync();
+`;
+
 export type GeneralRealmCaseName =
   | "elements"
   | "intrinsics"
   | "numbers"
   | "property-caches"
   | "cross-module-calls"
+  | "binding-contracts"
   | "buffer-identity"
   | "buffer-window-operations"
   | "buffer-tostring-errors-poolsize"
@@ -3059,6 +3410,13 @@ export async function runGeneralRealmSuiteCase(
         ["node:process", nodeProcessModule],
         ["./cross-module-library.mjs", crossModuleLibrary],
       ] as [string, string][],
+    },
+    {
+      name: "binding-contracts",
+      specifier: "./binding-contracts.ts",
+      id: "fixture:general-binding-contracts",
+      text: bindingContractsSource,
+      deps: [["node:process", nodeProcessModule]] as [string, string][],
     },
     {
       name: "buffer-identity",

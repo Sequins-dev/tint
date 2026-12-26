@@ -623,50 +623,6 @@ export function createWideTypedExportFunction(
   return fn;
 }
 
-/** Use the ordinary function's identity, receiver and construct path. A
- * return contract sees only the final normal completion after any finally. */
-export function createCheckedSourceFunction(
-  implementation: SourceFunctionCall,
-  constructible: boolean,
-  realm: ErrorRealm,
-  hooks: ObjectHooks<unknown>,
-  name: string,
-  length: number,
-  home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
-  callerPolicy: SourceCallerPolicy,
-  contract: number,
-  schema?: ObjectShapeContract,
-): OrdinaryObject<ScriptPropertyKey, unknown> {
-  let checked: SourceFunctionCall;
-  if (schema !== undefined) {
-    const activeSchema: ObjectShapeContract = schema;
-    checked = (receiver, args, callee, newTarget) =>
-      projectPropertyContract(
-        implementation(receiver, args, callee, newTarget),
-        activeSchema,
-        realm,
-        false,
-      );
-  } else {
-    checked = (receiver, args, callee, newTarget) =>
-      checkPrimitiveContract(
-        realm,
-        implementation(receiver, args, callee, newTarget),
-        contract,
-      );
-  }
-  return createSourceFunction(
-    checked,
-    constructible,
-    realm,
-    hooks,
-    name,
-    length,
-    home,
-    callerPolicy,
-  );
-}
-
 /** Source callbacks whose compiler-selected return paths can request a transfer.
  * The callback ABI is unchanged; the invocation owns its context and request. */
 export function createTailSourceFunction(

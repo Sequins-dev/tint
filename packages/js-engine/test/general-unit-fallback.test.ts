@@ -99,7 +99,6 @@ export function run(): number { return read(); }`;
       bindings.map(({ imported }) => imported),
     );
     assert.equal(helpers?.includes("checkPrimitiveContract"), true);
-    assert.equal(helpers?.includes("createCheckedSourceFunction"), true);
   }
 });
 
@@ -365,15 +364,7 @@ export function run(x: string): string { return join(x); }`,
     false,
   );
   assert.equal(
-    importedHelpers(loweredBuiltin).includes("createCheckedSourceFunction"),
-    false,
-  );
-  assert.equal(
     importedHelpers(loweredUser).includes("checkPrimitiveContract"),
-    true,
-  );
-  assert.equal(
-    importedHelpers(loweredUser).includes("createCheckedSourceFunction"),
     true,
   );
 });

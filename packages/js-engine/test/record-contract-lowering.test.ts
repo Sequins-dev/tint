@@ -275,7 +275,6 @@ test("createGeneralLowering enforces contracts without sourceValidated for annot
     bindings.map(({ imported }) => imported),
   );
   assert.ok(imports?.includes("projectPropertyContract"));
-  assert.ok(imports?.includes("createCheckedSourceFunction"));
 
   // Pure untyped module with direct eval MUST still lower cleanly.
   const untypedRes = gen.lower({
@@ -689,5 +688,79 @@ test("program-level contract pool shares imported interface rules without collid
   assert.ok(
     localA !== undefined && localB !== undefined && localA !== localB,
     `same-named local interfaces must get distinct rule roots: a=${localA}, b=${localB}`,
+  );
+});
+
+/** The runtime calls that a module's lowered functions make. */
+function runtimeCalls(source: string): string[] {
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  const calls: string[] = [];
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier")
+        calls.push(node.callee.name);
+      return node;
+    },
+  });
+  return calls;
+}
+
+test("annotated parameters and locals use slots, not environment records", () => {
+  const typed = runtimeCalls(
+    "interface P { x: number } export function f(p: P, n: number, q?: P): number { const a: P = p; let b: number = n; b = a.x; n = b; return b + (q === undefined ? 0 : q.x); }",
+  );
+  const untyped = runtimeCalls(
+    "export function f(p, n, q) { const a = p; let b = n; b = a.x; n = b; return b + (q === undefined ? 0 : q.x); }",
+  );
+  const bindings = (calls: string[]): string[] =>
+    calls.filter((name) => /Binding|Environment/.test(name));
+  assert.deepEqual(bindings(typed), bindings(untyped));
+  const count = (name: string): number =>
+    typed.filter((call) => call === name).length;
+  // n and b twice each (first value and write), and both ways to return.
+  assert.equal(count("checkPrimitiveContract"), 6);
+  // p, q and a.
+  assert.equal(count("projectPropertyContract"), 3);
+});
+
+test("every way to write a function checks its declared result in place", () => {
+  for (const source of [
+    "export function f(o): number { return o.x; }",
+    "export const f = (o): number => o.x;",
+    "export const f = function (o): number { return o.x; };",
+    "export const f = { m(o): number { return o.x; } };",
+    "export const f = { get m(): number { return globalThis.x; } };",
+    "export class F { m(o): number { return o.x; } }",
+    "export class F { static m(o): number { return o.x; } }",
+    "export class F { get m(): number { return this.x; } }",
+    "export class F { #m(o): number { return o.x; } }",
+  ])
+    assert.ok(runtimeCalls(source).includes("checkPrimitiveContract"), source);
+  for (const source of [
+    "interface P { x: number } export function f(o): P { return o; }",
+    "interface P { x: number } export const f = { m(o): P { return o; } };",
+    "interface P { x: number } export class F { m(o): P { return o; } }",
+  ])
+    assert.ok(runtimeCalls(source).includes("projectPropertyContract"), source);
+});
+
+test("class methods use slots, not environment records", () => {
+  const calls = runtimeCalls(
+    "export class C { m(a, b) { const c = a + b; let d = c; d = d + 1; return d; } get v() { const w = 1; return w; } #p(x) { let y = x; return y; } static s(z) { return z; } }",
+  );
+  // The only one publishes the exported class.
+  assert.deepEqual(
+    calls.filter((name) => /Binding|Environment/.test(name)),
+    ["initializeBinding"],
   );
 });
