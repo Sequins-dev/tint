@@ -958,6 +958,7 @@
     "tools/native-gc-nursery-fallback.test.ts",
     "tools/native-gc-release.test.ts",
     "tools/native-gc-stack-maps.test.ts",
+    "tools/native-general-binding-contracts.test.ts",
     "tools/native-general-cross-module-calls.test.ts",
     "tools/native-general-elements.test.ts",
     "tools/native-general-intrinsics.test.ts",
