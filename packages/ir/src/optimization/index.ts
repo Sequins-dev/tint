@@ -9,6 +9,9 @@ import { removeDeadStores } from "./dead-stores.ts";
 import { localizeLoopSlots } from "./loop-locals.ts";
 import { peelInvariantTests } from "./loop-peeling.ts";
 import { splitIntegerSums } from "./integer-sums.ts";
+import { versionElementLoops } from "./element-loops.ts";
+import { hoistInvariantTypes } from "./loop-invariant-types.ts";
+import { unswitchLoops } from "./loop-unswitching.ts";
 import { threadBranches } from "./branch-threading.ts";
 import { coalesceOptionalDefaults } from "./coalesce.ts";
 import { compactSlots } from "./slots.ts";
@@ -3467,6 +3470,55 @@ export function optimizeModuleVersion(
   used += deduplicatedEpochs.visited;
   if (completed("deduplicate-epoch-checks", deduplicatedEpochs, false))
     return stop();
+  // Loops that read an array of any values look its storage up once. Before
+  // unswitching: the copy knows its array is an object, not a string.
+  const elementLoops = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = versionElementLoops(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.versioned,
+            refused: false,
+          };
+    },
+  );
+  if (elementLoops.exhausted)
+    return exhausted(
+      "version-element-loops",
+      maxInstructions - used - accessVisited,
+    );
+  used += elementLoops.visited;
+  if (completed("version-element-loops", elementLoops, false)) return stop();
+  // A type test of an invariant value picks between two loops ahead of them,
+  // each without the tests and accesses of the other.
+  const unswitched = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = unswitchLoops(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.unswitched,
+            refused: false,
+          };
+    },
+  );
+  if (unswitched.exhausted)
+    return exhausted("unswitch-loops", maxInstructions - used - accessVisited);
+  used += unswitched.visited;
+  if (completed("unswitch-loops", unswitched, false)) return stop();
   // With invariant accesses cached ahead of loops, the guards on them (callee
   // identities, checked cells, cache hits) repeat what the first iteration
   // already tested.
@@ -3494,6 +3546,31 @@ export function optimizeModuleVersion(
     );
   used += peeled.visited;
   if (completed("peel-invariant-tests", peeled, false)) return stop();
+  // What is left of the tests of invariant values runs once per loop.
+  const invariantTypes = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = hoistInvariantTypes(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.hoisted,
+            refused: false,
+          };
+    },
+  );
+  if (invariantTypes.exhausted)
+    return exhausted(
+      "hoist-invariant-types",
+      maxInstructions - used - accessVisited,
+    );
+  used += invariantTypes.visited;
+  if (completed("hoist-invariant-types", invariantTypes, false)) return stop();
   // Integer totals of loops stay integers where the numbers added are.
   const integerSums = rewriteFunctions(
     version,
@@ -4017,6 +4094,10 @@ function removable(op: Instruction): boolean {
     // An unused closure is an unobservable allocation.
     case "function-new":
       return true;
+    // Reading a payload without testing its tag cannot fail; with the test it
+    // can.
+    case "general-value":
+      return op.unchecked === true;
     default:
       return false;
   }

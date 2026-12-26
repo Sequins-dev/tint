@@ -448,7 +448,10 @@ test("basic optimization reports passes and shrinks constant arithmetic with sou
       "cache-loop-properties",
       "forward-dominating-properties",
       "deduplicate-epoch-checks",
+      "version-element-loops",
+      "unswitch-loops",
       "peel-invariant-tests",
+      "hoist-invariant-types",
       "split-integer-sums",
       "thread-branches",
       // Before the late sweep (folded read guards), the sweep of the lowered

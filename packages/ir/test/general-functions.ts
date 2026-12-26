@@ -3,6 +3,7 @@ import type {
   Block,
   FunctionIR,
   Instruction,
+  RecordLayout,
   ScalarType,
   Terminator,
 } from "@tint/ir/scalar";
@@ -12,7 +13,61 @@ export const s = { start: 0, end: 0 };
 /** What an inline cache yields on a miss. */
 const absent = Symbol("absent");
 export type Value =
-  number | boolean | string | null | undefined | typeof absent;
+  | number
+  | boolean
+  | string
+  | null
+  | undefined
+  | typeof absent
+  | ElementArray
+  | Elements;
+/** An array: its elements are numbers alone, or any values; never both. */
+export interface ElementArray {
+  readonly elements: Elements;
+}
+export interface Elements {
+  readonly numbers: readonly number[];
+  readonly values: readonly Value[];
+}
+/** An array of `list`, held as numbers alone where that is all it has. */
+export function elementArray(list: readonly Value[]): ElementArray {
+  const numbers = list.filter((value) => typeof value === "number");
+  return {
+    elements:
+      numbers.length === list.length
+        ? { numbers, values: [] }
+        : { numbers: [], values: list },
+  };
+}
+/** The layouts of `ElementArray` and `Elements`. */
+export const elementRecords: readonly RecordLayout[] = [
+  {
+    byteLength: 16,
+    fields: [{ offset: 8, type: "optional-reference", mutable: true }],
+  },
+  {
+    byteLength: 48,
+    fields: [
+      { offset: 8, type: "number", mutable: true },
+      { offset: 16, type: "Float64Array", mutable: true },
+      { offset: 24, type: "number", mutable: true },
+      { offset: 32, type: "Uint8Array", mutable: true },
+      { offset: 40, type: "reference", mutable: true },
+    ],
+  },
+];
+function isArray(value: Value): value is ElementArray {
+  return typeof value === "object" && value !== null && "elements" in value;
+}
+function isElements(value: Value): value is Elements {
+  return typeof value === "object" && value !== null && "values" in value;
+}
+/** `list[index]` for a whole index inside it. */
+function element(list: readonly Value[], index: Value): Value {
+  return typeof index === "number" && Number.isInteger(index) && index in list
+    ? list[index]
+    : absent;
+}
 /** The slow path of `left + right`: a function the loops call. */
 export const slowAdd: FunctionIR = {
   id: 1,
@@ -55,11 +110,12 @@ const operations: Record<string, (left: number, right: number) => Value> = {
   "!==": (left, right) => left !== right,
 };
 
-/** Runs `fn`, recording slow calls and how many number tests ran. */
+/** Runs `fn`, recording slow calls, how many number tests ran and how many
+ * element reads looked their storage up. */
 export function run(
   fn: FunctionIR,
   inputs: readonly Value[],
-): { result: Value; calls: string[]; tests: number } {
+): { result: Value; calls: string[]; tests: number; reads: number } {
   const slots: Value[] = fn.slots.map((type) =>
     type === "number" ? 0 : type === "boolean" ? false : undefined,
   );
@@ -67,7 +123,8 @@ export function run(
   const calls: string[] = [];
   let at = fn.entry,
     tests = 0,
-    probes = 0;
+    probes = 0,
+    reads = 0;
   for (let steps = 0; steps < 20000; steps++) {
     const block = fn.blocks[at]!,
       values = new Map<number, Value>();
@@ -101,11 +158,69 @@ export function run(
               ? get(op.value) === absent
               : op.type === "null"
                 ? get(op.value) === null
-                : typeof get(op.value) === op.type,
+                : op.type === "object"
+                  ? isArray(get(op.value))
+                  : typeof get(op.value) === op.type,
           );
           break;
+        case "element-load":
+        case "general-element-load": {
+          const object = get(op.object);
+          reads++;
+          values.set(
+            op.id,
+            isArray(object)
+              ? element(
+                  op.kind === "element-load"
+                    ? object.elements.numbers
+                    : object.elements.values,
+                  get(op.index),
+                )
+              : absent,
+          );
+          break;
+        }
+        case "general-slot-load": {
+          const tags = get(op.tags);
+          assert.ok(isElements(tags));
+          const value = element(tags.values, get(op.index));
+          assert.notEqual(value, absent, "slot load outside its storage");
+          values.set(op.id, value);
+          break;
+        }
+        case "record-has": {
+          const object = get(op.object);
+          values.set(
+            op.id,
+            op.record === 0 ? isArray(object) : isElements(object),
+          );
+          break;
+        }
+        case "record-read": {
+          const object = get(op.object);
+          if (op.record === 0) {
+            assert.ok(isArray(object));
+            values.set(op.id, object.elements);
+            break;
+          }
+          assert.ok(isElements(object));
+          values.set(
+            op.id,
+            op.field === 0
+              ? object.numbers.length
+              : op.field === 2
+                ? object.values.length
+                : object,
+          );
+          break;
+        }
         case "general-value": {
           const value = get(op.value);
+          if (op.type === "reference") {
+            assert.ok(isArray(value), "trapping general-value");
+            values.set(op.id, value);
+            break;
+          }
           // An unchecked read of another category yields arbitrary bits.
           if (typeof value === op.type) values.set(op.id, value);
           else {
@@ -129,10 +244,14 @@ export function run(
             break;
           }
           const operand = get(op.operand) as number;
-          assert.ok(op.operator === "-" || op.operator === "ceil");
+          assert.ok(
+            op.operator === "-" ||
+              op.operator === "ceil" ||
+              op.operator === "trunc",
+          );
           values.set(
             op.id,
-            op.operator === "-" ? -operand : Math.ceil(operand),
+            op.operator === "-" ? -operand : Math[op.operator](operand),
           );
           break;
         }
@@ -157,7 +276,7 @@ export function run(
     else if (term.kind === "branch")
       at = get(term.condition) === true ? term.consequent : term.alternate;
     else if (term.kind === "return")
-      return { result: get(term.value!), calls, tests };
+      return { result: get(term.value!), calls, tests, reads };
     else assert.fail("interpreter: " + term.kind);
   }
   assert.fail("interpreter: no end");
@@ -191,7 +310,7 @@ export class Builder {
     if (value === undefined)
       this.store(slot, this.op({ kind: "general-none", id: this.next, ...s }));
     else {
-      assert.ok(typeof value !== "symbol" && value !== null);
+      assert.ok(typeof value !== "symbol" && typeof value !== "object");
       const scalar =
         typeof value === "string"
           ? this.op({ kind: "string-literal", id: this.next, value, ...s })
