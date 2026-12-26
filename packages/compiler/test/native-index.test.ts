@@ -448,6 +448,7 @@ test("basic optimization reports passes and shrinks constant arithmetic with sou
       "cache-loop-properties",
       "forward-dominating-properties",
       "deduplicate-epoch-checks",
+      "unswitch-loops",
       "peel-invariant-tests",
       "split-integer-sums",
       "thread-branches",

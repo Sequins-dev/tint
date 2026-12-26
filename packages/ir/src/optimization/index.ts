@@ -9,6 +9,7 @@ import { removeDeadStores } from "./dead-stores.ts";
 import { localizeLoopSlots } from "./loop-locals.ts";
 import { peelInvariantTests } from "./loop-peeling.ts";
 import { splitIntegerSums } from "./integer-sums.ts";
+import { unswitchLoops } from "./loop-unswitching.ts";
 import { threadBranches } from "./branch-threading.ts";
 import { coalesceOptionalDefaults } from "./coalesce.ts";
 import { compactSlots } from "./slots.ts";
@@ -3467,6 +3468,29 @@ export function optimizeModuleVersion(
   used += deduplicatedEpochs.visited;
   if (completed("deduplicate-epoch-checks", deduplicatedEpochs, false))
     return stop();
+  // A type test of an invariant value picks between two loops ahead of them,
+  // each without the tests and accesses of the other.
+  const unswitched = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = unswitchLoops(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.unswitched,
+            refused: false,
+          };
+    },
+  );
+  if (unswitched.exhausted)
+    return exhausted("unswitch-loops", maxInstructions - used - accessVisited);
+  used += unswitched.visited;
+  if (completed("unswitch-loops", unswitched, false)) return stop();
   // With invariant accesses cached ahead of loops, the guards on them (callee
   // identities, checked cells, cache hits) repeat what the first iteration
   // already tested.

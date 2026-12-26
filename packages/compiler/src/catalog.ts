@@ -1207,6 +1207,10 @@ export function projectFiles(): ProjectFile[] {
       packageId: "ir",
     },
     {
+      id: "packages/ir/src/optimization/loop-unswitching.ts",
+      packageId: "ir",
+    },
+    {
       id: "packages/ir/src/optimization/number-list-loops.ts",
       packageId: "ir",
     },

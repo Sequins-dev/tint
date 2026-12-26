@@ -241,6 +241,7 @@
     "packages/ir/test/optimization-list-vectors.test.ts",
     "packages/ir/test/optimization-loop-locals.test.ts",
     "packages/ir/test/optimization-loop-peeling.test.ts",
+    "packages/ir/test/optimization-loop-unswitching.test.ts",
     "packages/ir/test/optimization-number-list-loops.test.ts",
     "packages/ir/test/optimization-property-cache.test.ts",
     "packages/ir/test/optimization-reachability.test.ts",
