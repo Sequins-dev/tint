@@ -120,6 +120,10 @@ export function run(
           break;
         }
         case "unary": {
+          if (op.operator === "!") {
+            values.set(op.id, get(op.operand) !== true);
+            break;
+          }
           const operand = get(op.operand) as number;
           assert.ok(op.operator === "-" || op.operator === "ceil");
           values.set(

@@ -30,6 +30,17 @@ function specialized(fn: FunctionIR): { fn: FunctionIR; count: number } {
   return { fn: result.fn, count: result.specialized };
 }
 
+/** Loops of `fn` that make no calls. */
+function callFreeLoops(fn: FunctionIR): number {
+  const forest = naturalLoops(fn, 1_000_000);
+  assert.ok(forest !== undefined);
+  return forest.loops.filter((loop) =>
+    [...loop!.body].every((id) =>
+      fn.blocks[id]!.instructions.every((op) => op.kind !== "call"),
+    ),
+  ).length;
+}
+
 test("a numeric accumulator runs without number tests", () => {
   const b = new Builder(),
     x = b.slot(),
@@ -333,6 +344,71 @@ test("a completion flag set on one path does not make a guard's hit side cold", 
   assert.deepEqual(run(fast.fn, ["a"]).calls, run(fn, ["a"]).calls);
 });
 
+test("a guard stored and joined before it is tested leaves on its miss", () => {
+  const b = new Builder(),
+    x = b.slot(),
+    held = b.slot(),
+    sum = b.slot(),
+    valid = b.slot("boolean"),
+    done = b.slot("boolean"),
+    is = (type: "null" | "undefined") => {
+      const value = b.load(held);
+      return b.op({ kind: "general-is", id: b.next, value, type, ...s });
+    };
+  b.literal(sum, 0);
+  repeat(b, 50, () => {
+    const absent = b.block(),
+      present = b.block(),
+      guard = b.block(),
+      hit = b.block(),
+      miss = b.block(),
+      test = b.block(),
+      slow = b.block(),
+      join = b.block();
+    // valid = held !== null && held !== undefined
+    b.branch(is("null"), absent, present);
+    b.at = absent;
+    b.flag(valid, false);
+    b.jump(guard);
+    b.at = present;
+    const operand = is("undefined");
+    b.store(
+      valid,
+      b.op({ kind: "unary", id: b.next, operator: "!", operand, ...s }),
+    );
+    b.jump(guard);
+    b.at = guard;
+    b.branch(b.load(valid), hit, miss);
+    // The miss joins the hit only where the completion flag says it is done.
+    b.at = miss;
+    b.flag(done, false);
+    b.jump(test);
+    b.at = hit;
+    b.add(sum, sum, x);
+    b.flag(done, true);
+    b.jump(test);
+    b.at = test;
+    b.branch(b.load(done), join, slow);
+    b.at = slow;
+    b.store(sum, b.call(slowAdd, [sum, x]));
+    b.jump(join);
+    b.at = join;
+  });
+  const result = b.load(sum);
+  b.blocks[b.at]!.term = { kind: "return", value: result, ...s };
+  const fn = b.finish([x, held]),
+    fast = specialized(fn);
+  assert.equal(callFreeLoops(fast.fn), 1);
+  assert.equal(run(fast.fn, [2, 1]).result, 100);
+  for (const value of [2, "a"])
+    for (const held of [1, null, undefined]) {
+      const before = run(fn, [value, held]),
+        after = run(fast.fn, [value, held]);
+      assert.deepEqual(after.result, before.result);
+      assert.deepEqual(after.calls, before.calls);
+    }
+});
+
 /** A loop adding `x` to a sum inline while `kept` is set and through a call
  * after iteration `clearAt`, which calls and clears the flag. */
 function keptLoop(clearAt: number): FunctionIR {
@@ -390,14 +466,7 @@ test("a flag set around a loop gives it a copy without the calls of its clear si
   const fn = keptLoop(-1),
     fast = specialized(fn);
   assert.equal(fast.count, 2);
-  const loops = naturalLoops(fast.fn, 1_000_000);
-  assert.ok(loops !== undefined);
-  const callFree = loops.loops.filter((loop) =>
-    [...loop!.body].every((id) =>
-      fast.fn.blocks[id]!.instructions.every((op) => op.kind !== "call"),
-    ),
-  );
-  assert.equal(callFree.length, 1);
+  assert.equal(callFreeLoops(fast.fn), 1);
   assert.equal(run(fast.fn, [2, 1]).result, 80);
 });
 

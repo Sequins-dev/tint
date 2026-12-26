@@ -13,6 +13,7 @@ import {
   type ScalarType,
   type Terminator,
 } from "../scalar/index.ts";
+import { threadBranches } from "./branch-threading.ts";
 import { compactReachableBlocks, retargetTerminator } from "./control-flow.ts";
 import type { RemarkSink } from "./observer.ts";
 
@@ -772,16 +773,23 @@ function reachesCall(
       }
     }
     let constant = -1,
-      constantKind: number = unknownValue;
+      constantKind: number = unknownValue,
+      // The kind of the branch's condition when this block stored the flag.
+      decided: number = unknownValue;
+    const written = new Map<number, number>();
     for (const op of block.instructions) {
       if (op === undefined) throw "general loop instruction invariant";
       if (op.kind === "constant" && typeof op.value === "boolean") {
         constant = op.id;
         constantKind = op.value ? constantTrue : constantFalse;
+      } else if (op.kind === "load") {
+        if (term.kind === "branch" && op.id === term.condition)
+          decided = written.get(op.slot) ?? unknownValue;
       } else if (op.kind === "store" && fn.slots[op.slot] === "boolean") {
         const kind = op.value === constant ? constantKind : unknownValue,
           before = stored.get(op.slot),
           edges = skipped.get(op.slot);
+        written.set(op.slot, kind);
         if (edges !== undefined) {
           for (const edge of edges) pending.push(edge);
           skipped.delete(op.slot);
@@ -792,6 +800,13 @@ function reachesCall(
             before === undefined || before === kind ? kind : unknownValue,
           );
       }
+    }
+    if (
+      term.kind === "branch" &&
+      (decided === constantTrue || decided === constantFalse)
+    ) {
+      pending.push(decided === constantTrue ? term.consequent : term.alternate);
+      continue;
     }
     for (const target of successors)
       if (target !== undefined) pending.push(target);
@@ -1969,10 +1984,23 @@ export function specializeGeneralLoops(
   }
   if (visited > budget) return undefined;
   if (!tests) return { fn, visited, specialized: 0 };
-  const forest = naturalLoops(fn, Math.max(1, budget - visited));
+  let forest = naturalLoops(fn, Math.max(1, budget - visited));
   if (forest === undefined) return undefined;
   visited += forest.visited;
   if (forest.loops.length === 0) return { fn, visited, specialized: 0 };
+  // A guard whose result is stored and joined before it is tested
+  // (`cached !== null && callee === cached`) does not show which edge misses.
+  const threaded = threadBranches(fn, Math.max(1, budget - visited));
+  if (threaded === undefined) return undefined;
+  visited += threaded.visited;
+  if (threaded.rewritten > 0) {
+    forest = naturalLoops(threaded.fn, Math.max(1, budget - visited));
+    if (forest === undefined) return undefined;
+    visited += forest.visited;
+    handlers.clear();
+    for (const block of threaded.fn.blocks)
+      if (block?.exception !== undefined) handlers.add(block.exception.target);
+  }
   // Innermost first; specializing keeps original block IDs, so headers
   // still identify the loops of the rewritten function.
   const headers: number[] = [],
@@ -1984,7 +2012,7 @@ export function specializeGeneralLoops(
     headers.splice(at, 0, loop.header);
     sizes.splice(at, 0, loop.body.size);
   }
-  let current = fn,
+  let current = threaded.fn,
     specialized = 0;
   for (const header of headers) {
     if (header === undefined) throw "general loop header invariant";
