@@ -691,3 +691,45 @@ test("program-level contract pool shares imported interface rules without collid
     `same-named local interfaces must get distinct rule roots: a=${localA}, b=${localB}`,
   );
 });
+
+/** The runtime calls that a module's lowered functions make. */
+function runtimeCalls(source: string): string[] {
+  const parsed = parseModule(createSourceTextView(source));
+  assert.ok(parsed.ok, JSON.stringify(parsed));
+  const lowered = lowering.lowerSourceTextModule(
+    eraseTypeSyntax(parsed.value, { typeExport: () => false }),
+    undefined,
+    undefined,
+    true,
+    false,
+    parsed.value,
+  );
+  assert.ok(lowered.ok, JSON.stringify(lowered));
+  const calls: string[] = [];
+  rewriteModule(lowered.value as Module, {
+    expression(node) {
+      if (node.kind === "call" && node.callee.kind === "identifier")
+        calls.push(node.callee.name);
+      return node;
+    },
+  });
+  return calls;
+}
+
+test("annotated parameters and locals use slots, not environment records", () => {
+  const typed = runtimeCalls(
+    "interface P { x: number } export function f(p: P, n: number, q?: P): number { const a: P = p; let b: number = n; b = a.x; n = b; return b + (q === undefined ? 0 : q.x); }",
+  );
+  const untyped = runtimeCalls(
+    "export function f(p, n, q) { const a = p; let b = n; b = a.x; n = b; return b + (q === undefined ? 0 : q.x); }",
+  );
+  const bindings = (calls: string[]): string[] =>
+    calls.filter((name) => /Binding|Environment/.test(name));
+  assert.deepEqual(bindings(typed), bindings(untyped));
+  const count = (name: string): number =>
+    typed.filter((call) => call === name).length;
+  // n and b twice each (first value and write), and both ways to return.
+  assert.equal(count("checkPrimitiveContract"), 6);
+  // p, q and a.
+  assert.equal(count("projectPropertyContract"), 3);
+});

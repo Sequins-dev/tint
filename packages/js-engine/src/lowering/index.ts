@@ -4999,10 +4999,10 @@ function lowerScriptEntry(
     declaration: VariableBinding,
     slots: number[],
   ): void {
-    if (declaration.type !== undefined) return;
+    // Every initialization and assignment of a slot applies its declared
+    // type (bindingWriteValue), so annotated bindings need no record.
     for (const identifier of bindingIdentifiers(declaration)) {
       if (identifier === undefined) throw "SCRIPT_BINDING_INVARIANT";
-      if (hasBindingContract(identifier)) continue;
       const binding = localBindingDeclarations.get(identifier.start);
       if (binding === undefined) continue;
       slots.push(binding);
@@ -5085,12 +5085,13 @@ function lowerScriptEntry(
         }
         continue;
       }
-      if (hasBindingContract(declaration)) continue;
+      const contracted = hasBindingContract(declaration);
       const binding = localBindingDeclarations.get(declaration.start);
       if (binding === undefined) continue;
       const frameSlot = localSlots.get(binding);
       let slot: Expression;
       if (frameSlot === undefined) {
+        if (contracted) continue;
         if (capturedBindings.has(binding)) continue;
         const initial = temporary(
           call(
@@ -5108,6 +5109,7 @@ function lowerScriptEntry(
         initialized.push(binding);
       } else slot = finalizeLexicalSlot(binding);
       localSlots.set(binding, slot);
+      if (contracted) continue;
       const implementation = numericLeaf(declaration.initializer);
       if (implementation !== undefined) {
         const mutable = node.mode === "let";
@@ -12934,6 +12936,66 @@ function lowerScriptEntry(
     if (!checkContracts || type === undefined) return 0;
     return resolvePrimitiveContractMask(type, typeEnv, activeTypeParameters);
   }
+  /** The primitive categories a parameter's declared type accepts, or 0. */
+  function parameterContractMask(parameter: Parameter): number {
+    if (parameter.kind === "pattern-parameter" || parameter.rest) return 0;
+    const mask = contract(parameter.type);
+    return mask !== 0 && parameter.optional
+      ? mask | primitiveContractBit("undefined")
+      : mask;
+  }
+  /** The declared type of a named parameter, including the undefined an
+   * optional one accepts. */
+  function parameterContractType(parameter: Parameter): TypeNode | undefined {
+    if (parameter.kind === "pattern-parameter") return undefined;
+    const type = parameter.type;
+    if (type === undefined || !parameter.optional) return type;
+    return {
+      kind: "union",
+      members: [
+        type,
+        {
+          kind: "named",
+          name: "undefined",
+          start: type.start,
+          end: type.end,
+        },
+      ],
+      start: type.start,
+      end: type.end,
+    };
+  }
+  /** Whether binding `parameter` checks its argument. */
+  function hasParameterContract(parameter: Parameter): boolean {
+    return (
+      parameterContractMask(parameter) !== 0 ||
+      buildValueContractSchema(
+        parameterContractType(parameter),
+        parameter,
+        false,
+      ) !== undefined
+    );
+  }
+  /** An argument (or the default that replaced it) checked against the
+   * parameter's declared type. The elements of a rest parameter with a
+   * primitive element type were checked in the argument list. */
+  function parameterValue(
+    incoming: Expression,
+    parameter: Parameter,
+  ): Expression {
+    const mask = parameterContractMask(parameter);
+    if (mask !== 0) return checkedContract(incoming, mask, parameter);
+    const type = parameterContractType(parameter);
+    if (
+      type === undefined ||
+      (parameter.kind !== "pattern-parameter" &&
+        parameter.rest &&
+        type.kind === "array" &&
+        contract(type.element) !== 0)
+    )
+      return incoming;
+    return recordContract(incoming, type, parameter, false) ?? incoming;
+  }
   function buildValueContractSchema(
     annotation: TypeNode | undefined,
     span: Span,
@@ -14922,13 +14984,6 @@ function lowerScriptEntry(
       parameters.every(
         (parameter) =>
           parameter !== undefined &&
-          (parameter.type === undefined ||
-            (parameter.kind !== "pattern-parameter" &&
-              !parameter.rest &&
-              contract(parameter.type) !== 0 &&
-              !writtenSlots.has(
-                localBindingDeclarations.get(parameter.start) ?? -1,
-              ))) &&
           parameterIdentifiers(parameter).every(
             (identifier) =>
               identifier !== undefined &&
@@ -15102,9 +15157,30 @@ function lowerScriptEntry(
       initializedParameters = new Set<string>();
     const parameterNames: Expression[] = [];
     const parameterSlots: number[] = [];
+    function registerParameterContract(parameter: Parameter): void {
+      if (
+        !checkContracts ||
+        parameter.kind === "pattern-parameter" ||
+        parameter.rest
+      )
+        return;
+      const mask = parameterContractMask(parameter);
+      if (mask !== 0) bindingContracts.set(parameter.start, mask);
+      else {
+        const type = parameterContractType(parameter);
+        if (type !== undefined)
+          bindingRecordContracts.set(parameter.start, type);
+      }
+    }
     for (const parameter of parameters) {
       if (parameter === undefined) throw "SCRIPT_PARAMETER_INVARIANT";
       if (directParameters) {
+        // Later writes check the declared type; an unwritten parameter is
+        // checked once, on entry.
+        if (
+          writtenSlots.has(localBindingDeclarations.get(parameter.start) ?? -1)
+        )
+          registerParameterContract(parameter);
         if (!directSimpleParameters)
           for (const identifier of parameterIdentifiers(parameter)) {
             if (identifier === undefined)
@@ -15117,35 +15193,7 @@ function lowerScriptEntry(
         if (parameterHasExpressions(parameter)) separate = true;
         continue;
       }
-      if (parameter.kind !== "pattern-parameter" && !parameter.rest) {
-        const mask = contract(parameter.type);
-        if (mask !== 0)
-          bindingContracts.set(
-            parameter.start,
-            parameter.optional
-              ? mask | primitiveContractBit("undefined")
-              : mask,
-          );
-        else if (parameter.type !== undefined) {
-          const paramType: TypeNode = parameter.optional
-            ? {
-                kind: "union",
-                members: [
-                  parameter.type,
-                  {
-                    kind: "named",
-                    name: "undefined",
-                    start: parameter.type.start,
-                    end: parameter.type.end,
-                  },
-                ],
-                start: parameter.type.start,
-                end: parameter.type.end,
-              }
-            : parameter.type;
-          bindingRecordContracts.set(parameter.start, paramType);
-        }
-      }
+      registerParameterContract(parameter);
       for (const identifier of parameterIdentifiers(parameter)) {
         if (identifier === undefined)
           throw "SCRIPT_PARAMETER_IDENTIFIER_INVARIANT";
@@ -15377,7 +15425,8 @@ function lowerScriptEntry(
         directSimpleParameters &&
         preExtracted !== undefined &&
         binding !== undefined &&
-        !capturedBindings.has(binding)
+        !capturedBindings.has(binding) &&
+        !hasParameterContract(parameter)
       ) {
         // Bind uncaptured pre-extracted parameters directly without copying
         // into a second temporary slot.
@@ -15396,20 +15445,9 @@ function lowerScriptEntry(
       );
       if (directSimpleParameters) {
         if (binding === undefined) throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
-        const rawMask =
-          parameter.kind !== "pattern-parameter" && parameter.type !== undefined
-            ? contract(parameter.type)
-            : 0;
-        const mask =
-          rawMask !== 0 &&
-          parameter.kind !== "pattern-parameter" &&
-          parameter.optional
-            ? rawMask | primitiveContractBit("undefined")
-            : rawMask;
-        const checkedArgument =
-          mask !== 0
-            ? temporary(checkedContract(argument, mask, parameter), true)
-            : argument;
+        const checkedArgument = hasParameterContract(parameter)
+          ? temporary(parameterValue(argument, parameter), true)
+          : argument;
         localSlots.set(
           binding,
           writtenSlots.has(binding)
@@ -15448,14 +15486,7 @@ function lowerScriptEntry(
         if (parameter.kind === "pattern-parameter")
           initializePattern(parameter.pattern, initialized, "let", false);
         else {
-          const rawMask =
-            parameter.type !== undefined ? contract(parameter.type) : 0;
-          const mask =
-            rawMask !== 0 && parameter.optional
-              ? rawMask | primitiveContractBit("undefined")
-              : rawMask;
-          if (mask !== 0)
-            initialized = checkedContract(initialized, mask, parameter);
+          initialized = parameterValue(initialized, parameter);
           if (!initializeLexicalSlot(initialized, parameter))
             throw "SCRIPT_PARAMETER_SLOT_INVARIANT";
         }
