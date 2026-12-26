@@ -209,7 +209,7 @@ for (const [source, expected] of [
   ["var f=function n(){return n};", 0],
   ["var g=()=>1;", 0],
   ["function f(){return ()=>1}", 0],
-  ["class C{m(){return 1}}", 1],
+  ["class C{m(){return 1}}", 0],
   ["function f(){{let y=1;}return 2}", 0],
   ["function* g(){yield 1}", 1],
   ["function f(){if(true)function h(){}}", 0],

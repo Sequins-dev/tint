@@ -68,24 +68,24 @@ test("proposal import phases lower through Script, module, eval and Function ent
 });
 test("import-free lowering retains the caller-policy output contract", () => {
   const cases: [string, boolean, string][] = [
-    ["42;", false, "044f62ee34f55157"],
-    ["function f(){ return a?.b(c); }", false, "6d7e74b95432efe9"],
+    ["42;", false, "0382ec5e8035318f"],
+    ["function f(){ return a?.b(c); }", false, "fb3fd41a8588ac5e"],
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "d4422450393dcf78",
+      "9362fe87d196f9f0",
     ],
-    ["new (f())(1); x = y ?? z;", false, "a3d561565af00625"],
-    ['eval("1");', false, "879bcff80d0a251b"],
-    ["{ using r = null; }", false, "78d1a07d21383f8f"],
+    ["new (f())(1); x = y ?? z;", false, "f74e7d6b0a003fb0"],
+    ['eval("1");', false, "74095959f403b119"],
+    ["{ using r = null; }", false, "8f633e322f3fb57e"],
     [
       "export let a = 1; export function f(){ return a; }",
       true,
-      "18d2361c4b605d26",
+      "d31db7aa5e611421",
     ],
-    ['import {x} from "./x"; export default x;', true, "1be2565ec5bbec74"],
-    ["export async function g(){ await 1; }", true, "5da3109af61179e3"],
-    ["export const o = {a(){ return this?.b; }};", true, "2d0f6f29e821aecf"],
+    ['import {x} from "./x"; export default x;', true, "69cecfbb870dc591"],
+    ["export async function g(){ await 1; }", true, "62ad5f2dd56069ec"],
+    ["export const o = {a(){ return this?.b; }};", true, "23f0b0e76d331898"],
   ];
   for (const [source, module, hash] of cases) {
     const result = module
@@ -178,9 +178,9 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
     imports.flatMap((i) => i.bindings).length;
   const script = lowering.scriptRuntimeImports(span),
     module = lowering.scriptRuntimeImports(span, false, false, false, "module");
-  assert.equal(count(script), 122);
-  assert.equal(count(module), 126);
-  assert.equal(lowering.scriptRuntimeSurface().length, 269);
+  assert.equal(count(script), 120);
+  assert.equal(count(module), 124);
+  assert.equal(lowering.scriptRuntimeSurface().length, 267);
   assert.ok(
     lowering
       .scriptRuntimeSurface()
@@ -198,7 +198,7 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
         true,
       ),
     ),
-    123,
+    121,
   );
   assert.equal(
     count(
@@ -213,7 +213,7 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
         true,
       ),
     ),
-    128,
+    126,
   );
   for (const mode of [
     "indirect-eval",

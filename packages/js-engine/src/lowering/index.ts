@@ -4212,7 +4212,10 @@ function lowerScriptEntry(
   let moduleContinuation: BlockStatement | undefined;
   let asyncGeneratorBody = false;
   let yieldContract = 0;
-  let activeResultContract = 0;
+  /** Checks a value the current function returns against its declared result
+   * type; undefined when nothing is checked in place. */
+  let activeResultCheck:
+    ((value: Expression, span: Span) => Expression) | undefined;
   let disposalScope: Expression | undefined;
   let usesDirectEval = false;
   let usesImportCall = false;
@@ -14051,6 +14054,20 @@ function lowerScriptEntry(
       call("setBindingContract", [recordExpr, text(name, span), guard], span),
     );
   }
+  /** The name of a getter or setter function: its key after "get" or "set". */
+  function accessorFunctionName(
+    kind: "get" | "set",
+    key: Expression,
+    span: Span,
+  ): Expression {
+    return {
+      ...at(span),
+      kind: "binary",
+      operator: "+",
+      left: text(kind + " ", span),
+      right: runtimeCall("propertyFunctionName", [key], span),
+    };
+  }
   function callable(
     parameters: readonly Parameter[],
     body: Expression | BlockStatement,
@@ -14073,18 +14090,21 @@ function lowerScriptEntry(
       !suspending && resultContract === 0
         ? buildValueContractSchema(options.resultType, span, true)
         : undefined;
-    const inlineResultContract =
-      !suspending &&
-      !(options.raw ?? false) &&
-      !derived &&
-      !(options.packed ?? false) &&
-      resultContract !== 0 &&
-      resultSchema === undefined;
-    const hasResultContract =
-      resultSchema !== undefined ||
-      (resultContract !== 0 && !inlineResultContract);
-    const outerResultContract = activeResultContract;
-    activeResultContract = inlineResultContract ? resultContract : 0;
+    const declaresResult = resultContract !== 0 || resultSchema !== undefined;
+    // Constructors, field initializers, static blocks and dynamic function
+    // carriers cannot declare a result.
+    if (
+      declaresResult &&
+      (derived || (options.raw ?? false) || (options.packed ?? false))
+    )
+      throw "SCRIPT_RESULT_TYPE_INVARIANT";
+    const outerResultCheck = activeResultCheck;
+    activeResultCheck = !declaresResult
+      ? undefined
+      : (result, at): Expression =>
+          resultContract !== 0
+            ? checkedContract(result, resultContract, at)
+            : (recordContract(result, options.resultType, at, false) ?? result);
     const outerSuspensionInput = suspensionInput;
     const outerAsyncGeneratorBody = asyncGeneratorBody;
     const outerDisposalScope = disposalScope;
@@ -14195,8 +14215,7 @@ function lowerScriptEntry(
       !raw &&
       !derived &&
       !suspending &&
-      !options.packed &&
-      !hasResultContract;
+      !options.packed;
     const forwardingSites =
       nativeEntry && hasArguments && !arrow && body.kind === "block"
         ? argumentsForwardingSites(parameters, body)
@@ -14224,7 +14243,6 @@ function lowerScriptEntry(
       !options.packed &&
       !tailEnabled &&
       !hasArguments &&
-      !hasResultContract &&
       numericImplementation === undefined &&
       parameters.length <= (wideRegister ? 6 : 2) &&
       !hasRest;
@@ -15935,8 +15953,8 @@ function lowerScriptEntry(
         ...at(body),
         kind: "return",
         expression:
-          activeResultContract !== 0 && (activeResultContract & 1) === 0
-            ? checkedContract(id("undefined"), activeResultContract, body)
+          activeResultCheck !== undefined && (resultContract & 1) === 0
+            ? activeResultCheck(id("undefined"), body)
             : id("undefined"),
       });
       finishResources(resources, body);
@@ -15946,8 +15964,8 @@ function lowerScriptEntry(
         ...at(body),
         kind: "return",
         expression:
-          activeResultContract !== 0
-            ? checkedContract(result, activeResultContract, body)
+          activeResultCheck !== undefined
+            ? activeResultCheck(result, body)
             : result,
       });
     }
@@ -16116,7 +16134,7 @@ function lowerScriptEntry(
     suspensionInput = outerSuspensionInput;
     asyncGeneratorBody = outerAsyncGeneratorBody;
     yieldContract = outerYieldContract;
-    activeResultContract = outerResultContract;
+    activeResultCheck = outerResultCheck;
     disposalScope = outerDisposalScope;
     annexVariableRecord = outerAnnexVariableRecord;
     const callbackParameters: Parameter[] = [
@@ -16194,21 +16212,7 @@ function lowerScriptEntry(
         callbackParameters.push({ ...at(span), name, type: named("unknown") });
       }
     }
-    if (raw) {
-      if (resultContract !== 0)
-        return runtimeCall(
-          "checkClassMethodResult",
-          [callback, id("$errors"), contractValue(resultContract, span)],
-          span,
-        );
-      if (resultSchema !== undefined)
-        return runtimeCall(
-          "checkClassMethodResult",
-          [callback, id("$errors"), contractValue(0, span), resultSchema],
-          span,
-        );
-      return callback;
-    }
+    if (raw) return callback;
     const retainedSpan: Span =
       options.sourceStart === undefined
         ? span
@@ -16430,12 +16434,7 @@ function lowerScriptEntry(
       return createdNative;
     }
     // One call names, creates and retains the source of each function.
-    if (
-      compactResults &&
-      sourceText !== undefined &&
-      !tailEnabled &&
-      !hasResultContract
-    )
+    if (compactResults && sourceText !== undefined && !tailEnabled)
       return runtimeCall(
         "createRetainedSourceFunction",
         [
@@ -16465,28 +16464,18 @@ function lowerScriptEntry(
       homeObject ?? id("undefined"),
       callerPolicy,
     ];
-    if (hasResultContract) {
-      if (resultContract !== 0)
-        functionArguments.push(contractValue(resultContract, span));
-      else if (resultSchema !== undefined) {
-        functionArguments.push(contractValue(0, span));
-        functionArguments.push(resultSchema);
-      }
-    }
     return retainSource(
       {
         ...at(span),
         kind: "call",
         callee: id(
-          hasResultContract
-            ? "createCheckedSourceFunction"
-            : tailEnabled
-              ? "createTailSourceFunction"
-              : register
-                ? wideRegister
-                  ? "createWideRegisterSourceFunction"
-                  : "createRegisterSourceFunction"
-                : "createSourceFunction",
+          tailEnabled
+            ? "createTailSourceFunction"
+            : register
+              ? wideRegister
+                ? "createWideRegisterSourceFunction"
+                : "createRegisterSourceFunction"
+              : "createSourceFunction",
         ),
         arguments: functionArguments,
         typeArguments: [],
@@ -16751,6 +16740,33 @@ function lowerScriptEntry(
         if (element.kind === "get") pair.get = method;
         else pair.set = method;
       }
+    }
+    /** The function object of a method, getter or setter. */
+    function classMethod(
+      element: ClassElement,
+      key: Expression,
+      home: Expression,
+    ): Expression {
+      if (element.kind === "static-block" || element.kind === "field")
+        throw "CLASS_METHOD_ELEMENT_INVARIANT";
+      const elementBody = element.body;
+      if (elementBody === undefined) throw "CLASS_METHOD_BODY_INVARIANT";
+      return temporary(
+        callable(element.parameters, elementBody, false, element, {
+          sourceStart: element.sourceStart,
+          generator: element.generator,
+          async: element.async,
+          resultType: element.returnType,
+          typeParameters: element.typeParameters,
+          method: true,
+          codeStrict: true,
+          functionName:
+            element.kind === "method"
+              ? key
+              : accessorFunctionName(element.kind, key, element),
+          homeObject: home,
+        }),
+      );
     }
     let constructor: ClassElement | undefined;
     for (const element of node.elements) {
@@ -17040,75 +17056,41 @@ function lowerScriptEntry(
           element,
         ),
       );
-      if (decorated && element.kind !== "field") {
-        const elementBody = element.body;
-        if (elementBody === undefined) throw "CLASS_METHOD_BODY_INVARIANT";
+      if (element.kind !== "field") {
         const home = element.static ? result : prototype;
-        const methodSpan: Span = {
-          start: element.sourceStart ?? element.start,
-          end: element.end,
-        };
-        let method: Expression;
-        if (element.generator || element.async) {
-          method = temporary(
-            callable(element.parameters, elementBody, false, methodSpan, {
-              generator: element.generator,
-              resultType: element.returnType,
-              typeParameters: element.typeParameters,
-              async: element.async,
-              method: true,
-              codeStrict: true,
-              functionName: key,
-              homeObject: home,
-            }),
-          );
-        } else {
-          const implementation = callable(
-            element.parameters,
-            elementBody,
-            false,
-            element,
-            {
-              method: true,
-              raw: true,
-              codeStrict: true,
-              homeObject: home,
-              resultType: element.returnType,
-              typeParameters: element.typeParameters,
-            },
-          );
-          const name = runtimeCall("propertyFunctionName", [key], element);
-          const methodName: Expression =
-            element.kind === "method"
-              ? name
-              : {
-                  ...at(element),
-                  kind: "binary",
-                  operator: "+",
-                  left: text(element.kind + " ", element),
-                  right: name,
-                };
-          const length = expectedArgumentCount(element.parameters);
-          method = temporary(
-            runtimeCall(
-              "createClassMethod",
-              [
-                home,
-                methodName,
-                {
-                  ...at(element),
-                  kind: "number",
-                  value: length,
-                  raw: "" + length,
-                },
-                implementation,
-                id("$errors"),
-                member(id("$global"), "hooks", element),
-                retainedSource(methodSpan),
-              ],
+        const method = classMethod(element, key, home);
+        if (!decorated) {
+          if (element.private)
+            privateDefinition(
               element,
-            ),
-          );
+              method,
+              id("undefined"),
+              id("undefined"),
+            );
+          else {
+            const definition: Expression[] = [home, key];
+            if (element.kind !== "method")
+              definition.push({
+                ...at(element),
+                kind: "boolean",
+                value: element.kind === "set",
+              });
+            definition.push(
+              method,
+              id("$errors"),
+              member(id("$global"), "hooks", element),
+            );
+            expression(
+              runtimeCall(
+                element.kind === "method"
+                  ? "defineClassMethodValue"
+                  : "defineClassAccessorValue",
+                definition,
+                element,
+              ),
+            );
+          }
+          continue;
         }
         const plan = decorationPlan(
           element,
@@ -17173,315 +17155,146 @@ function lowerScriptEntry(
           );
         continue;
       }
-      if (element.kind !== "field") {
-        const elementBody = element.body;
-        if (elementBody === undefined) throw "CLASS_METHOD_BODY_INVARIANT";
-        const methodSpan: Span = {
-          start: element.sourceStart ?? element.start,
-          end: element.end,
-        };
-        if (element.generator || element.async) {
-          const method = temporary(
-            callable(element.parameters, elementBody, false, methodSpan, {
-              generator: element.generator,
-              resultType: element.returnType,
-              typeParameters: element.typeParameters,
-              async: element.async,
-              method: true,
-              codeStrict: true,
-              functionName: key,
-              homeObject: element.static ? result : prototype,
-            }),
-          );
-          if (element.private) {
-            const privateKey = element.key;
-            if (privateKey.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
-            privateMethods.push({
-              ...at(element),
-              name: privateName(privateKey.value, element),
-              static: element.static,
-              kind: "method",
-              value: method,
-              get: id("undefined"),
-              set: id("undefined"),
-            });
-          } else {
-            expression(
-              runtimeCall(
-                "defineClassMethodValue",
-                [
-                  element.static ? result : prototype,
-                  key,
-                  method,
-                  id("$errors"),
-                  member(id("$global"), "hooks", element),
-                ],
-                element,
-              ),
-            );
-          }
-          continue;
-        }
-        const implementation = callable(
-          element.parameters,
-          elementBody,
-          false,
-          element,
-          {
-            method: true,
-            raw: true,
-            resultType: element.returnType,
-            typeParameters: element.typeParameters,
-            codeStrict: true,
-            homeObject: element.static ? result : prototype,
-          },
+      const implementation = callable(
+        [],
+        element.initializer ?? id("undefined"),
+        false,
+        element,
+        {
+          method: true,
+          raw: true,
+          inferredName: key,
+          codeStrict: true,
+          homeObject: element.static ? result : prototype,
+          classFieldInitializer: true,
+        },
+      );
+      let accessorGet: Expression = id("undefined"),
+        accessorSet: Expression = id("undefined");
+      const fieldNames: string[] = ["name", "initialize"];
+      const fieldValues: Expression[] = [key, implementation];
+      const fieldContract = contract(element.type);
+      const fieldSchema =
+        fieldContract === 0
+          ? buildValueContractSchema(element.type, element, true)
+          : undefined;
+      if (fieldContract !== 0) {
+        fieldNames.push("contract");
+        fieldValues.push(contractValue(fieldContract, element));
+      } else if (fieldSchema !== undefined) {
+        fieldNames.push("schema");
+        fieldValues.push(fieldSchema);
+      }
+      if (element.initializer === undefined) {
+        fieldNames.push("deferred");
+        fieldValues.push({ ...at(element), kind: "boolean", value: true });
+      }
+      if (
+        (fieldContract !== 0 || fieldSchema !== undefined) &&
+        element.optional === true
+      ) {
+        fieldNames.push("optional");
+        fieldValues.push({ ...at(element), kind: "boolean", value: true });
+      }
+      if (checkContracts && element.readonly === true) {
+        usesPrimitiveContracts = true;
+        fieldNames.push("readonly");
+        fieldValues.push({ ...at(element), kind: "boolean", value: true });
+      }
+      if (element.accessor) {
+        usesAutoAccessors = true;
+        const storage = temporary(
+          runtimeCall("createPrivateName", [text("", element)], element),
         );
-        const methodLength = expectedArgumentCount(element.parameters);
-        if (element.private) {
-          const privateKey = element.key;
-          if (privateKey.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
-          const method = temporary(
-            runtimeCall(
-              "createClassMethod",
-              [
-                element.static ? result : prototype,
-                text(
-                  (element.kind === "method" ? "" : element.kind + " ") +
-                    privateKey.value,
-                  element,
-                ),
-                {
-                  ...at(element),
-                  kind: "number",
-                  value: methodLength,
-                  raw: "" + methodLength,
-                },
-                implementation,
-                id("$errors"),
-                member(id("$global"), "hooks", element),
-                retainedSource(methodSpan),
-              ],
-              element,
-            ),
-          );
-          if (element.kind === "method") {
-            privateMethods.push({
-              ...at(element),
-              name: privateName(privateKey.value, element),
-              static: element.static,
-              kind: "method",
-              value: method,
-              get: id("undefined"),
-              set: id("undefined"),
-            });
-          } else {
-            let pair = privateAccessors.get(privateKey.value);
-            if (pair === undefined) {
-              pair = {
-                ...at(element),
-                name: privateName(privateKey.value, element),
-                static: element.static,
-                kind: "accessor",
-                value: id("undefined"),
-                get: id("undefined"),
-                set: id("undefined"),
-              };
-              privateAccessors.set(privateKey.value, pair);
-              privateMethods.push(pair);
-            }
-            if (element.kind === "get") pair.get = method;
-            else pair.set = method;
-          }
-          continue;
-        }
-        const lengthValue: Expression = {
-          ...at(element),
-          kind: "number",
-          value: methodLength,
-          raw: "" + methodLength,
-        };
-        const methodArgs: Expression[] = [
-          element.static ? result : prototype,
-          key,
-          element.kind === "method"
-            ? lengthValue
-            : {
-                ...at(element),
-                kind: "boolean",
-                value: element.kind === "set",
-              },
-          implementation,
-          id("$errors"),
-          member(id("$global"), "hooks", element),
-        ];
-        if (element.kind !== "method") methodArgs.push(lengthValue);
-        methodArgs.push(retainedSource(methodSpan));
-        const inlineClassMethod =
-          element.kind === "method" && !element.static && !decorated
-            ? inlineCandidatePlan?.bySpan.get(element.start)
-            : undefined;
-        const defineCall = runtimeCall(
-          element.kind === "method"
-            ? "defineClassMethod"
-            : "defineClassAccessor",
-          methodArgs,
-          element,
-        );
-        if (
-          inlineClassMethod !== undefined &&
-          inlineClassMethod.slotIndex >= 0
-        ) {
-          expression({
-            ...at(element),
-            kind: "assignment",
-            target: slotField("$fc", inlineClassMethod.slotIndex, element),
-            value: defineCall,
-          });
-        } else {
-          expression(defineCall);
-        }
-      } else {
-        const implementation = callable(
-          [],
-          element.initializer ?? id("undefined"),
-          false,
-          element,
-          {
-            method: true,
-            raw: true,
-            inferredName: key,
-            codeStrict: true,
-            homeObject: element.static ? result : prototype,
-            classFieldInitializer: true,
-          },
-        );
-        let accessorGet: Expression = id("undefined"),
-          accessorSet: Expression = id("undefined");
-        const fieldNames: string[] = ["name", "initialize"];
-        const fieldValues: Expression[] = [key, implementation];
-        const fieldContract = contract(element.type);
-        const fieldSchema =
-          fieldContract === 0
-            ? buildValueContractSchema(element.type, element, true)
-            : undefined;
-        if (fieldContract !== 0) {
-          fieldNames.push("contract");
-          fieldValues.push(contractValue(fieldContract, element));
-        } else if (fieldSchema !== undefined) {
-          fieldNames.push("schema");
-          fieldValues.push(fieldSchema);
-        }
-        if (element.initializer === undefined) {
-          fieldNames.push("deferred");
-          fieldValues.push({ ...at(element), kind: "boolean", value: true });
-        }
-        if (
-          (fieldContract !== 0 || fieldSchema !== undefined) &&
-          element.optional === true
-        ) {
-          fieldNames.push("optional");
-          fieldValues.push({ ...at(element), kind: "boolean", value: true });
-        }
-        if (checkContracts && element.readonly === true) {
-          usesPrimitiveContracts = true;
-          fieldNames.push("readonly");
-          fieldValues.push({ ...at(element), kind: "boolean", value: true });
-        }
-        if (element.accessor) {
-          usesAutoAccessors = true;
-          const storage = temporary(
-            runtimeCall("createPrivateName", [text("", element)], element),
-          );
-          const privateKey = element.key;
-          if (element.private && privateKey.kind !== "string")
-            throw "PRIVATE_NAME_INVARIANT";
-          const prepared = temporary(
-            runtimeCall(
-              "prepareClassAutoAccessor",
-              [
-                element.static ? result : prototype,
-                key,
-                storage,
-                element.private && privateKey.kind === "string"
-                  ? privateName(privateKey.value, element)
-                  : id("undefined"),
-                id("$errors"),
-                member(id("$global"), "hooks", element),
-              ],
-              element,
-            ),
-            false,
-            false,
-            decorated ? undefined : named("ClassPrivateMethod"),
-          );
-          accessorGet = member(prepared, "get", element);
-          accessorSet = member(prepared, "set", element);
-          if (element.private && !decorated)
-            expression({
-              ...at(element),
-              kind: "call",
-              callee: member(
-                element.static ? staticPrivate : instancePrivate,
-                "push",
-                element,
-              ),
-              arguments: [prepared],
-              typeArguments: [],
-            });
-          fieldNames.push("privateName");
-          fieldValues.push(storage);
-        } else if (element.private) {
-          const privateKey = element.key;
-          if (privateKey.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
-          fieldNames.push("privateName");
-          fieldValues.push(privateName(privateKey.value, element));
-        }
-        if (decorated) {
-          const plan = decorationPlan(
+        const privateKey = element.key;
+        if (element.private && privateKey.kind !== "string")
+          throw "PRIVATE_NAME_INVARIANT";
+        const prepared = temporary(
+          runtimeCall(
+            "prepareClassAutoAccessor",
+            [
+              element.static ? result : prototype,
+              key,
+              storage,
+              element.private && privateKey.kind === "string"
+                ? privateName(privateKey.value, element)
+                : id("undefined"),
+              id("$errors"),
+              member(id("$global"), "hooks", element),
+            ],
             element,
-            key,
-            elementDecorators,
-            element.static ? result : prototype,
-            id("undefined"),
-            accessorGet,
-            accessorSet,
-          );
-          fieldNames.push("decoration");
-          fieldValues.push(member(plan, "field", element));
-          if (element.private && element.accessor)
-            privateDefinition(
-              element,
-              id("undefined"),
-              member(plan, "get", element),
-              member(plan, "set", element),
-            );
-        }
-        const field = object(fieldNames, fieldValues, element);
-        if (element.static) {
-          const prepared = temporary(field, false, false, named("ClassField"));
-          if (checkContracts && element.readonly === true && !element.private)
-            staticReadonlyFields.push(prepared);
-          staticSteps.push(
-            runtimeCall(
-              "initializeClassFields",
-              [
-                staticReceiver,
-                { ...at(element), kind: "array", elements: [prepared] },
-                id("$errors"),
-                member(id("$global"), "hooks", element),
-              ],
-              element,
-            ),
-          );
-        } else {
+          ),
+          false,
+          false,
+          decorated ? undefined : named("ClassPrivateMethod"),
+        );
+        accessorGet = member(prepared, "get", element);
+        accessorSet = member(prepared, "set", element);
+        if (element.private && !decorated)
           expression({
             ...at(element),
             kind: "call",
-            callee: member(instanceFields, "push", element),
-            arguments: [field],
+            callee: member(
+              element.static ? staticPrivate : instancePrivate,
+              "push",
+              element,
+            ),
+            arguments: [prepared],
             typeArguments: [],
           });
-        }
+        fieldNames.push("privateName");
+        fieldValues.push(storage);
+      } else if (element.private) {
+        const privateKey = element.key;
+        if (privateKey.kind !== "string") throw "PRIVATE_NAME_INVARIANT";
+        fieldNames.push("privateName");
+        fieldValues.push(privateName(privateKey.value, element));
+      }
+      if (decorated) {
+        const plan = decorationPlan(
+          element,
+          key,
+          elementDecorators,
+          element.static ? result : prototype,
+          id("undefined"),
+          accessorGet,
+          accessorSet,
+        );
+        fieldNames.push("decoration");
+        fieldValues.push(member(plan, "field", element));
+        if (element.private && element.accessor)
+          privateDefinition(
+            element,
+            id("undefined"),
+            member(plan, "get", element),
+            member(plan, "set", element),
+          );
+      }
+      const field = object(fieldNames, fieldValues, element);
+      if (element.static) {
+        const prepared = temporary(field, false, false, named("ClassField"));
+        if (checkContracts && element.readonly === true && !element.private)
+          staticReadonlyFields.push(prepared);
+        staticSteps.push(
+          runtimeCall(
+            "initializeClassFields",
+            [
+              staticReceiver,
+              { ...at(element), kind: "array", elements: [prepared] },
+              id("$errors"),
+              member(id("$global"), "hooks", element),
+            ],
+            element,
+          ),
+        );
+      } else {
+        expression({
+          ...at(element),
+          kind: "call",
+          callee: member(instanceFields, "push", element),
+          arguments: [field],
+          typeArguments: [],
+        });
       }
     }
     for (let group = 0; group < 4; group++) {
@@ -18021,22 +17834,18 @@ function lowerScriptEntry(
                   {
                     generator: propertyValue.generator,
                     async: propertyValue.async,
+                    resultType: propertyValue.returnType,
+                    typeParameters: propertyValue.typeParameters,
                     method: true,
                     codeStrict: propertyValue.strict ?? strict,
                     functionName:
                       accessor === undefined
                         ? propertyName
-                        : {
-                            ...at(property),
-                            kind: "binary",
-                            operator: "+",
-                            left: text(accessor + " ", property),
-                            right: runtimeCall(
-                              "propertyFunctionName",
-                              [propertyName],
-                              property,
-                            ),
-                          },
+                        : accessorFunctionName(
+                            accessor,
+                            propertyName,
+                            property,
+                          ),
                     homeObject: result,
                   },
                 )
@@ -22188,8 +21997,8 @@ function lowerScriptEntry(
             ? value({ ...at(node), kind: "await", expression: operand })
             : value(operand);
       const returned =
-        activeResultContract !== 0
-          ? checkedContract(rawReturned, activeResultContract, node)
+        activeResultCheck !== undefined
+          ? activeResultCheck(rawReturned, node)
           : rawReturned;
       statements.push({ ...at(node), kind: "return", expression: returned });
       return;

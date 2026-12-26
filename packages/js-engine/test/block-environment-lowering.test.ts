@@ -671,8 +671,7 @@ test("class and named-function self references use lexical slots", () => {
     class C { static read() { return C; } }
     const classRead = C.read;
   `;
-  // The synthetic constructor retains its environment.
-  assert.equal(environments(source), 1);
+  assert.equal(environments(source), 0);
   const realm = createLoweredRealm();
   assert.equal(
     realm.run(source + "print(String(fn() === fn && classRead() === C))"),
