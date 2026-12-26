@@ -1,5 +1,5 @@
 import {
-  ensureRareSlots,
+  ensureColdSlots,
   isExtensible,
   unwrapContractView,
   type OrdinaryObject,
@@ -44,9 +44,8 @@ export function findPrivateElement<Key, Value>(
   name: PrivateName,
 ): PrivateElement<Value> | undefined {
   const target = unwrapContractView<Key, Value>(object);
-  const rare = target.internalRareSlots;
   const elements =
-    rare === undefined ? undefined : rare.internalPrivateElements;
+    target.internalRareSlots?.internalColdSlots?.internalPrivateElements;
   if (elements === undefined) return undefined;
   const hint = name.slotHint ?? -1;
   if (hint >= 0 && hint < elements.length) {
@@ -73,11 +72,11 @@ function addPrivateElement<Key, Value>(
   element: PrivateElement<Value>,
 ): "none" | "type" {
   const target = unwrapContractView<Key, Value>(object);
-  const rare = ensureRareSlots<Key, Value>(target);
-  let elements = rare.internalPrivateElements;
+  const cold = ensureColdSlots<Key, Value>(target);
+  let elements = cold.internalPrivateElements;
   if (elements === undefined) {
     elements = [element];
-    rare.internalPrivateElements = elements;
+    cold.internalPrivateElements = elements;
     if ((element.name.slotHint ?? -1) < 0) element.name.slotHint = 0;
     return "none";
   }
@@ -127,17 +126,17 @@ export function addPrivateFieldFresh<Key, Value>(
   acceptsValue?: (value: Value) => boolean,
 ): "none" | "type" {
   if (!isExtensible<Key, Value>(object)) return "type";
-  const rare = ensureRareSlots<Key, Value>(object);
+  const cold = ensureColdSlots<Key, Value>(object);
   const element: PrivateElement<Value> = {
     name,
     kind: "field",
     value,
     acceptsValue,
   };
-  let elements = rare.internalPrivateElements;
+  let elements = cold.internalPrivateElements;
   if (elements === undefined) {
     elements = [element];
-    rare.internalPrivateElements = elements;
+    cold.internalPrivateElements = elements;
     if ((name.slotHint ?? -1) < 0) name.slotHint = 0;
     return "none";
   }

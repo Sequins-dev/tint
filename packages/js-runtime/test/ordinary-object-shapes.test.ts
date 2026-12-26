@@ -13,6 +13,7 @@ import {
   cachedScriptPropertyValue,
   defineOwnProperty,
   ensureExoticSlots,
+  ensureColdSlots,
   ensureRareSlots,
   exoticSlots,
   getOwnProperty,
@@ -760,8 +761,12 @@ test("rare generic internal slots stay unallocated until written", () => {
   const rare = ensureRareSlots<ScriptPropertyKey, unknown>(plain);
   assert.equal(plain.internalRareSlots, rare);
   assert.equal(ensureRareSlots<ScriptPropertyKey, unknown>(plain), rare);
-  rare.internalImmutablePrototype = true;
-  assert.equal(plain.internalRareSlots?.internalImmutablePrototype, true);
+  const cold = ensureColdSlots<ScriptPropertyKey, unknown>(plain);
+  cold.internalImmutablePrototype = true;
+  assert.equal(
+    plain.internalRareSlots?.internalColdSlots?.internalImmutablePrototype,
+    true,
+  );
   assert.equal(other.internalRareSlots, undefined);
 });
 

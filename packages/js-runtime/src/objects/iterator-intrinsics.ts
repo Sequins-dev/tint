@@ -1,6 +1,7 @@
 import { typedArrayWindow } from "./typed-array-data.ts";
 import {
   allocOrdinaryObject2,
+  createSizedObject,
   ensureExoticSlots,
   exoticSlots,
   createObject,
@@ -47,9 +48,7 @@ export function createIteratorResult(
       done,
     );
   }
-  const result = createObject<ScriptPropertyKey, unknown>(
-    realm.objectPrototype,
-  );
+  const result = createSizedObject(realm.objectPrototype, 2);
   if (
     !createDataProperty<ScriptPropertyKey, unknown>(
       result,

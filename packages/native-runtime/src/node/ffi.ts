@@ -18,6 +18,7 @@ import {
   createExoticObject,
   createObject,
   createRuntimeError,
+  ensureColdSlots,
   ensureRareSlots,
   exoticSlots,
   getObjectValuePropertyOrThrow,
@@ -1147,7 +1148,7 @@ function createNodeFfi(core: ProgramRealmCore, suffix: string): NodeFfi {
       word(binding.address.low, binding.address.high),
       hooks,
     );
-    ensureRareSlots<ScriptPropertyKey, unknown>(call).internalTailDispatch =
+    ensureColdSlots<ScriptPropertyKey, unknown>(call).internalTailDispatch =
       dispatch;
     installRegisterCall(call, owner, state, binding);
     binding.wrapper = createWeakSlot(call, undefined, false);

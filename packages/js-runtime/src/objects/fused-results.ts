@@ -228,7 +228,7 @@ export function callObjectValueOrThrow(
     const implementation = rare?.internalCall;
     if (
       implementation !== undefined &&
-      rare?.internalTailDispatch === undefined
+      rare?.internalColdSlots?.internalTailDispatch === undefined
     ) {
       const context = rare?.internalExecutionContext;
       if (context === undefined) return implementation(receiver, arguments_);

@@ -136,3 +136,47 @@ test("shaped builtin register functions report capacity 2 and spill extra proper
   assert.equal(objects.getOwnProperty(second, "length")?.value, 2);
   assert.equal(objects.getOwnProperty(second, "name")?.value, "second");
 });
+
+test("shaped non-constructible source functions and iterator results report capacity 2 and spill cleanly", () => {
+  const hooks: objects.ObjectHooks<unknown> = {
+    undefinedValue: undefined,
+    sameValue: Object.is,
+    call: () => undefined,
+  };
+  const root = objects.createObject<objects.ScriptPropertyKey, unknown>(
+    undefined,
+  );
+  const realm = objects.createErrorRealm(root, hooks);
+  const fn1 = objects.createSourceFunction(
+    () => 1,
+    false,
+    realm,
+    hooks,
+    "fn1",
+    1,
+  );
+  const fn2 = objects.createSourceFunction(
+    () => 2,
+    false,
+    realm,
+    hooks,
+    "fn2",
+    2,
+  );
+  assert.equal(objects.objectInlineCapacity(fn1), 2);
+  assert.equal(objects.objectInlineCapacity(fn2), 2);
+  assert.equal(fn2.internalShape, fn1.internalShape);
+  assert.equal(objects.initialName(fn2), undefined);
+  objects.createDataProperty(fn2, "extra", 77, hooks);
+  assert.equal(objects.getOwnProperty(fn2, "extra")?.value, 77);
+  assert.notEqual(fn2.internalValues, undefined);
+
+  const it1 = objects.createIteratorResult(10, false, realm, hooks);
+  const it2 = objects.createIteratorResult(20, true, realm, hooks);
+  assert.equal(objects.objectInlineCapacity(it1), 2);
+  assert.equal(objects.objectInlineCapacity(it2), 2);
+  assert.equal(it2.internalShape, it1.internalShape);
+  objects.createDataProperty(it2, "extra", 88, hooks);
+  assert.equal(objects.getOwnProperty(it2, "extra")?.value, 88);
+  assert.notEqual(it2.internalValues, undefined);
+});

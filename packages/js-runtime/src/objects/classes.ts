@@ -186,7 +186,7 @@ export function initializeClassFields(
 ): void {
   const initialRare = receiver.internalRareSlots;
   const initialElements =
-    initialRare === undefined ? undefined : initialRare.internalPrivateElements;
+    initialRare?.internalColdSlots?.internalPrivateElements;
   let expectedPrivateCount =
     initialElements === undefined ? 0 : initialElements.length;
   let privateFresh = expectedPrivateCount === 0;
@@ -217,8 +217,7 @@ export function initializeClassFields(
     let value = field.initialize(receiver, emptyFieldArgs);
     if (privateFresh) {
       const rareNow = receiver.internalRareSlots;
-      const elemsNow =
-        rareNow === undefined ? undefined : rareNow.internalPrivateElements;
+      const elemsNow = rareNow?.internalColdSlots?.internalPrivateElements;
       const countNow = elemsNow === undefined ? 0 : elemsNow.length;
       if (countNow !== expectedPrivateCount) privateFresh = false;
     }

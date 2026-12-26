@@ -11,7 +11,7 @@ export function getFunctionRealm(
   let target = functionObject;
   while (true) {
     const rare = target.internalRareSlots;
-    const bound = rare === undefined ? undefined : rare.internalBoundTarget;
+    const bound = rare?.internalColdSlots?.internalBoundTarget;
     if (bound !== undefined) {
       target = bound;
       continue;

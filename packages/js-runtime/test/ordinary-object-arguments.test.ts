@@ -70,9 +70,13 @@ test("mapped arguments expose data properties and only alias the last duplicate"
     false,
   );
   assert.equal(object.prototype, prototype);
-  assert.equal(object.internalRareSlots?.internalArgumentsData ?? false, true);
   assert.equal(
-    prototype.internalRareSlots?.internalArgumentsData ?? false,
+    object.internalRareSlots?.internalColdSlots?.internalArgumentsData ?? false,
+    true,
+  );
+  assert.equal(
+    prototype.internalRareSlots?.internalColdSlots?.internalArgumentsData ??
+      false,
     false,
   );
 });
@@ -88,7 +92,10 @@ test("unmapped arguments copy values and use the shared poison callee accessor",
   const args = [1, undefined];
   const { object } = make(args, undefined);
   args[0] = 42;
-  assert.equal(object.internalRareSlots?.internalArgumentsData ?? false, true);
+  assert.equal(
+    object.internalRareSlots?.internalColdSlots?.internalArgumentsData ?? false,
+    true,
+  );
   assert.equal(objects.getOwnProperty(object, "0")?.value, 1);
   assert.equal(objects.getOwnProperty(object, "1")?.value, undefined);
   assert.equal(objects.getOwnProperty(object, "length")?.value, 2);

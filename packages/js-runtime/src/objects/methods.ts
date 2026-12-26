@@ -1,5 +1,5 @@
 import {
-  ensureRareSlots,
+  ensureColdSlots,
   getPrototype,
   type OrdinaryObject,
 } from "./operations.ts";
@@ -10,7 +10,7 @@ export function makeMethod<Key, Value>(
   method: OrdinaryObject<Key, Value>,
   home: OrdinaryObject<Key, Value>,
 ): void {
-  ensureRareSlots<Key, Value>(method).internalHomeObject = home;
+  ensureColdSlots<Key, Value>(method).internalHomeObject = home;
 }
 
 /** Resolve once per super reference, after evaluating a computed key expression
@@ -20,8 +20,7 @@ export function makeMethod<Key, Value>(
 export function getSuperBase<Key, Value>(
   method: OrdinaryObject<Key, Value>,
 ): OrdinaryObject<Key, Value> | undefined {
-  const rare = method.internalRareSlots;
-  const home = rare === undefined ? undefined : rare.internalHomeObject;
+  const home = method.internalRareSlots?.internalColdSlots?.internalHomeObject;
   if (home === undefined) throw "SUPER_HOME_OBJECT_INVARIANT";
   return getPrototype<Key, Value>(home);
 }

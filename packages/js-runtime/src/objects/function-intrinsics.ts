@@ -6,6 +6,7 @@ import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import { ordinaryHasInstance } from "./functions.ts";
 import {
   createConstructorObject,
+  ensureColdSlots,
   ensureRareSlots,
   getOwnProperty,
   getProperty,
@@ -388,12 +389,12 @@ export function installFunctionIntrinsics(
     if (step === undefined) throw "CALLABLE_INVARIANT";
     return step;
   }
-  ensureRareSlots<ScriptPropertyKey, unknown>(call).internalTailDispatch = (
+  ensureColdSlots<ScriptPropertyKey, unknown>(call).internalTailDispatch = (
     receiver,
     args,
   ): ObjectCallDispatch<ScriptPropertyKey, unknown> =>
     forwardCall(receiver, args, false);
-  ensureRareSlots<ScriptPropertyKey, unknown>(apply).internalTailDispatch = (
+  ensureColdSlots<ScriptPropertyKey, unknown>(apply).internalTailDispatch = (
     receiver,
     args,
   ): ObjectCallDispatch<ScriptPropertyKey, unknown> =>

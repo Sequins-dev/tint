@@ -246,7 +246,7 @@ function unsupportedObjectMessage(object: ScriptObject): string {
         );
       }
       if (
-        rare.internalBoundTarget !== undefined ||
+        rare.internalColdSlots?.internalBoundTarget !== undefined ||
         exotic?.internalProxyData !== undefined
       )
         return "function () { [native code] } could not be cloned.";
@@ -283,7 +283,8 @@ function unsupportedObject(object: ScriptObject): boolean {
     object.internalRareSlots?.internalCall !== undefined ||
     object.internalRareSlots?.internalConstruct !== undefined ||
     (rare !== undefined &&
-      (rare.internalArgumentsData || rare.internalPromiseData !== undefined))
+      ((rare.internalColdSlots?.internalArgumentsData ?? false) ||
+        rare.internalPromiseData !== undefined))
   )
     return true;
   const exotic = object.internalRareSlots?.internalExoticSlots;
@@ -1182,7 +1183,7 @@ function serializeWorkerGraph(
       const exoticFast = rareFast?.internalExoticSlots;
       if (
         exoticFast === undefined &&
-        rareFast?.internalPrivateElements === undefined &&
+        rareFast?.internalColdSlots?.internalPrivateElements === undefined &&
         (object.internalFlags & objectFlagDictionary) === 0 &&
         (object.internalFlags & objectFlagUsedAsPrototype) === 0 &&
         epoch >= 0
@@ -1196,7 +1197,7 @@ function serializeWorkerGraph(
         if (
           rareFast?.internalCall !== undefined ||
           rareFast?.internalConstruct !== undefined ||
-          (rareFast !== undefined && rareFast.internalArgumentsData)
+          (rareFast?.internalColdSlots?.internalArgumentsData ?? false)
         )
           return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
         if ((object.internalFlags & objectFlagArrayData) !== 0)
@@ -1514,12 +1515,13 @@ function serializeWorkerGraph(
       if (
         object.internalRareSlots?.internalCall !== undefined ||
         object.internalRareSlots?.internalConstruct !== undefined ||
-        (rare !== undefined && rare.internalArgumentsData)
+        (rare?.internalColdSlots?.internalArgumentsData ?? false)
       )
         return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
     }
     if (
-      object.internalRareSlots?.internalPrivateElements !== undefined ||
+      object.internalRareSlots?.internalColdSlots?.internalPrivateElements !==
+        undefined ||
       (object.prototype !== realm.objectPrototype &&
         object.prototype !== realm.arrayPrototype &&
         object.prototype !== null)
@@ -1781,7 +1783,8 @@ function deserializeWorkerGraph(
   const arrayMethods: ObjectInternalMethods<ScriptPropertyKey, unknown> =
     maybeArrayMethods;
   const arrayChildShape =
-    arrayPrototype.internalRareSlots?.internalArrayChildShape;
+    arrayPrototype.internalRareSlots?.internalColdSlots
+      ?.internalArrayChildShape;
   const bytes = source.bytes;
   if (start < 0 || end > bytes.length || start > end)
     throw "WORKER_CLONE_WINDOW_INVARIANT";

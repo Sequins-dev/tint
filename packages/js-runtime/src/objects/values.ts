@@ -23,6 +23,7 @@ import {
   createObject,
   createSizedObject,
   createDataProperty,
+  ensureColdSlots,
   ensureRareSlots,
   maxChildShapeKeys,
   objectInlineCapacityShift,
@@ -260,9 +261,9 @@ export function createPrototypeInstance(
     return createObject<ScriptPropertyKey, unknown>(undefined);
   if ((proto.internalFlags & objectFlagUsedAsPrototype) === 0)
     markPrototype<ScriptPropertyKey, unknown>(proto);
-  const rare = proto.internalRareSlots;
-  if (rare !== undefined) {
-    const settled = rare.internalSettledCapacity;
+  const cold = proto.internalRareSlots?.internalColdSlots;
+  if (cold !== undefined) {
+    const settled = cold.internalSettledCapacity;
     if (settled >= 0) {
       if (settled === 0)
         return allocOrdinaryObject0(
@@ -276,32 +277,32 @@ export function createPrototypeInstance(
         );
       if (settled < 8) return createSizedObject(proto, settled);
     } else if (proto !== realm.objectPrototype) {
-      const prev = rare.internalSlackSample;
+      const prev = cold.internalSlackSample;
       if (prev !== undefined) {
         if ((prev.internalFlags & objectFlagDictionary) !== 0) {
-          rare.internalSlackMaxKeys = 8;
+          cold.internalSlackMaxKeys = 8;
         } else {
           const prevShape = prev.internalShape;
           const prevKeys = prevShape === undefined ? 0 : prevShape.keys.length;
-          if (prevKeys > rare.internalSlackMaxKeys)
-            rare.internalSlackMaxKeys = prevKeys;
+          if (prevKeys > cold.internalSlackMaxKeys)
+            cold.internalSlackMaxKeys = prevKeys;
         }
       }
-      if (minCapacity > rare.internalSlackMaxKeys)
-        rare.internalSlackMaxKeys = minCapacity;
-      const remaining = rare.internalSlackCount - 1;
-      rare.internalSlackCount = remaining;
+      if (minCapacity > cold.internalSlackMaxKeys)
+        cold.internalSlackMaxKeys = minCapacity;
+      const remaining = cold.internalSlackCount - 1;
+      cold.internalSlackCount = remaining;
       if (remaining <= 0) {
-        rare.internalSlackSample = undefined;
+        cold.internalSlackSample = undefined;
         const treeKeys = maxChildShapeKeys<ScriptPropertyKey, unknown>(
-          rare.internalChildShape,
+          proto.internalRareSlots?.internalChildShape,
         );
         const maxKeys =
-          treeKeys > rare.internalSlackMaxKeys
+          treeKeys > cold.internalSlackMaxKeys
             ? treeKeys
-            : rare.internalSlackMaxKeys;
+            : cold.internalSlackMaxKeys;
         const cap = maxKeys > 8 ? 8 : maxKeys;
-        rare.internalSettledCapacity = cap;
+        cold.internalSettledCapacity = cap;
         if (cap === 0)
           return allocOrdinaryObject0(
             prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
@@ -316,7 +317,7 @@ export function createPrototypeInstance(
       }
     }
   } else if (proto !== realm.objectPrototype) {
-    const created = ensureRareSlots<ScriptPropertyKey, unknown>(proto);
+    const created = ensureColdSlots<ScriptPropertyKey, unknown>(proto);
     created.internalSlackCount = 7;
     if (minCapacity > 0) created.internalSlackMaxKeys = minCapacity;
   }
@@ -339,13 +340,13 @@ export function createPrototypeInstance(
     internalValue6: undefined,
     internalValue7: undefined,
   };
-  const rareAfter = proto.internalRareSlots;
+  const coldAfter = proto.internalRareSlots?.internalColdSlots;
   if (
-    rareAfter !== undefined &&
-    rareAfter.internalSettledCapacity < 0 &&
+    coldAfter !== undefined &&
+    coldAfter.internalSettledCapacity < 0 &&
     proto !== realm.objectPrototype
   )
-    rareAfter.internalSlackSample = instance;
+    coldAfter.internalSlackSample = instance;
   return instance;
 }
 export function createSourceInstance(

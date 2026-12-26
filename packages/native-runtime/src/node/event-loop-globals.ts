@@ -20,6 +20,7 @@ import {
   createObject,
   createRuntimeError,
   enqueueScriptJob,
+  ensureColdSlots,
   ensureRareSlots,
   getProperty,
   isArrayValue,
@@ -269,13 +270,13 @@ export function installNodeEventLoopGlobals(
     object.internalFlags =
       (object.internalFlags & timerFlagMask) |
       (timerTagOverflow << timerTagShift);
-    ensureRareSlots<ScriptPropertyKey, unknown>(object).internalTimerId = value;
+    ensureColdSlots<ScriptPropertyKey, unknown>(object).internalTimerId = value;
   }
   function rawTimerSlot(object: ScriptObject): number {
     const tag = object.internalFlags >> timerTagShift;
     if (tag !== timerTagOverflow) return tag;
-    const rare = object.internalRareSlots;
-    return rare === undefined ? 0 : rare.internalTimerId;
+    const cold = object.internalRareSlots?.internalColdSlots;
+    return cold === undefined ? 0 : cold.internalTimerId;
   }
   function activeSlotOf(object: ScriptObject): number {
     const slot = rawTimerSlot(object);
@@ -286,18 +287,19 @@ export function installNodeEventLoopGlobals(
     return 0;
   }
   function isUnreffed(object: ScriptObject): boolean {
-    const fired = object.internalRareSlots?.internalFiredTimer;
+    const fired =
+      object.internalRareSlots?.internalColdSlots?.internalFiredTimer;
     return fired !== undefined && fired.unreffed;
   }
   function setUnreffed(object: ScriptObject, unreffed: boolean): void {
-    const rare = ensureRareSlots<ScriptPropertyKey, unknown>(object);
-    const existing = rare.internalFiredTimer;
+    const cold = ensureColdSlots<ScriptPropertyKey, unknown>(object);
+    const existing = cold.internalFiredTimer;
     if (existing !== undefined) {
       existing.unreffed = unreffed;
       return;
     }
     if (!unreffed) return;
-    rare.internalFiredTimer = {
+    cold.internalFiredTimer = {
       fn: undefined,
       delay: 0,
       parameters: emptyArgs,
@@ -609,9 +611,9 @@ export function installNodeEventLoopGlobals(
     context: AsyncContextCell,
     referenced: boolean,
   ): void {
-    const rare = ensureRareSlots<ScriptPropertyKey, unknown>(handle);
+    const cold = ensureColdSlots<ScriptPropertyKey, unknown>(handle);
     const storedCtx = context === defaultContext ? undefined : context;
-    const existing = rare.internalFiredTimer;
+    const existing = cold.internalFiredTimer;
     if (existing !== undefined) {
       existing.fn = fn;
       existing.delay = delay;
@@ -620,7 +622,7 @@ export function installNodeEventLoopGlobals(
       existing.unreffed = !referenced;
       return;
     }
-    rare.internalFiredTimer = {
+    cold.internalFiredTimer = {
       fn,
       delay,
       parameters,
@@ -795,13 +797,15 @@ export function installNodeEventLoopGlobals(
       return;
     }
     if (!immediate && rawTimerSlot(object) < 0) {
-      const fired = object.internalRareSlots?.internalFiredTimer;
+      const fired =
+        object.internalRareSlots?.internalColdSlots?.internalFiredTimer;
       if (fired !== undefined) fired.fn = undefined;
     }
   }
 
   function rearmFiredTimeout(object: ScriptObject, id: number): void {
-    const fired = object.internalRareSlots?.internalFiredTimer;
+    const fired =
+      object.internalRareSlots?.internalColdSlots?.internalFiredTimer;
     if (fired === undefined || fired.fn === undefined) return;
     const fn = fired.fn;
     const delay = fired.delay;

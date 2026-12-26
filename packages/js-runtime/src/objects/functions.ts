@@ -34,10 +34,14 @@ import {
   createObject,
   createCallableObject,
   createConstructorObject,
+  createShapedSourceFunction,
+  createSizedSourceFunction,
+  ensureColdSlots,
   ensureExoticSlots,
   ensureRareSlots,
   getProperty,
   hasPrototype,
+  objectFlagDictionary,
   type ObjectCall,
   type ObjectScriptCall,
   type ObjectCallDispatch,
@@ -383,14 +387,16 @@ export function createRegisterSourceFunction(
               exitSourceCall(agent, depth);
             }
           };
-    fn = createCallableObject<ScriptPropertyKey, unknown>(
-      realm.functionPrototype,
+    fn = allocateNonConstructibleFunction(
+      realm,
+      name,
+      length,
       invoke,
       context,
+      hooks,
     );
     if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
     identity.value = fn;
-    functionMetadata(fn, name, length, hooks);
   } else {
     fn = createSourceFunction(
       (receiver, args, callee, newTarget): unknown =>
@@ -649,6 +655,43 @@ export function createTailSourceFunction(
   );
 }
 
+function allocateNonConstructibleFunction(
+  realm: ErrorRealm,
+  name: string,
+  length: number,
+  invoke: ObjectCall<unknown>,
+  context: ObjectExecutionContext<unknown>,
+  hooks: ObjectHooks<unknown>,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const shape = realm.builtinFunctionShape;
+  if (shape !== undefined) {
+    return createShapedSourceFunction(
+      shape,
+      realm.functionPrototype,
+      realm.builtinFunctionFlags,
+      length,
+      name,
+      invoke,
+      context,
+    );
+  }
+  const fn = createSizedSourceFunction(
+    realm.functionPrototype,
+    2,
+    invoke,
+    context,
+  );
+  functionMetadata(fn, name, length, hooks);
+  if (
+    (fn.internalFlags & objectFlagDictionary) === 0 &&
+    fn.internalShape !== undefined
+  ) {
+    realm.builtinFunctionShape = fn.internalShape;
+    realm.builtinFunctionFlags = fn.internalFlags;
+  }
+  return fn;
+}
+
 function sourceFunction(
   implementation: SourceFunctionCall,
   constructible: boolean,
@@ -665,6 +708,37 @@ function sourceFunction(
   const identity: { value: unknown } = { value: undefined };
   const context = createSourceExecutionContext(realm, name, false);
   const metadata = tailCalls ? createFunctionRealmContext(realm) : context;
+  if (!constructible && !tailCalls && callerPolicy !== "legacy") {
+    const invoke: ObjectCall<unknown> =
+      callerPolicy === "none"
+        ? (receiver, args): unknown =>
+            implementation(receiver, args, identity.value, undefined)
+        : (receiver, args): unknown => {
+            const agent = realm.agent;
+            const callee = identity.value;
+            const depth = enterSourceCall(
+              agent,
+              callerPolicy === "opaque" ? undefined : callee,
+              undefined,
+            );
+            try {
+              return implementation(receiver, args, callee, undefined);
+            } finally {
+              exitSourceCall(agent, depth);
+            }
+          };
+    const fn = allocateNonConstructibleFunction(
+      realm,
+      name,
+      length,
+      invoke,
+      metadata,
+      hooks,
+    );
+    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
+    identity.value = fn;
+    return fn;
+  }
   function createFunctionObject(): OrdinaryObject<ScriptPropertyKey, unknown> {
     if (!constructible && !tailCalls) {
       const invoke: ObjectCall<unknown> =
@@ -750,7 +824,7 @@ function sourceFunction(
           metadata,
         );
     if (tailCalls)
-      ensureRareSlots<ScriptPropertyKey, unknown>(
+      ensureColdSlots<ScriptPropertyKey, unknown>(
         created,
       ).internalTailDispatch = (receiver, args) =>
         runSourceTailCallStep(
@@ -867,7 +941,7 @@ export function ordinaryHasInstance(
   if (fn === undefined || fn.internalRareSlots?.internalCall === undefined)
     return { error: "none", value: false };
   const rare = fn.internalRareSlots;
-  const boundTarget = rare === undefined ? undefined : rare.internalBoundTarget;
+  const boundTarget = rare?.internalColdSlots?.internalBoundTarget;
   if (boundTarget !== undefined)
     return instanceOfValue(value, boundTarget, hooks, realm, nativePrototype);
   const object = viewObjectValue(value, realm.objectPrototype);

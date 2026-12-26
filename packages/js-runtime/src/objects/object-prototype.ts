@@ -48,7 +48,7 @@ function defaultObjectTag(
 ): string {
   if (isArrayValue(object, realm)) return "Array";
   const rare = object.internalRareSlots;
-  if (rare !== undefined && rare.internalArgumentsData) return "Arguments";
+  if (rare?.internalColdSlots?.internalArgumentsData) return "Arguments";
   if (object.internalRareSlots?.internalCall !== undefined) return "Function";
   if (exoticSlots(object).internalErrorData) return "Error";
   if (exoticSlots(object).internalRegExpData !== undefined) return "RegExp";
