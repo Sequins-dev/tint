@@ -480,6 +480,9 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SELECTION: ${{ inputs.test262_selection || '.' }}
           TINT_TEST262_LINKING: units
+          # Cached service images need a frozen toolchain, which this
+          # checkout is not.
+          TINT_TEST262_NATIVE_SERVICES: monolithic
           TINT_TEST262_MODULES: "1"
         run: |
           mkdir -p .tint-bootstrap/daily-reports
