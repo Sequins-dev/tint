@@ -602,6 +602,7 @@
       "packages/js-engine/test/global-identifier-cache.test.ts",
       "packages/js-engine/test/identifier-read.test.ts",
       "packages/js-engine/test/inline-method-lowering.test.ts",
+      "packages/js-engine/test/local-closures.test.ts",
       "packages/js-engine/test/lowering.test.ts",
       "packages/js-engine/test/promise-keyed-lowering.test.ts",
       "packages/js-engine/test/property-access-lowering.test.ts",

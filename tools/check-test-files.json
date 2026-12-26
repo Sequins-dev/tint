@@ -892,7 +892,8 @@
     "tools/worker-typed-shared.test.ts",
     "tools/workspace-sources.test.ts",
     "packages/ir/test/optimization-loop-nests.test.ts",
-    "packages/ir/test/optimization-loop-nests-full.test.ts"
+    "packages/ir/test/optimization-loop-nests-full.test.ts",
+    "packages/js-engine/test/local-closures.test.ts"
   ],
   "memory": [
     "packages/codegen/test/scalar-compact-forms.test.ts",
