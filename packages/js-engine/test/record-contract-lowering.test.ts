@@ -275,7 +275,6 @@ test("createGeneralLowering enforces contracts without sourceValidated for annot
     bindings.map(({ imported }) => imported),
   );
   assert.ok(imports?.includes("projectPropertyContract"));
-  assert.ok(imports?.includes("createCheckedSourceFunction"));
 
   // Pure untyped module with direct eval MUST still lower cleanly.
   const untypedRes = gen.lower({
@@ -732,4 +731,36 @@ test("annotated parameters and locals use slots, not environment records", () =>
   assert.equal(count("checkPrimitiveContract"), 6);
   // p, q and a.
   assert.equal(count("projectPropertyContract"), 3);
+});
+
+test("every way to write a function checks its declared result in place", () => {
+  for (const source of [
+    "export function f(o): number { return o.x; }",
+    "export const f = (o): number => o.x;",
+    "export const f = function (o): number { return o.x; };",
+    "export const f = { m(o): number { return o.x; } };",
+    "export const f = { get m(): number { return globalThis.x; } };",
+    "export class F { m(o): number { return o.x; } }",
+    "export class F { static m(o): number { return o.x; } }",
+    "export class F { get m(): number { return this.x; } }",
+    "export class F { #m(o): number { return o.x; } }",
+  ])
+    assert.ok(runtimeCalls(source).includes("checkPrimitiveContract"), source);
+  for (const source of [
+    "interface P { x: number } export function f(o): P { return o; }",
+    "interface P { x: number } export const f = { m(o): P { return o; } };",
+    "interface P { x: number } export class F { m(o): P { return o; } }",
+  ])
+    assert.ok(runtimeCalls(source).includes("projectPropertyContract"), source);
+});
+
+test("class methods use slots, not environment records", () => {
+  const calls = runtimeCalls(
+    "export class C { m(a, b) { const c = a + b; let d = c; d = d + 1; return d; } get v() { const w = 1; return w; } #p(x) { let y = x; return y; } static s(z) { return z; } }",
+  );
+  // The only one publishes the exported class.
+  assert.deepEqual(
+    calls.filter((name) => /Binding|Environment/.test(name)),
+    ["initializeBinding"],
+  );
 });

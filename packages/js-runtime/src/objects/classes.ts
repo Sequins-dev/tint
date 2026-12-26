@@ -82,26 +82,6 @@ export interface ClassField {
 
 export type ClassPrivateMethod = PrivateMethod<unknown>;
 
-export function checkClassMethodResult(
-  implementation: ObjectCall<unknown>,
-  realm: ErrorRealm,
-  allowed: number,
-  schema?: ObjectShapeContract,
-): ObjectCall<unknown> {
-  if (schema !== undefined) {
-    const activeSchema: ObjectShapeContract = schema;
-    return (receiver: unknown, args: readonly unknown[]): unknown =>
-      projectPropertyContract(
-        implementation(receiver, args),
-        activeSchema,
-        realm,
-        false,
-      );
-  }
-  return (receiver: unknown, args: readonly unknown[]): unknown =>
-    checkPrimitiveContract(realm, implementation(receiver, args), allowed);
-}
-
 /** Auto-accessor closures share an anonymous private backing field. Public
  * accessors are installed at definition time; private pairs are installed by
  * InitializeInstanceElements before the backing field is initialized. */
@@ -674,7 +654,6 @@ export function defineClassMethodValue(
     throw createRuntimeError(realm, "type");
 }
 
-/** Specify just one accessor half so repeated getter/setter definitions merge. */
 export function defineClassAccessor(
   target: OrdinaryObject<ScriptPropertyKey, unknown>,
   name: ScriptPropertyKey,
@@ -694,6 +673,19 @@ export function defineClassAccessor(
     hooks,
     source,
   );
+  defineClassAccessorValue(target, name, setter, accessor, realm, hooks);
+}
+
+/** Install an already-created getter or setter. Specifying just one accessor
+ * half makes repeated getter/setter definitions merge. */
+export function defineClassAccessorValue(
+  target: OrdinaryObject<ScriptPropertyKey, unknown>,
+  name: ScriptPropertyKey,
+  setter: boolean,
+  accessor: OrdinaryObject<ScriptPropertyKey, unknown>,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+): void {
   if (
     defineOwnProperty<ScriptPropertyKey, unknown>(
       target,

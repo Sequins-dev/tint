@@ -58,23 +58,23 @@ test("module lowering preserves its caller-policy shape through nested async bod
   const cases = [
     [
       "export let x=1; export function f(){return x;}",
-      "cb25e4c505397eb0a65207e4bb9f821bb5803a902bd520291af11d27a5b41fcc",
+      "e541f790cf6532d673eda9fe785ebeea43464d2a3944294de3dd534bb098ac37",
     ],
     [
       "export async function f(){return await 1;}",
-      "48dccb0e983a586fe575ffd6603b3acd3aef92fb36a371d857e0ba8f5b7c7977",
+      "35850a9cae25ff7e9ae6018205adcb2a7f56fc4cb6a5c5822b527408d41a7b1b",
     ],
     [
       'export const C=class {["x"](){return 1;}};',
-      "83901519851f12a0884f99299753b78be6b6994f8bd1cb5b4a67897a12ffe5bf",
+      "2368e16b38f5bc890d1b9d4ba6123e41b40e01b74130244410d46a0f96a94ec8",
     ],
     [
       "using resource=x; export let y=2;",
-      "6ea90c2817d89c0893ec5c6daed74bb047168d5792fbafeb614d2d046fa053af",
+      "4b36c41eaaf12c56a4f3b4c853a46421805e89149ae7f4d7c11a9bfd791c5293",
     ],
     [
       'export function f(){return import("./m.js");}',
-      "39e59bdc78c6299294d9aab8e3934fa3910fad678bc8306a43763a7b54e040ad",
+      "7bcbdf377716f5028802a58444a8198a512744615b91c32ec221aefd977f7a43",
     ],
   ] as const;
   for (const [source, sha256] of cases) {

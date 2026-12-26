@@ -3076,6 +3076,54 @@ class C {
     return n * 2;
   }
 }
+class Box {
+  x: any;
+  constructor(x: any) {
+    this.x = x;
+  }
+  number(): number {
+    return this.x;
+  }
+  self(): Box {
+    return this.x;
+  }
+  get value(): number {
+    return this.x;
+  }
+  static make(x: any): Box {
+    return x;
+  }
+  #hidden(): number {
+    return this.x;
+  }
+  hidden() {
+    return this.#hidden();
+  }
+}
+const shorthand = {
+  read(o): number {
+    return o.x;
+  },
+  point(o): Point {
+    return o;
+  },
+  get text(): string {
+    return bad.x === "no" ? bad : "";
+  },
+};
+function resultOf(o): number {
+  return o.x;
+}
+function pointOf(o): Point {
+  return o;
+}
+function finallyPoint(o): Point {
+  try {
+    return o;
+  } finally {
+    o.seen = true;
+  }
+}
 async function asyncFn(p: Point, v: any) {
   const a: number = await v;
   return a + p.x;
@@ -3179,6 +3227,23 @@ for (let round = 0; round < 2; round++) {
     g.next(1);
     return g.next().value;
   });
+  accepts("result+", "1", () => resultOf(good));
+  rejects("result-", () => resultOf(bad));
+  rejects("resultPoint-", () => pointOf(bad));
+  accepts("resultPoint+", "1", () => pointOf(good).x);
+  rejects("resultFinally-", () => finallyPoint(bad));
+  accepts("shorthand+", "1", () => shorthand.read(good));
+  rejects("shorthand-", () => shorthand.read(bad));
+  rejects("shorthandPoint-", () => shorthand.point(bad));
+  rejects("shorthandGetter-", () => shorthand.text);
+  accepts("box+", "3", () => new Box(3).number());
+  rejects("box-", () => new Box("no").number());
+  rejects("boxSelf-", () => new Box(3).self());
+  accepts("boxSelf+", "4", () => new Box(new Box(4)).self().x);
+  rejects("boxGetter-", () => new Box("no").value);
+  rejects("boxStatic-", () => Box.make(3));
+  rejects("boxPrivate-", () => new Box("no").hidden());
+  accepts("boxPrivate+", "5", () => new Box(5).hidden());
 }
 async function checkAsync(): Promise<void> {
   const accepted = await asyncFn(good, 1);

@@ -152,7 +152,6 @@ export function scriptRuntimeImports(
         "createBaseClass",
         "createDerivedClass",
         "classHeritage",
-        "createClassMethod",
         ...(usesAutoAccessors ? ["prepareClassAutoAccessor"] : []),
         ...(usesDecorators
           ? [
@@ -166,9 +165,8 @@ export function scriptRuntimeImports(
             ]
           : []),
         "initializeClassPrivateMethods",
-        "defineClassMethod",
         "defineClassMethodValue",
-        "defineClassAccessor",
+        "defineClassAccessorValue",
         "initializeClassFields",
         "viewObjectValue",
         "isOrdinaryObject",
@@ -306,8 +304,6 @@ export function scriptRuntimeImports(
               "checkPrimitiveContract",
               "checkPrimitiveRestArguments",
               "projectPropertyContract",
-              "createCheckedSourceFunction",
-              "checkClassMethodResult",
               "attachClassMethodContract",
               "findClassMethodContract",
               "callWithClassMethodContract",

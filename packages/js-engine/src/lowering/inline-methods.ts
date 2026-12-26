@@ -728,6 +728,17 @@ function collectBindingNames(
   if (binding.rest !== undefined) collectBindingNames(binding.rest, target);
 }
 
+/** Whether a declared result type restricts what a function may return. */
+function checksResult(type: TypeNode | undefined): boolean {
+  return (
+    type !== undefined &&
+    !(
+      type.kind === "named" &&
+      (type.name === "any" || type.name === "unknown" || type.name === "void")
+    )
+  );
+}
+
 function simpleParameterNames(
   parameters: readonly Parameter[],
 ): readonly string[] | undefined {
@@ -2188,6 +2199,7 @@ export function collectInlineCandidates(
   function tryRegisterFunction(
     spanStart: number,
     parameters: readonly Parameter[],
+    returnType: TypeNode | undefined,
     body: BlockStatement,
     fnStrict: boolean,
     asyncFlag: boolean | undefined,
@@ -2197,6 +2209,8 @@ export function collectInlineCandidates(
     const existing = bySpan.get(spanStart);
     if (existing !== undefined) return existing;
     if (asyncFlag || generatorFlag) return undefined;
+    // Like a parameter's, a declared result type is checked by the call.
+    if (checksResult(returnType)) return undefined;
     const paramNames = simpleParameterNames(parameters);
     if (paramNames === undefined) return undefined;
     let committed: boolean = false;
@@ -2315,6 +2329,7 @@ export function collectInlineCandidates(
                 const cand = tryRegisterFunction(
                   el.start,
                   el.parameters,
+                  el.returnType,
                   elBody,
                   true,
                   el.async,
@@ -2409,6 +2424,7 @@ export function collectInlineCandidates(
               const cand = tryRegisterFunction(
                 rhs.start,
                 rhs.parameters,
+                rhs.returnType,
                 rhs.body,
                 rhs.strict ?? strictMode,
                 rhs.async,
@@ -2479,6 +2495,7 @@ export function collectInlineCandidates(
                         const cand = tryRegisterFunction(
                           val.start,
                           val.parameters,
+                          val.returnType,
                           val.body,
                           val.strict ?? strictMode,
                           val.async,
@@ -2519,6 +2536,7 @@ export function collectInlineCandidates(
                 const cand = tryRegisterFunction(
                   val.start,
                   val.parameters,
+                  val.returnType,
                   val.body,
                   val.strict ?? strictMode,
                   val.async,
@@ -2784,6 +2802,7 @@ export function collectInlineCandidates(
       const cand = tryRegisterFunction(
         stmt.start,
         stmt.parameters,
+        stmt.returnType,
         fnBody,
         stmt.strict ?? moduleStrict,
         stmt.async,
