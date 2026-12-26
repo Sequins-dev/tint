@@ -313,7 +313,9 @@ function flush(
   for (const remark of pending) if (remark !== undefined) sink(remark);
 }
 
-function hoistedRecordReadsKept(
+/** recordReadsKept for a rewrite that removed `droppedRecordReads` and added
+ * `addedRecordReads`, which must be proven. */
+export function hoistedRecordReadsKept(
   before: FunctionIR,
   after: FunctionIR,
   droppedRecordReads: ReadonlySet<number>,

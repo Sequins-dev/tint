@@ -228,14 +228,18 @@
     "packages/ir/test/optimization-coalesce.test.ts",
     "packages/ir/test/optimization-constants.test.ts",
     "packages/ir/test/optimization-control-flow.test.ts",
+    "packages/ir/test/optimization-dead-stores.test.ts",
     "packages/ir/test/optimization-divisor-versions.test.ts",
     "packages/ir/test/optimization-element-cache.test.ts",
     "packages/ir/test/optimization-forward-loads.test.ts",
+    "packages/ir/test/optimization-general-loops.test.ts",
     "packages/ir/test/optimization-general-numbers.test.ts",
     "packages/ir/test/optimization-index.test.ts",
     "packages/ir/test/optimization-inline.test.ts",
     "packages/ir/test/optimization-licm.test.ts",
     "packages/ir/test/optimization-list-vectors.test.ts",
+    "packages/ir/test/optimization-loop-locals.test.ts",
+    "packages/ir/test/optimization-loop-peeling.test.ts",
     "packages/ir/test/optimization-number-list-loops.test.ts",
     "packages/ir/test/optimization-property-cache.test.ts",
     "packages/ir/test/optimization-reachability.test.ts",
@@ -331,6 +335,7 @@
     "packages/js-engine/test/regexp-literal-eval-differential.test.ts",
     "packages/js-engine/test/runtime-imports.test.ts",
     "packages/js-engine/test/runtime-surface.test.ts",
+    "packages/js-engine/test/scalar-object-calls.test.ts",
     "packages/js-engine/test/script-evaluation.test.ts",
     "packages/js-engine/test/tail-call-lowering.test.ts",
     "packages/js-engine/test/tail-position.test.ts",
@@ -885,7 +890,9 @@
     "tools/worker-transfer-stress.test.ts",
     "tools/worker-typed-entry.test.ts",
     "tools/worker-typed-shared.test.ts",
-    "tools/workspace-sources.test.ts"
+    "tools/workspace-sources.test.ts",
+    "packages/ir/test/optimization-loop-nests.test.ts",
+    "packages/ir/test/optimization-loop-nests-full.test.ts"
   ],
   "memory": [
     "packages/codegen/test/scalar-compact-forms.test.ts",
@@ -1045,7 +1052,6 @@
     "tools/node-fs-sync.test.ts",
     "tools/node-child-process-parity.test.ts",
     "tools/node-process-tty-runtime.test.ts",
-
     "tools/node-readline-runtime.test.ts",
     "tools/node-sqlite-runtime.test.ts",
     "tools/node-sqlite-surface.test.ts",
@@ -1059,7 +1065,6 @@
     "tools/node-web-network.test.ts",
     "tools/node-web-apis-parity-and-perf.test.ts",
     "tools/node-websocket.test.ts",
-
     "tools/node-vm-runtime.test.ts",
     "tools/node-url-path-util-parity.test.ts",
     "tools/node-util-assert-codecs.test.ts",

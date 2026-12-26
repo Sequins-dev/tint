@@ -1,4 +1,5 @@
 import {
+  instructionResult,
   analyzeLiveSlotRows,
   analyzeLiveSlotRowsPrecisely,
   analyzeLiveSlots,
@@ -19,6 +20,9 @@ export interface SlotHomes {
   /** Per slot: an FP register (`floatBase..floatBase + floatRegisters - 1`),
    * `32 + a GP register`, or `0`. */
   readonly registers: Uint8Array;
+  /** Per general slot homed in a register pair: `32 + the GP register` of its
+   * payload word (`registers` holds its tag word's); `0` for other slots. */
+  readonly payloads: Uint8Array;
   /** FP homes are `floatBase..floatBase + floatCount - 1`. */
   readonly floatCount: number;
   /** GP registers holding word and reference slots. */
@@ -69,6 +73,10 @@ export interface SlotHomeOptions {
   /** When false, reference slots live across any collecting instruction are
    * disqualified rather than tracked in stack maps (default: true). */
   readonly allowSafepointReferences?: boolean | undefined;
+  /** Home general slots that loops access in GP register pairs. Such a slot
+   * is never live while an instruction collects, so no stack map lists it.
+   * Requires `references` for its `collects` (default: false). */
+  readonly generalPairs?: boolean | undefined;
   /** Minimum weighted access count strictly exceeded to take a GP home (default: 1). */
   readonly minWordWeight?: number | undefined;
   /** Minimum weighted access count strictly exceeded to take a float home (default: 1). */
@@ -331,6 +339,11 @@ export function planSlotHomes(
       homeable.push(slot);
   }
   for (const slot of candidates) if (slot !== undefined) homeable.push(slot);
+  const generals =
+    options?.generalPairs === true && collects !== undefined
+      ? pairCandidates(collects)
+      : [];
+  for (const slot of generals) if (slot !== undefined) homeable.push(slot);
   const allLive =
     homeable.length === 0
       ? undefined
@@ -364,6 +377,58 @@ export function planSlotHomes(
     // Per block, per collecting instruction: candidates live after it.
     afterSets: (number[] | undefined)[][] = [];
   for (const slot of candidates) if (slot !== undefined) candidate[slot] = 1;
+  /** General slots a loop's hot blocks access whose values only move through
+   * the register-aware emitter: calls take their operands' frame addresses,
+   * and collecting instructions their stack-mapped words. */
+  function pairCandidates(collects: (op: Instruction) => boolean): number[] {
+    const hot = new Uint8Array(count),
+      rejected = new Uint8Array(count),
+      parameters = new Uint8Array(count);
+    for (const slot of fn.parameters)
+      if (slot !== undefined) parameters[slot] = 1;
+    // Block-local values: the slot each was loaded from, and the values no
+    // pair may supply.
+    const loaded = new Map<number, number>(),
+      framed = new Set<number>();
+    const reject = (id: number): void => {
+      const slot = loaded.get(id);
+      if (slot !== undefined) rejected[slot] = 1;
+    };
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "slot home block invariant";
+      const inner = (depth[block.id] ?? 0) > 0 && coldInLoop[block.id] !== 1;
+      loaded.clear();
+      framed.clear();
+      for (const op of block.instructions) {
+        if (op === undefined) throw "slot home instruction invariant";
+        if (op.kind === "load") {
+          if (fn.slots[op.slot] !== "general") continue;
+          loaded.set(op.id, op.slot);
+          if (inner) hot[op.slot] = 1;
+        } else if (op.kind === "store") {
+          if (fn.slots[op.slot] !== "general") continue;
+          if (framed.has(op.value)) rejected[op.slot] = 1;
+          if (inner) hot[op.slot] = 1;
+        } else if (isCallLike(op) || collects(op)) {
+          visitInstructionOperands(op, reject);
+          const result = instructionResult(op);
+          if (result !== undefined) framed.add(result);
+        }
+      }
+    }
+    const slots: number[] = [];
+    for (let slot = 0; slot < count; slot++)
+      if (
+        hot[slot] === 1 &&
+        rejected[slot] !== 1 &&
+        parameters[slot] !== 1 &&
+        escaped[slot] !== 1 &&
+        handlerSlot[slot] !== 1 &&
+        fn.receiverSlot !== slot
+      )
+        slots.push(slot);
+    return slots;
+  }
   /** Enters the slots of `tracked` live into `block` (all but `skipped`);
    * with `protectedIn`, stamps every live slot there. Returns the number of
    * live slots, `skipped` included (the list form's length). */
@@ -711,13 +776,81 @@ export function planSlotHomes(
       }
     }
   }
+  const paired = new Uint8Array(count);
+  if (generals.length > 0 && allLive !== undefined && collects !== undefined) {
+    for (const slot of generals) if (slot !== undefined) paired[slot] = 1;
+    if (!rejectCollected(allLive, paired, collects)) paired.fill(0);
+  }
+  /** Clears the slots of `tracked` that are live while an instruction
+   * collects or into an exception handler; false when out of budget. */
+  function rejectCollected(
+    live: LiveIn,
+    tracked: Uint8Array,
+    collects: (op: Instruction) => boolean,
+  ): boolean {
+    const loaded = new Map<number, number>();
+    const use = (id: number): void => {
+      const slot = loaded.get(id);
+      if (slot !== undefined) enter(slot, tracked);
+    };
+    const reject = (): void => {
+      for (const slot of members) if (slot !== undefined) tracked[slot] = 0;
+      clearMembers();
+    };
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "slot home block invariant";
+      loaded.clear();
+      for (const op of block.instructions) {
+        if (op === undefined) throw "slot home instruction invariant";
+        if (op.kind === "load" && tracked[op.slot] === 1)
+          loaded.set(op.id, op.slot);
+      }
+      clearMembers();
+      if (block.exception !== undefined) {
+        work += enterLiveIn(
+          live,
+          block.exception.target,
+          -1,
+          tracked,
+          undefined,
+          0,
+        );
+        reject();
+      }
+      const t = block.terminator;
+      if (t.kind === "jump")
+        work += enterLiveIn(live, t.target, -1, tracked, undefined, 0);
+      else if (
+        t.kind === "branch" ||
+        t.kind === "record" ||
+        t.kind === "record-cell" ||
+        t.kind === "cell"
+      ) {
+        work += enterLiveIn(live, t.consequent, -1, tracked, undefined, 0);
+        work += enterLiveIn(live, t.alternate, -1, tracked, undefined, 0);
+        if (t.kind !== "branch") enter(t.slot, tracked);
+      }
+      visitTerminatorOperands(t, use);
+      for (let index = block.instructions.length - 1; index >= 0; index--) {
+        const op = block.instructions[index];
+        if (op === undefined) throw "slot home instruction invariant";
+        if (++work > maxWork) return false;
+        if (collects(op)) reject();
+        visitInstructionOperands(op, use);
+        if (op.kind === "store") leave(op.slot);
+        else if (op.kind === "load") enter(op.slot, tracked);
+      }
+    }
+    return true;
+  }
   // Group key: shared group, or a private key per slot.
   const groupCount = count + 1,
     key = (slot: number): number => {
       const group = groups === undefined ? 0 : (groups[slot] ?? 0);
       return group !== 0 ? group : groupCount + slot;
     };
-  // Class per group: 1 float, 2 word, 4 reference, 3 mixed or ineligible.
+  // Class per group: 1 float, 2 word, 4 reference, 5 general pair, 3 mixed or
+  // ineligible.
   const classes = new Map<number, number>(),
     totals = new Map<number, number>();
   const referenceCandidate = new Uint8Array(count),
@@ -746,9 +879,11 @@ export function planSlotHomes(
             ? 1
             : referenceCandidate[slot] === 1
               ? 4
-              : eligible !== undefined && eligible(slot)
-                ? 3
-                : 0;
+              : paired[slot] === 1
+                ? 5
+                : eligible !== undefined && eligible(slot)
+                  ? 3
+                  : 0;
     slotKinds[slot] = kind;
     if (kind === 0) continue;
     const previous = classes.get(group);
@@ -758,12 +893,17 @@ export function planSlotHomes(
   // Rank each register class; one access alone does not pay for a save.
   const floats: number[] = [],
     gpGroups: number[] = [];
+  // Register indices the groups may need: a pair takes two adjacent ones,
+  // the first even, which can leave one index unused.
+  let gpDemand = 0;
   for (const [group, kind] of classes) {
     const total = totals.get(group) ?? 0;
     if (kind === 1) {
       if (total > minFloatWeight) floats.push(group);
-    } else if (kind === 2 || kind === 4) {
-      if (total > minWordWeight) gpGroups.push(group);
+    } else if (kind === 2 || kind === 4 || kind === 5) {
+      if (total <= minWordWeight) continue;
+      gpGroups.push(group);
+      gpDemand += kind === 5 ? 3 : 1;
     }
   }
   const byWeight = (a: number, b: number): number =>
@@ -778,7 +918,7 @@ export function planSlotHomes(
       floatRegisterCount > 0 && floats.length > floatRegisterCount
         ? (floatRanked + 31) >>> 5
         : 0,
-    gpRow = gpGroups.length > words.length ? (gpRanked + 31) >>> 5 : 0;
+    gpRow = gpDemand > words.length ? (gpRanked + 31) >>> 5 : 0;
   /** Fills the interference matrices of the ranked groups (rank + 1 per
    * group key in `rankOf`); false when the work budget runs out. */
   function buildInterference(
@@ -807,7 +947,7 @@ export function planSlotHomes(
       }
     for (let slot = 0; slot < count; slot++) {
       const kind = slotKinds[slot] ?? 0;
-      if ((kind === 1 || kind === 2 || kind === 4) && rankOf[key(slot)] !== 0)
+      if (kind !== 0 && kind !== 3 && rankOf[key(slot)] !== 0)
         tracked[slot] = 1;
     }
     function interfere(a: number, b: number): void {
@@ -860,6 +1000,30 @@ export function planSlotHomes(
       const slot = loaded.get(id);
       if (slot !== undefined) enter(slot, tracked);
     };
+    /** A pair's words are written one at a time, and the instruction whose
+     * result the store at `index` keeps may write them itself. No slot read
+     * from there on may share a register with only part of the pair. */
+    function separatePair(
+      instructions: readonly Instruction[],
+      index: number,
+      stored: number,
+      slot: number,
+    ): boolean {
+      const read = (id: number): void => {
+        const source = loaded.get(id);
+        if (source !== undefined && source !== slot) interfere(slot, source);
+      };
+      for (let at = index - 1; at >= 0; at--) {
+        const op = instructions[at];
+        if (op === undefined) throw "slot home instruction invariant";
+        if (++work > maxWork) return false;
+        visitInstructionOperands(op, read);
+        if (op.kind === "store" && op.slot !== slot && tracked[op.slot] === 1)
+          interfere(slot, op.slot);
+        if (instructionResult(op) === stored) break;
+      }
+      return true;
+    }
     for (const block of fn.blocks) {
       if (block === undefined) throw "slot home block invariant";
       if (++work > maxWork) return false;
@@ -897,6 +1061,11 @@ export function planSlotHomes(
       ) {
         if (!written(t.slot)) return false;
         enter(t.slot, tracked);
+        if (slotKinds[t.slot] === 5)
+          visitTerminatorOperands(t, (id) => {
+            const source = loaded.get(id);
+            if (source !== undefined) interfere(t.slot, source);
+          });
       }
       visitTerminatorOperands(t, use);
       for (let index = instructions.length - 1; index >= 0; index--) {
@@ -905,6 +1074,12 @@ export function planSlotHomes(
         if (++work > maxWork) return false;
         if (op.kind === "store") {
           if (!written(op.slot)) return false;
+          if (
+            slotKinds[op.slot] === 5 &&
+            tracked[op.slot] === 1 &&
+            !separatePair(instructions, index, op.value, op.slot)
+          )
+            return false;
           if (protectedIn[op.slot] !== stamp) leave(op.slot);
         }
         visitInstructionOperands(op, use);
@@ -948,7 +1123,10 @@ export function planSlotHomes(
     assigned.set(group, floatBase + home - 1);
     floatCount = Math.max(floatCount, home);
   }
-  const gpHomes = rankedHomes(gpGroups, words.length, gpMatrix, gpRow);
+  const gpPairs = new Uint8Array(gpGroups.length);
+  for (let rank = 0; rank < gpGroups.length; rank++)
+    if (classes.get(gpGroups[rank] ?? -1) === 5) gpPairs[rank] = 1;
+  const gpHomes = rankedHomes(gpGroups, words.length, gpMatrix, gpRow, gpPairs);
   let wordCount = 0;
   for (let rank = 0; rank < gpGroups.length; rank++) {
     const group = gpGroups[rank],
@@ -958,7 +1136,7 @@ export function planSlotHomes(
     const register = words[home - 1];
     if (register === undefined) throw "slot home register invariant";
     assigned.set(group, 32 + register);
-    wordCount = Math.max(wordCount, home);
+    wordCount = Math.max(wordCount, home + (gpPairs[rank] ?? 0));
   }
   const saved: number[] = [];
   for (let index = 0; index < wordCount; index++) {
@@ -967,13 +1145,20 @@ export function planSlotHomes(
     saved.push(register);
   }
   const registers = new Uint8Array(count),
+    payloads = new Uint8Array(count),
     homedReference = new Uint8Array(count);
   for (let slot = 0; slot < count; slot++) {
     const home = assigned.get(key(slot));
     const kind = classes.get(key(slot));
     if (home === undefined || kind === undefined) continue;
-    if (kind === 1 || kind === 2 || kind === 4) registers[slot] = home;
+    if (kind === 3) continue;
+    registers[slot] = home;
     if (kind === 4) homedReference[slot] = 1;
+    if (kind === 5) {
+      const payload = words[words.indexOf(home - 32) + 1];
+      if (payload === undefined) throw "slot home pair invariant";
+      payloads[slot] = 32 + payload;
+    }
   }
   const registerRoots: ((readonly number[] | undefined)[] | undefined)[] = [];
   for (let block = 0; block < afterSets.length; block++) {
@@ -1012,56 +1197,66 @@ export function planSlotHomes(
       entryLive = entry;
     }
   }
-  return { registers, floatCount, saved, registerRoots, shared, entryLive };
+  return {
+    registers,
+    payloads,
+    floatCount,
+    saved,
+    registerRoots,
+    shared,
+    entryLive,
+  };
 }
 /** Registers for groups in rank order: per rank, a register index plus one,
- * or 0. Without an interference matrix (row words per rank), each group
- * takes a register of its own; with one, the first that holds no
- * interfering group. A register taken at index i implies every lower index
- * was taken first, so the indices used form a prefix. */
+ * or 0. A rank in `pairs` takes that index, always even, and the next one.
+ * Without an interference matrix (row words per rank), each group takes
+ * registers of its own; with one, the first that hold no interfering group. */
 function rankedHomes(
   order: readonly number[],
   registers: number,
   matrix: Uint32Array | undefined,
   row: number,
-): Uint8Array {
-  if (registers <= 0) return new Uint8Array(order.length);
-  const bits = matrix;
-  if (bits !== undefined) return firstFit(order, registers, bits, row);
-  const result = new Uint8Array(order.length);
-  for (let rank = 0; rank < order.length && rank < registers; rank++)
-    result[rank] = rank + 1;
-  return result;
-}
-function firstFit(
-  order: readonly number[],
-  registers: number,
-  matrix: Uint32Array,
-  row: number,
+  pairs?: Uint8Array,
 ): Uint8Array {
   const result = new Uint8Array(order.length);
+  if (registers <= 0) return result;
   // Per register: the ranks it holds, as a row of the matrix's width.
-  const held = new Uint32Array(registers * row),
-    ranked = Math.min(order.length, rankedGroupLimit);
-  for (let rank = 0; rank < ranked; rank++) {
+  const width = matrix === undefined ? 0 : row,
+    held = new Uint32Array(registers * width),
+    taken = new Uint8Array(registers),
+    ranked =
+      matrix === undefined
+        ? order.length
+        : Math.min(order.length, rankedGroupLimit);
+  function free(register: number, rank: number): boolean {
+    if (register >= registers) return false;
+    const rows = matrix;
+    if (rows === undefined) return taken[register] !== 1;
     const last = rank >>> 5;
-    for (let register = 0; register < registers; register++) {
-      let free: boolean = true;
-      for (let word = 0; word <= last; word++)
-        if (
-          ((matrix[rank * row + word] ?? 0) &
-            (held[register * row + word] ?? 0)) !==
-          0
-        ) {
-          free = false;
-          break;
-        }
-      if (free) {
-        const at = register * row + last;
-        held[at] = (held[at] ?? 0) | (1 << (rank & 31));
-        result[rank] = register + 1;
-        break;
-      }
+    for (let word = 0; word <= last; word++)
+      if (
+        ((rows[rank * width + word] ?? 0) &
+          (held[register * width + word] ?? 0)) !==
+        0
+      )
+        return false;
+    return true;
+  }
+  function take(register: number, rank: number): void {
+    taken[register] = 1;
+    if (matrix === undefined) return;
+    const at = register * width + (rank >>> 5);
+    held[at] = (held[at] ?? 0) | (1 << (rank & 31));
+  }
+  for (let rank = 0; rank < ranked; rank++) {
+    const pair = pairs !== undefined && pairs[rank] === 1;
+    for (let register = 0; register < registers; register += pair ? 2 : 1) {
+      if (!free(register, rank) || (pair && !free(register + 1, rank)))
+        continue;
+      take(register, rank);
+      if (pair) take(register + 1, rank);
+      result[rank] = register + 1;
+      break;
     }
   }
   return result;

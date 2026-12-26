@@ -176,3 +176,57 @@ for (const [source, printed, completion] of [
     assert.equal(realm.run(source), completion);
     assert.deepEqual(realm.printed, printed);
   });
+
+/** The global `undefined` is immutable, so unshadowed reads are constants. */
+test("global undefined reads lower to the constant", () => {
+  const lookups = (source: string) => calls(source, "getIdentifierValue");
+  assert.equal(lookups("function f(a){return a!==undefined}"), 0);
+  assert.equal(
+    calls("(function(a){return a===undefined})(1)", "scriptStrictEqual"),
+    0,
+  );
+  assert.equal(lookups("function f(){return typeof undefined}"), 0);
+  // A `with` object or an eval variable can shadow the global.
+  assert.equal(lookups("with({undefined:1}){undefined}"), 1);
+  assert.ok(lookups("function f(s){eval(s);return undefined}") > 0);
+});
+
+for (const [source, printed, completion] of [
+  [
+    "print(undefined===void 0);print(typeof undefined);print(null==undefined);print(null===undefined);",
+    ["true", "undefined", "true", "false"],
+    "none",
+  ],
+  [
+    "function f(undefined){return 1===undefined}print(f(1));print(f());",
+    ["true", "false"],
+    "none",
+  ],
+  ["(function(){var undefined=3;print(undefined)})();", ["3"], "none"],
+  ["{let undefined=4;print(undefined)}", ["4"], "none"],
+  [
+    "with({undefined:5}){print(undefined);print(5===undefined)}",
+    ["5", "true"],
+    "none",
+  ],
+  [
+    "function f(s){eval(s);return undefined}print(f('var undefined=6'));print(f(''));",
+    ["6", "undefined"],
+    "none",
+  ],
+  [
+    "undefined=7;print(undefined);print(delete globalThis.undefined);var undefined;print(undefined);",
+    ["undefined", "false", "undefined"],
+    "none",
+  ],
+  [
+    "print((print('first'),1)===undefined);print(undefined!==(print('second'),undefined));",
+    ["first", "false", "second", "false"],
+    "none",
+  ],
+] as const)
+  test("undefined read semantics: " + source.slice(0, 60), () => {
+    const realm = createLoweredRealm();
+    assert.equal(realm.run(source), completion);
+    assert.deepEqual(realm.printed, printed);
+  });

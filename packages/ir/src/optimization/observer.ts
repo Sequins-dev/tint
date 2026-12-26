@@ -20,6 +20,7 @@ export interface PassStatistics {
   readonly pass:
     | "simplify-control-flow"
     | "dispatch-string-chains"
+    | "localize-loop-slots"
     | "thread-branches"
     | "compact-slots"
     | "bulk-list-copies"
@@ -27,6 +28,9 @@ export interface PassStatistics {
     | "prove-cell-states"
     | "promote-loop-cells"
     | "split-optional-numbers"
+    | "specialize-general-loops"
+    | "peel-invariant-tests"
+    | "remove-dead-stores"
     | "shadow-general-numbers"
     | "lower-proven-record-reads"
     | "sink-environment-loads"

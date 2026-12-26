@@ -3384,9 +3384,22 @@ function lowerScriptEntry(
   // Global references use a per-site cache. Closures share the table, which
   // keeps their capture layouts independent of the number of identifier sites.
   const globalIdentifierSites = new Set<string>();
+  // The global `undefined` property is neither writable nor configurable, and
+  // a global lexical declaration cannot shadow it, so a statically global read
+  // is the constant. Eval variables and `with` objects can still shadow it.
+  const undefinedReads = new Set<number>();
+  const staticGlobalScope = !dynamicBindings && entryKind !== "direct-eval";
   for (const reference of bound.value.references) {
     if (reference === undefined) throw "GLOBAL_REFERENCE_INVARIANT";
     const node = reference.node;
+    if (
+      staticGlobalScope &&
+      reference.binding === undefined &&
+      reference.access === "read" &&
+      node.kind === "identifier" &&
+      node.name === "undefined"
+    )
+      undefinedReads.add(node.start);
     // The binder tracks implicit arguments separately from named declarations.
     if (node.kind === "identifier" && node.name === "arguments") continue;
     const binding =
@@ -4630,6 +4643,7 @@ function lowerScriptEntry(
     span: Span,
     forTypeof: boolean = false,
   ): Expression {
+    if (undefinedReads.has(span.start)) return id("undefined", span);
     const local = localSlot(span);
     if (local !== undefined) {
       checkSlotInitialized(span);
@@ -12044,7 +12058,8 @@ function lowerScriptEntry(
     const node = ungroup(expression);
     return (
       node.kind === "null" ||
-      (node.kind === "unary" && node.operator === "void")
+      (node.kind === "unary" && node.operator === "void") ||
+      (node.kind === "identifier" && undefinedReads.has(node.start))
     );
   }
   function isNullishOperand(subject: Expression, span: Span): Expression {

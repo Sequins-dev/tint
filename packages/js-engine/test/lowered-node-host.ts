@@ -334,13 +334,14 @@ export function printLoweredModule(module: Module): PrintedModule {
 }
 
 import { createSourceText } from "@tint/source/text";
-import { parseScript } from "@tint/typescript/syntax";
-import { lowerScript } from "../src/lowering/index.ts";
+import { parseModule, parseScript } from "@tint/typescript/syntax";
+import { lowerScript, lowerSourceTextModule } from "../src/lowering/index.ts";
 import { bindHostRecordViews } from "../../js-runtime/test/ordinary-object-host-record-views.ts";
 bindHostRecordViews();
 const runtime = await import("@tint/js-runtime/objects");
 const globals = await import("@tint/js-runtime/environments/global");
 const evaluation = await import("../src/script-evaluation.ts");
+const modules = await import("@tint/js-runtime/modules");
 const specifierModules = new Map<string, Record<string, unknown>>([
   ["@tint/js-runtime/objects", runtime],
   ["@tint/js-runtime/environments/global", globals],
@@ -348,7 +349,7 @@ const specifierModules = new Map<string, Record<string, unknown>>([
     "@tint/js-runtime/environments/records",
     await import("@tint/js-runtime/environments/records"),
   ],
-  ["@tint/js-runtime/modules", await import("@tint/js-runtime/modules")],
+  ["@tint/js-runtime/modules", modules],
   ["@tint/js-runtime/disposal", await import("@tint/js-runtime/disposal")],
 ]);
 
@@ -457,6 +458,14 @@ function hostCreateBaseClass(
 
 /** Instantiate a lowered module's printed entry over this checkout's runtime. */
 export function instantiateLoweredModule(module: Module): Entry {
+  return instantiateLowered(module, "execute") as Entry;
+}
+
+/** Instantiate a lowered module's exported `entry` function. */
+function instantiateLowered(
+  module: Module,
+  entry: "execute" | "create",
+): (...values: unknown[]) => unknown {
   const printed = printLoweredModule(module);
   const names: string[] = [],
     values: unknown[] = [];
@@ -484,8 +493,8 @@ export function instantiateLoweredModule(module: Module): Entry {
   }
   const factory = new Function(
     ...names,
-    printed.body + "\nreturn execute;",
-  ) as (...values: unknown[]) => Entry;
+    printed.body + "\nreturn " + entry + ";",
+  ) as (...values: unknown[]) => (...values: unknown[]) => unknown;
   return factory(...values);
 }
 
@@ -510,6 +519,9 @@ export function compileLoweredScript(
 export interface LoweredRealm {
   /** Run Script text; returns "none" or the thrown error's constructor name. */
   run(text: string): string;
+  /** Run Source Text Module text as AOT compilation lowers it: with inlined
+   * calls and scalar-replaced objects. Returns "none" or the thrown error. */
+  runModule(text: string): string;
   /** Messages passed to the global print function. */
   readonly printed: string[];
   /** Entries compiled through the evaluator host (eval, not top-level runs). */
@@ -671,6 +683,35 @@ export function createLoweredRealm(
       if (result.error === "none") return "none";
       if (result.error === "unsupported") return "unsupported";
       return errorName(result.value);
+    },
+    runModule(text: string): string {
+      const bytes = new TextEncoder().encode(text);
+      const source = createSourceText(bytes, bytes.length);
+      if (!source.ok) throw new Error("source text failed");
+      const parsed = parseModule(source.value);
+      if (!parsed.ok) throw new Error("parse: " + JSON.stringify(parsed.error));
+      const lowered = lowerSourceTextModule(
+        parsed.value,
+        text,
+        undefined,
+        false,
+        false,
+        undefined,
+        true,
+      );
+      if (!lowered.ok)
+        throw new Error("lower: " + JSON.stringify(lowered.error));
+      const record = instantiateLowered(lowered.value, "create")(
+        global,
+        realm,
+        undefined,
+      ) as Parameters<typeof modules.linkModule>[0];
+      record.status = "unlinked";
+      if (!modules.linkModule(record).ok) throw new Error("link failed");
+      const promise = modules.evaluateModule(record, hooks as never)
+        .internalRareSlots?.internalExoticSlots?.internalPromiseData;
+      if (promise === undefined) throw "MODULE_PROMISE_INVARIANT";
+      return promise.state === "fulfilled" ? "none" : errorName(promise.result);
     },
     drain(): void {
       r.drainScriptJobs!(realm.agent, (error: unknown) => {

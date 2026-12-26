@@ -36,6 +36,7 @@ export function slotHomes(
       floatRegisters: 8,
       floatBase: 8,
       allowSafepointReferences: true,
+      generalPairs: true,
     },
   );
 }

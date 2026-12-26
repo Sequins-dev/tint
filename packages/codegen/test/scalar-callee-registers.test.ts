@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { FunctionIR, ModuleIR } from "@tint/ir/scalar";
+import type { FunctionIR, Instruction, ModuleIR } from "@tint/ir/scalar";
 import { slotHomes } from "../src/aarch64/scalar/slot-registers.ts";
 const s = { start: 0, end: 0 };
 const fn: FunctionIR = {
@@ -568,4 +568,131 @@ test("register homes plan the same from dense live rows and live lists", () => {
       assert.deepEqual(rows, lists);
     }
   }
+});
+
+/** A loop copying general slots 1 to 2 and back, entered with slot 1 set from
+ * parameter 0. `body` runs in the loop and `after` once it ends; slot 3 is a
+ * boolean the loop branches on. */
+function generalLoop(body: Instruction[], after: Instruction[]): FunctionIR {
+  return {
+    id: 0,
+    name: "generals",
+    exported: true,
+    parameters: [0, 3],
+    slots: ["general", "general", "general", "boolean", "boolean"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...s },
+          { kind: "store", slot: 1, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 1, ...s },
+          { kind: "store", slot: 2, value: 1, ...s },
+          ...body,
+          { kind: "load", id: 2, slot: 2, ...s },
+          { kind: "store", slot: 1, value: 2, ...s },
+          { kind: "load", id: 3, slot: 3, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 1,
+          alternate: 2,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: after,
+        terminator: { kind: "return", value: undefined, ...s },
+      },
+    ],
+  };
+}
+const collect: Instruction = {
+  kind: "call",
+  id: undefined,
+  target: 1,
+  arguments: [],
+  ...s,
+};
+const generalHomes = (loop: FunctionIR, words: readonly number[]) =>
+  slotHomes(loop, new Uint8Array(5), undefined, words, {
+    eligible: () => false,
+    collects: references.collects,
+  })!;
+
+test("general slots of a loop take aligned register pairs", () => {
+  // A call after the loop is no obstacle: the slots are dead by then.
+  const plan = generalHomes(
+    generalLoop([], [collect]),
+    [28, 27, 26, 25, 24, 23, 22, 21],
+  );
+  for (const slot of [1, 2]) {
+    const tag = plan.registers[slot]! - 32,
+      payload = plan.payloads[slot]! - 32;
+    assert.equal(tag % 2, 0);
+    assert.equal(payload, tag - 1);
+    assert.ok(plan.saved.includes(tag) && plan.saved.includes(payload));
+  }
+  assert.notEqual(plan.registers[1], plan.registers[2]);
+  // The parameter keeps its frame words, and no stack map names a pair.
+  assert.equal(plan.registers[0], 0);
+  assert.equal(
+    plan.registerRoots.flatMap((sites) => sites?.flat() ?? []).length,
+    0,
+  );
+});
+
+test("general slots live while something collects stay in the frame", () => {
+  const plan = generalHomes(generalLoop([collect], []), [28, 27, 26, 25]);
+  assert.equal(plan.registers[2], 0);
+  assert.equal(plan.payloads[2], 0);
+});
+
+test("general slots a call reads stay in the frame", () => {
+  // The call takes the address of the general value's frame words.
+  const plan = generalHomes(
+    generalLoop(
+      [],
+      [
+        { kind: "load", id: 4, slot: 1, ...s },
+        { ...collect, arguments: [4] } as Instruction,
+      ],
+    ),
+    [28, 27, 26, 25],
+  );
+  assert.equal(plan.registers[1], 0);
+  assert.notEqual(plan.registers[2], 0);
+});
+
+test("a pair shares neither of its registers with a slot live beside it", () => {
+  const plan = generalHomes(
+    generalLoop(
+      [
+        { kind: "load", id: 5, slot: 3, ...s },
+        { kind: "store", slot: 4, value: 5, ...s },
+        { kind: "load", id: 6, slot: 4, ...s },
+        { kind: "store", slot: 4, value: 6, ...s },
+      ],
+      [],
+    ),
+    [28, 27, 26, 25],
+  );
+  const taken = new Set<number>();
+  for (const slot of [1, 2, 3])
+    for (const register of [plan.registers[slot]!, plan.payloads[slot]!])
+      if (register !== 0) {
+        assert.ok(!taken.has(register), "register " + register);
+        taken.add(register);
+      }
+  assert.ok(plan.payloads[1] !== 0 || plan.payloads[2] !== 0);
 });
