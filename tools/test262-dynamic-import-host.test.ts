@@ -689,6 +689,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "markForwardingConstructor",
     "createConstructSite",
     "warmConstructSite",
+    "warmConstructedMethod",
     "createConstructedObject0",
     "createConstructedObject1",
     "createConstructedObject2",
@@ -788,8 +789,9 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // readCallCallee and readCallEntry; watched global constant folding adds
   // createGlobalConstantEpoch and watchGlobalConstant; empty-literal size
   // classes add createLiteralObject0; typed-array loop-hoisted view fast paths
-  // add scriptFastFloat64View, scriptFastUint8View and scriptFastInt32View.
-  assert.equal(current.values.length, 241);
+  // add scriptFastFloat64View, scriptFastUint8View and scriptFastInt32View;
+  // scalar-replaced receivers add warmConstructedMethod.
+  assert.equal(current.values.length, 242);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

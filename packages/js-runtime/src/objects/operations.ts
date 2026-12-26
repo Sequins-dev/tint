@@ -4447,6 +4447,16 @@ function addInlineEntry(
   const index = inlineEntryIndex(cache, true, shape, 0);
   if (index >= 0) setInheritedEntry(cache, index, shape, 0, directValue);
 }
+/** Make `value`, inherited by objects of `shape`, a method site's first entry.
+ * The entry it displaces returns to a free one when it next misses. */
+export function cacheInheritedFirst(
+  cache: ScriptPropertyCache,
+  shape: ScriptShape,
+  value: unknown,
+): void {
+  prepareInheritedEpoch(cache);
+  setInheritedEntry(cache, 0, shape, 0, value);
+}
 /** Maximum prototype hops cached in lookupCachedScriptProperty. */
 const maxCachedPrototypeDepth = 16;
 /** Sentinel holder for a cached absent property (foundIndex = -1,
