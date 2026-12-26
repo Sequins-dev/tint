@@ -9,8 +9,10 @@ import {
 } from "../promises/index.ts";
 import {
   createSizedObject,
+  createSizedObjectWithRoot,
   ensureRareSlots,
   getProperty,
+  objectFlagDictionary,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -39,8 +41,24 @@ export interface ScriptResolvingFunctions {
  * Promises rarely get own properties, so they reserve no inline slots. */
 export function createPromiseObject(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
+  realm?: ErrorRealm,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const promise = createSizedObject(prototype, 0);
+  let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
+  if (realm !== undefined && prototype === realm.promisePrototype) {
+    const shape = realm.promiseObjectShape;
+    if (shape !== undefined) {
+      promise = createSizedObjectWithRoot(prototype, shape, 0);
+    } else {
+      promise = createSizedObject(prototype, 0);
+      if (
+        (promise.internalFlags & objectFlagDictionary) === 0 &&
+        promise.internalShape !== undefined
+      )
+        realm.promiseObjectShape = promise.internalShape;
+    }
+  } else {
+    promise = createSizedObject(prototype, 0);
+  }
   ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
     createPromiseRecord<unknown>(promise, undefined);
   return promise;

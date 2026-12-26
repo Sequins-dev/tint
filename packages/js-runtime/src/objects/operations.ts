@@ -1295,6 +1295,55 @@ export function createCallableObject<Key, Value>(
     context,
   );
 }
+/** Fast-path allocation for a built-in function inheriting from a prototype
+ * whose `(length, name)` shape is already cached. */
+export function createShapedBuiltinFunction(
+  shape: ScriptShape,
+  prototype: ScriptObject,
+  flags: number,
+  length: number,
+  name: string,
+  internalCall: ObjectCall<unknown>,
+  internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
+): ScriptObject {
+  const fn = allocOrdinaryObject2(shape, prototype, flags, 0, length, name);
+  fn.internalRegisterCall = internalRegisterCall;
+  fn.internalRareSlots = {
+    properties: undefined,
+    internalChildShape: undefined,
+    internalChildShapes: undefined,
+    internalSlackCount: 8,
+    internalSettledCapacity: -1,
+    internalSlackMaxKeys: 0,
+    internalSlackSample: undefined,
+    internalCall,
+    internalConstruct: undefined,
+    internalExoticSlots: undefined,
+    internalPromiseData: undefined,
+    internalInitialName: name,
+    internalImmutablePrototype: false,
+    internalArgumentsData: false,
+    internalIndexedProperties: undefined,
+    internalPropertyContract: undefined,
+    internalContractView: undefined,
+    internalContractedElements: undefined,
+    internalValidatedEpoch: 0,
+    internalValidatedSchema0: 0,
+    internalValidatedSchema1: 0,
+    internalPrivateElements: undefined,
+    internalTailDispatch: undefined,
+    internalBoundTarget: undefined,
+    internalHomeObject: undefined,
+    internalDataAliases: undefined,
+    internalArrayChildShape: undefined,
+    internalCryptoDigest: undefined,
+    internalTimerId: 0,
+    internalFiredTimer: undefined,
+    internalExecutionContext:
+      prototype.internalRareSlots?.internalExecutionContext,
+  };
+  return fn;
+}
 /** Call and construct capabilities are independent; neither is inferred from properties. */
 export function createConstructorObject<Key, Value>(
   prototype: OrdinaryObject<Key, Value> | undefined,

@@ -3,13 +3,16 @@ import type { ErrorRealm } from "./errors.ts";
 import type { ScriptExecutionContext } from "./jobs.ts";
 import {
   createCallableObject,
+  createShapedBuiltinFunction,
   defineHiddenProperty,
   defineOwnProperty,
   ensureRareSlots,
+  objectFlagDictionary,
   type OrdinaryObject,
   type ObjectHooks,
   type ObjectCall,
   type ObjectRegisterCall,
+  type ObjectRegisterEntry,
   type ObjectWideRegisterCall,
 } from "./operations.ts";
 
@@ -94,8 +97,7 @@ export function builtinRegisterFunction(
   hooks: ObjectHooks<unknown>,
   invokeWide?: ObjectWideRegisterCall<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const fn = builtinFunction(prototype, name, length, implementation, hooks);
-  fn.internalRegisterCall = {
+  const registerCall: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
     traceName: name,
     callerPolicy: "opaque",
@@ -106,6 +108,32 @@ export function builtinRegisterFunction(
     forwardingTag: 0,
     keepsCallerScript: false,
   };
+  if (prototype === realm.functionPrototype) {
+    const shape = realm.builtinFunctionShape;
+    if (shape !== undefined) {
+      return createShapedBuiltinFunction(
+        shape,
+        prototype,
+        realm.builtinFunctionFlags,
+        length,
+        name,
+        implementation,
+        registerCall,
+      );
+    }
+    const fn = builtinFunction(prototype, name, length, implementation, hooks);
+    if (
+      (fn.internalFlags & objectFlagDictionary) === 0 &&
+      fn.internalShape !== undefined
+    ) {
+      realm.builtinFunctionShape = fn.internalShape;
+      realm.builtinFunctionFlags = fn.internalFlags;
+    }
+    fn.internalRegisterCall = registerCall;
+    return fn;
+  }
+  const fn = builtinFunction(prototype, name, length, implementation, hooks);
+  fn.internalRegisterCall = registerCall;
   return fn;
 }
 

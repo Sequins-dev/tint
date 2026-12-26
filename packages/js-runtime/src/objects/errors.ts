@@ -333,6 +333,15 @@ export interface ErrorRealm {
   /** The context all built-in functions of the realm enter with, once one
    * exists. */
   builtinContext: ScriptExecutionContext | undefined;
+  /** Cached `(length, name)` shape for built-in functions inheriting from
+   * `functionPrototype`. */
+  builtinFunctionShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
+  builtinFunctionFlags: number;
+  /** Cached 0-slot root shape for Promise instances inheriting from
+   * `promisePrototype`. */
+  promiseObjectShape:
+    OrdinaryPropertyShape<ScriptPropertyKey, unknown> | undefined;
   /** Intrinsic Promise[Symbol.species] getter. */
   promiseSpeciesGetter: unknown;
   /** Shared property structure epoch cell, exposed on the realm so inlineable
@@ -792,6 +801,9 @@ export function createErrorRealm(
     cleanPromiseSpeciesEpoch: -1,
     cleanPromiseSpeciesCtorEpoch: -1,
     builtinContext: undefined,
+    builtinFunctionShape: undefined,
+    builtinFunctionFlags: 0,
+    promiseObjectShape: undefined,
     promiseSpeciesGetter: undefined,
     propertyEpoch,
     throwTypeError,

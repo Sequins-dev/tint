@@ -165,6 +165,23 @@ export function rejectOwnedPromise<Value>(
   promise.resolved = true;
   settle<Value>(promise, "rejected", reason, hooks);
 }
+/** Resolve a promise once the caller has already guarded [[AlreadyResolved]]. */
+export function resolvePromiseDirect<Value>(
+  promise: PromiseRecord<Value>,
+  resolution: Value,
+  hooks: PromiseHooks<Value>,
+  acceptsFulfillment?: (value: Value) => boolean,
+): void {
+  resolvePromise<Value>(promise, resolution, hooks, acceptsFulfillment);
+}
+/** Reject a promise once the caller has already guarded [[AlreadyResolved]]. */
+export function rejectPromiseDirect<Value>(
+  promise: PromiseRecord<Value>,
+  reason: Value,
+  hooks: PromiseHooks<Value>,
+): void {
+  settle<Value>(promise, "rejected", reason, hooks);
+}
 function fulfillPromise<Value>(
   promise: PromiseRecord<Value>,
   value: Value,

@@ -2,11 +2,12 @@ import { speciesConstructor } from "./species.ts";
 import { constructorPrototype } from "./functions.ts";
 import { combinePromises } from "./promise-combinators.ts";
 import {
-  createResolvingFunctions,
   initializePromise,
   performDerivedPromiseThen,
   performPromiseThen,
   rejectOwnedPromise,
+  rejectPromiseDirect,
+  resolvePromiseDirect,
   type PromiseRecord,
 } from "../promises/index.ts";
 import {
@@ -39,11 +40,7 @@ import {
   viewObjectValue,
   getObjectValueProperty,
 } from "./values.ts";
-import {
-  createPromiseObject,
-  createScriptPromiseHooks,
-  createScriptResolvingFunctions,
-} from "./promises.ts";
+import { createPromiseObject, createScriptPromiseHooks } from "./promises.ts";
 import {
   hasDefaultPromiseSpecies,
   newPromiseCapability,
@@ -88,43 +85,105 @@ export function installPromiseIntrinsics(
     if (result.error !== "none") return typeError();
     return result.value;
   }
-  const constructor = createConstructorObject<ScriptPropertyKey, unknown>(
-    realm.functionPrototype,
-    (receiver, args): unknown => typeError(),
-    (args, newTarget): unknown => {
-      const executor = args[0];
-      if (
-        !isCallableObject<ScriptPropertyKey, unknown>(
-          viewObjectValue(executor, realm.objectPrototype),
+  const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =
+    createConstructorObject<ScriptPropertyKey, unknown>(
+      realm.functionPrototype,
+      (receiver, args): unknown => typeError(),
+      (args, newTarget): unknown => {
+        const executor = args[0];
+        if (
+          !isCallableObject<ScriptPropertyKey, unknown>(
+            viewObjectValue(executor, realm.objectPrototype),
+          )
         )
-      )
-        return typeError();
-      const prototype = constructorPrototype(
-        newTarget,
-        "promise",
-        realm,
-        hooks,
-      );
-      const promise = createPromiseObject(prototype);
-      const record = promiseData(promise);
-      if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
-      const functions = createResolvingFunctions<unknown>(record, protocol);
-      const pair = createScriptResolvingFunctions(functions, realm, hooks);
-      try {
-        callRegisterObjectValue(
+          return typeError();
+        const prototype =
+          newTarget === constructor
+            ? realm.promisePrototype
+            : constructorPrototype(newTarget, "promise", realm, hooks);
+        const promise = createPromiseObject(prototype, realm);
+        const record = promiseData(promise);
+        if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
+        initializePromise<unknown>(record, protocol);
+        let alreadyResolved = false;
+        const resolve = builtinRegisterFunction(
+          realm.functionPrototype,
           realm,
-          2,
-          executor,
-          undefined,
-          pair.resolve,
-          pair.reject,
+          "",
+          1,
+          (_receiver, args): unknown => {
+            if (!alreadyResolved) {
+              alreadyResolved = true;
+              resolvePromiseDirect<unknown>(
+                record,
+                args[0],
+                protocol,
+                undefined,
+              );
+            }
+            return undefined;
+          },
+          (_callee, _receiver, _newTarget, count, first): unknown => {
+            if (!alreadyResolved) {
+              alreadyResolved = true;
+              resolvePromiseDirect<unknown>(
+                record,
+                count > 0 ? first : undefined,
+                protocol,
+                undefined,
+              );
+            }
+            return undefined;
+          },
+          hooks,
         );
-      } catch (error) {
-        functions.reject(rejectEngineAbort(realm, error));
-      }
-      return promise;
-    },
-  );
+        const reject = builtinRegisterFunction(
+          realm.functionPrototype,
+          realm,
+          "",
+          1,
+          (_receiver, args): unknown => {
+            if (!alreadyResolved) {
+              alreadyResolved = true;
+              rejectPromiseDirect<unknown>(record, args[0], protocol);
+            }
+            return undefined;
+          },
+          (_callee, _receiver, _newTarget, count, first): unknown => {
+            if (!alreadyResolved) {
+              alreadyResolved = true;
+              rejectPromiseDirect<unknown>(
+                record,
+                count > 0 ? first : undefined,
+                protocol,
+              );
+            }
+            return undefined;
+          },
+          hooks,
+        );
+        try {
+          callRegisterObjectValue(
+            realm,
+            2,
+            executor,
+            undefined,
+            resolve,
+            reject,
+          );
+        } catch (error) {
+          if (!alreadyResolved) {
+            alreadyResolved = true;
+            rejectPromiseDirect<unknown>(
+              record,
+              rejectEngineAbort(realm, error),
+              protocol,
+            );
+          }
+        }
+        return promise;
+      },
+    );
   realm.promiseConstructor = constructor;
   builtinFunctionMetadata(constructor, "Promise", 1, hooks);
   builtinProperty(
@@ -190,7 +249,7 @@ export function installPromiseIntrinsics(
       ? constructor
       : speciesConstructor(promise, constructor, realm, hooks);
     if (selected === constructor) {
-      const derived = createPromiseObject(realm.promisePrototype);
+      const derived = createPromiseObject(realm.promisePrototype, realm);
       const derivedRecord = promiseData(derived);
       if (derivedRecord === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
       performDerivedPromiseThen<unknown>(
@@ -317,7 +376,7 @@ export function installPromiseIntrinsics(
   );
   function performReject(receiver: unknown, reason: unknown): unknown {
     if (receiver === constructor) {
-      const rejected = createPromiseObject(realm.promisePrototype);
+      const rejected = createPromiseObject(realm.promisePrototype, realm);
       const record = promiseData(rejected);
       if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
       initializePromise<unknown>(record, protocol);

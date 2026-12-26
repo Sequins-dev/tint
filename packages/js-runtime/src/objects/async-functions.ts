@@ -240,7 +240,7 @@ function createAsyncFunction(
         failed = true;
         failure = rejectEngineAbort(realm, error);
       }
-      const promise = createPromiseObject(realm.promisePrototype);
+      const promise = createPromiseObject(realm.promisePrototype, realm);
       const record = promiseData(promise);
       if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
       initializePromise<unknown>(record, protocol);
