@@ -419,21 +419,24 @@ test("Script surface instantiations match the real linked export namespaces and 
   // `WebHeadersIteratorState.cachedKeys`, `cachedValues`) adds five list anchors.
   // Flat RegExp fast bytecode (`FastRegExpCode.classInstructions`, `literals`)
   // adds two list anchors.
-  assert.equal(census.value.anchors.length, 164);
-  assert.equal(census.value.collections.length, 68);
+  // Replacing `PromiseRecord.fulfillReactions` / `rejectReactions` with a linked
+  // reaction queue removes two list anchors; zero-closure
+  // `ObjectExecutionContext.construct` (`arguments_: readonly Value[]`) adds one.
+  assert.equal(census.value.anchors.length, 163);
+  assert.equal(census.value.collections.length, 67);
   assert.deepEqual(
     ["list", "set", "map"].map(
       (kind) =>
         census.value.collections.filter((row) => row.kind === kind).length,
     ),
-    [53, 4, 11],
+    [52, 4, 11],
   );
   assert.equal(
     census.value.collections.reduce(
       (sum, row) => sum + row.operations.length,
       0,
     ),
-    585,
+    577,
   );
 
   assert.ok(
@@ -464,7 +467,7 @@ test("Script surface instantiations match the real linked export namespaces and 
   // Map buckets and object contract lists reuse existing physical signatures;
   // the shape key index map adds a provider with two new ones; script origin
   // maps add three map providers (+33 operations).
-  assert.equal(facts.value.runtimes.length, 70);
+  assert.equal(facts.value.runtimes.length, 69);
   assert.equal(
     new Set(
       facts.value.runtimes.flatMap((provider) =>
@@ -480,7 +483,7 @@ test("Script surface instantiations match the real linked export namespaces and 
     (sum, row) => sum + row.operations.length,
     0,
   );
-  assert.equal(operationCount, 608);
+  assert.equal(operationCount, 600);
   assert.ok(
     facts.value.runtimes.every((row) =>
       row.operations.every((operation) => operation.returnType !== undefined),
@@ -666,7 +669,7 @@ test("Script surface instantiations match the real linked export namespaces and 
       // The cache list providers each contribute eight distinct targets, and
       // the shape key index map eleven.
       assert.equal(names.value.providers.length, facts.value.runtimes.length);
-      assert.equal(names.value.targets.length, 560);
+      assert.equal(names.value.targets.length, 552);
       const exported = prepareManagedRuntimeEntries(
         names.value,
         facts.value.runtimes,
@@ -674,7 +677,7 @@ test("Script surface instantiations match the real linked export namespaces and 
       );
       assert.ok(exported.ok, JSON.stringify(exported));
       assert.equal(exported.value.slots.length, operationCount);
-      assert.equal(exported.value.stubs.declarations.length, 605);
+      assert.equal(exported.value.stubs.declarations.length, 597);
       assert.equal(
         new Set(exported.value.slots.map((slot) => slot.entry)).size,
         names.value.targets.length,
@@ -736,9 +739,9 @@ test("Script surface instantiations match the real linked export namespaces and 
   assert.equal(collectionOperations.length, census.value.anchors.length);
   assert.equal(
     new Set(collectionOperations.map((names) => JSON.stringify(names))).size,
-    62,
+    61,
   );
-  assert.equal(new Set(collectionOperations.flat()).size, 537);
+  assert.equal(new Set(collectionOperations.flat()).size, 529);
   for (const name of new Set(collectionOperations.flat()))
     assert.ok(
       prepared.value.checked.module.statements.some(
