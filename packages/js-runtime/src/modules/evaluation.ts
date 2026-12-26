@@ -9,7 +9,7 @@ import { builtinFunction } from "../objects/intrinsics.ts";
 import { createScriptPromiseHooks } from "../objects/promises.ts";
 import { performPromiseThen } from "../promises/index.ts";
 import {
-  exoticSlots,
+  promiseData,
   type ObjectHooks,
   type OrdinaryObject,
 } from "../objects/operations.ts";
@@ -230,7 +230,7 @@ function executeAsync(module: ModuleRecord, hooks: ObjectHooks<unknown>): void {
   const active = module.realm.agent.activeContext,
     realm = active === undefined ? module.realm : active.realm,
     capability = createModuleCapability(realm, hooks),
-    record = exoticSlots(capability.promise).internalPromiseData;
+    record = promiseData(capability.promise);
   if (record === undefined) throw "MODULE_PROMISE_INVARIANT";
   const fulfilled = builtinFunction(
     realm.functionPrototype,
@@ -430,7 +430,7 @@ export function settledModulePromise(
   promise: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
 ): HostModuleOutcome {
-  const record = exoticSlots(promise).internalPromiseData;
+  const record = promiseData(promise);
   if (record === undefined) throw "MODULE_PROMISE_INVARIANT";
   if (record.state === "pending") return { kind: "pending" };
   if (record.state === "fulfilled") return { kind: "fulfilled" };

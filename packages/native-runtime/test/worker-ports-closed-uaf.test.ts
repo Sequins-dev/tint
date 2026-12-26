@@ -1674,7 +1674,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
       "getHeapSnapshot",
     ]) {
       const p = callMethod(worker, methodName) as ObjectValue;
-      const pd = o.exoticSlots(p).internalPromiseData;
+      const pd = o.promiseData(p);
       assert.equal(pd?.state, "rejected");
       const errObj = pd?.result as ObjectValue;
       assert.equal(
@@ -1697,7 +1697,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
     assert.equal(o.getProperty(elu, "utilization", elu, hooks), 0.6);
 
     const heapPromise = callMethod(worker, "getHeapStatistics") as ObjectValue;
-    const heapData = o.exoticSlots(heapPromise).internalPromiseData;
+    const heapData = o.promiseData(heapPromise);
     assert.equal(heapData?.state, "fulfilled");
     const heapStats = heapData?.result as ObjectValue;
     assert.equal(
@@ -1710,14 +1710,14 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
     );
 
     const cpuPromise = callMethod(worker, "cpuUsage") as ObjectValue;
-    const cpuData = o.exoticSlots(cpuPromise).internalPromiseData;
+    const cpuData = o.promiseData(cpuPromise);
     assert.equal(cpuData?.state, "fulfilled");
     const cpuVal = cpuData?.result as ObjectValue;
     assert.equal(o.getProperty(cpuVal, "user", cpuVal, hooks), 300_000);
     assert.equal(o.getProperty(cpuVal, "system", cpuVal, hooks), 5_000);
 
     const snapPromise = callMethod(worker, "getHeapSnapshot") as ObjectValue;
-    const snapData = o.exoticSlots(snapPromise).internalPromiseData;
+    const snapData = o.promiseData(snapPromise);
     assert.equal(snapData?.state, "rejected");
     const snapErr = snapData?.result as ObjectValue;
     assert.equal(
@@ -1769,7 +1769,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
     assert.equal(o.getProperty(namesAfter, "length", namesAfter, hooks), 0);
     assert.equal(o.getProperty(worker, "threadId", worker, hooks), -1);
     assert.equal(o.getProperty(worker, "threadName", worker, hooks), null);
-    const disposeData = o.exoticSlots(disposePromise).internalPromiseData;
+    const disposeData = o.promiseData(disposePromise);
     assert.equal(disposeData?.state, "fulfilled");
     assert.equal(disposeData?.result, undefined);
   } finally {

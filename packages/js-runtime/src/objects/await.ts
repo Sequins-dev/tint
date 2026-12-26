@@ -8,6 +8,7 @@ import {
   createObject,
   ensureExoticSlots,
   exoticSlots,
+  promiseData,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -55,10 +56,7 @@ export function awaitScriptValue(
     promiseResolve(constructor, value, realm, hooks),
     realm.objectPrototype,
   );
-  const record =
-    awaited === undefined
-      ? undefined
-      : exoticSlots(awaited).internalPromiseData;
+  const record = awaited === undefined ? undefined : promiseData(awaited);
   if (record === undefined) throw "AWAIT_PROMISE_RECORD_INVARIANT";
   if (record.asyncId === 0 && record.state !== "pending") {
     const active = agent.activeContext;

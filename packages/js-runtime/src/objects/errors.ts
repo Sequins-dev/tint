@@ -323,6 +323,13 @@ export interface ErrorRealm {
   cleanArraySpeciesCtorEpoch: number;
   /** Intrinsic Array[Symbol.species] getter installed at realm creation. */
   arraySpeciesGetter: unknown;
+  /** Last propertyEpoch at which Promise.prototype.constructor and
+   * Promise[@@species] had their initial values (-1 when unverified). */
+  cleanPromiseSpeciesEpoch: number;
+  /** Promise.internalPropertyEpoch validated with cleanPromiseSpeciesEpoch. */
+  cleanPromiseSpeciesCtorEpoch: number;
+  /** Intrinsic Promise[Symbol.species] getter. */
+  promiseSpeciesGetter: unknown;
   /** Shared property structure epoch cell, exposed on the realm so inlineable
    * fast helpers can validate epochs without capturing module globals. */
   readonly propertyEpoch: PropertyEpoch;
@@ -775,6 +782,9 @@ export function createErrorRealm(
     cleanArraySpeciesEpoch: -1,
     cleanArraySpeciesCtorEpoch: -1,
     arraySpeciesGetter: undefined,
+    cleanPromiseSpeciesEpoch: -1,
+    cleanPromiseSpeciesCtorEpoch: -1,
+    promiseSpeciesGetter: undefined,
     propertyEpoch,
     throwTypeError,
     prototypes,

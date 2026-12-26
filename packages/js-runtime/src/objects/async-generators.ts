@@ -20,6 +20,7 @@ import {
   createCallableObject,
   ensureExoticSlots,
   exoticSlots,
+  promiseData,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -266,7 +267,7 @@ export function installAsyncGeneratorIntrinsics(
         1,
         (receiver, args): unknown => {
           const promise = createPromiseObject(realm.promisePrototype);
-          const promiseRecord = exoticSlots(promise).internalPromiseData;
+          const promiseRecord = promiseData(promise);
           if (promiseRecord === undefined)
             throw "ASYNC_GENERATOR_PROMISE_INVARIANT";
           const promises = createScriptPromiseHooks(

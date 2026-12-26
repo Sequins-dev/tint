@@ -278,11 +278,11 @@ test("importValue uses the child module loader and returns an outer intrinsic pr
   assert.equal(result.prototype, outer.promisePrototype);
   objects.drainScriptJobs(outer.agent, (error) => assert.fail(String(error)));
   assert.equal(
-    result.internalRareSlots?.internalExoticSlots?.internalPromiseData?.state,
+    result.internalRareSlots?.internalPromiseData?.state,
     "fulfilled",
   );
-  const wrapped = result.internalRareSlots?.internalExoticSlots
-    ?.internalPromiseData?.result as OrdinaryObject<ScriptPropertyKey, unknown>;
+  const wrapped = result.internalRareSlots?.internalPromiseData
+    ?.result as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(wrapped.prototype, outer.functionPrototype);
   assert.notEqual(wrapped, target);
   assert.equal(hooks.call(wrapped, undefined, []), 42);
@@ -293,15 +293,11 @@ test("importValue uses the child module loader and returns an outer intrinsic pr
     ]) as OrdinaryObject<ScriptPropertyKey, unknown>;
     objects.drainScriptJobs(outer.agent, (error) => assert.fail(String(error)));
     assert.equal(
-      rejected.internalRareSlots?.internalExoticSlots?.internalPromiseData
-        ?.state,
+      rejected.internalRareSlots?.internalPromiseData?.state,
       "rejected",
     );
     assert.ok(
-      typeError(outer)(
-        rejected.internalRareSlots?.internalExoticSlots?.internalPromiseData
-          ?.result,
-      ),
+      typeError(outer)(rejected.internalRareSlots?.internalPromiseData?.result),
     );
   }
   assert.equal(loads, 3);

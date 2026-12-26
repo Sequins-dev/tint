@@ -32,6 +32,7 @@ import {
   drainScriptJobs,
   ecmascriptConstructorGroups,
   exoticSlots,
+  promiseData,
   getOwnProperty,
   getProperty,
   hasProperty,
@@ -1305,7 +1306,7 @@ export function createNodeVm(
       );
     }
     const promise = createPromiseObject(realm.promisePrototype);
-    const record = exoticSlots(promise).internalPromiseData;
+    const record = promiseData(promise);
     if (record === undefined) throw "VM_MEASURE_MEMORY_PROMISE_INVARIANT";
     const protocol = createScriptPromiseHooks(
       realm,

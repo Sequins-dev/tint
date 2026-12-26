@@ -1,5 +1,7 @@
 import {
-  createResolvingFunctions,
+  initializePromise,
+  rejectOwnedPromise,
+  resolveOwnedPromise,
   type PromiseResolvingFunctions,
   type PromiseHooks,
 } from "../promises/index.ts";
@@ -9,12 +11,12 @@ import { awaitScriptValue } from "./await.ts";
 import { createPromiseObject, createScriptPromiseHooks } from "./promises.ts";
 import {
   createCallableObject,
-  exoticSlots,
+  promiseData,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
 import { builtinProperty } from "./intrinsics.ts";
-import { createSourceExecutionContext, runScriptContext } from "./jobs.ts";
+import { createSourceExecutionContext } from "./jobs.ts";
 import { makeMethod } from "./methods.ts";
 import type { SourceFunctionCall } from "./functions.ts";
 import { rejectEngineAbort, type ErrorRealm } from "./errors.ts";
@@ -25,7 +27,7 @@ type AsyncBody = (
   receiver: unknown,
   args: readonly unknown[],
   callee: unknown,
-  functions: PromiseResolvingFunctions<unknown>,
+  finish: (normal: boolean, value: unknown) => void,
   protocol: PromiseHooks<unknown>,
 ) => void;
 
@@ -39,8 +41,8 @@ export function createSourceAsyncFunction(
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, callee, functions, protocol): void => {
-      functions.resolve(implementation(receiver, args, callee, undefined));
+    (receiver, args, callee, finish, protocol): void => {
+      finish(true, implementation(receiver, args, callee, undefined));
     },
     realm,
     hooks,
@@ -66,8 +68,8 @@ export function createSourceAsyncDispatchFunction(
   length: number = 0,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, _callee, functions, _protocol): void => {
-      functions.resolve(implementation(receiver, args));
+    (receiver, args, _callee, finish, _protocol): void => {
+      finish(true, implementation(receiver, args));
     },
     realm,
     hooks,
@@ -95,14 +97,14 @@ export function createSourceAsyncContinuationFunction(
   fulfillmentContract: number = 0,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return createAsyncFunction(
-    (receiver, args, callee, functions, protocol): void => {
+    (receiver, args, callee, finish, protocol): void => {
       const active = realm.agent.activeContext;
       const scriptOrModule =
         active === undefined ? undefined : active.scriptOrModule;
       const initial = initialize(receiver, args, callee, undefined);
-      runAsyncContinuation(
+      driveAsyncContinuation(
         initial,
-        functions,
+        finish,
         realm,
         hooks,
         protocol,
@@ -129,43 +131,73 @@ export function runAsyncContinuation(
   protocol: PromiseHooks<unknown>,
   scriptOrModule: unknown,
 ): void {
+  driveAsyncContinuation(
+    initial,
+    (normal, value): void => {
+      if (normal) functions.resolve(value);
+      else functions.reject(value);
+    },
+    realm,
+    hooks,
+    protocol,
+    scriptOrModule,
+  );
+}
+
+function driveAsyncContinuation(
+  initial: GeneratorContinuation,
+  finish: (normal: boolean, value: unknown) => void,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  protocol: PromiseHooks<unknown>,
+  scriptOrModule: unknown,
+): void {
   const context = { realm, scriptOrModule };
   let continuation: GeneratorContinuation | undefined = initial;
-  function resume(kind: GeneratorResumeKind, value: unknown): void {
-    runScriptContext<unknown>(realm.agent, context, (): unknown => {
-      try {
-        while (true) {
-          const segment = continuation;
-          if (segment === undefined) return undefined;
-          const outcome = segment(kind, value);
-          if (outcome.kind === "return") {
-            continuation = undefined;
-            functions.resolve(outcome.value);
-            return undefined;
-          }
-          try {
-            awaitScriptValue(
-              outcome.result,
-              (result): void => resume("next", result),
-              (error): void => resume("throw", error),
-              realm,
-              hooks,
-              protocol,
-            );
-          } catch (error) {
-            // Setup can fail before suspension; preserve local catch/finally.
-            kind = "throw";
-            value = rejectEngineAbort(realm, error);
-            continue;
-          }
-          return undefined;
+  // One pair serves every await of this call.
+  const onFulfilled = (value: unknown): void => resume("next", value);
+  const onRejected = (reason: unknown): void => resume("throw", reason);
+  function resume(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
+    const agent = realm.agent;
+    const previous = agent.activeContext;
+    const depth = agent.executionContextDepth;
+    agent.executionContextDepth = depth + 1;
+    agent.activeContext = context;
+    let kind = resumeKind;
+    let value = resumeValue;
+    try {
+      while (true) {
+        const segment = continuation;
+        if (segment === undefined) return;
+        const outcome = segment(kind, value);
+        if (outcome.kind === "return") {
+          continuation = undefined;
+          finish(true, outcome.value);
+          return;
         }
-      } catch (error) {
-        continuation = undefined;
-        functions.reject(rejectEngineAbort(realm, error));
-        return undefined;
+        try {
+          awaitScriptValue(
+            outcome.result,
+            onFulfilled,
+            onRejected,
+            realm,
+            hooks,
+            protocol,
+          );
+          return;
+        } catch (error) {
+          // Setup can fail before suspension; preserve local catch/finally.
+          kind = "throw";
+          value = rejectEngineAbort(realm, error);
+        }
       }
-    });
+    } catch (error) {
+      continuation = undefined;
+      finish(false, rejectEngineAbort(realm, error));
+    } finally {
+      agent.executionContextDepth = depth;
+      agent.activeContext = previous;
+    }
   }
   resume("next", undefined);
 }
@@ -209,18 +241,24 @@ function createAsyncFunction(
         failure = rejectEngineAbort(realm, error);
       }
       const promise = createPromiseObject(realm.promisePrototype);
-      const record = exoticSlots(promise).internalPromiseData;
+      const record = promiseData(promise);
       if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
-      const functions = createResolvingFunctions<unknown>(
-        record,
-        protocol,
-        acceptsFulfillment,
-      );
+      initializePromise<unknown>(record, protocol);
+      const finish = (normal: boolean, value: unknown): void => {
+        if (normal)
+          resolveOwnedPromise<unknown>(
+            record,
+            value,
+            protocol,
+            acceptsFulfillment,
+          );
+        else rejectOwnedPromise<unknown>(record, value, protocol);
+      };
       try {
-        if (failed) functions.reject(failure);
-        else body(receiver, args, identity.value, functions, protocol);
+        if (failed) finish(false, failure);
+        else body(receiver, args, identity.value, finish, protocol);
       } catch (error) {
-        functions.reject(rejectEngineAbort(realm, error));
+        finish(false, rejectEngineAbort(realm, error));
       }
       return promise;
     },

@@ -3,7 +3,7 @@ import {
   beginScriptAsyncIteratorClose,
   createPromiseObject,
   createScriptPromiseHooks,
-  exoticSlots,
+  promiseData,
   finishScriptAsyncIteratorClose,
   finishScriptAsyncIteratorStep,
   getScriptAsyncIterator,
@@ -16,8 +16,11 @@ import {
   type ProgramRealmCore,
 } from "@tint/js-runtime/objects";
 import {
-  createResolvingFunctions,
+  initializePromise,
+  rejectOwnedPromise,
+  resolveOwnedPromise,
   type PromiseHooks,
+  type PromiseRecord,
 } from "@tint/js-runtime/promises";
 
 let asyncCore: ProgramRealmCore | undefined = undefined;
@@ -48,10 +51,10 @@ function ensureAsyncRealm(): {
 export function asyncResolve(value: unknown): unknown {
   const { core, protocol } = ensureAsyncRealm();
   const promise = createPromiseObject(core.realm.promisePrototype);
-  const record = exoticSlots(promise).internalPromiseData;
+  const record = promiseData(promise);
   if (record === undefined) throw "TYPED_ASYNC_PROMISE_INVARIANT";
-  const functions = createResolvingFunctions<unknown>(record, protocol);
-  functions.resolve(value);
+  initializePromise<unknown>(record, protocol);
+  resolveOwnedPromise<unknown>(record, value, protocol);
   return promise;
 }
 
@@ -60,10 +63,10 @@ export function asyncReject(reason: unknown): unknown {
   if (isUnsupportedExecutionAbort(reason)) throw reason;
   const { core, protocol } = ensureAsyncRealm();
   const promise = createPromiseObject(core.realm.promisePrototype);
-  const record = exoticSlots(promise).internalPromiseData;
+  const record = promiseData(promise);
   if (record === undefined) throw "TYPED_ASYNC_PROMISE_INVARIANT";
-  const functions = createResolvingFunctions<unknown>(record, protocol);
-  functions.reject(reason);
+  initializePromise<unknown>(record, protocol);
+  rejectOwnedPromise<unknown>(record, reason, protocol);
   return promise;
 }
 
@@ -79,9 +82,10 @@ export function asyncRun(
   const realm = core.realm;
   const hooks = core.hooks;
   const promise = createPromiseObject(realm.promisePrototype);
-  const record = exoticSlots(promise).internalPromiseData;
-  if (record === undefined) throw "TYPED_ASYNC_PROMISE_INVARIANT";
-  const functions = createResolvingFunctions<unknown>(record, protocol);
+  const data = promiseData(promise);
+  if (data === undefined) throw "TYPED_ASYNC_PROMISE_INVARIANT";
+  const record: PromiseRecord<unknown> = data;
+  initializePromise<unknown>(record, protocol);
   const active = realm.agent.activeContext;
   const context = {
     realm,
@@ -105,7 +109,7 @@ export function asyncRun(
           box[0] = undefined;
           if (status === 0) {
             finished = true;
-            functions.resolve(payload);
+            resolveOwnedPromise<unknown>(record, payload, protocol);
             return;
           }
           try {
@@ -128,7 +132,7 @@ export function asyncRun(
       } catch (error) {
         finished = true;
         if (isUnsupportedExecutionAbort(error)) throw error;
-        functions.reject(error);
+        rejectOwnedPromise<unknown>(record, error, protocol);
       }
     } finally {
       agent.activeContext = previousContext;

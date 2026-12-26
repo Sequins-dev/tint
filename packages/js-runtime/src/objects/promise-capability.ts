@@ -3,16 +3,17 @@ import {
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
-  createObject,
-  ensureExoticSlots,
-  exoticSlots,
+  createSizedObject,
+  ensureRareSlots,
+  promiseData,
+  propertyEpoch,
   getOwnProperty,
   objectFlagDictionary,
   type OrdinaryObject,
   type ObjectHooks,
   getProperty,
 } from "./operations.ts";
-import type { ScriptPropertyKey } from "./symbols.ts";
+import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import { builtinFunction } from "./intrinsics.ts";
 import { callObject, constructObject, isCallableObject } from "./call.ts";
@@ -93,6 +94,51 @@ export function newPromiseCapability(
   };
 }
 
+/** Whether SpeciesConstructor(promise, %Promise%) is %Promise% without running
+ * any script: the promise has no own properties and the realm's
+ * Promise.prototype.constructor and Promise[@@species] are the initial ones.
+ * The two epochs cover every change to either property. */
+export function hasDefaultPromiseSpecies(
+  promise: OrdinaryObject<ScriptPropertyKey, unknown>,
+  realm: ErrorRealm,
+): boolean {
+  if (
+    promise.prototype !== realm.promisePrototype ||
+    (promise.internalFlags & objectFlagDictionary) !== 0
+  )
+    return false;
+  const shape = promise.internalShape;
+  if (shape !== undefined && shape.keys.length !== 0) return false;
+  const constructor = realm.promiseConstructor;
+  if (constructor === undefined) return false;
+  const epoch = propertyEpoch.propertyEpochTick;
+  const constructorEpoch = constructor.internalPropertyEpoch;
+  if (
+    realm.cleanPromiseSpeciesEpoch === epoch &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
+  )
+    return true;
+  const inherited = getOwnProperty<ScriptPropertyKey, unknown>(
+    realm.promisePrototype,
+    "constructor",
+  );
+  if (
+    inherited === undefined ||
+    inherited.accessor ||
+    inherited.value !== constructor
+  )
+    return false;
+  const species = getOwnProperty<ScriptPropertyKey, unknown>(
+    constructor,
+    wellKnownSymbol(realm.symbolRegistry, "species"),
+  );
+  if (species === undefined || species.get !== realm.promiseSpeciesGetter)
+    return false;
+  realm.cleanPromiseSpeciesEpoch = epoch;
+  realm.cleanPromiseSpeciesCtorEpoch = constructorEpoch;
+  return true;
+}
+
 /** PromiseResolve is shared by the static method and finally's cleanup path. */
 export function promiseResolve(
   constructor: unknown,
@@ -103,29 +149,12 @@ export function promiseResolve(
   if (viewObjectValue(constructor, realm.objectPrototype) === undefined)
     throw createRuntimeError(realm, "type");
   const promise = viewObjectValue(value, realm.objectPrototype);
-  if (
-    promise !== undefined &&
-    exoticSlots(promise).internalPromiseData !== undefined
-  ) {
+  if (promise !== undefined && promiseData(promise) !== undefined) {
     if (
       constructor === realm.promiseConstructor &&
-      promise.prototype === realm.promisePrototype &&
-      ((promise.internalShape === undefined &&
-        (promise.internalFlags & objectFlagDictionary) === 0) ||
-        getOwnProperty<ScriptPropertyKey, unknown>(promise, "constructor") ===
-          undefined)
-    ) {
-      const protoCtor = getOwnProperty<ScriptPropertyKey, unknown>(
-        realm.promisePrototype,
-        "constructor",
-      );
-      if (
-        protoCtor !== undefined &&
-        protoCtor.get === undefined &&
-        protoCtor.value === constructor
-      )
-        return value;
-    }
+      hasDefaultPromiseSpecies(promise, realm)
+    )
+      return value;
     const actual = getProperty<ScriptPropertyKey, unknown>(
       promise,
       "constructor",
@@ -139,10 +168,8 @@ export function promiseResolve(
     !realm.agent.asyncHooksActive &&
     promise === undefined
   ) {
-    const resolved = createObject<ScriptPropertyKey, unknown>(
-      realm.promisePrototype,
-    );
-    ensureExoticSlots(resolved).internalPromiseData =
+    const resolved = createSizedObject(realm.promisePrototype, 0);
+    ensureRareSlots<ScriptPropertyKey, unknown>(resolved).internalPromiseData =
       createFulfilledPromiseRecord<unknown>(resolved, value);
     return resolved;
   }

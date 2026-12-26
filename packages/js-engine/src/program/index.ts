@@ -3425,7 +3425,7 @@ export function $tintCallUnit(${signature}):number {
  if(!drainBeforeExit()){if(realm.unsupported)return reportUnsupported();notifyExit(fatalStatus);return fatalStatus;}
  const value=result.value;
  if(typeof value==="number"){notifyExit(value);return value;}
- const promise=viewObjectValue(value,object)?.internalRareSlots?.internalExoticSlots?.internalPromiseData;
+ const promise=viewObjectValue(value,object)?.internalRareSlots?.internalPromiseData;
  if(promise!==undefined){
   if(promise.state==="rejected"){if(!handleUncaught(promise.result,"unhandledRejection")){notifyExit(fatalStatus);return fatalStatus;}}
   else if(promise.state==="pending"){emit(2,"entry promise did not settle\\n");notifyExit(1);return 1;}
@@ -3665,7 +3665,7 @@ ${adapters}${mixedAdapter}${entryWrapper}
  const reportedRejections=new Set<PromiseRecord<unknown>>();
  const handledRejectionQueue:PromiseRecord<unknown>[]=[];
  function ignorePromise(value:unknown):void{
-  const rec=viewObjectValue(value,object)?.internalRareSlots?.internalExoticSlots?.internalPromiseData;
+  const rec=viewObjectValue(value,object)?.internalRareSlots?.internalPromiseData;
   if(rec!==undefined){ignoredRejections.add(rec);pendingRejectionSet.delete(rec);}
  }
  function isFatalEngineAbort(error:unknown):boolean{

@@ -16,6 +16,7 @@ import { performPromiseThen } from "../promises/index.ts";
 import {
   ensureExoticSlots,
   exoticSlots,
+  promiseData,
   createCallableObject,
   createConstructorObject,
   createObject,
@@ -162,8 +163,7 @@ function importShadowRealmValue(
     evaluateImportCall(specifier, undefined, inner.objectHooks, inner),
   );
   const object = viewObjectValue(imported, inner.objectPrototype);
-  const promise =
-    object === undefined ? undefined : exoticSlots(object).internalPromiseData;
+  const promise = object === undefined ? undefined : promiseData(object);
   if (promise === undefined) throw "SHADOW_REALM_IMPORT_PROMISE_INVARIANT";
   const hooks = realm.objectHooks;
   const capability = createModuleCapability(realm, hooks);

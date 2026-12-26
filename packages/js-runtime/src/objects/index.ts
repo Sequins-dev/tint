@@ -293,6 +293,7 @@ export {
   createScriptPropertyCache,
   ensureExoticSlots,
   exoticSlots,
+  promiseData,
   ensureRareSlots,
   useDictionaryProperties,
   ordinaryHasOwnProperty,

@@ -1,4 +1,7 @@
-import type { AsyncContextSnapshot } from "../promises/index.ts";
+import type {
+  AsyncContextSnapshot,
+  PromiseReaction,
+} from "../promises/index.ts";
 import type { SourceTailCallFrame } from "./functions.ts";
 import type { LoadedModuleRequest } from "../modules/records.ts";
 import type { TemplateSite } from "./templates.ts";
@@ -112,6 +115,8 @@ interface QueuedScriptJob {
   job: (() => void) | undefined;
   jobArg: ((value: unknown) => void) | undefined;
   arg: unknown;
+  runReaction: ((reaction: PromiseReaction<unknown>) => void) | undefined;
+  reaction: PromiseReaction<unknown> | undefined;
   asyncContext: AsyncContextSnapshot;
   execution: ObjectExecutionContext<unknown> | undefined;
   directRealm: ErrorRealm | undefined;
@@ -649,6 +654,8 @@ function allocScriptJobNode(
   job: (() => void) | undefined,
   jobArg: ((value: unknown) => void) | undefined,
   arg: unknown,
+  runReaction: ((reaction: PromiseReaction<unknown>) => void) | undefined,
+  reaction: PromiseReaction<unknown> | undefined,
   asyncContext: AsyncContextSnapshot,
   execution: ObjectExecutionContext<unknown> | undefined,
   directRealm: ErrorRealm | undefined,
@@ -663,6 +670,8 @@ function allocScriptJobNode(
     reused.job = job;
     reused.jobArg = jobArg;
     reused.arg = arg;
+    reused.runReaction = runReaction;
+    reused.reaction = reaction;
     reused.asyncContext = asyncContext;
     reused.execution = execution;
     reused.directRealm = directRealm;
@@ -675,6 +684,8 @@ function allocScriptJobNode(
       job,
       jobArg,
       arg,
+      runReaction,
+      reaction,
       asyncContext,
       execution,
       directRealm,
@@ -702,6 +713,8 @@ export function enqueueScriptJobWithContext(
     job,
     undefined,
     undefined,
+    undefined,
+    undefined,
     asyncContext,
     execution,
     undefined,
@@ -719,6 +732,8 @@ export function enqueueScriptJobDirect(
   allocScriptJobNode(
     agent.jobs,
     job,
+    undefined,
+    undefined,
     undefined,
     undefined,
     asyncContext,
@@ -741,12 +756,51 @@ export function enqueueScriptJobDirectArg(
     undefined,
     jobArg,
     arg,
+    undefined,
+    undefined,
     asyncContext,
     undefined,
     realm,
     active !== undefined && active.realm === realm ? active : undefined,
     active === undefined ? undefined : active.scriptOrModule,
   );
+}
+/** Queue a promise reaction with the realm of its handler, or without a realm
+ * when it has no script handler. */
+export function enqueueScriptReaction(
+  agent: ScriptAgent,
+  runReaction: (reaction: PromiseReaction<unknown>) => void,
+  reaction: PromiseReaction<unknown>,
+  realm: ErrorRealm | undefined,
+  asyncContext: AsyncContextSnapshot,
+): void {
+  const active = agent.activeContext;
+  allocScriptJobNode(
+    agent.jobs,
+    undefined,
+    undefined,
+    undefined,
+    runReaction,
+    reaction,
+    asyncContext,
+    undefined,
+    realm,
+    active !== undefined && active.realm === realm ? active : undefined,
+    active === undefined ? undefined : active.scriptOrModule,
+  );
+}
+/** Run whichever kind of work a queued job holds. */
+function runQueuedWork(
+  job: (() => void) | undefined,
+  jobArg: ((value: unknown) => void) | undefined,
+  arg: unknown,
+  runReaction: ((reaction: PromiseReaction<unknown>) => void) | undefined,
+  reaction: PromiseReaction<unknown> | undefined,
+): void {
+  if (runReaction !== undefined && reaction !== undefined)
+    runReaction(reaction);
+  else if (jobArg !== undefined) jobArg(arg);
+  else if (job !== undefined) job();
 }
 /** Host checkpoint only: active Script executions keep their targets alive. */
 export function clearKeptObjects(agent: ScriptAgent): void {
@@ -778,6 +832,8 @@ export function drainScriptJobs(
       const job = node.job;
       const jobArg = node.jobArg;
       const arg = node.arg;
+      const runReaction = node.runReaction;
+      const reaction = node.reaction;
       const jobAsyncContext = node.asyncContext;
       const execution = node.execution;
       const directRealm = node.directRealm;
@@ -786,6 +842,8 @@ export function drainScriptJobs(
       node.job = undefined;
       node.jobArg = undefined;
       node.arg = undefined;
+      node.runReaction = undefined;
+      node.reaction = undefined;
       node.execution = undefined;
       node.directRealm = undefined;
       node.directContext = undefined;
@@ -822,8 +880,7 @@ export function drainScriptJobs(
                   scriptOrModule,
                 };
           try {
-            if (jobArg !== undefined) jobArg(arg);
-            else if (job !== undefined) job();
+            runQueuedWork(job, jobArg, arg, runReaction, reaction);
           } finally {
             agent.executionContextDepth = depth;
             agent.activeContext = previousContext;
@@ -831,12 +888,14 @@ export function drainScriptJobs(
             named.scriptOrModule = undefined;
             agent.executionNameTop = top;
           }
+        } else if (execution === undefined) {
+          // Jobs run outside Script, so there is no context to replace.
+          runQueuedWork(job, jobArg, arg, runReaction, reaction);
         } else {
           const invoke = (): unknown => {
             const active = agent.activeContext;
             if (active === undefined) {
-              if (jobArg !== undefined) jobArg(arg);
-              else if (job !== undefined) job();
+              runQueuedWork(job, jobArg, arg, runReaction, reaction);
               return undefined;
             }
             return runScriptContext<unknown>(
@@ -846,14 +905,12 @@ export function drainScriptJobs(
                 scriptOrModule,
               },
               (): unknown => {
-                if (jobArg !== undefined) jobArg(arg);
-                else if (job !== undefined) job();
+                runQueuedWork(job, jobArg, arg, runReaction, reaction);
                 return undefined;
               },
             );
           };
-          if (execution === undefined) invoke();
-          else execution.run(invoke);
+          execution.run(invoke);
         }
       } catch (error) {
         // An engine abort ends the job's realm as unsupported, like other engine

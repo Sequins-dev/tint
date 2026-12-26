@@ -7,7 +7,7 @@ import { canonicalModuleRequest } from "@tint/foundation/modules";
 import { stringValue } from "../objects/coercion.ts";
 import { viewObjectValue } from "../objects/values.ts";
 import {
-  exoticSlots,
+  promiseData,
   getProperty,
   getOwnProperty,
   ownKeys,
@@ -74,7 +74,7 @@ function allModuleEvaluations(
   );
   for (const evaluation of evaluations) {
     if (evaluation === undefined) throw "MODULE_PROMISE_INVARIANT";
-    const promise = exoticSlots(evaluation).internalPromiseData;
+    const promise = promiseData(evaluation);
     if (promise === undefined) throw "MODULE_PROMISE_INVARIANT";
     performPromiseThen<unknown>(
       promise,
@@ -126,9 +126,7 @@ export function continueDynamicImport(
         current.promiseRejectionTracker(promise, operation),
     ),
     module = completion.module,
-    load = exoticSlots(
-      loadRequestedModules(module, hooks, undefined),
-    ).internalPromiseData;
+    load = promiseData(loadRequestedModules(module, hooks, undefined));
   if (load === undefined) throw "MODULE_PROMISE_INVARIANT";
   const onRejected = builtinFunction(
     current.functionPrototype,
@@ -181,7 +179,7 @@ export function continueDynamicImport(
         }
         evaluated = allModuleEvaluations(evaluations, current, hooks);
       } else evaluated = evaluateModule(module, hooks);
-      const evaluation = exoticSlots(evaluated).internalPromiseData;
+      const evaluation = promiseData(evaluated);
       if (evaluation === undefined) throw "MODULE_PROMISE_INVARIANT";
       performPromiseThen<unknown>(
         evaluation,

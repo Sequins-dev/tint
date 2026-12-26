@@ -242,6 +242,9 @@ export interface OrdinaryRareSlots<Key, Value> {
    * internal slots. Undefined on ordinary objects; read via exoticSlots and
    * initialized via ensureExoticSlots. */
   internalExoticSlots: ExoticObjectSlots | undefined;
+  /** [[PromiseState]] and the other promise slots. Kept out of the exotic
+   * slots because promises are allocated far more often than other builtins. */
+  internalPromiseData: PromiseRecord<unknown> | undefined;
   internalImmutablePrototype: boolean;
   /** Presence of [[ParameterMap]], including unmapped arguments objects. */
   internalArgumentsData: boolean;
@@ -291,7 +294,6 @@ export interface ExoticObjectSlots {
   /** Built-in [[InitialName]], independent of the mutable public name property. */
   internalInitialName: string | undefined;
   internalSourceText: string | undefined;
-  internalPromiseData: PromiseRecord<unknown> | undefined;
   internalAwaitOperation: NativeAwaitOperation<unknown> | undefined;
   /** Agent-unique identity for weak-collection indexing, 0 until first needed.
    * A number, so indexes keyed by it never retain the object. */
@@ -836,7 +838,6 @@ function createExoticSlots(): ExoticObjectSlots {
   return {
     internalInitialName: undefined,
     internalSourceText: undefined,
-    internalPromiseData: undefined,
     internalAwaitOperation: undefined,
     internalIdentity: 0,
     internalGeneratorData: undefined,
@@ -917,6 +918,13 @@ export function exoticSlots(
   const slots = rare === undefined ? undefined : rare.internalExoticSlots;
   return slots === undefined ? emptyExoticSlots : slots;
 }
+/** The promise slots of `object`, or undefined for any other object. */
+export function promiseData(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+): PromiseRecord<unknown> | undefined {
+  const rare = object.internalRareSlots;
+  return rare === undefined ? undefined : rare.internalPromiseData;
+}
 /** The exotic slots of `object` for a write. Neither function is generic:
  * every object with such slots is a script object. */
 export function ensureExoticSlots(
@@ -945,6 +953,7 @@ export function ensureRareSlots<Key, Value>(
     internalCall: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
+    internalPromiseData: undefined,
     internalImmutablePrototype: false,
     internalArgumentsData: false,
     internalIndexedProperties: undefined,
@@ -1325,6 +1334,7 @@ export function createContractViewObject<Key, Value>(
       internalCall,
       internalConstruct,
       internalExoticSlots: undefined,
+      internalPromiseData: undefined,
       internalImmutablePrototype: false,
       internalArgumentsData: false,
       internalIndexedProperties: undefined,
@@ -1406,6 +1416,7 @@ function allocateObject<Key, Value>(
           internalCall,
           internalConstruct,
           internalExoticSlots: undefined,
+          internalPromiseData: undefined,
           internalImmutablePrototype: false,
           internalArgumentsData: false,
           internalIndexedProperties: undefined,

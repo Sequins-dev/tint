@@ -139,16 +139,16 @@ export function run():number {
  const otherMetaNamespace=getModuleNamespace(otherMeta);if(getProperty<ScriptPropertyKey,unknown>(otherMetaNamespace,"default",otherMetaNamespace,hooks)===meta)return 81;
  const dynamicPromise=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(dynamicNamespace,"promise",dynamicNamespace,hooks),object);
  if(dynamicPromise===undefined)return 82;
- const pending=dynamicPromise.internalRareSlots?.internalExoticSlots?.internalPromiseData;if(pending===undefined||pending.state!=="pending")return 82;
+ const pending=dynamicPromise.internalRareSlots?.internalPromiseData;if(pending===undefined||pending.state!=="pending")return 82;
  const jobFailure:{count:number}={count:0};drainScriptJobs(realm.agent,(error:unknown):void=>{jobFailure.count++;});if(jobFailure.count!==0)return 83;
- const resolved=dynamicPromise.internalRareSlots?.internalExoticSlots?.internalPromiseData;if(resolved===undefined||resolved.state!=="fulfilled"||resolved.result!==aNamespace)return 84;
+ const resolved=dynamicPromise.internalRareSlots?.internalPromiseData;if(resolved===undefined||resolved.state!=="fulfilled"||resolved.result!==aNamespace)return 84;
  if(dynamic.loadedRequests.length!==1||dynamic.loadedRequests[0]?.module!==a)return 85;
  const scriptRecord=createScriptRecord(realm,undefined),scriptCompletion=execute_scriptRoot(global,scriptRecord);
  if(scriptCompletion.error!=="none"||importedBy.value!==scriptRecord)return 86;
  const scriptPromise=viewObjectValue(getProperty<ScriptPropertyKey,unknown>(object,"scriptPromise",object,hooks),object);
- if(scriptPromise===undefined)return 87;const scriptData=scriptPromise.internalRareSlots?.internalExoticSlots?.internalPromiseData;if(scriptData===undefined||scriptData.state!=="pending")return 87;
+ if(scriptPromise===undefined)return 87;const scriptData=scriptPromise.internalRareSlots?.internalPromiseData;if(scriptData===undefined||scriptData.state!=="pending")return 87;
  drainScriptJobs(realm.agent,(error:unknown):void=>{jobFailure.count++;});if(jobFailure.count!==0)return 88;
- const scriptResult=scriptPromise.internalRareSlots?.internalExoticSlots?.internalPromiseData;if(scriptResult===undefined||scriptResult.state!=="fulfilled"||scriptResult.result!==aNamespace)return 89;
+ const scriptResult=scriptPromise.internalRareSlots?.internalPromiseData;if(scriptResult===undefined||scriptResult.state!=="fulfilled"||scriptResult.result!==aNamespace)return 89;
  return 42;
 }`,
   "module-lowering",

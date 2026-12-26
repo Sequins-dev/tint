@@ -89,8 +89,8 @@ test("settlement is synchronous but reactions wait for FIFO jobs", () => {
   assert.equal(p.record.state, "fulfilled");
   assert.equal(p.record.result, 19);
   assert.deepEqual(seen, []);
-  assert.equal(p.record.fulfillReactions, undefined);
-  assert.equal(p.record.rejectReactions, undefined);
+  assert.equal(p.record.firstReaction, undefined);
+  assert.equal(p.record.lastReaction, undefined);
   assert.equal(f.drain(), 2);
   assert.deepEqual(seen, [19, 19]);
   assert.equal(first.record.result, 42);
