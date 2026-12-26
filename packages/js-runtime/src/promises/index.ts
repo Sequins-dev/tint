@@ -201,7 +201,14 @@ function resolvePromise<Value>(
   hooks: PromiseHooks<Value>,
   acceptsFulfillment: ((value: Value) => boolean) | undefined,
 ): void {
-  if (!hooks.isObject(resolution)) {
+  if (
+    resolution === undefined ||
+    resolution === null ||
+    typeof resolution === "number" ||
+    typeof resolution === "string" ||
+    typeof resolution === "boolean" ||
+    !hooks.isObject(resolution)
+  ) {
     fulfillPromise<Value>(promise, resolution, hooks, acceptsFulfillment);
     return;
   }
