@@ -247,11 +247,16 @@ export function run(
           assert.ok(
             op.operator === "-" ||
               op.operator === "ceil" ||
-              op.operator === "trunc",
+              op.operator === "trunc" ||
+              op.operator === "uint32",
           );
           values.set(
             op.id,
-            op.operator === "-" ? -operand : Math[op.operator](operand),
+            op.operator === "-"
+              ? -operand
+              : op.operator === "uint32"
+                ? operand >>> 0
+                : Math[op.operator](operand),
           );
           break;
         }

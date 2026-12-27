@@ -1,6 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { emitModule } from "../src/aarch64/scalar/index.ts";
 import { numericHelper } from "../src/aarch64/scalar/numeric.ts";
+import type { ModuleIR } from "@tint/ir/scalar";
 /** Small test-only executor for the leaf's instruction subset. Native corpus
  * validation remains the semantic authority; this gives deterministic work counts. */
 function remainder(left: number, right: number) {
@@ -125,4 +127,61 @@ test("power-of-two remainder has bounded work for address-sized and extreme inpu
       `remainder took ${result.steps} instructions`,
     );
   }
+});
+
+test("exact int32 equality x === (x | 0) reuses fjcvtzs flags without fcmp", () => {
+  const s = { start: 0, end: 1 };
+  const module: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "isInt32",
+        exported: true,
+        parameters: [0],
+        slots: ["number"],
+        returnType: "boolean",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...s },
+              { kind: "constant", id: 1, value: 0, ...s },
+              {
+                kind: "binary",
+                id: 2,
+                operator: "|",
+                left: 0,
+                right: 1,
+                ...s,
+              },
+              {
+                kind: "binary",
+                id: 3,
+                operator: "===",
+                left: 0,
+                right: 2,
+                ...s,
+              },
+            ],
+            terminator: { kind: "return", value: 3, ...s },
+          },
+        ],
+      },
+    ],
+  };
+  const emitted = emitModule(module, { jsConvert: true });
+  assert.ok(emitted.ok, JSON.stringify(emitted));
+  const view = new DataView(
+    emitted.value.code.buffer,
+    emitted.value.code.byteOffset,
+    emitted.value.code.byteLength,
+  );
+  const words: number[] = [];
+  for (let off = 0; off < view.byteLength; off += 4)
+    words.push(view.getUint32(off, true));
+  // FJCVTZS Wd, Dn: 0001_1110_0111_1110_0000_00nn_nnnd_dddd
+  assert.ok(words.some((w) => (w & 0xfffffc00) === 0x1e7e0000));
+  // FCMP Dn, Dm: 0001_1110_011m_mmmm_0010_00nn_nnn0_0000
+  assert.ok(!words.some((w) => (w & 0xffe0fc1f) === 0x1e602000));
 });

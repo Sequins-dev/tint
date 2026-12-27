@@ -753,7 +753,7 @@ export function shadowGeneralNumbers(
       if (
         op.kind === "general-value" &&
         op.type === "number" &&
-        knownLoads.has(op.value)
+        (knownLoads.has(op.value) || op.unchecked === true)
       ) {
         const trackIndex = described(loads.get(op.value));
         if (trackIndex >= 0) {
@@ -769,7 +769,7 @@ export function shadowGeneralNumbers(
             });
             continue;
           }
-          if (op.unchecked !== true) {
+          if (knownLoads.has(op.value) && op.unchecked !== true) {
             proofs++;
             instructions.push({ ...op, unchecked: true });
             continue;

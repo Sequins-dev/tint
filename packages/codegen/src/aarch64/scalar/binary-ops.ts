@@ -45,6 +45,7 @@ export function emitBinaryOp(
   nextBlock: number | undefined,
   activeFusedAdd: Map<number, ActiveFusedAdd>,
   elidedOptOr: Map<number, number>,
+  operationIndex: number,
 ): Condition | "emitted" | undefined {
   const op = instruction;
   let comparisonBranch = initialComparisonBranch;
@@ -72,6 +73,7 @@ export function emitBinaryOp(
     intRegister,
     intTarget,
     integerArithmetic,
+    jsConvert,
     listReadShapes,
     materializeInteger,
     multiplierShift,
@@ -1795,9 +1797,71 @@ export function emitBinaryOp(
               setFlags: true,
             });
         } else if (typeOf(op.left) === "number") {
-          const left = floatOperand(op.left, 0),
-            right = floatOperand(op.right, 1);
-          emit({ op: "fcmp", rn: left, rm: right });
+          // `x === (x | 0)` right after `x | 0` (which used FJCVTZS on a
+          // non-integer float `x`): FJCVTZS already set Z=1 iff `x` is an
+          // exact int32 other than -0. Only when Z=0 do we check for -0
+          // (`(bits << 1) === 0`, i.e., `adds xzr, x10, x10`), avoiding
+          // `scvtf` + `fcmp` on the hot path.
+          let fjcvtzsSrc = -1;
+          if (
+            jsConvert &&
+            (op.operator === "===" ||
+              op.operator === "==" ||
+              op.operator === "!==" ||
+              op.operator === "!=") &&
+            operationIndex > 0
+          ) {
+            const prev = b.instructions[operationIndex - 1];
+            if (
+              prev !== undefined &&
+              prev.kind === "binary" &&
+              (prev.operator === "|" || prev.operator === "^") &&
+              !activeFusedAdd.has(prev.id) &&
+              foldedConstants[valueIds.intern(prev.id)] !== 1 &&
+              fusedBitTests[valueIds.intern(prev.id)] !== 1
+            ) {
+              const prevRightZero =
+                  zeroConstants[valueIds.intern(prev.right)] === 1,
+                prevLeftZero = zeroConstants[valueIds.intern(prev.left)] === 1;
+              if (prevRightZero || prevLeftZero) {
+                const candidate = prevRightZero ? prev.left : prev.right;
+                if (
+                  ((op.left === candidate && op.right === prev.id) ||
+                    (op.right === candidate && op.left === prev.id)) &&
+                  !storedAsWord(candidate) &&
+                  !storedAsInteger(candidate) &&
+                  nanSentinelWords[valueIds.intern(candidate)] !== 1 &&
+                  (wordKinds[valueIds.intern(candidate)] ?? 0) === 0
+                )
+                  fjcvtzsSrc = candidate;
+              }
+            }
+          }
+          if (fjcvtzsSrc >= 0) {
+            const doneJump = instructions.length;
+            emit({ op: "b.cond", condition: "eq", displacement: 0 });
+            const fltReg = floatOperand(fjcvtzsSrc, 0);
+            emit({ op: "fmov-x-d", rd: 10, rn: fltReg });
+            emit({
+              op: "add-reg",
+              width: 64,
+              rd: "zr",
+              rn: 10,
+              rm: 10,
+              shift: "lsl",
+              amount: 0,
+              setFlags: true,
+            });
+            patchInstruction(doneJump, {
+              op: "b.cond",
+              condition: "eq",
+              displacement: (instructions.length - doneJump) * 4,
+            });
+          } else {
+            const left = floatOperand(op.left, 0),
+              right = floatOperand(op.right, 1);
+            emit({ op: "fcmp", rn: left, rm: right });
+          }
         } else
           emit({
             op: "sub-reg",

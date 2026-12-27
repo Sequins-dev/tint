@@ -6337,8 +6337,26 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             copyGeneralPair(value(storeSrc).offset, slotOffset(op.slot));
             break;
           }
-          if (value(storeSrc).type === "number" && !storedAsInteger(storeSrc)) {
-            copyFloatWord(value(storeSrc).offset, slotOffset(op.slot));
+          if (value(storeSrc).type === "number") {
+            if (storedAsInteger(storeSrc)) {
+              const targetOff = slotOffset(op.slot),
+                toReg =
+                  scalarRegisters === undefined
+                    ? 0
+                    : (scalarRegisters[targetOff / 8] ?? 0);
+              const intReg = intRegister(storeSrc, 9);
+              if (toReg >= 32) {
+                emit({ op: "scvtf-d-x", rd: 0, rn: intReg });
+                emit({ op: "fmov-x-d", rd: toReg - 32, rn: 0 });
+              } else if (toReg !== 0) {
+                emit({ op: "scvtf-d-x", rd: toReg, rn: intReg });
+              } else {
+                emit({ op: "scvtf-d-x", rd: 0, rn: intReg });
+                emit({ op: "str-d", rt: 0, rn: "sp", offset: targetOff });
+              }
+            } else {
+              copyFloatWord(value(storeSrc).offset, slotOffset(op.slot));
+            }
             break;
           }
           copyRawWord(value(storeSrc).offset, slotOffset(op.slot));
@@ -6533,6 +6551,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             nextBlock,
             activeFusedAdd,
             elidedOptOr,
+            operationIndex,
           );
           break;
         }
