@@ -208,6 +208,8 @@ export function createScriptRuntimeRequest(
       "readCallWideInvoke",
       "createSourceAsyncFunction",
       "createRegisterSourceAsyncFunction",
+      "resolveDirectAsyncResult",
+      "rejectDirectAsyncError",
       "constructRegisterObjectValue",
       "scriptMapGet",
       "scriptMapGetFast",

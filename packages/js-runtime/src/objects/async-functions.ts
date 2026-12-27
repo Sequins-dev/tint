@@ -22,6 +22,7 @@ import {
   type OrdinaryObject,
   type ObjectHooks,
   type ObjectRegisterCall,
+  type ObjectScriptCall,
 } from "./operations.ts";
 import { builtinProperty } from "./intrinsics.ts";
 import {
@@ -155,6 +156,77 @@ export function createSourceAsyncFunction(
   return fn;
 }
 
+/** Wrap a non-suspending async function's normal return value in a fulfilled
+ * Promise, fast-pathing primitives when async hooks are inactive. */
+export function resolveDirectAsyncResult(
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  result: unknown,
+): unknown {
+  if (
+    !realm.agent.asyncHooksActive &&
+    (typeof result === "number" ||
+      result === undefined ||
+      result === null ||
+      typeof result === "string" ||
+      typeof result === "boolean")
+  ) {
+    const shape = realm.promiseObjectShape;
+    if (shape !== undefined) {
+      return createShapedPromiseObject(
+        realm.promisePrototype,
+        shape,
+        createFulfilledPromiseRecord<unknown>(undefined, result),
+      );
+    }
+    return createFulfilledPromiseObject(realm.promisePrototype, result, realm);
+  }
+  const protocol = createScriptPromiseHooks(
+    realm,
+    hooks,
+    (promise, operation): void =>
+      realm.promiseRejectionTracker(promise, operation),
+  );
+  const promise = createPromiseObject(realm.promisePrototype, realm);
+  const record = promiseData(promise);
+  if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+  initializePromise<unknown>(record, protocol);
+  try {
+    resolveOwnedPromise<unknown>(record, result, protocol, undefined);
+  } catch (error) {
+    rejectOwnedPromise<unknown>(
+      record,
+      rejectEngineAbort(realm, error),
+      protocol,
+    );
+  }
+  return promise;
+}
+
+/** Wrap a non-suspending async function's thrown value in a rejected Promise. */
+export function rejectDirectAsyncError(
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  error: unknown,
+): unknown {
+  const protocol = createScriptPromiseHooks(
+    realm,
+    hooks,
+    (promise, operation): void =>
+      realm.promiseRejectionTracker(promise, operation),
+  );
+  const promise = createPromiseObject(realm.promisePrototype, realm);
+  const record = promiseData(promise);
+  if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+  initializePromise<unknown>(record, protocol);
+  rejectOwnedPromise<unknown>(
+    record,
+    rejectEngineAbort(realm, error),
+    protocol,
+  );
+  return promise;
+}
+
 /** Register-call boundary for a non-suspending async body with at most two
  * fixed parameters and no arguments binding (zero per-call args array). */
 export function createRegisterSourceAsyncFunction(
@@ -164,6 +236,7 @@ export function createRegisterSourceAsyncFunction(
   name: string = "",
   length: number = 0,
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
+  scriptInvoke?: ObjectScriptCall<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const protocol = createScriptPromiseHooks(
     realm,
@@ -238,7 +311,7 @@ export function createRegisterSourceAsyncFunction(
     forwardingTag: 0,
     keepsCallerScript: false,
     invokeWide: undefined,
-    scriptInvoke: undefined,
+    scriptInvoke,
     listInvoke: undefined,
     constructInvoke: undefined,
     ignoresSecondArg: false,
@@ -428,12 +501,13 @@ function driveAsyncContinuation(
   const agent = realm.agent;
   let continuation: GeneratorContinuation | undefined = initial;
   function step(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
+    const segment = continuation;
+    if (segment === undefined) return;
+    const queue = agent.jobs;
     let kind = resumeKind;
     let value = resumeValue;
     try {
       while (true) {
-        const segment = continuation;
-        if (segment === undefined) return;
         const outcome = segment(kind, value);
         if (outcome.kind === "return") {
           continuation = undefined;
@@ -448,12 +522,11 @@ function driveAsyncContinuation(
           return;
         }
         const awaited = outcome.result;
-        const queue = agent.jobs;
         if (
           !agent.asyncHooksActive &&
-          (awaited === undefined ||
+          (typeof awaited === "number" ||
+            awaited === undefined ||
             awaited === null ||
-            typeof awaited === "number" ||
             typeof awaited === "string" ||
             typeof awaited === "boolean")
         ) {
