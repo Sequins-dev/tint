@@ -19,11 +19,13 @@ export function invokeObjectCallRaw<Key, Value>(
   undefinedValue: Value,
 ): Value {
   const reg = target.internalRegisterCall;
-  const listInvoke = reg?.listInvoke;
-  const listScript = reg?.listScript;
+  const cold = reg?.cold;
+  const listInvoke = cold?.listInvoke;
+  const listScript = cold?.listScript;
   const scriptInvoke = reg?.scriptInvoke;
   if (
     reg !== undefined &&
+    cold !== undefined &&
     (listInvoke !== undefined ||
       (listScript !== undefined && scriptInvoke !== undefined))
   ) {
@@ -46,12 +48,12 @@ export function invokeObjectCallRaw<Key, Value>(
               arguments_,
             )
           : undefinedValue;
-    if (reg.keepsCallerScript || reg.callerPolicy === "none")
+    if (cold.keepsCallerScript || cold.callerPolicy === "none")
       return invokeDirect();
     const agent = reg.context.realm.agent;
     const depth = enterSourceCall(
       agent,
-      reg.callerPolicy === "opaque" ? undefined : target,
+      cold.callerPolicy === "opaque" ? undefined : target,
       undefined,
     );
     try {
@@ -102,11 +104,13 @@ export function callObjectCore<Key, Value>(
     }
     const context = target.internalRareSlots?.internalExecutionContext;
     const reg = target.internalRegisterCall;
-    const listInvoke = reg?.listInvoke;
-    const listScript = reg?.listScript;
+    const cold = reg?.cold;
+    const listInvoke = cold?.listInvoke;
+    const listScript = cold?.listScript;
     const scriptInvoke = reg?.scriptInvoke;
     if (
       reg !== undefined &&
+      cold !== undefined &&
       (listInvoke !== undefined ||
         (listScript !== undefined && scriptInvoke !== undefined))
     ) {
@@ -125,13 +129,13 @@ export function callObjectCore<Key, Value>(
                 callArguments,
               )
             : undefinedValue;
-      if (reg.keepsCallerScript) {
+      if (cold.keepsCallerScript) {
         const value =
           context === undefined ? invokeDirect() : context.run(invokeDirect);
         return { error: "none", value };
       }
       const agent = reg.context.realm.agent;
-      const policy = reg.callerPolicy;
+      const policy = cold.callerPolicy;
       const runSource = (): Value => {
         if (policy === "none") return invokeDirect();
         const depth = enterSourceCall(

@@ -1013,17 +1013,19 @@ function createNodeFfi(core: ProgramRealmCore, suffix: string): NodeFfi {
     }
     call.internalRegisterCall = {
       context: active,
-      traceName: binding.name,
-      callerPolicy: "opaque",
-      constructible: false,
       scriptInvoke,
-      invoke,
-      invokeWide,
-      forwardingTag: 0,
-      keepsCallerScript: false,
-      listInvoke: undefined,
-      constructInvoke: undefined,
+      constructible: false,
       ignoresSecondArg: false,
+      cold: {
+        traceName: binding.name,
+        callerPolicy: "opaque",
+        invoke,
+        invokeWide,
+        forwardingTag: 0,
+        keepsCallerScript: false,
+        listInvoke: undefined,
+        constructInvoke: undefined,
+      },
     };
   }
   function wrapper(

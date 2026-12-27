@@ -570,14 +570,7 @@ export type ObjectWideRegisterCall<Value> = (
   fifth: Value,
   sixth: Value,
 ) => Value;
-export interface ObjectRegisterEntry<Value> {
-  /** Hot dispatch fields first (offsets 8, 16, 24 — cache line 0) so native
-   * `script-entry` loads `context` and `scriptInvoke` with one `ldp`. */
-  readonly context: ScriptExecutionContext;
-  readonly scriptInvoke: ObjectScriptCall<Value> | undefined;
-  /** Whether its [[Construct]] is the ordinary one of a base source
-   * function (OrdinaryCreateFromConstructor, then the body). */
-  readonly constructible: boolean;
+export interface ObjectRegisterCold<Value> {
   /** Stack-trace name and caller policy (SourceCallerPolicy) of the source
    * function, for native activation records naming it as their callee. */
   readonly traceName: string;
@@ -623,9 +616,21 @@ export interface ObjectRegisterEntry<Value> {
         second: Value,
       ) => Value)
     | undefined;
+}
+export interface ObjectRegisterEntry<Value> {
+  /** Hot dispatch fields first (offsets 8, 16, 24 — cache line 0) so native
+   * `script-entry` loads `context` and `scriptInvoke` with one `ldp`. */
+  readonly context: ScriptExecutionContext;
+  readonly scriptInvoke: ObjectScriptCall<Value> | undefined;
+  /** Whether its [[Construct]] is the ordinary one of a base source
+   * function (OrdinaryCreateFromConstructor, then the body). */
+  readonly constructible: boolean;
   /** True for arrow functions with <= 1 parameter and no rest parameter,
    * which can never observe a 2nd argument. */
   readonly ignoresSecondArg: boolean;
+  /** Shared cold/builtin metadata so capturing source functions only allocate
+   * the 5-field hot entry (48 B instead of 112 B). */
+  readonly cold: ObjectRegisterCold<Value>;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |

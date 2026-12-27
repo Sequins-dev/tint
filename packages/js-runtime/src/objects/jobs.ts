@@ -493,7 +493,7 @@ function visibleEntryCallee(
   if (heap !== undefined) return heap.callee;
   const record = cursor.native;
   const entry = activationEntry(record, witness);
-  return entry === undefined || entry.callerPolicy === "opaque"
+  return entry === undefined || entry.cold.callerPolicy === "opaque"
     ? undefined
     : activationCallee(record);
 }
@@ -564,7 +564,7 @@ export function activeExecutionFrames(
       const entry = activationEntry(record, witness);
       if (entry !== undefined)
         frames.push({
-          name: entry.traceName,
+          name: entry.cold.traceName,
           scriptOrModule: entry.context.scriptOrModule,
         });
       record = activationPrevious(record);

@@ -48,6 +48,7 @@ import {
   type ObjectScriptCall,
   type ObjectCallDispatch,
   type ObjectRegisterCall,
+  type ObjectRegisterCold,
   type ObjectRegisterEntry,
   type ObjectWideRegisterCall,
   type ObjectExecutionContext,
@@ -293,12 +294,14 @@ const sharedNativeTailInvoke = (
   args: readonly unknown[],
 ): ObjectCallDispatch<ScriptPropertyKey, unknown> => {
   const reg = target.internalRegisterCall;
-  const listInvoke = reg?.listInvoke;
-  const listScript = reg?.listScript;
+  const cold = reg?.cold;
+  const listInvoke = cold?.listInvoke;
+  const listScript = cold?.listScript;
   const scriptInvoke = reg?.scriptInvoke;
   const ctx = target.internalRareSlots?.internalExecutionContext;
   if (
     reg === undefined ||
+    cold === undefined ||
     ctx === undefined ||
     (listInvoke === undefined &&
       (listScript === undefined || scriptInvoke === undefined))
@@ -306,7 +309,7 @@ const sharedNativeTailInvoke = (
     throw "TAIL_CALL_DISPATCH_INVARIANT";
   const realm = reg.context.realm;
   const agent = realm.agent;
-  const policy = reg.callerPolicy;
+  const policy = cold.callerPolicy;
   const invokeDirect = (): unknown =>
     listInvoke !== undefined
       ? listInvoke(receiver, args, target, undefined)
@@ -369,27 +372,44 @@ export function createNativeSourceFunction(
       cachedEntry !== undefined &&
       realm.cachedNativeEntryScript === scriptInvoke &&
       realm.cachedNativeEntryContext === entryContext &&
-      cachedEntry.callerPolicy === callerPolicy &&
-      cachedEntry.listInvoke === implementation &&
-      cachedEntry.listScript === listScript &&
+      cachedEntry.cold.callerPolicy === callerPolicy &&
+      cachedEntry.cold.listInvoke === implementation &&
+      cachedEntry.cold.listScript === listScript &&
       cachedEntry.ignoresSecondArg === ignoresSecondArg
     ) {
       entry = cachedEntry;
     } else {
+      let cold: ObjectRegisterCold<unknown>;
+      const cachedCold = realm.cachedAnonymousCold;
+      if (
+        name === "" &&
+        implementation === undefined &&
+        cachedCold !== undefined &&
+        cachedCold.callerPolicy === callerPolicy &&
+        cachedCold.listScript === listScript
+      ) {
+        cold = cachedCold;
+      } else {
+        cold = {
+          traceName: name,
+          callerPolicy,
+          forwardingTag: 0,
+          keepsCallerScript: false,
+          invoke: undefined,
+          invokeWide: undefined,
+          listInvoke: implementation,
+          listScript,
+          constructInvoke: undefined,
+        };
+        if (name === "" && implementation === undefined)
+          realm.cachedAnonymousCold = cold;
+      }
       entry = {
         context: entryContext,
-        traceName: name,
-        callerPolicy,
-        constructible: false,
-        forwardingTag: 0,
-        keepsCallerScript: false,
-        invoke: undefined,
-        invokeWide: undefined,
         scriptInvoke,
-        listInvoke: implementation,
-        listScript,
-        constructInvoke: undefined,
+        constructible: false,
         ignoresSecondArg,
+        cold,
       };
       if (name === "") {
         realm.cachedNativeEntryScript = scriptInvoke;
@@ -461,17 +481,19 @@ export function createNativeSourceFunction(
   );
   fn.internalRegisterCall = {
     context: functionExecutionContext(realm),
-    traceName: name,
-    callerPolicy,
-    constructible,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invoke: undefined,
-    invokeWide: undefined,
     scriptInvoke,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible,
     ignoresSecondArg,
+    cold: {
+      traceName: name,
+      callerPolicy,
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invoke: undefined,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+    },
   };
   return fn;
 }
@@ -483,7 +505,7 @@ export function markForwardingConstructor(
   tag: number,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const entry = fn.internalRegisterCall;
-  if (entry !== undefined) entry.forwardingTag = tag;
+  if (entry !== undefined) entry.cold.forwardingTag = tag;
   return fn;
 }
 
@@ -577,42 +599,44 @@ export function createRegisterSourceFunction(
   const entryContext = functionExecutionContext(realm);
   fn.internalRegisterCall = {
     context: entryContext,
-    traceName: name,
-    callerPolicy,
-    constructible,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible,
     ignoresSecondArg: false,
-    invoke: (callee, receiver, newTarget, count, first, second): unknown => {
-      const trace = enterExecutionName(
-        agent,
-        name,
-        entryContext.scriptOrModule,
-      );
-      const depth = enterRegisterSourceCall(
-        agent,
-        callerPolicy === "opaque" ? undefined : callee,
-        callerPolicy === "legacy" ? count : -1,
-        first,
-        second,
-      );
-      try {
-        return implementation(
-          callee,
-          receiver,
-          newTarget,
-          count,
+    cold: {
+      traceName: name,
+      callerPolicy,
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+      invoke: (callee, receiver, newTarget, count, first, second): unknown => {
+        const trace = enterExecutionName(
+          agent,
+          name,
+          entryContext.scriptOrModule,
+        );
+        const depth = enterRegisterSourceCall(
+          agent,
+          callerPolicy === "opaque" ? undefined : callee,
+          callerPolicy === "legacy" ? count : -1,
           first,
           second,
         );
-      } finally {
-        exitSourceCall(agent, depth);
-        leaveExecutionName(agent, trace);
-      }
+        try {
+          return implementation(
+            callee,
+            receiver,
+            newTarget,
+            count,
+            first,
+            second,
+          );
+        } finally {
+          exitSourceCall(agent, depth);
+          leaveExecutionName(agent, trace);
+        }
+      },
     },
   };
   return fn;
@@ -688,29 +712,31 @@ export function createWideRegisterSourceFunction(
   };
   fn.internalRegisterCall = {
     context: entryContext,
-    traceName: name,
-    callerPolicy,
-    constructible,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invoke: (callee, receiver, newTarget, count, first, second): unknown =>
-      invoke(
-        callee,
-        receiver,
-        newTarget,
-        count,
-        first,
-        second,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-      ),
-    invokeWide: invoke,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible,
     ignoresSecondArg: false,
+    cold: {
+      traceName: name,
+      callerPolicy,
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invoke: (callee, receiver, newTarget, count, first, second): unknown =>
+        invoke(
+          callee,
+          receiver,
+          newTarget,
+          count,
+          first,
+          second,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ),
+      invokeWide: invoke,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+    },
   };
   return fn;
 }
@@ -732,17 +758,19 @@ export function createTypedExportFunction(
   );
   fn.internalRegisterCall = {
     context: builtinExecutionContext(realm),
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invoke: body,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invoke: body,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+    },
   };
   return fn;
 }
@@ -772,29 +800,31 @@ export function createWideTypedExportFunction(
   );
   fn.internalRegisterCall = {
     context: builtinExecutionContext(realm),
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invoke: (callee, receiver, newTarget, count, first, second): unknown =>
-      body(
-        callee,
-        receiver,
-        newTarget,
-        count,
-        first,
-        second,
-        undefined,
-        undefined,
-        undefined,
-        undefined,
-      ),
-    invokeWide: body,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invoke: (callee, receiver, newTarget, count, first, second): unknown =>
+        body(
+          callee,
+          receiver,
+          newTarget,
+          count,
+          first,
+          second,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ),
+      invokeWide: body,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+    },
   };
   return fn;
 }

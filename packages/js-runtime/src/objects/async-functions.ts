@@ -118,33 +118,42 @@ export function createSourceAsyncFunction(
   const entryContext = functionExecutionContext(realm);
   fn.internalRegisterCall = {
     context: entryContext,
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
-    invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
-      const trace = enterExecutionName(
-        agent,
-        name,
-        entryContext.scriptOrModule,
-      );
-      try {
-        const args: readonly unknown[] =
-          count === 0
-            ? emptyAsyncArgs
-            : count === 1
-              ? [first]
-              : [first, second];
-        return invokeList(receiver, args);
-      } finally {
-        leaveExecutionName(agent, trace);
-      }
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+      invoke: (
+        _callee,
+        receiver,
+        _newTarget,
+        count,
+        first,
+        second,
+      ): unknown => {
+        const trace = enterExecutionName(
+          agent,
+          name,
+          entryContext.scriptOrModule,
+        );
+        try {
+          const args: readonly unknown[] =
+            count === 0
+              ? emptyAsyncArgs
+              : count === 1
+                ? [first]
+                : [first, second];
+          return invokeList(receiver, args);
+        } finally {
+          leaveExecutionName(agent, trace);
+        }
+      },
     },
   };
   self = fn;
@@ -303,27 +312,36 @@ export function createRegisterSourceAsyncFunction(
   const entryContext = functionExecutionContext(realm);
   fn.internalRegisterCall = {
     context: entryContext,
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invokeWide: undefined,
     scriptInvoke,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
-    invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
-      const trace = enterExecutionName(
-        agent,
-        name,
-        entryContext.scriptOrModule,
-      );
-      try {
-        return invokeReg(receiver, count, first, second);
-      } finally {
-        leaveExecutionName(agent, trace);
-      }
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+      invoke: (
+        _callee,
+        receiver,
+        _newTarget,
+        count,
+        first,
+        second,
+      ): unknown => {
+        const trace = enterExecutionName(
+          agent,
+          name,
+          entryContext.scriptOrModule,
+        );
+        try {
+          return invokeReg(receiver, count, first, second);
+        } finally {
+          leaveExecutionName(agent, trace);
+        }
+      },
     },
   };
   self = fn;
@@ -447,6 +465,10 @@ function driveAsyncContinuation(
     const segment = continuation;
     if (segment === undefined) return;
     const queue = agent.jobs;
+    const canFastInline =
+      queue.fastActive &&
+      queue.fastRealm === realm &&
+      queue.fastScriptOrModule === scriptOrModule;
     let kind = resumeKind;
     let value = resumeValue;
     try {
@@ -474,12 +496,10 @@ function driveAsyncContinuation(
             typeof awaited === "boolean")
         ) {
           if (
-            queue.fastActive &&
+            canFastInline &&
             !queue.fastHasJob &&
             queue.head === undefined &&
-            queue.fastRealm === realm &&
             queue.fastAsyncContext === agent.asyncContext &&
-            queue.fastScriptOrModule === scriptOrModule &&
             agent.keptAlive.length === 0
           ) {
             kind = "next";
@@ -506,12 +526,10 @@ function driveAsyncContinuation(
           ) {
             pRecord.handled = true;
             if (
-              queue.fastActive &&
+              canFastInline &&
               !queue.fastHasJob &&
               queue.head === undefined &&
-              queue.fastRealm === realm &&
               queue.fastAsyncContext === agent.asyncContext &&
-              queue.fastScriptOrModule === scriptOrModule &&
               agent.keptAlive.length === 0
             ) {
               kind = "next";
@@ -667,33 +685,42 @@ function createAsyncFunction(
   const agent = realm.agent;
   fn.internalRegisterCall = {
     context: entryContext,
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: false,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
-    invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
-      const trace = enterExecutionName(
-        agent,
-        name,
-        entryContext.scriptOrModule,
-      );
-      try {
-        const args: readonly unknown[] =
-          count === 0
-            ? emptyAsyncArgs
-            : count === 1
-              ? [first]
-              : [first, second];
-        return invokeList(receiver, args);
-      } finally {
-        leaveExecutionName(agent, trace);
-      }
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+      invoke: (
+        _callee,
+        receiver,
+        _newTarget,
+        count,
+        first,
+        second,
+      ): unknown => {
+        const trace = enterExecutionName(
+          agent,
+          name,
+          entryContext.scriptOrModule,
+        );
+        try {
+          const args: readonly unknown[] =
+            count === 0
+              ? emptyAsyncArgs
+              : count === 1
+                ? [first]
+                : [first, second];
+          return invokeList(receiver, args);
+        } finally {
+          leaveExecutionName(agent, trace);
+        }
+      },
     },
   };
   identity.value = fn;

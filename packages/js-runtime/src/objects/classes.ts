@@ -555,17 +555,19 @@ export function createBaseClass(
   if (scriptInvoke !== undefined) {
     constructor.internalRegisterCall = {
       context: entryContext,
-      traceName: name,
-      callerPolicy: "opaque",
-      constructible: true,
-      forwardingTag: 0,
-      keepsCallerScript: false,
-      invoke: undefined,
-      invokeWide: undefined,
       scriptInvoke,
-      listInvoke: undefined,
-      constructInvoke: undefined,
+      constructible: true,
       ignoresSecondArg: false,
+      cold: {
+        traceName: name,
+        callerPolicy: "opaque",
+        forwardingTag: 0,
+        keepsCallerScript: false,
+        invoke: undefined,
+        invokeWide: undefined,
+        listInvoke: undefined,
+        constructInvoke: undefined,
+      },
     };
   }
   return constructor;

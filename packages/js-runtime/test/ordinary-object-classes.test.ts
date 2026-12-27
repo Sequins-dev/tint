@@ -629,8 +629,8 @@ test("createBaseClass publishes constructible script entry when scriptInvoke is 
   );
   assert.ok(cls.internalRegisterCall !== undefined);
   assert.equal(cls.internalRegisterCall.constructible, true);
-  assert.equal(cls.internalRegisterCall.callerPolicy, "opaque");
-  assert.equal(cls.internalRegisterCall.traceName, "FastBase");
+  assert.equal(cls.internalRegisterCall.cold.callerPolicy, "opaque");
+  assert.equal(cls.internalRegisterCall.cold.traceName, "FastBase");
   assert.equal(cls.internalRegisterCall.scriptInvoke, scriptInvoke);
 });
 

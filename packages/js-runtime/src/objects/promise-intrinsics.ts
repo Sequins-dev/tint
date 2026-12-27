@@ -104,81 +104,85 @@ export function installPromiseIntrinsics(
   );
   const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
-    traceName: "",
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalPromiseData;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        const val = count > 0 ? first : undefined;
-        if (
-          target.firstReaction === undefined &&
-          target.asyncId === 0 &&
-          (val === undefined ||
-            val === null ||
-            typeof val === "number" ||
-            typeof val === "string" ||
-            typeof val === "boolean")
-        ) {
-          target.result = val;
-          target.state = "fulfilled";
-          return undefined;
-        }
-        resolvePromiseDirect<unknown>(target, val, protocol, undefined);
-      }
-      return undefined;
-    },
-    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalPromiseData;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
-      }
-      return undefined;
-    },
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invokeWide: undefined,
+      invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          const val = count > 0 ? first : undefined;
+          if (
+            target.firstReaction === undefined &&
+            target.asyncId === 0 &&
+            (val === undefined ||
+              val === null ||
+              typeof val === "number" ||
+              typeof val === "string" ||
+              typeof val === "boolean")
+          ) {
+            target.result = val;
+            target.state = "fulfilled";
+            return undefined;
+          }
+          resolvePromiseDirect<unknown>(target, val, protocol, undefined);
+        }
+        return undefined;
+      },
+      listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
+        }
+        return undefined;
+      },
+      constructInvoke: undefined,
+    },
   };
   const rejectRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
-    traceName: "",
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalPromiseData;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        rejectPromiseDirect<unknown>(
-          target,
-          count > 0 ? first : undefined,
-          protocol,
-        );
-      }
-      return undefined;
-    },
-    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalPromiseData;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        rejectPromiseDirect<unknown>(target, args[0], protocol);
-      }
-      return undefined;
-    },
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invokeWide: undefined,
+      invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          rejectPromiseDirect<unknown>(
+            target,
+            count > 0 ? first : undefined,
+            protocol,
+          );
+        }
+        return undefined;
+      },
+      listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          rejectPromiseDirect<unknown>(target, args[0], protocol);
+        }
+        return undefined;
+      },
+      constructInvoke: undefined,
+    },
   };
   function constructPromise(
     executor: unknown,
@@ -293,18 +297,20 @@ export function installPromiseIntrinsics(
     );
   constructor.internalRegisterCall = {
     context: builtinExecutionContext(realm),
-    traceName: "Promise",
-    callerPolicy: "opaque",
-    constructible: true,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invoke: undefined,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: (_callee, newTarget, count, first): unknown =>
-      constructPromise(count > 0 ? first : undefined, newTarget),
+    constructible: true,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "Promise",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invoke: undefined,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: (_callee, newTarget, count, first): unknown =>
+        constructPromise(count > 0 ? first : undefined, newTarget),
+    },
   };
   realm.promiseConstructor = constructor;
   builtinFunctionMetadata(constructor, "Promise", 1, hooks);

@@ -2439,7 +2439,8 @@ function invokeEmitListenerFast(
         }
       }
     }
-    const invoke = reg.invoke;
+    const cold = reg.cold;
+    const invoke = cold.invoke;
     if (invoke !== undefined) {
       if (fnObj.internalRareSlots?.internalExecutionContext === undefined) {
         invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
@@ -2449,7 +2450,7 @@ function invokeEmitListenerFast(
       if (
         active !== undefined &&
         active.realm === reg.context.realm &&
-        (reg.keepsCallerScript ||
+        (cold.keepsCallerScript ||
           active.scriptOrModule === reg.context.scriptOrModule)
       ) {
         invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
