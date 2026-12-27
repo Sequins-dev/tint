@@ -129,6 +129,16 @@ export interface ScriptJobQueue {
   tail: QueuedScriptJob | undefined;
   size: number;
   draining: boolean;
+  /** Single-slot zero-allocation fast path active only inside drainScriptJobs's
+   * same-context inner loop when `head === undefined`. */
+  fastActive: boolean;
+  fastHasJob: boolean;
+  fastRealm: ErrorRealm | undefined;
+  fastContext: ScriptExecutionContext | undefined;
+  fastAsyncContext: AsyncContextSnapshot | undefined;
+  fastScriptOrModule: unknown;
+  fastJobArg: ((value: unknown) => void) | undefined;
+  fastArg: unknown;
 }
 export interface AsyncHookDispatcher {
   readonly init: (
@@ -308,6 +318,14 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
       tail: undefined,
       size: 0,
       draining: false,
+      fastActive: false,
+      fastHasJob: false,
+      fastRealm: undefined,
+      fastContext: undefined,
+      fastAsyncContext: undefined,
+      fastScriptOrModule: undefined,
+      fastJobArg: undefined,
+      fastArg: undefined,
     },
   };
 }
@@ -644,6 +662,31 @@ export function enqueueScriptJob(
   enqueueScriptJobWithContext(agent, job, execution, agent.asyncContext);
 }
 
+function flushFastJob(queue: ScriptJobQueue): void {
+  if (!queue.fastHasJob) return;
+  queue.fastHasJob = false;
+  const asyncContext = queue.fastAsyncContext;
+  if (asyncContext === undefined) return;
+  const node: QueuedScriptJob = {
+    job: undefined,
+    jobArg: queue.fastJobArg,
+    arg: queue.fastArg,
+    runReaction: undefined,
+    reaction: undefined,
+    asyncContext,
+    execution: undefined,
+    directRealm: queue.fastRealm,
+    directContext: queue.fastContext,
+    scriptOrModule: queue.fastScriptOrModule,
+    next: undefined,
+  };
+  queue.fastArg = undefined;
+  const tail = queue.tail;
+  if (tail === undefined) queue.head = node;
+  else tail.next = node;
+  queue.tail = node;
+}
+
 function allocScriptJobNode(
   queue: ScriptJobQueue,
   job: (() => void) | undefined,
@@ -657,6 +700,7 @@ function allocScriptJobNode(
   directContext: ScriptExecutionContext | undefined,
   scriptOrModule: unknown,
 ): void {
+  if (queue.fastHasJob) flushFastJob(queue);
   const node: QueuedScriptJob = {
     job,
     jobArg,
@@ -727,8 +771,23 @@ export function enqueueScriptJobDirectArg(
   asyncContext: AsyncContextSnapshot,
 ): void {
   const active = agent.activeContext;
+  const queue = agent.jobs;
+  if (
+    queue.fastActive &&
+    !queue.fastHasJob &&
+    queue.head === undefined &&
+    realm === queue.fastRealm &&
+    asyncContext === queue.fastAsyncContext &&
+    active === queue.fastContext
+  ) {
+    queue.fastHasJob = true;
+    if (queue.fastJobArg !== jobArg) queue.fastJobArg = jobArg;
+    queue.fastArg = arg;
+    queue.size++;
+    return;
+  }
   allocScriptJobNode(
-    agent.jobs,
+    queue,
     undefined,
     jobArg,
     arg,
@@ -833,13 +892,25 @@ export function drainScriptJobs(
           agent.activeContext;
         const depth = agent.executionContextDepth;
         agent.executionContextDepth = depth + 1;
-        agent.activeContext =
+        const activeDrainContext: ScriptExecutionContext =
           directContext !== undefined
             ? directContext
             : {
                 realm: directRealm,
                 scriptOrModule,
               };
+        agent.activeContext = activeDrainContext;
+        const canFastArg =
+          checkpoint === undefined &&
+          agent.keptAlive.length === 0 &&
+          agent.registries.length === 0;
+        if (canFastArg) {
+          queue.fastRealm = directRealm;
+          queue.fastContext = activeDrainContext;
+          queue.fastAsyncContext = jobAsyncContext;
+          queue.fastScriptOrModule = scriptOrModule;
+          queue.fastActive = true;
+        }
         try {
           if (runReaction !== undefined && reaction !== undefined)
             runReaction(reaction);
@@ -851,6 +922,16 @@ export function drainScriptJobs(
             agent.keptAlive.length === 0 &&
             agent.registries.length === 0
           ) {
+            if (queue.fastHasJob) {
+              queue.fastHasJob = false;
+              queue.size--;
+              const nextFn = queue.fastJobArg;
+              const nextA = queue.fastArg;
+              queue.fastArg = undefined;
+              if (nextFn !== undefined) nextFn(nextA);
+              count++;
+              continue;
+            }
             const next = queue.head;
             if (
               next === undefined ||
@@ -892,6 +973,14 @@ export function drainScriptJobs(
           }
           if (!aborted) reportError(reported);
         } finally {
+          if (queue.fastHasJob) flushFastJob(queue);
+          queue.fastActive = false;
+          queue.fastJobArg = undefined;
+          queue.fastArg = undefined;
+          queue.fastRealm = undefined;
+          queue.fastContext = undefined;
+          queue.fastAsyncContext = undefined;
+          queue.fastScriptOrModule = undefined;
           agent.executionContextDepth = depth;
           agent.activeContext = previousContext;
           named.name = undefined;

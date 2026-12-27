@@ -2416,6 +2416,25 @@ function invokeEmitListenerFast(
 ): void {
   const reg = fnObj.internalRegisterCall;
   if (reg !== undefined) {
+    const scriptInvoke = reg.scriptInvoke;
+    if (scriptInvoke !== undefined) {
+      const runScript = realm.agent.invokeScriptEntry;
+      if (runScript !== undefined) {
+        if (fnObj.internalRareSlots?.internalExecutionContext === undefined) {
+          runScript(scriptInvoke, fnObj, receiver, payloadCount, a0, a1);
+          return;
+        }
+        const active = realm.agent.activeContext;
+        if (
+          active !== undefined &&
+          active.realm === reg.context.realm &&
+          active.scriptOrModule === reg.context.scriptOrModule
+        ) {
+          runScript(scriptInvoke, fnObj, receiver, payloadCount, a0, a1);
+          return;
+        }
+      }
+    }
     const invoke = reg.invoke;
     if (invoke !== undefined) {
       if (fnObj.internalRareSlots?.internalExecutionContext === undefined) {
