@@ -22,6 +22,7 @@ import {
   type SlotLiveRows,
   type Terminator,
 } from "../scalar/index.ts";
+import { compactReachableBlocks } from "./control-flow.ts";
 import type { RemarkSink } from "./observer.ts";
 
 function isBoundsRelevantOperator(operator: string): boolean {
@@ -1139,17 +1140,64 @@ export function selectArrayAccesses(
       worklist.push(target);
     }
   }
+  // General slots whose every reachable write comes from `element-length`:
+  // their value is either `absent` or a uint32 array length [0, 4294967295]
+  // (never -0). When a block tests `general-is absent` on such a value, any
+  // number slot holding `general-value(value, number)` is refined to uint32
+  // on the non-absent edge.
+  const elementLengthSlots = new Uint8Array(slotCount);
+  let hasElementLength = false;
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "bounds block invariant";
+    for (const op of block.instructions) {
+      if (op?.kind === "element-length") {
+        hasElementLength = true;
+        break;
+      }
+    }
+    if (hasElementLength) break;
+  }
+  if (hasElementLength) {
+    const blocked = new Uint8Array(slotCount),
+      written = new Uint8Array(slotCount);
+    for (let slot = 0; slot < slotCount; slot++)
+      if (fn.slots[slot] !== "general" || opaque[slot] === 1) blocked[slot] = 1;
+    for (const block of fn.blocks) {
+      if (block === undefined) throw "bounds block invariant";
+      const ids = new Set<number>();
+      for (const op of block.instructions) {
+        if (op === undefined) throw "bounds instruction invariant";
+        if (op.kind === "element-length") ids.add(op.id);
+        else if (op.kind === "store") {
+          written[op.slot] = 1;
+          if (!ids.has(op.value)) blocked[op.slot] = 1;
+        }
+      }
+    }
+    for (let slot = 0; slot < slotCount; slot++)
+      if (written[slot] === 1 && blocked[slot] !== 1)
+        elementLengthSlots[slot] = 1;
+  }
+  const uint32Interval = integerInterval(0, 4294967295, false);
+
   /** Interprets a block from its entry state. `values` receives value
-   * intervals, `loads` the slot a value was loaded from (while unchanged). */
+   * intervals, `loads` the slot a value was loaded from (while unchanged),
+   * and `elementLengthNumbers` maps each `element-length` value ID to the
+   * tracked number slot indices holding its extracted number at block exit. */
   function run(
     block: Block,
     state: Interval[],
     values: Map<number, Interval>,
     loads: Map<number, number>,
     hull: Interval[] | undefined,
+    elementLengthNumbers?: Map<number, number[]>,
   ): void {
     const arrayTypes = new Map<number, ScalarType>(),
-      readRanges = new Map<number, Interval>();
+      readRanges = new Map<number, Interval>(),
+      elementLengthValues = hasElementLength ? new Set<number>() : undefined,
+      extractedLengthFrom = hasElementLength
+        ? new Map<number, number>()
+        : undefined;
     for (const op of block.instructions) {
       if (op === undefined) throw "bounds instruction invariant";
       visited++;
@@ -1159,6 +1207,20 @@ export function selectArrayAccesses(
           if (typeof literal === "number") values.set(op.id, constant(literal));
           break;
         }
+        case "element-length":
+          if (elementLengthValues !== undefined) elementLengthValues.add(op.id);
+          break;
+        case "general-value": {
+          if (
+            op.type === "number" &&
+            elementLengthValues !== undefined &&
+            elementLengthValues.has(op.value)
+          ) {
+            if (op.unchecked !== true) values.set(op.id, uint32Interval);
+            else extractedLengthFrom?.set(op.id, op.value);
+          }
+          break;
+        }
         case "load": {
           const slotType = fn.slots[op.slot];
           if (
@@ -1166,6 +1228,11 @@ export function selectArrayAccesses(
             integerArrayRange(slotType) !== undefined
           )
             arrayTypes.set(op.id, slotType);
+          if (
+            elementLengthValues !== undefined &&
+            elementLengthSlots[op.slot] === 1
+          )
+            elementLengthValues.add(op.id);
           const index = tracked(op.slot);
           if (index >= 0) {
             values.set(op.id, state[index] ?? top);
@@ -1218,6 +1285,21 @@ export function selectArrayAccesses(
             // the branch) equals `slot` at block exit, so branch comparisons
             // on that value refine `slot`.
             if (!loads.has(op.value)) loads.set(op.value, index);
+            if (elementLengthNumbers !== undefined) {
+              for (const list of elementLengthNumbers.values()) {
+                const at = list.indexOf(index);
+                if (at >= 0) list.splice(at, 1);
+              }
+              const lengthSource = extractedLengthFrom?.get(op.value);
+              if (lengthSource !== undefined) {
+                let list = elementLengthNumbers.get(lengthSource);
+                if (list === undefined) {
+                  list = [];
+                  elementLengthNumbers.set(lengthSource, list);
+                }
+                list.push(index);
+              }
+            }
           }
           break;
         }
@@ -1388,10 +1470,13 @@ export function selectArrayAccesses(
       state = scratch,
       hull = hullScratch,
       values = new Map<number, Interval>(),
-      loads = new Map<number, number>();
+      loads = new Map<number, number>(),
+      elementLengthNumbers = hasElementLength
+        ? new Map<number, number[]>()
+        : undefined;
     fill(state, entry);
     fill(hull, entry);
-    run(block, state, values, loads, hull);
+    run(block, state, values, loads, hull, elementLengthNumbers);
     const term: Terminator = block.terminator;
     if (
       term.kind === "record" ||
@@ -1445,6 +1530,24 @@ export function selectArrayAccesses(
         no = collect(state, touched);
         if (rightSlot !== undefined) state[rightSlot] = rightBefore;
         if (leftSlot !== undefined) state[leftSlot] = leftBefore;
+      } else if (
+        condition !== undefined &&
+        condition.kind === "general-is" &&
+        condition.type === "absent" &&
+        elementLengthNumbers !== undefined
+      ) {
+        const refinedSlots = elementLengthNumbers.get(condition.value);
+        if (refinedSlots !== undefined && refinedSlots.length > 0) {
+          yes = collect(state, touched);
+          const saved: Interval[] = [];
+          for (const slotIndex of refinedSlots) {
+            saved.push(state[slotIndex] ?? top);
+            state[slotIndex] = uint32Interval;
+          }
+          no = collect(state, touched);
+          for (let i = 0; i < refinedSlots.length; i++)
+            state[refinedSlots[i] ?? 0] = saved[i] ?? top;
+        }
       }
       const unrefined =
         yes === undefined || no === undefined
@@ -1636,7 +1739,8 @@ export function selectArrayAccesses(
     visited += sequenceIndices.work;
     if (visited >= budget) return undefined;
   }
-  let rewritten = 0;
+  let rewritten = 0,
+    foldedBranch = false;
   const blocks: Block[] = [],
     originalValueLimit = nextValue;
   // Reused lazily across blocks that substitute original value IDs; cleared
@@ -1732,6 +1836,7 @@ export function selectArrayAccesses(
       replaced = new Map<number, number>(),
       instructions: Instruction[] = [];
     let changed = false;
+    const foldedBooleans = new Map<number, boolean>();
     for (const op of block.instructions) {
       if (op === undefined) throw "bounds instruction invariant";
       if (
@@ -1851,6 +1956,15 @@ export function selectArrayAccesses(
         });
         continue;
       }
+      if (op.kind === "unary" && op.operator === "trunc") {
+        const operand = values.get(op.operand);
+        if (operand !== undefined && operand.integer) {
+          replaced.set(op.id, replaced.get(op.operand) ?? op.operand);
+          rewritten++;
+          changed = true;
+          continue;
+        }
+      }
       if (op.kind === "binary") {
         // Fold identity `x | 0` / `x ^ 0` (when x is already a proven signed
         // int32 without -0) and `x >>> 0` (when x is already a proven uint32
@@ -1921,6 +2035,7 @@ export function selectArrayAccesses(
               end: op.end,
               ...(op.inline === undefined ? {} : { inline: op.inline }),
             });
+            foldedBooleans.set(op.id, outcome);
             rewritten++;
             changed = true;
             continue;
@@ -1958,8 +2073,24 @@ export function selectArrayAccesses(
       blocks.push(block);
       continue;
     }
+    let rawTerminator: Terminator = block.terminator;
+    if (
+      block.terminator.kind === "branch" &&
+      foldedBooleans.has(block.terminator.condition)
+    ) {
+      foldedBranch = true;
+      rawTerminator = {
+        kind: "jump",
+        target:
+          foldedBooleans.get(block.terminator.condition) === true
+            ? block.terminator.consequent
+            : block.terminator.alternate,
+        start: block.terminator.start,
+        end: block.terminator.end,
+      };
+    }
     if (replaced.size === 0) {
-      blocks.push({ ...block, instructions });
+      blocks.push({ ...block, instructions, terminator: rawTerminator });
       continue;
     }
     if (substitution === undefined)
@@ -1970,10 +2101,7 @@ export function selectArrayAccesses(
       if (op === undefined) throw "bounds instruction invariant";
       substituted.push(substituteInstructionValues(op, substitution));
     }
-    const terminator = substituteTerminatorValues(
-      block.terminator,
-      substitution,
-    );
+    const terminator = substituteTerminatorValues(rawTerminator, substitution);
     for (const [from] of replaced) substitution[from] = 0;
     blocks.push({
       ...block,
@@ -1994,6 +2122,16 @@ export function selectArrayAccesses(
       : { nonzeroSlots }),
   };
   let resultFn = rewritten === 0 ? facts : { ...facts, blocks };
+  if (foldedBranch) {
+    const compacted = compactReachableBlocks(
+      resultFn,
+      resultFn.blocks,
+      Math.max(1, budget - visited),
+    );
+    if (compacted === undefined) return undefined;
+    resultFn = compacted.fn;
+    visited += compacted.visited;
+  }
   if (versionLoops && forest.loops.length > 0 && visited < budget) {
     const versioned = versionTypedArrayLoops(
       resultFn,

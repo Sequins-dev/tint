@@ -345,10 +345,27 @@ function checkRead(
     refs = next++,
     numbers = next++,
     direct: Instruction[] = [];
+  const result = op.id;
+  let absentTest = -1;
   for (let index = 0; index < block.instructions.length; index++) {
     const other = block.instructions[index];
     if (other === undefined) throw "element loop instruction invariant";
     if (index !== read.at) {
+      if (
+        other.kind === "general-is" &&
+        other.type === "absent" &&
+        other.value === result
+      ) {
+        absentTest = other.id;
+        direct.push({
+          kind: "constant",
+          id: other.id,
+          value: false,
+          start: other.start,
+          end: other.end,
+        });
+        continue;
+      }
       direct.push(other);
       continue;
     }
@@ -367,7 +384,23 @@ function checkRead(
     });
   }
   const body = blocks.length;
-  blocks.push({ ...block, id: body, instructions: direct });
+  const bodyTerm: Terminator =
+    absentTest >= 0 &&
+    block.terminator.kind === "branch" &&
+    block.terminator.condition === absentTest
+      ? {
+          kind: "jump",
+          target: block.terminator.alternate,
+          start: block.terminator.start,
+          end: block.terminator.end,
+        }
+      : block.terminator;
+  blocks.push({
+    ...block,
+    id: body,
+    instructions: direct,
+    terminator: bodyTerm,
+  });
   // index < count, checked last.
   const upper = next++,
     count = next++,
@@ -535,7 +568,17 @@ function checkArray(
     });
     return id;
   };
-  instructions.push(store(storage.count, read(layout.countField), at));
+  const rawCount = read(layout.countField),
+    countId = next++;
+  instructions.push({
+    kind: "unary",
+    id: countId,
+    operator: "uint32",
+    operand: rawCount,
+    start,
+    end,
+  });
+  instructions.push(store(storage.count, countId, at));
   instructions.push(store(storage.tags, read(layout.tagsField), at));
   instructions.push(store(storage.refs, read(layout.refsField), at));
   instructions.push(store(storage.numbers, read(layout.numbersField), at));

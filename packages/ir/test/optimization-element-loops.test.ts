@@ -466,3 +466,154 @@ test("a loop that exits straight into another keeps what enters it", () => {
     }
   }
 });
+
+test("versioned element loops fold absent checks on general-slot-load and mark count uint32", () => {
+  const fn = checked(adjacent(false)),
+    direct = versioned(fn);
+  checked(direct.fn);
+  let slotLoads = 0,
+    uint32Counts = 0;
+  for (const block of direct.fn.blocks) {
+    let slotLoadId = -1;
+    for (const op of block.instructions) {
+      if (op.kind === "general-slot-load") {
+        slotLoads++;
+        slotLoadId = op.id;
+      } else if (op.kind === "unary" && op.operator === "uint32") {
+        uint32Counts++;
+      } else if (
+        op.kind === "general-is" &&
+        op.type === "absent" &&
+        op.value === slotLoadId
+      ) {
+        assert.fail("general-slot-load should fold its absent test to false");
+      }
+    }
+  }
+  assert.ok(slotLoads >= 2);
+  assert.ok(uint32Counts >= 2);
+});
+
+test("unswitchLoops splits script loops on loop-invariant boolean slots", () => {
+  const b = new Builder();
+  const flag = b.slot("boolean"),
+    input = b.slot("general"),
+    index = b.slot("number"),
+    total = b.slot("number");
+  const entry = b.at,
+    header = b.block(),
+    body = b.block(),
+    yes = b.block(),
+    no = b.block(),
+    latch = b.block(),
+    done = b.block();
+  const constant = (value: number): number =>
+    b.op({ kind: "constant", id: b.next, value, ...s });
+  b.at = entry;
+  b.store(index, constant(0));
+  b.store(total, constant(0));
+  const inputVal = b.load(input),
+    zero = constant(0);
+  b.op({
+    kind: "element-load",
+    id: b.next,
+    object: inputVal,
+    index: zero,
+    ...place,
+    countField: 0,
+    storageField: 1,
+    ...s,
+  });
+  b.store(
+    flag,
+    b.op({
+      kind: "general-is",
+      id: b.next,
+      value: inputVal,
+      type: "number",
+      ...s,
+    }),
+  );
+  b.jump(header);
+  b.at = header;
+  const idxVal = b.load(index),
+    limitVal = constant(5);
+  b.branch(
+    b.op({
+      kind: "binary",
+      id: b.next,
+      operator: "<",
+      left: idxVal,
+      right: limitVal,
+      ...s,
+    }),
+    body,
+    done,
+  );
+  b.at = body;
+  b.branch(b.load(flag), yes, no);
+  b.at = yes;
+  const tYes = b.load(total),
+    c3 = constant(3);
+  b.store(
+    total,
+    b.op({
+      kind: "binary",
+      id: b.next,
+      operator: "+",
+      left: tYes,
+      right: c3,
+      ...s,
+    }),
+  );
+  b.jump(latch);
+  b.at = no;
+  const tNo = b.load(total),
+    c1 = constant(1);
+  b.store(
+    total,
+    b.op({
+      kind: "binary",
+      id: b.next,
+      operator: "+",
+      left: tNo,
+      right: c1,
+      ...s,
+    }),
+  );
+  b.jump(latch);
+  b.at = latch;
+  const iVal = b.load(index),
+    one = constant(1);
+  b.store(
+    index,
+    b.op({
+      kind: "binary",
+      id: b.next,
+      operator: "+",
+      left: iVal,
+      right: one,
+      ...s,
+    }),
+  );
+  b.jump(header);
+  b.at = done;
+  const finalTotal = b.load(total);
+  b.blocks[b.at]!.term = {
+    kind: "return",
+    value: b.op({
+      kind: "general-wrap",
+      id: b.next,
+      value: finalTotal,
+      ...s,
+    }),
+    ...s,
+  };
+  const fn = checked(b.finish([input]));
+  const split = unswitchLoops(fn, 1_000_000);
+  assert.ok(split !== undefined);
+  assert.equal(split.unswitched, 1);
+  checked(split.fn);
+  assert.equal(run(split.fn, [42]).result, 15);
+  assert.equal(run(split.fn, ["text"]).result, 5);
+});

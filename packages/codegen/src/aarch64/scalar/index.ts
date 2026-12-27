@@ -7118,6 +7118,14 @@ function emitModuleForms(
             rejected = new Uint8Array(resultBound);
           for (const block of fn.blocks) {
             if (block === undefined) throw "integer use block invariant";
+            let wrappedValues: Set<number> | undefined;
+            if (hasScriptOps) {
+              for (const op of block.instructions)
+                if (op !== undefined && op.kind === "general-wrap") {
+                  if (wrappedValues === undefined) wrappedValues = new Set();
+                  wrappedValues.add(op.value);
+                }
+            }
             visitTerminatorOperands(block.terminator, (id) => {
               rejected[valueIds.intern(id)] = 1;
             });
@@ -7130,7 +7138,11 @@ function emitModuleForms(
                 if (rejected[index] !== 1) uses[index] = 1;
               }
               const accepts =
-                (op.kind === "store" && integerSlots[op.slot] === 1) ||
+                (op.kind === "store" &&
+                  (integerSlots[op.slot] === 1 ||
+                    (wrappedValues !== undefined &&
+                      fn.slots[op.slot] === "number" &&
+                      wrappedValues.has(op.value)))) ||
                 (op.kind === "unary" && op.operator === "~") ||
                 (op.kind === "binary" &&
                   (["&", "|", "^", "<<", ">>", ">>>", "imul"].includes(
@@ -7287,7 +7299,11 @@ function emitModuleForms(
             floatLoadWeights.fill(0);
             for (const block of fn.blocks) {
               if (block === undefined) throw "integer slot block invariant";
-              const weight = loopWeight(slotLoadDepth[block.id] ?? 0);
+              // Weight inner loops steeply (100x per nesting level) so cold
+              // depth-0 deopt/exit blocks do not demote a hot loop-carried
+              // integer slot to floating point.
+              const depth = Math.min(slotLoadDepth[block.id] ?? 0, 7);
+              const weight = 100 ** depth;
               for (const op of block.instructions)
                 if (
                   op !== undefined &&
