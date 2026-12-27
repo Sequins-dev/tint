@@ -1286,9 +1286,9 @@ export function selectArrayAccesses(
             // on that value refine `slot`.
             if (!loads.has(op.value)) loads.set(op.value, index);
             if (elementLengthNumbers !== undefined) {
-              for (const list of elementLengthNumbers.values()) {
-                const at = list.indexOf(index);
-                if (at >= 0) list.splice(at, 1);
+              for (const [, list] of elementLengthNumbers) {
+                for (let j = 0; j < list.length; j++)
+                  if (list[j] === index) list[j] = -1;
               }
               const lengthSource = extractedLengthFrom?.get(op.value);
               if (lengthSource !== undefined) {
@@ -1541,12 +1541,19 @@ export function selectArrayAccesses(
           yes = collect(state, touched);
           const saved: Interval[] = [];
           for (const slotIndex of refinedSlots) {
+            if (slotIndex === undefined || slotIndex < 0) {
+              saved.push(top);
+              continue;
+            }
             saved.push(state[slotIndex] ?? top);
             state[slotIndex] = uint32Interval;
           }
           no = collect(state, touched);
-          for (let i = 0; i < refinedSlots.length; i++)
-            state[refinedSlots[i] ?? 0] = saved[i] ?? top;
+          for (let i = 0; i < refinedSlots.length; i++) {
+            const slotIndex = refinedSlots[i];
+            if (slotIndex !== undefined && slotIndex >= 0)
+              state[slotIndex] = saved[i] ?? top;
+          }
         }
       }
       const unrefined =

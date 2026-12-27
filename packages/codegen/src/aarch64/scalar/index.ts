@@ -7122,7 +7122,8 @@ function emitModuleForms(
             if (hasScriptOps) {
               for (const op of block.instructions)
                 if (op !== undefined && op.kind === "general-wrap") {
-                  if (wrappedValues === undefined) wrappedValues = new Set();
+                  if (wrappedValues === undefined)
+                    wrappedValues = new Set<number>();
                   wrappedValues.add(op.value);
                 }
             }
