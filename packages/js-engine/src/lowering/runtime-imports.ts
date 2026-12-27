@@ -260,7 +260,12 @@ export function scriptRuntimeImports(
         "createSourceGeneratorFunction",
         "createSourceAsyncContinuationFunction",
         ...(usesDirectAsync || declarations === "all"
-          ? ["createSourceAsyncFunction", "createRegisterSourceAsyncFunction"]
+          ? [
+              "createSourceAsyncFunction",
+              "createRegisterSourceAsyncFunction",
+              "resolveDirectAsyncResult",
+              "rejectDirectAsyncError",
+            ]
           : []),
         "createIteratorResult",
         "createDelegatingContinuation",

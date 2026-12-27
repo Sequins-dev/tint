@@ -7448,6 +7448,7 @@ function lowerScriptEntry(
   function writeAssignment(
     target: AssignmentReference,
     assigned: Expression,
+    knownInitialized: boolean = false,
   ): void {
     if (target.invalid) return;
     if (target.local) {
@@ -7488,11 +7489,12 @@ function lowerScriptEntry(
         check(text("type", target), target, "Assignment to constant variable.");
         return;
       }
-      checkBindingInitialized(
-        member(target.base, "initialized", target),
-        target,
-        binding.name,
-      );
+      if (!knownInitialized)
+        checkBindingInitialized(
+          member(target.base, "initialized", target),
+          target,
+          binding.name,
+        );
       if (!binding.mutable)
         check(text("type", target), target, "Assignment to constant variable.");
       else
@@ -12840,7 +12842,7 @@ function lowerScriptEntry(
     if (compactResults) {
       const result = genericUpdate();
       const assigned = temporary(member(result, "value", node), true);
-      writeAssignment(target, assigned);
+      writeAssignment(target, assigned, true);
       return node.prefix ? assigned : member(result, "previous", node);
     }
     const assigned = temporary(id("undefined", node), true, true);
@@ -12891,7 +12893,7 @@ function lowerScriptEntry(
         alternate: slow,
       },
     });
-    writeAssignment(target, assigned);
+    writeAssignment(target, assigned, true);
     return old ?? assigned;
   }
   function logicalTest(
@@ -16384,6 +16386,189 @@ function lowerScriptEntry(
         suspensionArguments.push(contractValue(completionContract, span));
         if (generator)
           suspensionArguments.push(contractValue(resumeContract, span));
+      } else if (
+        directAsync &&
+        register &&
+        nativeScriptCalls &&
+        !compactResults
+      ) {
+        usesNativeScriptCalls = true;
+        const bodyRef = temporary(callback);
+        const asyncCallee = "$ac" + serial++;
+        const asyncRecv = "$ar" + serial++;
+        const asyncNewTarget = "$ant" + serial++;
+        const asyncList = "$al" + serial++;
+        const asyncCount = "$an" + serial++;
+        const asyncErr = "$ae" + serial++;
+        const asyncRes = "$av" + serial++;
+        const optionalList: TypeNode = {
+          ...at(span),
+          kind: "union",
+          members: [list, named("undefined")],
+        };
+        const listIsUndefined = scalarBinary(
+          "===",
+          id(asyncList, span),
+          id("undefined", span),
+          span,
+        );
+        const countExpr: Expression = {
+          ...at(span),
+          kind: "conditional",
+          test: listIsUndefined,
+          consequent: nativeArgumentCount(span),
+          alternate: member(id(asyncList, span), "length", span),
+        };
+        const argExpr = (idx: number): Expression => ({
+          ...at(span),
+          kind: "conditional",
+          test: listIsUndefined,
+          consequent: {
+            ...at(span),
+            kind: "conditional",
+            test: scalarBinary(
+              ">",
+              id(asyncCount, span),
+              scalarNumber(idx, span),
+              span,
+            ),
+            consequent: nativeArgument(scalarNumber(idx, span), span),
+            alternate: id("undefined", span),
+          },
+          alternate: {
+            ...at(span),
+            kind: "index",
+            object: id(asyncList, span),
+            index: scalarNumber(idx, span),
+          },
+        });
+        const asyncTryBody: BlockStatement = {
+          ...at(span),
+          kind: "block",
+          statements: [
+            {
+              ...at(span),
+              kind: "expression",
+              expression: {
+                ...at(span),
+                kind: "assignment",
+                target: id(asyncRes, span),
+                value: {
+                  ...at(span),
+                  kind: "call",
+                  callee: bodyRef,
+                  arguments: [
+                    id(asyncCallee, span),
+                    id(asyncRecv, span),
+                    id("undefined", span),
+                    id(asyncCount, span),
+                    argExpr(0),
+                    argExpr(1),
+                  ],
+                },
+              },
+            },
+          ],
+        };
+        const asyncCatchBody: BlockStatement = {
+          ...at(span),
+          kind: "block",
+          statements: [
+            {
+              ...at(span),
+              kind: "return",
+              expression: runtimeCall(
+                "rejectDirectAsyncError",
+                [
+                  id("$errors", span),
+                  member(id("$global"), "hooks", span),
+                  id(asyncErr, span),
+                ],
+                span,
+              ),
+            },
+          ],
+        };
+        const asyncHandler: CatchClause = {
+          ...at(span),
+          binding: {
+            ...at(span),
+            name: asyncErr,
+            type: undefined,
+            initializer: undefined,
+          },
+          body: asyncCatchBody,
+        };
+        const asyncEntryBody: BlockStatement = {
+          ...at(span),
+          kind: "block",
+          statements: [
+            {
+              ...at(span),
+              kind: "variable",
+              mode: "const",
+              exported: false,
+              declarations: [
+                {
+                  ...at(span),
+                  name: asyncCount,
+                  type: named("number"),
+                  initializer: countExpr,
+                },
+              ],
+            },
+            {
+              ...at(span),
+              kind: "variable",
+              mode: "let",
+              exported: false,
+              declarations: [
+                {
+                  ...at(span),
+                  name: asyncRes,
+                  type: named("unknown"),
+                  initializer: id("undefined", span),
+                },
+              ],
+            },
+            {
+              ...at(span),
+              kind: "try",
+              body: asyncTryBody,
+              handler: asyncHandler,
+              finalizer: undefined,
+            },
+            {
+              ...at(span),
+              kind: "return",
+              expression: runtimeCall(
+                "resolveDirectAsyncResult",
+                [
+                  id("$errors", span),
+                  member(id("$global"), "hooks", span),
+                  id(asyncRes, span),
+                ],
+                span,
+              ),
+            },
+          ],
+        };
+        const asyncEntry: Expression = {
+          ...at(span),
+          kind: "arrow",
+          scriptEntry: true,
+          noLegacyArguments: true,
+          parameters: [
+            { ...at(span), name: asyncCallee, type: named("unknown") },
+            { ...at(span), name: asyncRecv, type: named("unknown") },
+            { ...at(span), name: asyncNewTarget, type: named("unknown") },
+            { ...at(span), name: asyncList, type: optionalList },
+          ],
+          returnType: named("unknown"),
+          body: asyncEntryBody,
+        };
+        suspensionArguments[0] = bodyRef;
+        suspensionArguments.push(temporary(asyncEntry));
       }
       return retainSource(
         runtimeCall(
@@ -19548,7 +19733,7 @@ function lowerScriptEntry(
             value(node.value, assignmentName(node.target)),
             true,
           );
-          writeAssignment(target, assigned);
+          writeAssignment(target, assigned, true);
           expression({
             ...at(node),
             kind: "assignment",
@@ -19574,7 +19759,7 @@ function lowerScriptEntry(
           binaryOperation(operator, previous, right, node),
           true,
         );
-        writeAssignment(target, assigned);
+        writeAssignment(target, assigned, true);
         return assigned;
       }
       case "update": {
