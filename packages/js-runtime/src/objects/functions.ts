@@ -294,23 +294,35 @@ const sharedNativeTailInvoke = (
 ): ObjectCallDispatch<ScriptPropertyKey, unknown> => {
   const reg = target.internalRegisterCall;
   const listInvoke = reg?.listInvoke;
+  const listScript = reg?.listScript;
+  const scriptInvoke = reg?.scriptInvoke;
   const ctx = target.internalRareSlots?.internalExecutionContext;
-  if (reg === undefined || listInvoke === undefined || ctx === undefined)
+  if (
+    reg === undefined ||
+    ctx === undefined ||
+    (listInvoke === undefined &&
+      (listScript === undefined || scriptInvoke === undefined))
+  )
     throw "TAIL_CALL_DISPATCH_INVARIANT";
   const realm = reg.context.realm;
   const agent = realm.agent;
   const policy = reg.callerPolicy;
+  const invokeDirect = (): unknown =>
+    listInvoke !== undefined
+      ? listInvoke(receiver, args, target, undefined)
+      : listScript !== undefined && scriptInvoke !== undefined
+        ? listScript(scriptInvoke, target, receiver, undefined, args)
+        : undefined;
   return runSourceTailCallStep(
     (): unknown => {
-      if (policy === "none")
-        return listInvoke(receiver, args, target, undefined);
+      if (policy === "none") return invokeDirect();
       const depth = enterSourceCall(
         agent,
         policy === "opaque" ? undefined : target,
         undefined,
       );
       try {
-        return listInvoke(receiver, args, target, undefined);
+        return invokeDirect();
       } finally {
         exitSourceCall(agent, depth);
       }
@@ -320,11 +332,13 @@ const sharedNativeTailInvoke = (
   );
 };
 
-/** A source function with a native script entry (`scriptInvoke`) and its
- * list bridge (`implementation`). A body with tail calls requests them
- * from its list invocation's trampoline (`tailCalls`). */
+/** A source function with a native script entry (`scriptInvoke`) and an
+ * optional list bridge (`implementation`). When `implementation` is omitted
+ * for non-constructible non-legacy functions, list calls dispatch through
+ * `realm.agent.invokeListScriptEntry` without allocating a per-function
+ * bridge closure. */
 export function createNativeSourceFunction(
-  implementation: SourceFunctionCall,
+  implementation: SourceFunctionCall | undefined,
   scriptInvoke: ObjectScriptCall<unknown>,
   tailCalls: boolean,
   constructible: boolean,
@@ -344,6 +358,10 @@ export function createNativeSourceFunction(
   ) {
     const context = createSourceExecutionContext(realm, name, false);
     const entryContext = functionExecutionContext(realm);
+    const listScript =
+      implementation === undefined
+        ? realm.agent.invokeListScriptEntry
+        : undefined;
     const cachedEntry = realm.cachedNativeEntry;
     let entry: ObjectRegisterEntry<unknown>;
     if (
@@ -353,6 +371,7 @@ export function createNativeSourceFunction(
       realm.cachedNativeEntryScript === scriptInvoke &&
       realm.cachedNativeEntryContext === entryContext &&
       cachedEntry.listInvoke === implementation &&
+      cachedEntry.listScript === listScript &&
       cachedEntry.ignoresSecondArg === ignoresSecondArg
     ) {
       entry = cachedEntry;
@@ -368,6 +387,7 @@ export function createNativeSourceFunction(
         invokeWide: undefined,
         scriptInvoke,
         listInvoke: implementation,
+        listScript,
         constructInvoke: undefined,
         ignoresSecondArg,
       };
@@ -427,6 +447,7 @@ export function createNativeSourceFunction(
     fn.internalRegisterCall = entry;
     return fn;
   }
+  if (implementation === undefined) throw "NATIVE_SOURCE_BRIDGE_INVARIANT";
   const fn = sourceFunction(
     implementation,
     constructible,

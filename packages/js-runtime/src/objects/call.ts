@@ -20,7 +20,13 @@ export function invokeObjectCallRaw<Key, Value>(
 ): Value {
   const reg = target.internalRegisterCall;
   const listInvoke = reg?.listInvoke;
-  if (listInvoke !== undefined && reg !== undefined) {
+  const listScript = reg?.listScript;
+  const scriptInvoke = reg?.scriptInvoke;
+  if (
+    reg !== undefined &&
+    (listInvoke !== undefined ||
+      (listScript !== undefined && scriptInvoke !== undefined))
+  ) {
     if (target.internalRareSlots?.internalTailInvoke !== undefined)
       return callObjectCore<Key, Value>(
         target,
@@ -28,8 +34,20 @@ export function invokeObjectCallRaw<Key, Value>(
         arguments_,
         undefinedValue,
       ).value;
+    const invokeDirect = (): Value =>
+      listInvoke !== undefined
+        ? listInvoke(receiver, arguments_, target, undefinedValue)
+        : listScript !== undefined && scriptInvoke !== undefined
+          ? listScript(
+              scriptInvoke,
+              target,
+              receiver,
+              undefinedValue,
+              arguments_,
+            )
+          : undefinedValue;
     if (reg.keepsCallerScript || reg.callerPolicy === "none")
-      return listInvoke(receiver, arguments_, target, undefinedValue);
+      return invokeDirect();
     const agent = reg.context.realm.agent;
     const depth = enterSourceCall(
       agent,
@@ -37,7 +55,7 @@ export function invokeObjectCallRaw<Key, Value>(
       undefined,
     );
     try {
-      return listInvoke(receiver, arguments_, target, undefinedValue);
+      return invokeDirect();
     } finally {
       exitSourceCall(agent, depth);
     }
@@ -85,51 +103,44 @@ export function callObjectCore<Key, Value>(
     const context = target.internalRareSlots?.internalExecutionContext;
     const reg = target.internalRegisterCall;
     const listInvoke = reg?.listInvoke;
-    if (listInvoke !== undefined && reg !== undefined) {
+    const listScript = reg?.listScript;
+    const scriptInvoke = reg?.scriptInvoke;
+    if (
+      reg !== undefined &&
+      (listInvoke !== undefined ||
+        (listScript !== undefined && scriptInvoke !== undefined))
+    ) {
       const callReceiver = currentReceiver;
       const callArguments = currentArguments;
       const callTarget = target;
+      const invokeDirect = (): Value =>
+        listInvoke !== undefined
+          ? listInvoke(callReceiver, callArguments, callTarget, undefinedValue)
+          : listScript !== undefined && scriptInvoke !== undefined
+            ? listScript(
+                scriptInvoke,
+                callTarget,
+                callReceiver,
+                undefinedValue,
+                callArguments,
+              )
+            : undefinedValue;
       if (reg.keepsCallerScript) {
         const value =
-          context === undefined
-            ? listInvoke(
-                callReceiver,
-                callArguments,
-                callTarget,
-                undefinedValue,
-              )
-            : context.run((): Value =>
-                listInvoke(
-                  callReceiver,
-                  callArguments,
-                  callTarget,
-                  undefinedValue,
-                ),
-              );
+          context === undefined ? invokeDirect() : context.run(invokeDirect);
         return { error: "none", value };
       }
       const agent = reg.context.realm.agent;
       const policy = reg.callerPolicy;
       const runSource = (): Value => {
-        if (policy === "none")
-          return listInvoke(
-            callReceiver,
-            callArguments,
-            callTarget,
-            undefinedValue,
-          );
+        if (policy === "none") return invokeDirect();
         const depth = enterSourceCall(
           agent,
           policy === "opaque" ? undefined : callTarget,
           undefined,
         );
         try {
-          return listInvoke(
-            callReceiver,
-            callArguments,
-            callTarget,
-            undefinedValue,
-          );
+          return invokeDirect();
         } finally {
           exitSourceCall(agent, depth);
         }

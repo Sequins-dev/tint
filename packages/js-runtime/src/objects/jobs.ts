@@ -229,6 +229,15 @@ export interface ScriptAgent {
         sixth: unknown,
       ) => unknown)
     | undefined;
+  invokeListScriptEntry:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        newTarget: unknown,
+        args: readonly unknown[],
+      ) => unknown)
+    | undefined;
   readonly jobs: ScriptJobQueue;
 }
 /** Reusable caller-reflection frame. Frames form a chain from the agent's
@@ -315,6 +324,7 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     scriptOrigins: new Map<unknown, ScriptOrigin>(),
     invokeScriptEntry: undefined,
     invokeWideScriptEntry: undefined,
+    invokeListScriptEntry: undefined,
     jobs: {
       head: undefined,
       tail: undefined,

@@ -229,6 +229,7 @@ export function callObjectValueOrThrow(
     if (
       implementation !== undefined &&
       object.internalRegisterCall?.listInvoke === undefined &&
+      object.internalRegisterCall?.listScript === undefined &&
       rare?.internalTailInvoke === undefined &&
       rare?.internalColdSlots?.internalTailDispatch === undefined
     ) {

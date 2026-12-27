@@ -406,9 +406,18 @@ function hostCreateNativeSourceFunction(
       nativeSourceArgStack.pop();
     }
   };
+  const effectiveImplementation =
+    implementation !== undefined
+      ? implementation
+      : (
+          receiver: unknown,
+          args: readonly unknown[],
+          callee: unknown,
+          newTarget: unknown,
+        ): unknown => wrappedInvoke(callee, receiver, newTarget, args);
   return (
     runtime.createNativeSourceFunction as (...args: unknown[]) => unknown
-  )(implementation, wrappedInvoke, ...rest);
+  )(effectiveImplementation, wrappedInvoke, ...rest);
 }
 
 function hostCreateBaseClass(
