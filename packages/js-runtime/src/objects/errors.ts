@@ -64,6 +64,7 @@ import {
   type PropertyEpoch,
   type OrdinaryObject,
   type OrdinaryPropertyShape,
+  type OrdinaryRareSlots,
   type ObjectHooks,
   type ObjectInternalMethods,
   type ObjectExecutionContext,
@@ -271,6 +272,9 @@ export interface ErrorRealm {
   cachedNativeEntryScript: ObjectScriptCall<unknown> | undefined;
   cachedNativeEntryContext: ScriptExecutionContext | undefined;
   cachedNativeEntry: ObjectRegisterEntry<unknown> | undefined;
+  cachedAnonymousRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
+  cachedAnonymousRareSlots:
+    OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
   readonly generatorFunctionPrototype: OrdinaryObject<
     ScriptPropertyKey,
     unknown
@@ -728,6 +732,8 @@ export function createErrorRealm(
     cachedNativeEntryScript: undefined,
     cachedNativeEntryContext: undefined,
     cachedNativeEntry: undefined,
+    cachedAnonymousRareSlotsKey: undefined,
+    cachedAnonymousRareSlots: undefined,
     generatorFunctionPrototype: createObject<ScriptPropertyKey, unknown>(
       functionPrototype,
     ),
