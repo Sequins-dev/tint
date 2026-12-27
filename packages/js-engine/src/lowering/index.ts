@@ -19561,6 +19561,154 @@ function lowerScriptEntry(
           return member(result, "value", node);
         }
         if (
+          !compactResults &&
+          !node.optional &&
+          !isTailCall(node) &&
+          target.kind === "member" &&
+          !target.optional &&
+          !target.private &&
+          target.property === "then" &&
+          node.arguments.length === 1
+        ) {
+          const arg0 = node.arguments[0];
+          if (
+            arg0 !== undefined &&
+            arg0.kind === "arrow" &&
+            !arg0.async &&
+            arg0.returnType === undefined &&
+            arg0.parameters.length <= 2
+          ) {
+            const argBody = arg0.body;
+            if (argBody.kind !== "block") {
+              const paramSet = new Set<string>();
+              let paramsOk = true;
+              for (const p of arg0.parameters) {
+                if (
+                  p === undefined ||
+                  p.kind === "pattern-parameter" ||
+                  p.rest ||
+                  p.initializer !== undefined ||
+                  p.type !== undefined
+                ) {
+                  paramsOk = false;
+                  break;
+                }
+                paramSet.add(p.name);
+              }
+              if (paramsOk && isPureDirectAsyncExpr(argBody, paramSet)) {
+                usesRegisterCalls = true;
+                const recv = temporary(value(target.object), true);
+                const method = temporary(
+                  readProperty(recv, text("then", target), target, true),
+                  true,
+                );
+                const cacheName = "$ht" + serial++;
+                hoistedNativeBodies.push({
+                  ...generated,
+                  kind: "variable",
+                  mode: "let",
+                  exported: false,
+                  declarations: [
+                    {
+                      ...generated,
+                      name: cacheName,
+                      type: named("unknown"),
+                      initializer: id("undefined", generated),
+                    },
+                  ],
+                });
+                const fnSlot = uninitializedGeneralTemporary(node);
+                const initStart = statements.length;
+                const createdFast = temporary(value(arg0), true);
+                statements.push({
+                  ...at(node),
+                  kind: "expression",
+                  expression: {
+                    ...at(node),
+                    kind: "assignment",
+                    target: id(cacheName, node),
+                    value: createdFast,
+                  },
+                });
+                const initBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: statements.splice(initStart),
+                };
+                const fastBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: [
+                    {
+                      ...at(node),
+                      kind: "if",
+                      test: scalarBinary(
+                        "===",
+                        id(cacheName, node),
+                        id("undefined", node),
+                        node,
+                      ),
+                      consequent: initBody,
+                      alternate: undefined,
+                    },
+                    {
+                      ...at(node),
+                      kind: "expression",
+                      expression: {
+                        ...at(node),
+                        kind: "assignment",
+                        target: fnSlot,
+                        value: id(cacheName, node),
+                      },
+                    },
+                  ],
+                };
+                const slowStart = statements.length;
+                const createdSlow = temporary(value(arg0), true);
+                statements.push({
+                  ...at(node),
+                  kind: "expression",
+                  expression: {
+                    ...at(node),
+                    kind: "assignment",
+                    target: fnSlot,
+                    value: createdSlow,
+                  },
+                });
+                const slowBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: statements.splice(slowStart),
+                };
+                statements.push({
+                  ...at(node),
+                  kind: "if",
+                  test: scalarBinary(
+                    "===",
+                    method,
+                    member(id("$errors"), "promiseThen", node),
+                    node,
+                  ),
+                  consequent: fastBody,
+                  alternate: slowBody,
+                });
+                return runtimeCall(
+                  "callRegisterObjectValue",
+                  [
+                    id("$errors", node),
+                    scalarNumber(1, node),
+                    method,
+                    recv,
+                    fnSlot,
+                    id("undefined", node),
+                  ],
+                  node,
+                );
+              }
+            }
+          }
+        }
+        if (
           inlineCandidatePlan !== undefined &&
           nativeScriptCalls &&
           !compactResults &&
