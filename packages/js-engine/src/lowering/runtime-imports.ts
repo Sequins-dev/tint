@@ -269,6 +269,7 @@ export function scriptRuntimeImports(
         "GeneratorOutcome",
         "GeneratorResumeKind",
         "constructObjectValue",
+        "constructRegisterObjectValue",
         "instanceOfValue",
         "objectValueHasProperty",
         "looselyEqual",

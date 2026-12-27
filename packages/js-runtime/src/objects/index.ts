@@ -438,6 +438,7 @@ export {
   scriptSameValue,
   callObjectValue,
   callRegisterObjectValue,
+  constructRegisterObjectValue,
   callWideRegisterObjectValue,
   callGeneralValue,
   constructGeneralValue,
