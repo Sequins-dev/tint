@@ -67,6 +67,8 @@ import {
   type ObjectHooks,
   type ObjectInternalMethods,
   type ObjectExecutionContext,
+  type ObjectRegisterEntry,
+  type ObjectScriptCall,
 } from "./operations.ts";
 import { viewObjectValue, viewTypeofObject } from "./values.ts";
 import { instanceOfValue } from "./functions.ts";
@@ -266,6 +268,9 @@ export interface ErrorRealm {
   readonly executionContext: ObjectExecutionContext<unknown>;
   cachedAnonymousContextKey: ScriptExecutionContext | undefined;
   cachedAnonymousExecution: ObjectExecutionContext<unknown> | undefined;
+  cachedNativeEntryScript: ObjectScriptCall<unknown> | undefined;
+  cachedNativeEntryContext: ScriptExecutionContext | undefined;
+  cachedNativeEntry: ObjectRegisterEntry<unknown> | undefined;
   readonly generatorFunctionPrototype: OrdinaryObject<
     ScriptPropertyKey,
     unknown
@@ -720,6 +725,9 @@ export function createErrorRealm(
     executionContext,
     cachedAnonymousContextKey: undefined,
     cachedAnonymousExecution: undefined,
+    cachedNativeEntryScript: undefined,
+    cachedNativeEntryContext: undefined,
+    cachedNativeEntry: undefined,
     generatorFunctionPrototype: createObject<ScriptPropertyKey, unknown>(
       functionPrototype,
     ),

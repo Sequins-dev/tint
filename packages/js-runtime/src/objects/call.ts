@@ -1,5 +1,6 @@
 import type { OrdinaryObject, Receiver } from "./operations.ts";
 import { setPendingErrorMessage } from "../environments/records/index.ts";
+import { enterSourceCall, exitSourceCall } from "./jobs.ts";
 
 export function isCallableObject<Key, Value>(
   object: OrdinaryObject<Key, Value> | undefined,
@@ -7,6 +8,36 @@ export function isCallableObject<Key, Value>(
   return (
     object !== undefined && object.internalRareSlots?.internalCall !== undefined
   );
+}
+
+/** Invoke a callable object's raw `[[Call]]` implementation without entering
+ * its execution context (used by bound functions and dynamic body carriers). */
+export function invokeObjectCallRaw<Key, Value>(
+  target: OrdinaryObject<Key, Value>,
+  receiver: Value,
+  arguments_: readonly Value[],
+  undefinedValue: Value,
+): Value {
+  const reg = target.internalRegisterCall;
+  const listInvoke = reg?.listInvoke;
+  if (listInvoke !== undefined && reg !== undefined) {
+    if (reg.keepsCallerScript || reg.callerPolicy === "none")
+      return listInvoke(receiver, arguments_, target, undefinedValue);
+    const agent = reg.context.realm.agent;
+    const depth = enterSourceCall(
+      agent,
+      reg.callerPolicy === "opaque" ? undefined : target,
+      undefined,
+    );
+    try {
+      return listInvoke(receiver, arguments_, target, undefinedValue);
+    } finally {
+      exitSourceCall(agent, depth);
+    }
+  }
+  const call = target.internalRareSlots?.internalCall;
+  if (call === undefined) throw "CALLABLE_INVARIANT";
+  return call(receiver, arguments_);
 }
 
 /** Stateless call dispatch for retained helpers (`callGeneralValue`) that must
@@ -36,6 +67,61 @@ export function callObjectCore<Key, Value>(
       continue;
     }
     const context = target.internalRareSlots?.internalExecutionContext;
+    const reg = target.internalRegisterCall;
+    const listInvoke = reg?.listInvoke;
+    if (listInvoke !== undefined && reg !== undefined) {
+      const callReceiver = currentReceiver;
+      const callArguments = currentArguments;
+      const callTarget = target;
+      if (reg.keepsCallerScript) {
+        const value =
+          context === undefined
+            ? listInvoke(
+                callReceiver,
+                callArguments,
+                callTarget,
+                undefinedValue,
+              )
+            : context.run((): Value =>
+                listInvoke(
+                  callReceiver,
+                  callArguments,
+                  callTarget,
+                  undefinedValue,
+                ),
+              );
+        return { error: "none", value };
+      }
+      const agent = reg.context.realm.agent;
+      const policy = reg.callerPolicy;
+      const runSource = (): Value => {
+        if (policy === "none")
+          return listInvoke(
+            callReceiver,
+            callArguments,
+            callTarget,
+            undefinedValue,
+          );
+        const depth = enterSourceCall(
+          agent,
+          policy === "opaque" ? undefined : callTarget,
+          undefined,
+        );
+        try {
+          return listInvoke(
+            callReceiver,
+            callArguments,
+            callTarget,
+            undefinedValue,
+          );
+        } finally {
+          exitSourceCall(agent, depth);
+        }
+      };
+      const value =
+        context === undefined ? runSource() : context.run(runSource);
+      return { error: "none", value };
+    }
     const callReceiver = currentReceiver;
     const callArguments = currentArguments;
     const contextCall = context === undefined ? undefined : context.call;

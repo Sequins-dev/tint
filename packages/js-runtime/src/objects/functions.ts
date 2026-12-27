@@ -46,6 +46,7 @@ import {
   type ObjectScriptCall,
   type ObjectCallDispatch,
   type ObjectRegisterCall,
+  type ObjectRegisterEntry,
   type ObjectWideRegisterCall,
   type ObjectExecutionContext,
   type ObjectHooks,
@@ -279,6 +280,10 @@ export function createSourceFunction(
   );
 }
 
+const delegatedListCall: ObjectCall<unknown> = (): unknown => {
+  throw "DELEGATED_LIST_CALL_INVARIANT";
+};
+
 /** A source function with a native script entry (`scriptInvoke`) and its
  * list bridge (`implementation`). A body with tail calls requests them
  * from its list invocation's trampoline (`tailCalls`). */
@@ -294,6 +299,50 @@ export function createNativeSourceFunction(
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
   callerPolicy: SourceCallerPolicy,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
+  if (!constructible && !tailCalls && callerPolicy !== "legacy") {
+    const context = createSourceExecutionContext(realm, name, false);
+    const fn = allocateNonConstructibleFunction(
+      realm,
+      name,
+      length,
+      delegatedListCall,
+      context,
+      hooks,
+    );
+    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
+    const entryContext = functionExecutionContext(realm);
+    const cachedEntry = realm.cachedNativeEntry;
+    if (
+      name === "" &&
+      callerPolicy === "opaque" &&
+      cachedEntry !== undefined &&
+      realm.cachedNativeEntryScript === scriptInvoke &&
+      realm.cachedNativeEntryContext === entryContext &&
+      cachedEntry.listInvoke === implementation
+    ) {
+      fn.internalRegisterCall = cachedEntry;
+      return fn;
+    }
+    const entry: ObjectRegisterEntry<unknown> = {
+      context: entryContext,
+      traceName: name,
+      callerPolicy,
+      constructible: false,
+      forwardingTag: 0,
+      keepsCallerScript: false,
+      invoke: undefined,
+      invokeWide: undefined,
+      scriptInvoke,
+      listInvoke: implementation,
+    };
+    if (name === "" && callerPolicy === "opaque") {
+      realm.cachedNativeEntryScript = scriptInvoke;
+      realm.cachedNativeEntryContext = entryContext;
+      realm.cachedNativeEntry = entry;
+    }
+    fn.internalRegisterCall = entry;
+    return fn;
+  }
   const fn = sourceFunction(
     implementation,
     constructible,
