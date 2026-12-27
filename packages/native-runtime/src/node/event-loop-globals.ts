@@ -38,7 +38,6 @@ import {
   rejectUnsupportedExecution,
   deleteScriptMapString,
   scriptMapGet,
-  scriptMapSetStringIfAbsent,
   symbolDescriptiveString,
   viewBigIntValue,
   viewObjectValue,
@@ -2729,8 +2728,15 @@ function tryFastAddListener(
   }
   if (stateObj.internalValue4 === true || stateObj.internalValue6 !== undefined)
     return false;
-  if (stateObj.internalValue2 === name) return false;
-  if (!scriptMapSetStringIfAbsent(mapData, name, listener)) return false;
+  if (stateObj.internalValue2 !== undefined) return false;
+  if (mapData.size > 0) {
+    const head = mapData.head;
+    if (
+      !(mapData.size === 1 && head !== undefined && head.key !== name) &&
+      scriptMapGet(mapData, name) !== undefined
+    )
+      return false;
+  }
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
   return true;
@@ -2799,10 +2805,11 @@ function tryFastRemoveListener(
   const slot = isHot ? stateObj.internalValue3 : scriptMapGet(mapData, name);
   if (slot === undefined) return true;
   if (slot === listener) {
-    deleteScriptMapString(mapData, name);
     if (isHot) {
       stateObj.internalValue2 = undefined;
       stateObj.internalValue3 = undefined;
+    } else {
+      deleteScriptMapString(mapData, name);
     }
     return true;
   }
@@ -2848,13 +2855,20 @@ function createFastEventEmitterAddListener(
             cachedMap !== undefined &&
             cachedState.internalValue4 !== true &&
             cachedState.internalValue6 === undefined &&
-            cachedState.internalValue2 !== cachedName &&
-            !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1) &&
-            scriptMapSetStringIfAbsent(cachedMap, cachedName, second)
+            cachedState.internalValue2 === undefined &&
+            !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1)
           ) {
-            cachedState.internalValue2 = cachedName;
-            cachedState.internalValue3 = second;
-            return receiver;
+            const head = cachedMap.head;
+            if (
+              cachedMap.size === 0 ||
+              (cachedMap.size === 1 &&
+                head !== undefined &&
+                head.key !== cachedName)
+            ) {
+              cachedState.internalValue2 = cachedName;
+              cachedState.internalValue3 = second;
+              return receiver;
+            }
           }
         }
         if (tryFastAddListener(global, receiver, first, second))
@@ -2914,7 +2928,6 @@ function createFastEventEmitterRemoveListener(
             cachedState.internalValue2 === cachedName &&
             cachedState.internalValue3 === second
           ) {
-            deleteScriptMapString(cachedMap, cachedName);
             cachedState.internalValue2 = undefined;
             cachedState.internalValue3 = undefined;
             return receiver;

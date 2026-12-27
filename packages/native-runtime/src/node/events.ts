@@ -187,18 +187,29 @@ function getSlot(state: EmitterState, name: Name): ListenerSlot | undefined {
 }
 
 function setSlot(state: EmitterState, name: Name, slot: ListenerSlot): void {
-  state.listeners.set(name, slot);
-  state.hotName = name;
-  state.hotSlot = slot;
+  if (state.hotName === name) {
+    state.hotSlot = slot;
+  } else if (state.listeners.has(name)) {
+    state.listeners.set(name, slot);
+  } else if (state.hotName === undefined) {
+    state.hotName = name;
+    state.hotSlot = slot;
+  } else {
+    if (state.hotSlot !== undefined)
+      state.listeners.set(state.hotName, state.hotSlot);
+    state.hotName = name;
+    state.hotSlot = slot;
+  }
   if (name === "newListener") state.hasNewListener = true;
   else if (name === "removeListener") state.hasRemoveListener = true;
 }
 
 function deleteSlot(state: EmitterState, name: Name): void {
-  state.listeners.delete(name);
   if (state.hotName === name) {
     state.hotName = undefined;
     state.hotSlot = undefined;
+  } else {
+    state.listeners.delete(name);
   }
   if (name === "newListener") state.hasNewListener = false;
   else if (name === "removeListener") state.hasRemoveListener = false;
@@ -287,7 +298,10 @@ function emit0<Events>(
   state: EmitterState,
   name: Name,
 ): boolean {
-  if (name === "error" && state.listeners.has(errorMonitor))
+  if (
+    name === "error" &&
+    (state.hotName === errorMonitor || state.listeners.has(errorMonitor))
+  )
     emit0(emitter, state, errorMonitor);
   const slot = getSlot(state, name);
   if (slot === undefined) {
@@ -317,7 +331,10 @@ function emit1<Events>(
   name: Name,
   a0: unknown,
 ): boolean {
-  if (name === "error" && state.listeners.has(errorMonitor))
+  if (
+    name === "error" &&
+    (state.hotName === errorMonitor || state.listeners.has(errorMonitor))
+  )
     emit1(emitter, state, errorMonitor, a0);
   const slot = getSlot(state, name);
   if (slot === undefined) {
@@ -348,7 +365,10 @@ function emit2<Events>(
   a0: unknown,
   a1: unknown,
 ): boolean {
-  if (name === "error" && state.listeners.has(errorMonitor))
+  if (
+    name === "error" &&
+    (state.hotName === errorMonitor || state.listeners.has(errorMonitor))
+  )
     emit2(emitter, state, errorMonitor, a0, a1);
   const slot = getSlot(state, name);
   if (slot === undefined) {
@@ -380,7 +400,10 @@ function emit3<Events>(
   a1: unknown,
   a2: unknown,
 ): boolean {
-  if (name === "error" && state.listeners.has(errorMonitor))
+  if (
+    name === "error" &&
+    (state.hotName === errorMonitor || state.listeners.has(errorMonitor))
+  )
     emit3(emitter, state, errorMonitor, a0, a1, a2);
   const slot = getSlot(state, name);
   if (slot === undefined) {
@@ -410,7 +433,10 @@ function emitMany<Events>(
   name: Name,
   args: unknown[],
 ): boolean {
-  if (name === "error" && state.listeners.has(errorMonitor))
+  if (
+    name === "error" &&
+    (state.hotName === errorMonitor || state.listeners.has(errorMonitor))
+  )
     emitMany(emitter, state, errorMonitor, args);
   const slot = getSlot(state, name);
   if (slot === undefined) {
@@ -641,6 +667,8 @@ class EventEmitterBase<Events = unknown> {
     const state = ensureState(this);
     if (args.length === 0) {
       const keys = Array.from(state.listeners.keys());
+      const hot = state.hotName;
+      if (hot !== undefined) keys.push(hot);
       for (let i = 0; i < keys.length; i++) {
         const key = keys[i];
         if (key !== undefined && key !== "removeListener")
@@ -775,11 +803,17 @@ class EventEmitterBase<Events = unknown> {
   }
   eventNames(): Name[] {
     const state = ensureState(this);
+    const hot = state.hotName;
+    if (state.listeners.size === 0) return hot === undefined ? [] : [hot];
     const strings: Name[] = [];
     const symbols: Name[] = [];
     for (const key of state.listeners.keys()) {
       if (typeof key === "symbol") symbols.push(key);
       else strings.push(key);
+    }
+    if (hot !== undefined) {
+      if (typeof hot === "symbol") symbols.push(hot);
+      else strings.push(hot);
     }
     if (symbols.length === 0) return strings;
     for (let i = 0; i < symbols.length; i++) {
