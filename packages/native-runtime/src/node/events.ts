@@ -583,6 +583,8 @@ class EventEmitterBase<Events = unknown> {
   }
   static set defaultMaxListeners(value: number) {
     defaultLimit = checkedLimit(value, "defaultMaxListeners", 0, false);
+    const syncFast = schedulingFunction("createEventEmitterEmit");
+    if (typeof syncFast === "function") syncFast(defaultLimit, 3);
     syncEventTargetDefaultLimit(defaultLimit);
   }
   static get captureRejections(): boolean {
@@ -852,6 +854,42 @@ EventEmitterBase.EventEmitter = EventEmitter;
     if (typeof fastEmit === "function") {
       Object.defineProperty(EventEmitterBase.prototype, "emit", {
         value: fastEmit,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    const fastAdd: unknown = createFastEmit(
+      EventEmitterBase.prototype.addListener,
+      1,
+    );
+    if (typeof fastAdd === "function") {
+      Object.defineProperty(EventEmitterBase.prototype, "addListener", {
+        value: fastAdd,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(EventEmitterBase.prototype, "on", {
+        value: fastAdd,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    const fastRemove: unknown = createFastEmit(
+      EventEmitterBase.prototype.removeListener,
+      2,
+    );
+    if (typeof fastRemove === "function") {
+      Object.defineProperty(EventEmitterBase.prototype, "removeListener", {
+        value: fastRemove,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      Object.defineProperty(EventEmitterBase.prototype, "off", {
+        value: fastRemove,
         writable: true,
         enumerable: true,
         configurable: true,
