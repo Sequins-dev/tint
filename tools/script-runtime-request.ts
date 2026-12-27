@@ -208,6 +208,7 @@ export function createScriptRuntimeRequest(
       "readCallWideInvoke",
       "createSourceAsyncFunction",
       "createRegisterSourceAsyncFunction",
+      "createSourceAsyncCellFunction",
       "resolveDirectAsyncResult",
       "rejectDirectAsyncError",
       "constructRegisterObjectValue",

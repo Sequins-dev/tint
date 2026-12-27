@@ -14351,7 +14351,7 @@ function lowerScriptEntry(
       !raw &&
       completionContract === 0 &&
       !(body.kind === "block" ? stmtMaySuspend(body) : exprMaySuspend(body));
-    if (directAsync) usesDirectAsync = true;
+    if (directAsync || (isAsync && !generator)) usesDirectAsync = true;
     const suspending = generator || (isAsync && !directAsync);
     const inputName = "$resumeValue" + serial++;
     const kindName = "$resumeKind" + serial++;
@@ -16193,6 +16193,7 @@ function lowerScriptEntry(
     }
     releaseLocalSlots(parameterSlots);
     releaseLocalSlots(hoistedSlots);
+    const asyncCell = suspending && !generator && !asyncGenerator;
     if (suspending) {
       const executionBody: BlockStatement = {
         ...at(body),
@@ -16245,67 +16246,119 @@ function lowerScriptEntry(
             "generator suspension lowering for structured control flow is not implemented",
           ),
         asyncGenerator,
+        asyncCell,
       );
-      statements.push({
-        ...at(body),
-        kind: "variable",
-        mode: "let",
-        exported: false,
-        declarations: [
-          {
-            ...at(body),
-            name: resumeName,
-            type: {
-              ...at(body),
-              kind: "named",
-              name: asyncGenerator ? "AsyncGeneratorStep" : "GeneratorStep",
-              arguments: instantiation(
-                asyncGenerator ? "AsyncGeneratorStep" : "GeneratorStep",
-              ),
-            },
-            initializer: initial,
-          },
-        ],
-      });
-      const continuation: Expression = {
-        ...at(body),
-        kind: "arrow",
-        parameters: [
-          { ...at(body), name: kindName, type: named("GeneratorResumeKind") },
-          { ...at(body), name: inputName, type: named("unknown") },
-        ],
-        returnType: {
+      if (asyncCell) {
+        const cellType: TypeNode = {
           ...at(body),
-          kind: "named",
-          name: asyncGenerator ? "AsyncGeneratorOutcome" : "GeneratorOutcome",
-          arguments: instantiation(
-            asyncGenerator ? "AsyncGeneratorOutcome" : "GeneratorOutcome",
-          ),
-        },
-        body: {
-          ...at(body),
-          kind: "call",
-          callee: id(
-            asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
-          ),
-          arguments: [
+          kind: "object",
+          properties: [
             {
               ...at(body),
-              kind: "call",
-              callee: id(resumeName),
-              arguments: [id(kindName), id(inputName)],
+              name: "step",
+              readonly: false,
+              optional: false,
+              type: {
+                ...at(body),
+                kind: "named",
+                name: "GeneratorStep",
+                arguments: instantiation("GeneratorStep"),
+              },
             },
           ],
-          typeArguments: instantiation(
-            asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
-          ),
-        },
-      };
-      statements.push({
-        ...at(body),
-        kind: "return",
-        expression: continuation,
-      });
+        };
+        statements.push({
+          ...at(body),
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...at(body),
+              name: resumeName,
+              type: cellType,
+              initializer: {
+                ...at(body),
+                kind: "object",
+                properties: [
+                  {
+                    ...at(body),
+                    name: "step",
+                    value: initial,
+                    shorthand: false,
+                  },
+                ],
+              },
+            },
+          ],
+        });
+        statements.push({
+          ...at(body),
+          kind: "return",
+          expression: id(resumeName, body),
+        });
+      } else {
+        statements.push({
+          ...at(body),
+          kind: "variable",
+          mode: "let",
+          exported: false,
+          declarations: [
+            {
+              ...at(body),
+              name: resumeName,
+              type: {
+                ...at(body),
+                kind: "named",
+                name: asyncGenerator ? "AsyncGeneratorStep" : "GeneratorStep",
+                arguments: instantiation(
+                  asyncGenerator ? "AsyncGeneratorStep" : "GeneratorStep",
+                ),
+              },
+              initializer: initial,
+            },
+          ],
+        });
+        const continuation: Expression = {
+          ...at(body),
+          kind: "arrow",
+          parameters: [
+            { ...at(body), name: kindName, type: named("GeneratorResumeKind") },
+            { ...at(body), name: inputName, type: named("unknown") },
+          ],
+          returnType: {
+            ...at(body),
+            kind: "named",
+            name: asyncGenerator ? "AsyncGeneratorOutcome" : "GeneratorOutcome",
+            arguments: instantiation(
+              asyncGenerator ? "AsyncGeneratorOutcome" : "GeneratorOutcome",
+            ),
+          },
+          body: {
+            ...at(body),
+            kind: "call",
+            callee: id(
+              asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
+            ),
+            arguments: [
+              {
+                ...at(body),
+                kind: "call",
+                callee: id(resumeName),
+                arguments: [id(kindName), id(inputName)],
+              },
+            ],
+            typeArguments: instantiation(
+              asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
+            ),
+          },
+        };
+        statements.push({
+          ...at(body),
+          kind: "return",
+          expression: continuation,
+        });
+      }
     }
     const callbackBody: BlockStatement = {
       ...at(span),
@@ -16402,18 +16455,38 @@ function lowerScriptEntry(
             : "$ignoredTarget" + serial++,
         type: named("unknown"),
       });
+    const callbackReturnType: TypeNode = asyncGenerator
+      ? {
+          ...at(span),
+          kind: "named",
+          name: "AsyncGeneratorContinuation",
+          arguments: instantiation("AsyncGeneratorContinuation"),
+        }
+      : asyncCell
+        ? {
+            ...at(span),
+            kind: "object",
+            properties: [
+              {
+                ...at(span),
+                name: "step",
+                readonly: false,
+                optional: false,
+                type: {
+                  ...at(span),
+                  kind: "named",
+                  name: "GeneratorStep",
+                  arguments: instantiation("GeneratorStep"),
+                },
+              },
+            ],
+          }
+        : named(suspending ? "GeneratorContinuation" : "unknown");
     const callback: Expression = {
       ...at(span),
       kind: "arrow",
       parameters: callbackParameters,
-      returnType: asyncGenerator
-        ? {
-            ...at(span),
-            kind: "named",
-            name: "AsyncGeneratorContinuation",
-            arguments: instantiation("AsyncGeneratorContinuation"),
-          }
-        : named(suspending ? "GeneratorContinuation" : "unknown"),
+      returnType: callbackReturnType,
       body: callbackBody,
     };
     if (register) {
@@ -16647,7 +16720,7 @@ function lowerScriptEntry(
                 ? register
                   ? "createRegisterSourceAsyncFunction"
                   : "createSourceAsyncFunction"
-                : "createSourceAsyncContinuationFunction",
+                : "createSourceAsyncCellFunction",
           suspensionArguments,
           span,
         ),
