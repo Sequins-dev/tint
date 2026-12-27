@@ -743,8 +743,8 @@ export function unmodifiedBuiltInRegExp(
   const rare = object.internalRareSlots;
   if (
     rare !== undefined &&
-    (rare.internalPropertyContract !== undefined ||
-      rare.internalDataAliases !== undefined)
+    (rare.internalColdSlots?.internalPropertyContract !== undefined ||
+      rare.internalColdSlots?.internalDataAliases !== undefined)
   )
     return undefined;
   if (!hasUnmodifiedRegExpPrototype(realm)) return undefined;

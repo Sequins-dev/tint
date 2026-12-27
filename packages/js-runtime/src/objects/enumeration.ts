@@ -46,7 +46,8 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
     if (
       cursor.internalMethods !== undefined ||
       cursor.internalArrayElements !== undefined ||
-      cursor.internalRareSlots?.internalContractedElements !== undefined
+      cursor.internalRareSlots?.internalColdSlots
+        ?.internalContractedElements !== undefined
     )
       return false;
     if ((cursor.internalFlags & objectFlagDictionary) === 0) {
@@ -159,7 +160,8 @@ export function nextEnumerableProperty<Key, Value>(
         iterator.visited === undefined &&
         object.internalMethods === undefined &&
         object.internalArrayElements === undefined &&
-        object.internalRareSlots?.internalContractedElements === undefined &&
+        object.internalRareSlots?.internalColdSlots
+          ?.internalContractedElements === undefined &&
         prototypeChainHasNoEnumerableKeys<Key, Value>(object.prototype)
       ) {
         if ((object.internalFlags & objectFlagDictionary) === 0) {

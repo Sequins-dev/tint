@@ -7,6 +7,7 @@ import {
   createDataProperty,
   defineOwnProperty,
   deleteProperty,
+  ensureColdSlots,
   ensureRareSlots,
   exoticSlots,
   getOwnProperty,
@@ -264,7 +265,9 @@ export function verifyClassFieldContracts(
 ): void {
   const rare = object.internalRareSlots;
   const contract =
-    rare === undefined ? undefined : rare.internalPropertyContract;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalPropertyContract;
   if (contract === undefined) return;
   const desc = getOwnProperty<ScriptPropertyKey, unknown>(object, name);
   if (desc === undefined) return;
@@ -784,16 +787,16 @@ function isObservedValid(
   if ((flags & objectFlagContractObserved) === 0) return false;
   if (requireChildFlag && (flags & objectFlagContractObservedChild) === 0)
     return false;
-  const rare = object.internalRareSlots;
+  const cold = object.internalRareSlots?.internalColdSlots;
   if (
-    rare === undefined ||
-    rare.internalValidatedEpoch !== contractObservationEpoch.value
+    cold === undefined ||
+    cold.internalValidatedEpoch !== contractObservationEpoch.value
   )
     return false;
   const sid = schema.canonicalId ?? ensureSchemaId(schema);
   return (
-    rare.internalValidatedSchema0 === sid ||
-    rare.internalValidatedSchema1 === sid
+    cold.internalValidatedSchema0 === sid ||
+    cold.internalValidatedSchema1 === sid
   );
 }
 
@@ -813,21 +816,21 @@ function commitObserved(pending: PendingList): void {
     const sch = schemas[i];
     if (obj === undefined || sch === undefined) continue;
     observeObjectForContractCache(obj, i > 0 || rootAsChild);
-    const rare = ensureRareSlots<ScriptPropertyKey, unknown>(obj);
+    const cold = ensureColdSlots<ScriptPropertyKey, unknown>(obj);
     const sid = ensureSchemaId(sch);
-    if (rare.internalValidatedEpoch !== epoch) {
-      rare.internalValidatedEpoch = epoch;
-      rare.internalValidatedSchema0 = sid;
-      rare.internalValidatedSchema1 = 0;
+    if (cold.internalValidatedEpoch !== epoch) {
+      cold.internalValidatedEpoch = epoch;
+      cold.internalValidatedSchema0 = sid;
+      cold.internalValidatedSchema1 = 0;
     } else if (
-      rare.internalValidatedSchema0 !== sid &&
-      rare.internalValidatedSchema1 !== sid
+      cold.internalValidatedSchema0 !== sid &&
+      cold.internalValidatedSchema1 !== sid
     ) {
-      if (rare.internalValidatedSchema1 === 0)
-        rare.internalValidatedSchema1 = sid;
+      if (cold.internalValidatedSchema1 === 0)
+        cold.internalValidatedSchema1 = sid;
       else {
-        rare.internalValidatedSchema0 = rare.internalValidatedSchema1;
-        rare.internalValidatedSchema1 = sid;
+        cold.internalValidatedSchema0 = cold.internalValidatedSchema1;
+        cold.internalValidatedSchema1 = sid;
       }
     }
   }
@@ -1266,7 +1269,9 @@ function attached(
 ): boolean {
   const rare = object.internalRareSlots;
   const contract =
-    rare === undefined ? undefined : rare.internalPropertyContract;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalPropertyContract;
   if (contract === undefined) return false;
   const schemas = contract.schemas;
   let targetId = schema.canonicalId;
@@ -2054,7 +2059,8 @@ function validateObjectStep(
       !hasNumberIndex &&
       object.internalMethods === undefined &&
       object.internalArrayElements === undefined &&
-      object.internalRareSlots?.internalContractedElements === undefined
+      object.internalRareSlots?.internalColdSlots
+        ?.internalContractedElements === undefined
     ) {
       if ((object.internalFlags & objectFlagDictionary) === 0) {
         const shape = object.internalShape;
@@ -2290,7 +2296,7 @@ function validateObjectStep(
     if ((object.internalFlags & objectFlagArrayData) === 0) return false;
     const packed =
       object.internalArrayElements ??
-      object.internalRareSlots?.internalContractedElements;
+      object.internalRareSlots?.internalColdSlots?.internalContractedElements;
     if (packed !== undefined) {
       recordPending(pending, object, schema);
       const count = arrayElementCount<ScriptPropertyKey, unknown>(packed);
@@ -2339,7 +2345,7 @@ function validateObjectStep(
     const expectedLength = rule.elements.length;
     const packed =
       object.internalArrayElements ??
-      object.internalRareSlots?.internalContractedElements;
+      object.internalRareSlots?.internalColdSlots?.internalContractedElements;
     if (packed !== undefined) {
       const count = arrayElementCount<ScriptPropertyKey, unknown>(packed);
       if (count !== expectedLength) return false;
@@ -2462,7 +2468,8 @@ function drainValidationWorklist(
         (maybeView.internalFlags & objectFlagContractView) !== 0
       ) {
         const srcSchema =
-          maybeView.internalRareSlots?.internalContractView?.schema;
+          maybeView.internalRareSlots?.internalColdSlots?.internalContractView
+            ?.schema;
         if (
           srcSchema !== undefined &&
           !isDeclaredSchemaAssignableTo(srcSchema, subSchema(parent, index))
@@ -3787,7 +3794,9 @@ export function attachCachedClassFieldSchema(
     );
   const rare = object.internalRareSlots;
   const existing =
-    rare === undefined ? undefined : rare.internalPropertyContract;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalPropertyContract;
   if (existing === undefined) {
     publishSingle(object, schema, realm, false);
     return;
@@ -3866,7 +3875,9 @@ export function findClassMethodContract(
     if (ordinaryHasOwnProperty<ScriptPropertyKey, unknown>(cursor, key)) {
       const rare = cursor.internalRareSlots;
       const contract =
-        rare === undefined ? undefined : rare.internalPropertyContract;
+        rare === undefined
+          ? undefined
+          : rare.internalColdSlots?.internalPropertyContract;
       const schemas = contract === undefined ? undefined : contract.schemas;
       for (const schema of schemas ?? []) {
         if (schema === undefined) throw "PROPERTY_CONTRACT_SCHEMA_INVARIANT";
@@ -3920,7 +3931,9 @@ function commitOne(
   if (attached(object, schema)) return;
   const rare = object.internalRareSlots;
   const existing =
-    rare === undefined ? undefined : rare.internalPropertyContract;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalPropertyContract;
   if (existing === undefined) {
     publishSingle(object, schema, realm, false);
     return;
@@ -4209,7 +4222,7 @@ function contractViewGetOwnProperty(
   view: ObjectRecord,
   key: ScriptPropertyKey,
 ): Descriptor<unknown> | undefined {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return undefined;
   return getOwnProperty<ScriptPropertyKey, unknown>(data.target, key);
 }
@@ -4220,7 +4233,7 @@ function contractViewDefineOwnProperty(
   update: DescriptorUpdate<unknown>,
   hooks: ObjectHooks<unknown>,
 ): PropertyDefinitionResult {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return "rejected";
   const realm = data.schema.cachedRealm;
   if (realm !== undefined)
@@ -4237,7 +4250,7 @@ function contractViewDeleteProperty(
   view: ObjectRecord,
   key: ScriptPropertyKey,
 ): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   const realm = data.schema.cachedRealm;
   if (realm !== undefined) validateContractViewDelete(data.schema, key, realm);
@@ -4248,7 +4261,7 @@ function contractViewHasProperty(
   view: ObjectRecord,
   key: ScriptPropertyKey,
 ): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   return hasProperty<ScriptPropertyKey, unknown>(data.target, key);
 }
@@ -4283,7 +4296,7 @@ function contractViewGet(
   receiver: unknown,
   hooks: ObjectHooks<unknown>,
 ): unknown {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return hooks.undefinedValue;
   const targetReceiver = receiver === view ? data.target : receiver;
   const value = getProperty<ScriptPropertyKey, unknown>(
@@ -4328,7 +4341,7 @@ function contractViewSet(
   receiver: Receiver<ScriptPropertyKey, unknown>,
   hooks: ObjectHooks<unknown>,
 ): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   const realm = data.schema.cachedRealm;
   if (realm !== undefined)
@@ -4347,7 +4360,7 @@ function contractViewSet(
 }
 
 function contractViewOwnKeys(view: ObjectRecord): ScriptPropertyKey[] {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return [];
   return ownKeys<ScriptPropertyKey, unknown>(
     data.target,
@@ -4358,7 +4371,7 @@ function contractViewOwnKeys(view: ObjectRecord): ScriptPropertyKey[] {
 function contractViewGetPrototype(
   view: ObjectRecord,
 ): ObjectRecord | undefined {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return undefined;
   return getPrototype<ScriptPropertyKey, unknown>(data.target);
 }
@@ -4367,19 +4380,19 @@ function contractViewSetPrototype(
   view: ObjectRecord,
   prototype: ObjectRecord | undefined,
 ): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   return setPrototype<ScriptPropertyKey, unknown>(data.target, prototype);
 }
 
 function contractViewIsExtensible(view: ObjectRecord): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   return isExtensible<ScriptPropertyKey, unknown>(data.target);
 }
 
 function contractViewPreventExtensions(view: ObjectRecord): boolean {
-  const data = view.internalRareSlots?.internalContractView;
+  const data = view.internalRareSlots?.internalColdSlots?.internalContractView;
   if (data === undefined) return false;
   return preventExtensions<ScriptPropertyKey, unknown>(data.target);
 }
@@ -4539,7 +4552,8 @@ function wrapIfContractViewNeeded(
   const rawObj = viewObjectValue(value, realm.objectPrototype);
   if (rawObj === undefined) return value;
   if ((rawObj.internalFlags & objectFlagContractView) !== 0) {
-    const existing = rawObj.internalRareSlots?.internalContractView?.schema;
+    const existing =
+      rawObj.internalRareSlots?.internalColdSlots?.internalContractView?.schema;
     if (
       existing !== undefined &&
       (existing === declaredSchema || sameSchema(existing, declaredSchema))
@@ -4568,7 +4582,8 @@ export function projectPropertyContract(
       (maybeView.internalFlags & objectFlagContractView) !== 0
     ) {
       const srcSchema =
-        maybeView.internalRareSlots?.internalContractView?.schema;
+        maybeView.internalRareSlots?.internalColdSlots?.internalContractView
+          ?.schema;
       if (
         srcSchema !== undefined &&
         !isDeclaredSchemaAssignableTo(srcSchema, activeSchema)
@@ -4723,16 +4738,17 @@ export function projectPropertyContract(
             const obj = unwrapProxyTarget(rawObj);
             if (
               obj !== undefined &&
-              (obj.internalRareSlots?.internalPropertyContract !== undefined ||
+              (obj.internalRareSlots?.internalColdSlots
+                ?.internalPropertyContract !== undefined ||
                 (!enroll &&
                   (obj.internalFlags & objectFlagContractObserved) !== 0))
             ) {
               if (root.members.length <= 4) {
-                const rare = obj.internalRareSlots;
+                const cold = obj.internalRareSlots?.internalColdSlots;
                 const contract =
-                  rare === undefined
+                  cold === undefined
                     ? undefined
-                    : rare.internalPropertyContract;
+                    : cold.internalPropertyContract;
                 const singleExisting =
                   contract !== undefined && contract.schemas.length === 1
                     ? contract.schemas[0]
@@ -4754,16 +4770,16 @@ export function projectPropertyContract(
                 const obsValid =
                   !enroll &&
                   (obj.internalFlags & objectFlagContractObserved) !== 0 &&
-                  rare !== undefined &&
-                  rare.internalValidatedEpoch ===
+                  cold !== undefined &&
+                  cold.internalValidatedEpoch ===
                     contractObservationEpoch.value;
                 const obs0 =
-                  obsValid && rare !== undefined
-                    ? rare.internalValidatedSchema0
+                  obsValid && cold !== undefined
+                    ? cold.internalValidatedSchema0
                     : 0;
                 const obs1 =
-                  obsValid && rare !== undefined
-                    ? rare.internalValidatedSchema1
+                  obsValid && cold !== undefined
+                    ? cold.internalValidatedSchema1
                     : 0;
                 const members = root.members;
                 const types = activeSchema.types;

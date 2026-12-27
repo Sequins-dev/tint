@@ -96,7 +96,8 @@ export function installArrayPrototypeCoreMethods(
       if (args.length === 1 && appendPackedElement(object, args[0], realm)) {
         const elements =
           object.internalArrayElements ??
-          object.internalRareSlots?.internalContractedElements;
+          object.internalRareSlots?.internalColdSlots
+            ?.internalContractedElements;
         if (elements !== undefined) return elements.length;
       }
       let length = lengthOf(object);

@@ -1,4 +1,5 @@
 import {
+  createFulfilledPromiseRecord,
   createPromiseRecord,
   runPromiseReactionJob,
   type PromiseReaction,
@@ -61,6 +62,33 @@ export function createPromiseObject(
   }
   ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
     createPromiseRecord<unknown>(promise, undefined);
+  return promise;
+}
+
+/** Allocate a Promise that is already fulfilled (no pending->fulfilled transition). */
+export function createFulfilledPromiseObject(
+  prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
+  value: unknown,
+  realm?: ErrorRealm,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
+  if (realm !== undefined && prototype === realm.promisePrototype) {
+    const shape = realm.promiseObjectShape;
+    if (shape !== undefined) {
+      promise = createSizedObjectWithRoot(prototype, shape, 0);
+    } else {
+      promise = createSizedObject(prototype, 0);
+      if (
+        (promise.internalFlags & objectFlagDictionary) === 0 &&
+        promise.internalShape !== undefined
+      )
+        realm.promiseObjectShape = promise.internalShape;
+    }
+  } else {
+    promise = createSizedObject(prototype, 0);
+  }
+  ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
+    createFulfilledPromiseRecord<unknown>(promise, value);
   return promise;
 }
 

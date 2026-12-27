@@ -286,9 +286,14 @@ export function appendPackedElement(
   if (elements === undefined) {
     const rare = object.internalRareSlots;
     const contracted =
-      rare === undefined ? undefined : rare.internalContractedElements;
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalContractedElements;
     if (contracted === undefined) return false;
-    contract = rare === undefined ? undefined : rare.internalPropertyContract;
+    contract =
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalPropertyContract;
     if (contract !== undefined && contract.beforeElementWrite === undefined)
       return false;
     observedOnly = contract === undefined;
@@ -835,7 +840,7 @@ export function scriptArrayPush(
     if (appendPackedElement(object, item, realm)) {
       const next =
         object.internalArrayElements ??
-        object.internalRareSlots?.internalContractedElements;
+        object.internalRareSlots?.internalColdSlots?.internalContractedElements;
       if (next !== undefined) return next.length;
     }
     return -1;

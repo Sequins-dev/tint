@@ -47,7 +47,7 @@ function arrayInternalMethods<Key, Value>(
         );
       const elements =
         target.internalArrayElements ??
-        target.internalRareSlots?.internalContractedElements;
+        target.internalRareSlots?.internalColdSlots?.internalContractedElements;
       if (elements !== undefined) {
         const oldLength = elements.length;
         if (index >= oldLength && !elements.lengthWritable) return "rejected";
@@ -185,7 +185,7 @@ function setArrayLength<Key, Value>(
   let applied = { ...update, value: array.fromNumber(length) };
   const packed =
     object.internalArrayElements ??
-    object.internalRareSlots?.internalContractedElements;
+    object.internalRareSlots?.internalColdSlots?.internalContractedElements;
   let oldLength: number;
   let writable: boolean;
   if (packed !== undefined) {
@@ -226,10 +226,14 @@ function setArrayLength<Key, Value>(
   }
   const rare = object.internalRareSlots;
   const contracted =
-    rare === undefined ? undefined : rare.internalContractedElements;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalContractedElements;
   if (contracted !== undefined) {
     const contract =
-      rare === undefined ? undefined : rare.internalPropertyContract;
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalPropertyContract;
     const count = arrayElementCount<Key, Value>(contracted);
     if (contract !== undefined && count > length) {
       for (let index = count - 1; index >= length; index--) {

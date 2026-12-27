@@ -798,6 +798,7 @@ export function drainScriptJobs(
   if (queue.size === 0) return 0;
   queue.draining = true;
   let count = 0;
+  const drainNativeTop = activationTop();
   try {
     for (;;) {
       const node = queue.head;
@@ -819,37 +820,93 @@ export function drainScriptJobs(
 
       const previous = agent.asyncContext;
       agent.asyncContext = jobAsyncContext;
-      try {
-        if (directRealm !== undefined) {
-          const top = agent.executionNameTop,
-            reused = top.next,
-            named = reused === undefined ? executionNameFrame(top) : reused;
-          if (reused === undefined) top.next = named;
-          named.name = "";
-          named.scriptOrModule = scriptOrModule;
-          named.nativeTop = activationTop();
-          agent.executionNameTop = named;
-          const previousContext: ScriptExecutionContext | undefined =
-            agent.activeContext;
-          const depth = agent.executionContextDepth;
-          agent.executionContextDepth = depth + 1;
-          agent.activeContext =
-            directContext !== undefined
-              ? directContext
-              : {
-                  realm: directRealm,
-                  scriptOrModule,
-                };
-          try {
-            runQueuedWork(job, jobArg, arg, runReaction, reaction);
-          } finally {
-            agent.executionContextDepth = depth;
-            agent.activeContext = previousContext;
-            named.name = undefined;
-            named.scriptOrModule = undefined;
-            agent.executionNameTop = top;
+      if (directRealm !== undefined) {
+        const top = agent.executionNameTop,
+          reused = top.next,
+          named = reused === undefined ? executionNameFrame(top) : reused;
+        if (reused === undefined) top.next = named;
+        named.name = "";
+        named.scriptOrModule = scriptOrModule;
+        named.nativeTop = drainNativeTop;
+        agent.executionNameTop = named;
+        const previousContext: ScriptExecutionContext | undefined =
+          agent.activeContext;
+        const depth = agent.executionContextDepth;
+        agent.executionContextDepth = depth + 1;
+        agent.activeContext =
+          directContext !== undefined
+            ? directContext
+            : {
+                realm: directRealm,
+                scriptOrModule,
+              };
+        try {
+          if (runReaction !== undefined && reaction !== undefined)
+            runReaction(reaction);
+          else if (jobArg !== undefined) jobArg(arg);
+          else if (job !== undefined) job();
+          count++;
+          while (
+            checkpoint === undefined &&
+            agent.keptAlive.length === 0 &&
+            agent.registries.length === 0
+          ) {
+            const next = queue.head;
+            if (
+              next === undefined ||
+              next.directRealm !== directRealm ||
+              next.directContext !== directContext ||
+              next.asyncContext !== jobAsyncContext ||
+              next.scriptOrModule !== scriptOrModule
+            )
+              break;
+            queue.head = next.next;
+            if (queue.head === undefined) queue.tail = undefined;
+            queue.size--;
+            const nextRunReaction = next.runReaction;
+            const nextReaction = next.reaction;
+            const nextJobArg = next.jobArg;
+            const nextArg = next.arg;
+            const nextJob = next.job;
+            next.next = undefined;
+            if (nextRunReaction !== undefined && nextReaction !== undefined)
+              nextRunReaction(nextReaction);
+            else if (nextJobArg !== undefined) nextJobArg(nextArg);
+            else if (nextJob !== undefined) nextJob();
+            count++;
           }
-        } else if (execution === undefined) {
+        } catch (error) {
+          count++;
+          if (
+            rethrowFatalAbort &&
+            isEngineAbort(directRealm, error) &&
+            !isUnsupportedExecutionAbort(error)
+          )
+            throw error;
+          let reported: unknown = error,
+            aborted = false;
+          try {
+            reported = rejectEngineAbort(directRealm, error);
+          } catch {
+            aborted = true;
+          }
+          if (!aborted) reportError(reported);
+        } finally {
+          agent.executionContextDepth = depth;
+          agent.activeContext = previousContext;
+          named.name = undefined;
+          named.scriptOrModule = undefined;
+          agent.executionNameTop = top;
+          agent.asyncContext = previous;
+          if (agent.keptAlive.length !== 0 || agent.registries.length !== 0) {
+            clearKeptObjects(agent);
+          }
+          if (checkpoint !== undefined) checkpoint();
+        }
+        continue;
+      }
+      try {
+        if (execution === undefined) {
           // Jobs run outside Script, so there is no context to replace.
           runQueuedWork(job, jobArg, arg, runReaction, reaction);
         } else {
@@ -879,12 +936,7 @@ export function drainScriptJobs(
         // reported as its RangeError. Without a realm, hosts receive the value.
         const getRealm =
           execution === undefined ? undefined : execution.getRealm;
-        const jobRealm =
-          directRealm !== undefined
-            ? directRealm
-            : getRealm === undefined
-              ? undefined
-              : getRealm();
+        const jobRealm = getRealm === undefined ? undefined : getRealm();
         let reported: unknown = error,
           aborted = false;
         if (jobRealm !== undefined) {
