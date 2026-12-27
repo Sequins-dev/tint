@@ -463,6 +463,7 @@ export function installPromiseIntrinsics(
       ),
     hooks,
   );
+  realm.promiseThen = then;
   builtinProperty(realm.promisePrototype, "then", then, true, true, hooks);
   function performCatch(receiver: unknown, onRejected: unknown): unknown {
     const method = getObjectValueProperty(receiver, "then", hooks, realm);
