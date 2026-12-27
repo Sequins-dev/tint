@@ -3,8 +3,8 @@ import {
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
+  createShapedPromiseObject,
   createSizedObject,
-  createSizedObjectWithRoot,
   ensureRareSlots,
   promiseData,
   propertyEpoch,
@@ -170,12 +170,15 @@ export function promiseResolve(
     promise === undefined
   ) {
     const shape = realm.promiseObjectShape;
-    const resolved =
-      shape !== undefined
-        ? createSizedObjectWithRoot(realm.promisePrototype, shape, 0)
-        : createSizedObject(realm.promisePrototype, 0);
+    if (shape !== undefined) {
+      return createShapedPromiseObject(
+        realm.promisePrototype,
+        shape,
+        createFulfilledPromiseRecord<unknown>(undefined, value),
+      );
+    }
+    const resolved = createSizedObject(realm.promisePrototype, 0);
     if (
-      shape === undefined &&
       (resolved.internalFlags & objectFlagDictionary) === 0 &&
       resolved.internalShape !== undefined
     )
