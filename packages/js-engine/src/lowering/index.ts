@@ -19621,7 +19621,7 @@ function lowerScriptEntry(
                     },
                   ],
                 });
-                const fnSlot = uninitializedGeneralTemporary(node);
+                const resultSlot = uninitializedGeneralTemporary(node);
                 const initStart = statements.length;
                 const createdFast = temporary(value(arg0), true);
                 statements.push({
@@ -19661,8 +19661,12 @@ function lowerScriptEntry(
                       expression: {
                         ...at(node),
                         kind: "assignment",
-                        target: fnSlot,
-                        value: id(cacheName, node),
+                        target: resultSlot,
+                        value: runtimeCall(
+                          "performIntrinsicPromiseThen1",
+                          [id("$errors", node), recv, id(cacheName, node)],
+                          node,
+                        ),
                       },
                     },
                   ],
@@ -19675,8 +19679,19 @@ function lowerScriptEntry(
                   expression: {
                     ...at(node),
                     kind: "assignment",
-                    target: fnSlot,
-                    value: createdSlow,
+                    target: resultSlot,
+                    value: runtimeCall(
+                      "callRegisterObjectValue",
+                      [
+                        id("$errors", node),
+                        scalarNumber(1, node),
+                        method,
+                        recv,
+                        createdSlow,
+                        id("undefined", node),
+                      ],
+                      node,
+                    ),
                   },
                 });
                 const slowBody: BlockStatement = {
@@ -19696,18 +19711,7 @@ function lowerScriptEntry(
                   consequent: fastBody,
                   alternate: slowBody,
                 });
-                return runtimeCall(
-                  "callRegisterObjectValue",
-                  [
-                    id("$errors", node),
-                    scalarNumber(1, node),
-                    method,
-                    recv,
-                    fnSlot,
-                    id("undefined", node),
-                  ],
-                  node,
-                );
+                return resultSlot;
               }
             }
           }
