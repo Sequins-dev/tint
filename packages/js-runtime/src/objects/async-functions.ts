@@ -1,4 +1,5 @@
 import {
+  createFulfilledPromiseRecord,
   initializePromise,
   rejectOwnedPromise,
   resolveOwnedPromise,
@@ -16,6 +17,7 @@ import {
 } from "./promises.ts";
 import {
   createCallableObject,
+  createShapedPromiseObject,
   promiseData,
   type OrdinaryObject,
   type ObjectHooks,
@@ -246,11 +248,66 @@ export function createRegisterSourceAsyncFunction(
         name,
         entryContext.scriptOrModule,
       );
+      let result: unknown;
       try {
-        return invokeReg(receiver, count, first, second);
-      } finally {
+        result = implementation(
+          self,
+          receiver,
+          undefined,
+          count,
+          first,
+          second,
+        );
+      } catch (error) {
         leaveExecutionName(agent, trace);
+        const promise = createPromiseObject(realm.promisePrototype, realm);
+        const record = promiseData(promise);
+        if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+        initializePromise<unknown>(record, protocol);
+        rejectOwnedPromise<unknown>(
+          record,
+          rejectEngineAbort(realm, error),
+          protocol,
+        );
+        return promise;
       }
+      leaveExecutionName(agent, trace);
+      if (
+        !agent.asyncHooksActive &&
+        (result === undefined ||
+          result === null ||
+          typeof result === "number" ||
+          typeof result === "string" ||
+          typeof result === "boolean")
+      ) {
+        const shape = realm.promiseObjectShape;
+        if (shape !== undefined) {
+          return createShapedPromiseObject(
+            realm.promisePrototype,
+            shape,
+            createFulfilledPromiseRecord<unknown>(undefined, result),
+          );
+        }
+        return createFulfilledPromiseObject(
+          realm.promisePrototype,
+          result,
+          realm,
+        );
+      }
+      const promise = createPromiseObject(realm.promisePrototype, realm);
+      const record = promiseData(promise);
+      if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+      initializePromise<unknown>(record, protocol);
+      try {
+        resolveOwnedPromise<unknown>(record, result, protocol, undefined);
+      } catch (error) {
+        rejectOwnedPromise<unknown>(
+          record,
+          rejectEngineAbort(realm, error),
+          protocol,
+        );
+      }
+      return promise;
     },
   };
   self = fn;
