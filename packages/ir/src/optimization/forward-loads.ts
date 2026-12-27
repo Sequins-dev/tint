@@ -892,47 +892,149 @@ export function cseDominatedBinary(
     }
   }
 
-  if (forwarded === 0) return { fn, visited, forwarded: 0 };
+  let anySunk = false;
   const blocks: Block[] = [];
   for (let i = 0; i < count; i++) {
     const blk = fn.blocks[i];
     if (blk === undefined) throw "cse block invariant";
     const insMap = ancInserts.get(i);
     const repMap = blockReplaces.get(i);
+    let instructions: Instruction[];
     if (insMap === undefined && repMap === undefined) {
+      instructions = blk.instructions.slice();
+    } else {
+      instructions = [];
+      for (let at = 0; at < blk.instructions.length; at++) {
+        const op = blk.instructions[at];
+        if (op === undefined) continue;
+        const repSlot = repMap?.get(at);
+        if (repSlot !== undefined && op.kind === "binary") {
+          instructions.push({
+            kind: "load",
+            id: op.id,
+            slot: repSlot,
+            start: op.start,
+            end: op.end,
+            ...(op.inline === undefined ? {} : { inline: op.inline }),
+          });
+        } else {
+          instructions.push(op);
+        }
+        const insSlot = insMap?.get(at);
+        if (insSlot !== undefined && op.kind === "binary") {
+          instructions.push({
+            kind: "store",
+            slot: insSlot,
+            value: op.id,
+            start: op.start,
+            end: op.end,
+            ...(op.inline === undefined ? {} : { inline: op.inline }),
+          });
+        }
+      }
+    }
+    // Sink single-use pure numeric binary ops down to just before their
+    // `store(slot, val)` when an intervening instruction reads `slot` (either
+    // directly or via an earlier `load(slot)`), so codegen can target `slot`'s
+    // register home directly without a move.
+    let sunkInBlock = false;
+    if (instructions.length >= 4 && instructions.length <= 64) {
+      const defAt = new Map<number, number>();
+      const loadSlotOf = new Map<number, number>();
+      const uses = new Map<number, number>();
+      const addUse = (id: number): void => {
+        uses.set(id, (uses.get(id) ?? 0) + 1);
+      };
+      for (let idx = 0; idx < instructions.length; idx++) {
+        const op = instructions[idx];
+        if (op === undefined) continue;
+        if (op.kind === "binary") {
+          defAt.set(op.id, idx);
+          addUse(op.left);
+          addUse(op.right);
+        } else if (op.kind === "unary") {
+          addUse(op.operand);
+        } else if (op.kind === "load") {
+          loadSlotOf.set(op.id, op.slot);
+        } else if (op.kind === "store") {
+          addUse(op.value);
+        } else {
+          visitInstructionOperands(op, addUse);
+        }
+      }
+      visitTerminatorOperands(blk.terminator, addUse);
+      for (let sIdx = 2; sIdx < instructions.length; sIdx++) {
+        const sOp = instructions[sIdx];
+        if (
+          sOp === undefined ||
+          sOp.kind !== "store" ||
+          slots[sOp.slot] !== "number"
+        )
+          continue;
+        const dIdx = defAt.get(sOp.value);
+        if (dIdx === undefined || dIdx >= sIdx - 1) continue;
+        if ((uses.get(sOp.value) ?? 0) !== 1) continue;
+        const dOp = instructions[dIdx];
+        if (
+          dOp === undefined ||
+          dOp.kind !== "binary" ||
+          (dOp.operator !== "+" &&
+            dOp.operator !== "-" &&
+            dOp.operator !== "*" &&
+            dOp.operator !== "/")
+        )
+          continue;
+        const leftLoadSlot = loadSlotOf.get(dOp.left);
+        const rightLoadSlot = loadSlotOf.get(dOp.right);
+        let readsTargetSlot = false;
+        let safe = true;
+        for (let k = dIdx + 1; k < sIdx; k++) {
+          const mid = instructions[k];
+          if (mid === undefined) {
+            safe = false;
+            break;
+          }
+          if (mid.kind === "load") {
+            if (mid.slot === sOp.slot) readsTargetSlot = true;
+          } else if (mid.kind === "store") {
+            if (
+              mid.slot === sOp.slot ||
+              mid.slot === leftLoadSlot ||
+              mid.slot === rightLoadSlot
+            ) {
+              safe = false;
+              break;
+            }
+            if (loadSlotOf.get(mid.value) === sOp.slot) readsTargetSlot = true;
+          } else if (mid.kind === "binary") {
+            if (
+              loadSlotOf.get(mid.left) === sOp.slot ||
+              loadSlotOf.get(mid.right) === sOp.slot
+            )
+              readsTargetSlot = true;
+          } else if (mid.kind === "unary") {
+            if (loadSlotOf.get(mid.operand) === sOp.slot)
+              readsTargetSlot = true;
+          } else if (mid.kind !== "constant") {
+            safe = false;
+            break;
+          }
+        }
+        if (!safe || !readsTargetSlot) continue;
+        instructions.splice(dIdx, 1);
+        instructions.splice(sIdx - 1, 0, dOp);
+        sunkInBlock = true;
+        anySunk = true;
+        forwarded++;
+        break;
+      }
+    }
+    if (insMap === undefined && repMap === undefined && !sunkInBlock) {
       blocks.push(blk);
-      continue;
+    } else {
+      blocks.push({ ...blk, instructions });
     }
-    const instructions: Instruction[] = [];
-    for (let at = 0; at < blk.instructions.length; at++) {
-      const op = blk.instructions[at];
-      if (op === undefined) continue;
-      const repSlot = repMap?.get(at);
-      if (repSlot !== undefined && op.kind === "binary") {
-        instructions.push({
-          kind: "load",
-          id: op.id,
-          slot: repSlot,
-          start: op.start,
-          end: op.end,
-          ...(op.inline === undefined ? {} : { inline: op.inline }),
-        });
-      } else {
-        instructions.push(op);
-      }
-      const insSlot = insMap?.get(at);
-      if (insSlot !== undefined && op.kind === "binary") {
-        instructions.push({
-          kind: "store",
-          slot: insSlot,
-          value: op.id,
-          start: op.start,
-          end: op.end,
-          ...(op.inline === undefined ? {} : { inline: op.inline }),
-        });
-      }
-    }
-    blocks.push({ ...blk, instructions });
   }
+  if (forwarded === 0 && !anySunk) return { fn, visited, forwarded: 0 };
   return { fn: { ...fn, slots, blocks }, visited, forwarded };
 }
