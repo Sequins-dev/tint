@@ -138,17 +138,19 @@ export function builtinRegisterFunction(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const registerCall: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
-    traceName: name,
-    callerPolicy: "opaque",
-    constructible: false,
-    invoke,
-    invokeWide,
     scriptInvoke: undefined,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    listInvoke: undefined,
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: name,
+      callerPolicy: "opaque",
+      invoke,
+      invokeWide,
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+    },
   };
   if (prototype === realm.functionPrototype) {
     const shape = realm.builtinFunctionShape;

@@ -226,10 +226,11 @@ export function callObjectValueOrThrow(
   if (object !== undefined) {
     const rare = object.internalRareSlots;
     const implementation = rare?.internalCall;
+    const cold = object.internalRegisterCall?.cold;
     if (
       implementation !== undefined &&
-      object.internalRegisterCall?.listInvoke === undefined &&
-      object.internalRegisterCall?.listScript === undefined &&
+      cold?.listInvoke === undefined &&
+      cold?.listScript === undefined &&
       rare?.internalTailInvoke === undefined &&
       rare?.internalColdSlots?.internalTailDispatch === undefined
     ) {

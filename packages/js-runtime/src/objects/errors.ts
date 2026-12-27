@@ -68,6 +68,7 @@ import {
   type ObjectHooks,
   type ObjectInternalMethods,
   type ObjectExecutionContext,
+  type ObjectRegisterCold,
   type ObjectRegisterEntry,
   type ObjectScriptCall,
 } from "./operations.ts";
@@ -272,6 +273,7 @@ export interface ErrorRealm {
   cachedNativeEntryScript: ObjectScriptCall<unknown> | undefined;
   cachedNativeEntryContext: ScriptExecutionContext | undefined;
   cachedNativeEntry: ObjectRegisterEntry<unknown> | undefined;
+  cachedAnonymousCold: ObjectRegisterCold<unknown> | undefined;
   cachedAnonymousRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
   cachedAnonymousRareSlots:
     OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
@@ -735,6 +737,7 @@ export function createErrorRealm(
     cachedNativeEntryScript: undefined,
     cachedNativeEntryContext: undefined,
     cachedNativeEntry: undefined,
+    cachedAnonymousCold: undefined,
     cachedAnonymousRareSlotsKey: undefined,
     cachedAnonymousRareSlots: undefined,
     cachedTailRareSlotsKey: undefined,
