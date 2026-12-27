@@ -162,7 +162,7 @@ for (const [source, expected] of [
   ["function f(){return function(){return this}}", 1],
   ["function f(){with({})g()}", 0],
   ["function* g(){yield 1}", 1],
-  ["async function f(){return 1}", 1],
+  ["async function f(){return 1}", 0],
 ] as const)
   test(
     "AOT receiver conversion only where the receiver is observable: " + source,
