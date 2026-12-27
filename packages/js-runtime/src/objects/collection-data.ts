@@ -819,6 +819,26 @@ export function scriptMapSetStringIfAbsent(
     if (typeof entry.key === "string" && entry.key === key) return false;
     entry = entry.next;
   }
+  const free = map.freeEntry;
+  if (free !== undefined && !map.hasCursor && map.size < linearLimit) {
+    map.freeEntry = undefined;
+    const order = map.order + 1;
+    map.order = order;
+    const tail = map.tail;
+    free.key = key;
+    free.numberKey = Number.NaN;
+    free.hash = 0;
+    free.value = value;
+    free.next = undefined;
+    free.previous = tail;
+    free.chain = undefined;
+    free.order = order;
+    if (tail === undefined) map.head = free;
+    else tail.next = free;
+    map.tail = free;
+    map.size = map.size + 1;
+    return true;
+  }
   insertScriptMapEntry(map, key, Number.NaN, 0, value);
   return true;
 }
@@ -1104,13 +1124,23 @@ export function deleteScriptMapString(map: ScriptMap, key: string): boolean {
       typeof tail.key === "string" &&
       tail.key === key
     ) {
-      entry = tail;
-    } else {
-      entry = map.head;
-      while (entry !== undefined) {
-        if (typeof entry.key === "string" && entry.key === key) break;
-        entry = entry.next;
+      const prev = tail.previous;
+      if (prev === undefined) map.head = undefined;
+      else prev.next = undefined;
+      map.tail = prev;
+      map.size = map.size - 1;
+      if (!map.hasCursor && map.freeEntry === undefined) {
+        tail.key = undefined;
+        tail.value = undefined;
+        tail.previous = undefined;
+        map.freeEntry = tail;
       }
+      return true;
+    }
+    entry = map.head;
+    while (entry !== undefined) {
+      if (typeof entry.key === "string" && entry.key === key) break;
+      entry = entry.next;
     }
   }
   if (entry === undefined) return false;
