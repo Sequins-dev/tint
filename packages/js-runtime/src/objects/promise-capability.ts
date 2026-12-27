@@ -5,9 +5,9 @@ import {
 import {
   createShapedPromiseObject,
   createSizedObject,
-  ensureRareSlots,
   promiseData,
   propertyEpoch,
+  setPromiseData,
   getOwnProperty,
   objectFlagDictionary,
   type OrdinaryObject,
@@ -183,8 +183,10 @@ export function promiseResolve(
       resolved.internalShape !== undefined
     )
       realm.promiseObjectShape = resolved.internalShape;
-    ensureRareSlots<ScriptPropertyKey, unknown>(resolved).internalPromiseData =
-      createFulfilledPromiseRecord<unknown>(resolved, value);
+    setPromiseData(
+      resolved,
+      createFulfilledPromiseRecord<unknown>(resolved, value),
+    );
     return resolved;
   }
   const capability = newPromiseCapability(constructor, realm, hooks);

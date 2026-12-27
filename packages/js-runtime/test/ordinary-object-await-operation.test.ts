@@ -38,8 +38,5 @@ test("native await operations preserve settled rejection including undefined", (
     },
   );
   assert.equal(rejected, true);
-  assert.equal(
-    capability.value.internalRareSlots?.internalPromiseData,
-    undefined,
-  );
+  assert.equal(capability.value.internalPromiseData, undefined);
 });
