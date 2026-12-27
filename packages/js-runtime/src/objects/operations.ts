@@ -583,24 +583,28 @@ export interface ObjectRegisterEntry<Value> {
   readonly keepsCallerScript: boolean;
   /** Optional list-call entry receiving `callee` directly so source functions
    * and builtin resolving functions can avoid per-instance wrapper closures. */
-  readonly listInvoke?: (
-    receiver: Value,
-    arguments_: readonly Value[],
-    callee: unknown,
-    newTarget: Value,
-  ) => Value;
+  readonly listInvoke:
+    | ((
+        receiver: Value,
+        arguments_: readonly Value[],
+        callee: unknown,
+        newTarget: Value,
+      ) => Value)
+    | undefined;
   /** Optional register-call `[[Construct]]` entry for builtin constructors
    * (e.g. `Promise`) called with 0–2 positional arguments. */
-  readonly constructInvoke?: (
-    callee: Value,
-    newTarget: Value,
-    count: number,
-    first: Value,
-    second: Value,
-  ) => Value;
+  readonly constructInvoke:
+    | ((
+        callee: Value,
+        newTarget: Value,
+        count: number,
+        first: Value,
+        second: Value,
+      ) => Value)
+    | undefined;
   /** True for arrow functions with <= 1 parameter and no rest parameter,
    * which can never observe a 2nd argument. */
-  readonly ignoresSecondArg?: boolean;
+  readonly ignoresSecondArg: boolean;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |
