@@ -53,6 +53,9 @@ export interface PromiseHooks<Value> {
     handler: Value,
     value: Value,
   ) => PromiseCompletion<Value>;
+  /** Direct handler invocation that returns the normal value or throws on
+   * abrupt completion, avoiding a `{ kind, value }` completion allocation. */
+  readonly callHandlerRaw?: (handler: Value, value: Value) => Value;
   readonly typeError: () => Value;
   /** Capture the job realm from callback (or null for an absent handler), and
    * the active Script/module, before placing the job on the host's FIFO queue. */
@@ -75,7 +78,7 @@ export interface PromiseHooks<Value> {
   ) => void;
   /** The reason a promise is rejected with: throws for an engine abort, which
    * must not settle a promise, and converts a stack overflow. */
-  readonly checkRejection?: (reason: Value) => Value;
+  readonly checkRejection?: (reason: unknown) => Value;
   readonly onPromiseInit?: (promise: PromiseRecord<Value>) => void;
   readonly onPromiseResolve?: (promise: PromiseRecord<Value>) => void;
   readonly runPromiseReaction?: (
@@ -412,6 +415,19 @@ function runReaction<Value>(
   const handler = fulfilled ? reaction.onFulfilled : reaction.onRejected;
   if (handler === undefined) {
     completeReaction<Value>(reaction, fulfilled, value, hooks);
+    return;
+  }
+  const callHandlerRaw = hooks.callHandlerRaw;
+  const checkRejection = hooks.checkRejection;
+  if (callHandlerRaw !== undefined && checkRejection !== undefined) {
+    let result: Value;
+    try {
+      result = callHandlerRaw(handler, value);
+    } catch (reason) {
+      completeReaction<Value>(reaction, false, checkRejection(reason), hooks);
+      return;
+    }
+    completeReaction<Value>(reaction, true, result, hooks);
     return;
   }
   const completion = hooks.callHandler(handler, value);
