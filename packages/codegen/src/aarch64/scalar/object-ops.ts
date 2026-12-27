@@ -639,7 +639,17 @@ export function emitPropertyAccess(
           offsets[fusedMiss * 2] === undefined ||
           !forwardable.has(fusedMiss));
       const tagKnown = knownObjectTag?.has(op.id) === true;
-      const objPayloadOffset = value(op.object).offset + 8;
+      const objTagOffset = value(op.object).offset;
+      const objPayloadOffset = objTagOffset + 8;
+      const objTagHome = scalarRegisters?.[objTagOffset / 8] ?? 0;
+      const objPayloadHome = scalarRegisters?.[objPayloadOffset / 8] ?? 0;
+      const objHomed =
+        op.kind === "property-load" &&
+        !op.inherited &&
+        objTagHome >= 32 &&
+        objPayloadHome >= 32;
+      const objTagReg = objHomed ? objTagHome - 32 : 9;
+      const objReg = objHomed ? objPayloadHome - 32 : 10;
       const shapeReg = canCacheShape ? 17 : 9;
       const shapeHit =
         canCacheShape && getCachedShapePayloadOffset() === objPayloadOffset;
@@ -655,18 +665,18 @@ export function emitPropertyAccess(
         if (op.kind === "property-load" && op.inherited && epochAt + 16 > 4088)
           throw "property cache layout invariant";
         site = rawRegister(op.site, 11);
-        rawLoad(10, objPayloadOffset);
+        if (!objHomed) rawLoad(10, objPayloadOffset);
         if (!shapeHit)
           emit({
             op: "ldr",
             width: 64,
             rt: shapeReg,
-            rn: 10,
+            rn: objReg,
             offset: shapeField.offset,
           });
       } else {
         site = rawRegister(op.site, 11);
-        generalPair(9, value(op.object).offset, true);
+        if (!objHomed) generalPair(9, objTagOffset, true);
         if (op.kind === "property-load" && op.inherited) {
           if (epochAt + 16 > 4088) throw "property cache layout invariant";
           emit({
@@ -738,7 +748,7 @@ export function emitPropertyAccess(
             op: "sub-imm",
             width: 64,
             rd: "zr",
-            rn: 9,
+            rn: objTagReg,
             immediate: 5,
             shift: 0,
             setFlags: true,
@@ -749,7 +759,7 @@ export function emitPropertyAccess(
               op: "ldr",
               width: 64,
               rt: shapeReg,
-              rn: 10,
+              rn: objReg,
               offset: shapeField.offset,
             });
         }
@@ -891,7 +901,7 @@ export function emitPropertyAccess(
             op: "ldr",
             width: 64,
             rt: 9,
-            rn: 10,
+            rn: objReg,
             offset: spillField.offset,
           });
           emit({
@@ -1062,7 +1072,7 @@ export function emitPropertyAccess(
             op: "add-reg",
             width: 64,
             rd: 9,
-            rn: 10,
+            rn: objReg,
             rm: 13,
             shift: "lsl",
             amount: 3,
@@ -1340,7 +1350,7 @@ export function emitPropertyAccess(
                 op: "add-reg",
                 width: 64,
                 rd: 9,
-                rn: 10,
+                rn: objReg,
                 rm: 13,
                 shift: "lsl",
                 amount: 3,
@@ -1355,7 +1365,7 @@ export function emitPropertyAccess(
                 op: "add-reg",
                 width: 64,
                 rd: 9,
-                rn: 10,
+                rn: objReg,
                 rm: 13,
                 shift: "lsl",
                 amount: 3,
