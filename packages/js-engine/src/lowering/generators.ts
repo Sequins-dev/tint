@@ -1527,7 +1527,18 @@ export function generatorContinuation(
         bodyStatements.push(
           following === undefined
             ? returned(id("undefined"))
-            : invoke(following),
+            : j > 0 && catcher === undefined && following.kind === "identifier"
+              ? {
+                  ...span,
+                  kind: "return",
+                  expression: {
+                    ...span,
+                    kind: "call",
+                    callee: following,
+                    arguments: [text("next"), id("undefined")],
+                  },
+                }
+              : invoke(following),
         );
       }
       clauses.push({
@@ -1629,7 +1640,16 @@ export function generatorContinuation(
       kind: "block",
       statements: [
         dispatchFunction,
-        invokeDynamic(id(dispatchName), id(kindName), id(inputName)),
+        {
+          ...span,
+          kind: "return",
+          expression: {
+            ...span,
+            kind: "call",
+            callee: id(dispatchName),
+            arguments: [id(kindName), id(inputName)],
+          },
+        },
       ],
     });
     return step(wrapperStatements, undefined);
