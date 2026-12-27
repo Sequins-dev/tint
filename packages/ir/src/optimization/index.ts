@@ -9,7 +9,10 @@ import { removeDeadStores } from "./dead-stores.ts";
 import { localizeLoopSlots } from "./loop-locals.ts";
 import { peelInvariantTests } from "./loop-peeling.ts";
 import { splitIntegerSums } from "./integer-sums.ts";
-import { versionElementLoops } from "./element-loops.ts";
+import {
+  hoistCountedLoopBounds,
+  versionElementLoops,
+} from "./element-loops.ts";
 import { hoistInvariantTypes } from "./loop-invariant-types.ts";
 import { unswitchLoops } from "./loop-unswitching.ts";
 import { threadBranches } from "./branch-threading.ts";
@@ -3601,6 +3604,33 @@ export function optimizeModuleVersion(
     );
   used += integerSums.visited;
   if (completed("split-integer-sums", integerSums, false)) return stop();
+  // With counted loops scalarized, hoist invariant lower/upper bounds checks
+  // (e.g. `i >= 0` and `i < storage.count`) out of the fast loop copy.
+  const countedBounds = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    sweepChanges,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = hoistCountedLoopBounds(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.versioned,
+            refused: false,
+          };
+    },
+  );
+  if (countedBounds.exhausted)
+    return exhausted(
+      "hoist-counted-loop-bounds",
+      maxInstructions - used - accessVisited,
+    );
+  used += countedBounds.visited;
+  if (completed("hoist-counted-loop-bounds", countedBounds, false))
+    return stop();
   // Thread branches on slot-carried booleans before the sweep, which then
   // forwards the copied reloads and removes the carriers' stores.
   const threaded = rewriteFunctions(
