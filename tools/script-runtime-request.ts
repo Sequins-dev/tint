@@ -204,6 +204,8 @@ export function createScriptRuntimeRequest(
       "warmCallDispatch",
       "readCallCallee",
       "readCallEntry",
+      "readCallInvoke",
+      "readCallWideInvoke",
       "scriptMapGet",
       "scriptMapGetFast",
       "scriptMapHas",

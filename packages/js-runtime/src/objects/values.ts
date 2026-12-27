@@ -58,7 +58,9 @@ import {
   type ScriptShape,
   type ShapeGroupCache,
   type ObjectHooks,
+  type ObjectRegisterCall,
   type ObjectScriptCall,
+  type ObjectWideRegisterCall,
   type OrdinaryObject,
   objectFlagArrayData,
   objectFlagContractView,
@@ -1290,6 +1292,46 @@ export function readCallEntry(
   }
 }
 
+/** Read cached builtin register-call slot `index` (`0..3`) from a
+ * `CallDispatchSite`. Native code binds this to IR `record-slot-read`. */
+export function readCallInvoke(
+  site: CallDispatchSite,
+  index: number,
+): ObjectRegisterCall<unknown> | undefined {
+  switch (index) {
+    case 0:
+      return site.callInvoke0;
+    case 1:
+      return site.callInvoke1;
+    case 2:
+      return site.callInvoke2;
+    case 3:
+      return site.callInvoke3;
+    default:
+      throw "CALL_DISPATCH_INDEX_INVARIANT";
+  }
+}
+
+/** Read cached builtin wide register-call slot `index` (`0..3`) from a
+ * `CallDispatchSite`. Native code binds this to IR `record-slot-read`. */
+export function readCallWideInvoke(
+  site: CallDispatchSite,
+  index: number,
+): ObjectWideRegisterCall<unknown> | undefined {
+  switch (index) {
+    case 0:
+      return site.callWideInvoke0;
+    case 1:
+      return site.callWideInvoke1;
+    case 2:
+      return site.callWideInvoke2;
+    case 3:
+      return site.callWideInvoke3;
+    default:
+      throw "CALL_DISPATCH_INDEX_INVARIANT";
+  }
+}
+
 /** Resolve `callee`'s script call entry and warm `site` when `receiver`
  * inherits `callee` as an ordinary non-accessor data property on `prop`. */
 export function warmCallDispatch(
@@ -1300,15 +1342,22 @@ export function warmCallDispatch(
   site: CallDispatchSite,
 ): ObjectScriptCall<unknown> | undefined {
   const entry = resolveScriptCallEntry(callee, realm);
-  if (entry === undefined) {
-    site.dispatchMisses++;
-    return undefined;
-  }
   const calleeObj = viewObjectValue(callee);
   const recvObj = viewObjectValue(receiver);
   if (calleeObj === undefined || recvObj === undefined) {
     site.dispatchMisses++;
     return entry;
+  }
+  const reg =
+    entry === undefined &&
+    calleeObj.internalRareSlots?.internalExecutionContext === undefined
+      ? calleeObj.internalRegisterCall
+      : undefined;
+  const regInvoke = reg === undefined ? undefined : reg.invoke;
+  const regWide = reg === undefined ? undefined : reg.invokeWide;
+  if (entry === undefined && regInvoke === undefined && regWide === undefined) {
+    site.dispatchMisses++;
+    return undefined;
   }
   const shape = verifyInheritedMethodShape(recvObj, prop, callee);
   if (shape === undefined) {
@@ -1320,54 +1369,78 @@ export function warmCallDispatch(
     site.dispatchShape0 = shape;
     site.callCallee0 = calleeObj;
     site.callEntry0 = entry;
+    site.callInvoke0 = regInvoke;
+    site.callWideInvoke0 = regWide;
     site.dispatchShape1 = undefined;
     site.callCallee1 = undefined;
     site.callEntry1 = undefined;
+    site.callInvoke1 = undefined;
+    site.callWideInvoke1 = undefined;
     site.dispatchShape2 = undefined;
     site.callCallee2 = undefined;
     site.callEntry2 = undefined;
+    site.callInvoke2 = undefined;
+    site.callWideInvoke2 = undefined;
     site.dispatchShape3 = undefined;
     site.callCallee3 = undefined;
     site.callEntry3 = undefined;
+    site.callInvoke3 = undefined;
+    site.callWideInvoke3 = undefined;
     site.dispatchEpoch = epoch;
     return entry;
   }
   if (site.dispatchShape0 === shape) {
     site.callCallee0 = calleeObj;
     site.callEntry0 = entry;
+    site.callInvoke0 = regInvoke;
+    site.callWideInvoke0 = regWide;
     return entry;
   }
   if (site.dispatchShape1 === shape) {
     site.callCallee1 = calleeObj;
     site.callEntry1 = entry;
+    site.callInvoke1 = regInvoke;
+    site.callWideInvoke1 = regWide;
     return entry;
   }
   if (site.dispatchShape2 === shape) {
     site.callCallee2 = calleeObj;
     site.callEntry2 = entry;
+    site.callInvoke2 = regInvoke;
+    site.callWideInvoke2 = regWide;
     return entry;
   }
   if (site.dispatchShape3 === shape) {
     site.callCallee3 = calleeObj;
     site.callEntry3 = entry;
+    site.callInvoke3 = regInvoke;
+    site.callWideInvoke3 = regWide;
     return entry;
   }
   if (site.dispatchShape0 === undefined) {
     site.dispatchShape0 = shape;
     site.callCallee0 = calleeObj;
     site.callEntry0 = entry;
+    site.callInvoke0 = regInvoke;
+    site.callWideInvoke0 = regWide;
   } else if (site.dispatchShape1 === undefined) {
     site.dispatchShape1 = shape;
     site.callCallee1 = calleeObj;
     site.callEntry1 = entry;
+    site.callInvoke1 = regInvoke;
+    site.callWideInvoke1 = regWide;
   } else if (site.dispatchShape2 === undefined) {
     site.dispatchShape2 = shape;
     site.callCallee2 = calleeObj;
     site.callEntry2 = entry;
+    site.callInvoke2 = regInvoke;
+    site.callWideInvoke2 = regWide;
   } else if (site.dispatchShape3 === undefined) {
     site.dispatchShape3 = shape;
     site.callCallee3 = calleeObj;
     site.callEntry3 = entry;
+    site.callInvoke3 = regInvoke;
+    site.callWideInvoke3 = regWide;
   } else {
     site.dispatchMisses++;
   }

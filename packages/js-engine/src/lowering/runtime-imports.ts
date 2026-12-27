@@ -213,6 +213,8 @@ export function scriptRuntimeImports(
               "warmCallDispatch",
               "readCallCallee",
               "readCallEntry",
+              "readCallInvoke",
+              "readCallWideInvoke",
               "createGlobalConstantEpoch",
               "createNativeSourceFunction",
               "markForwardingConstructor",
