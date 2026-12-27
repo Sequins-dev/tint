@@ -1260,25 +1260,41 @@ export function emitBinaryOp(
           // A constant count (modulo 32) as an immediate shift.
           const count = (wordConstants[rightIndex] ?? 0) % 32;
           const source = wordOperand(op.left, 9);
-          emit(
-            op.operator === "<<"
-              ? {
-                  op: "ubfm",
-                  width: 32,
-                  rd: target,
-                  rn: source,
-                  immr: (32 - count) % 32,
-                  imms: 31 - count,
-                }
-              : {
-                  op: op.operator === ">>" ? "sbfm" : "ubfm",
-                  width: 32,
-                  rd: target,
-                  rn: source,
-                  immr: count,
-                  imms: 31,
-                },
-          );
+          if (op.operator === ">>>" && count === 0) {
+            // A 32-bit register write on AArch64 already zero-extends into the
+            // 64-bit register. When `source` is already a 32-bit word value in
+            // `target`, `x >>> 0` is a no-op; otherwise `mov wD, wN` zero-
+            // extends without a 1-cycle shift latency.
+            if (target !== source || !storedAsWord(op.left))
+              emit({
+                op: "orr-reg",
+                width: storedAsWord(op.left) ? 64 : 32,
+                rd: target,
+                rn: "zr",
+                rm: source,
+                shift: "lsl",
+                amount: 0,
+              });
+          } else
+            emit(
+              op.operator === "<<"
+                ? {
+                    op: "ubfm",
+                    width: 32,
+                    rd: target,
+                    rn: source,
+                    immr: (32 - count) % 32,
+                    imms: 31 - count,
+                  }
+                : {
+                    op: op.operator === ">>" ? "sbfm" : "ubfm",
+                    width: 32,
+                    rd: target,
+                    rn: source,
+                    immr: count,
+                    imms: 31,
+                  },
+            );
         } else if (
           (op.operator === "|" || op.operator === "^") &&
           (zeroConstants[rightIndex] === 1 ||

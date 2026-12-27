@@ -7274,11 +7274,34 @@ function emitModuleForms(
         if (depthForest !== undefined)
           for (const loop of depthForest.loops) {
             if (loop === undefined) throw "integer slot loop invariant";
+            let hasCall = false;
+            for (const body of loop.body) {
+              if (body === undefined) throw "integer slot body invariant";
+              const blk = fn.blocks[body];
+              if (blk === undefined) continue;
+              for (const op of blk.instructions) {
+                if (
+                  op !== undefined &&
+                  (op.kind === "call" ||
+                    op.kind === "call-indirect" ||
+                    op.kind === "host-call" ||
+                    op.kind === "c-call")
+                ) {
+                  hasCall = true;
+                  break;
+                }
+              }
+              if (hasCall) break;
+            }
+            // Give call-free loops +1 depth so deopt bridges inside a
+            // call-containing outer/fallback loop cannot outvote a hot
+            // call-free specialized loop.
+            const step = hasCall ? 1 : 2;
             for (const body of loop.body) {
               if (body === undefined) throw "integer slot body invariant";
               if (body < slotLoadDepth.length)
                 slotLoadDepth[body] = Math.min(
-                  (slotLoadDepth[body] ?? 0) + 1,
+                  (slotLoadDepth[body] ?? 0) + step,
                   maxWeightedDepth,
                 );
             }
@@ -9344,6 +9367,7 @@ function emitModuleForms(
           // Candidates and returned register homes are indexed by compact
           // `valueIds` rather than sparse raw SSA result IDs.
           const candidates = new Uint8Array(values.length);
+          const producesInt = new Uint8Array(values.length);
           for (const block of fn.blocks) {
             if (block === undefined) throw "temporary block invariant";
             for (const op of block.instructions) {
@@ -9351,8 +9375,62 @@ function emitModuleForms(
               const id = instructionResult(op);
               if (id === undefined) continue;
               const compact = valueIds.intern(id);
+              if (compact >= candidates.length) continue;
+              const type = value(id).type;
+              let intProducer = false;
+              if (type === "number") {
+                if (op.kind === "load") {
+                  intProducer = integerSlots[op.slot] === 1;
+                } else if (op.kind === "constant") {
+                  const v = op.value;
+                  intProducer =
+                    typeof v === "number" &&
+                    Number.isInteger(v) &&
+                    v >= -2147483648 &&
+                    v <= 4294967295 &&
+                    (v !== 0 || 1 / v > 0);
+                } else if (
+                  op.kind === "array-length" ||
+                  op.kind === "string-length" ||
+                  op.kind === "string-code-unit" ||
+                  op.kind === "string-hash" ||
+                  op.kind === "element-count" ||
+                  op.kind === "shape-dispatch" ||
+                  op.kind === "word64-to-number" ||
+                  op.kind === "word64-part" ||
+                  op.kind === "bytes-load" ||
+                  op.kind === "array-element"
+                ) {
+                  intProducer = true;
+                } else if (op.kind === "unary") {
+                  intProducer =
+                    op.operator === "~" ||
+                    op.operator === "uint32" ||
+                    op.operator === "boolean-number" ||
+                    ((op.operator === "-" ||
+                      op.operator === "+" ||
+                      op.operator === "trunc" ||
+                      op.operator === "ceil") &&
+                      producesInt[valueIds.intern(op.operand)] === 1);
+                } else if (op.kind === "binary") {
+                  intProducer =
+                    op.operator === "&" ||
+                    op.operator === "|" ||
+                    op.operator === "^" ||
+                    op.operator === "<<" ||
+                    op.operator === ">>" ||
+                    op.operator === ">>>" ||
+                    op.operator === "imul" ||
+                    ((op.operator === "+" ||
+                      op.operator === "-" ||
+                      op.operator === "*" ||
+                      op.operator === "%") &&
+                      producesInt[valueIds.intern(op.left)] === 1 &&
+                      producesInt[valueIds.intern(op.right)] === 1);
+                }
+                if (intProducer) producesInt[compact] = 1;
+              }
               if (
-                compact < candidates.length &&
                 !aliasedLoad(id) &&
                 foldedConstants[compact] !== 1 &&
                 !(
@@ -9360,15 +9438,15 @@ function emitModuleForms(
                   (valueUses[compact] ?? 0) === 1
                 )
               ) {
-                const type = value(id).type;
-                // Booleans, length-only slices, and numbers whose every use
-                // wants an integer live in GP homes (x19..x28): no bank moves.
+                // Booleans, length-only slices, and numbers produced and used
+                // as integers live in GP homes (x19..x28): no bank moves.
                 if (
                   type === "boolean" ||
                   type === "word64" ||
                   lengthOnlySlices[compact] === 1 ||
                   (type === "number" &&
                     integerUses[compact] === 1 &&
+                    intProducer &&
                     !floatWords.has(id) &&
                     !(
                       op.kind === "optional-value-or" &&
