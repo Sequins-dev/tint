@@ -212,6 +212,7 @@ export function createScriptRuntimeRequest(
       "resolveDirectAsyncResult",
       "rejectDirectAsyncError",
       "isCleanPromiseIntrinsic",
+      "performIntrinsicPromiseThen1",
       "constructRegisterObjectValue",
       "scriptMapGet",
       "scriptMapGetFast",

@@ -610,6 +610,7 @@ export type { PromiseRecord } from "../promises/index.ts";
 export {
   newPromiseCapability,
   isCleanPromiseIntrinsic,
+  performIntrinsicPromiseThen1,
   type ScriptPromiseCapability,
 } from "./promise-capability.ts";
 export { installPromiseIntrinsics } from "./promise-intrinsics.ts";

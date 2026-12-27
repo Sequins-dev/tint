@@ -337,7 +337,7 @@ export function scriptRuntimeImports(
         ...(usesLiteralTable ? ["getScriptLiteral"] : []),
         "callObjectValue",
         ...(usesRegisterCalls || declarations === "all"
-          ? ["callRegisterObjectValue"]
+          ? ["callRegisterObjectValue", "performIntrinsicPromiseThen1"]
           : []),
         ...(usesWideRegisterCalls || declarations === "all"
           ? ["callWideRegisterObjectValue"]
