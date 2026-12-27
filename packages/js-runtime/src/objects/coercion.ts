@@ -166,7 +166,8 @@ export function readObjectValuePropertyKey(
           methods?.get !== undefined ||
           methods?.getOwnProperty !== undefined ||
           methods?.getPrototype !== undefined ||
-          (rare !== undefined && rare.internalDataAliases !== undefined)
+          (rare !== undefined &&
+            rare.internalColdSlots?.internalDataAliases !== undefined)
         )
           return getProperty<ScriptPropertyKey, unknown>(
             object,
@@ -268,12 +269,12 @@ export function writeObjectValuePropertyKey(
           if (key === count && appendPackedElement(object, value, realm, true))
             return;
         } else if (rare !== undefined) {
-          const contracted = rare.internalContractedElements;
+          const contracted = rare.internalColdSlots?.internalContractedElements;
           if (contracted !== undefined) {
             const count = arrayElementCount<ScriptPropertyKey, unknown>(
               contracted,
             );
-            const contract = rare.internalPropertyContract;
+            const contract = rare.internalColdSlots?.internalPropertyContract;
             if (key < count) {
               if (contract === undefined) {
                 writeArrayElement<ScriptPropertyKey, unknown>(
@@ -313,11 +314,13 @@ export function writeObjectValuePropertyKey(
       }
       if (
         Number.isSafeInteger(key) &&
-        (rare === undefined || rare.internalPropertyContract === undefined)
+        (rare === undefined ||
+          rare.internalColdSlots?.internalPropertyContract === undefined)
       ) {
         if (
           object.internalMethods === undefined &&
-          (rare === undefined || rare.internalDataAliases === undefined)
+          (rare === undefined ||
+            rare.internalColdSlots?.internalDataAliases === undefined)
         ) {
           const cell = indexedPropertyCell<ScriptPropertyKey, unknown>(
             object,

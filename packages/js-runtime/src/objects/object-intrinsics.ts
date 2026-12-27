@@ -182,7 +182,8 @@ function readDescriptorUpdate(
     source.internalArrayElements === undefined &&
     (source.internalFlags & objectFlagDictionary) === 0 &&
     source.prototype === realm.objectPrototype &&
-    source.internalRareSlots?.internalDataAliases === undefined &&
+    source.internalRareSlots?.internalColdSlots?.internalDataAliases ===
+      undefined &&
     isDescriptorProtoClean(realm)
   ) {
     const shape = source.internalShape;
@@ -316,8 +317,8 @@ export function objectHasOwnDirect(
     object.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     (rare === undefined ||
-      (rare.internalContractedElements === undefined &&
-        rare.internalDataAliases === undefined))
+      (rare.internalColdSlots?.internalContractedElements === undefined &&
+        rare.internalColdSlots?.internalDataAliases === undefined))
   )
     return ordinaryHasOwnProperty<ScriptPropertyKey, unknown>(object, key);
   return getOwnProperty<ScriptPropertyKey, unknown>(object, key) !== undefined;
@@ -375,8 +376,8 @@ export function objectOwnPropertyList(
       object.internalArrayElements !== undefined ||
       exotic.internalTypedArrayData !== undefined) &&
     exotic.internalProxyData === undefined &&
-    rare?.internalDataAliases === undefined &&
-    rare?.internalContractedElements === undefined
+    rare?.internalColdSlots?.internalDataAliases === undefined &&
+    rare?.internalColdSlots?.internalContractedElements === undefined
   ) {
     if ((object.internalFlags & objectFlagDictionary) === 0) {
       const shape = object.internalShape;
@@ -402,8 +403,8 @@ export function objectOwnPropertyList(
     object.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     (rare === undefined ||
-      (rare.internalDataAliases === undefined &&
-        rare.internalContractedElements === undefined))
+      (rare.internalColdSlots?.internalDataAliases === undefined &&
+        rare.internalColdSlots?.internalContractedElements === undefined))
   ) {
     if ((object.internalFlags & objectFlagDictionary) === 0) {
       const shape = object.internalShape;
@@ -768,8 +769,10 @@ export function installObjectIntrinsics(
     if (
       object.internalMethods === undefined &&
       object.internalArrayElements === undefined &&
-      object.internalRareSlots?.internalContractedElements === undefined &&
-      object.internalRareSlots?.internalDataAliases === undefined
+      object.internalRareSlots?.internalColdSlots
+        ?.internalContractedElements === undefined &&
+      object.internalRareSlots?.internalColdSlots?.internalDataAliases ===
+        undefined
     )
       return ordinaryHasOwnProperty<ScriptPropertyKey, unknown>(object, key);
     return (

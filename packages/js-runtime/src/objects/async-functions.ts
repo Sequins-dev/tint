@@ -9,7 +9,11 @@ import {
 import type { GeneratorResumeKind } from "../iterators/index.ts";
 import type { GeneratorContinuation } from "./generators.ts";
 import { awaitScriptValue } from "./await.ts";
-import { createPromiseObject, createScriptPromiseHooks } from "./promises.ts";
+import {
+  createFulfilledPromiseObject,
+  createPromiseObject,
+  createScriptPromiseHooks,
+} from "./promises.ts";
 import {
   createCallableObject,
   promiseData,
@@ -19,15 +23,17 @@ import {
 import { builtinProperty } from "./intrinsics.ts";
 import {
   createSourceExecutionContext,
+  enqueueScriptJobDirectArg,
   functionExecutionContext,
   enterExecutionName,
   leaveExecutionName,
 } from "./jobs.ts";
+import { hasDefaultPromiseSpecies } from "./promise-capability.ts";
 import { makeMethod } from "./methods.ts";
 import type { SourceFunctionCall } from "./functions.ts";
 import { rejectEngineAbort, type ErrorRealm } from "./errors.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
-import { primitiveContractPredicate } from "./values.ts";
+import { primitiveContractPredicate, viewObjectValue } from "./values.ts";
 
 const emptyAsyncArgs: readonly unknown[] = [];
 
@@ -49,22 +55,98 @@ export function createSourceAsyncFunction(
   length: number = 0,
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  return createAsyncFunction(
-    (receiver, args, callee, record, protocol, acceptsFulfillment): void => {
-      resolveOwnedPromise<unknown>(
-        record,
-        implementation(receiver, args, callee, undefined),
-        protocol,
-        acceptsFulfillment,
-      );
-    },
+  const protocol = createScriptPromiseHooks(
     realm,
     hooks,
-    name,
-    length,
-    home,
-    undefined,
+    (promise, operation): void =>
+      realm.promiseRejectionTracker(promise, operation),
   );
+  const agent = realm.agent;
+  let self: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined;
+  const invokeList = (receiver: unknown, args: readonly unknown[]): unknown => {
+    let result: unknown;
+    try {
+      result = implementation(receiver, args, self, undefined);
+    } catch (error) {
+      const promise = createPromiseObject(realm.promisePrototype, realm);
+      const record = promiseData(promise);
+      if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+      initializePromise<unknown>(record, protocol);
+      rejectOwnedPromise<unknown>(
+        record,
+        rejectEngineAbort(realm, error),
+        protocol,
+      );
+      return promise;
+    }
+    if (
+      !agent.asyncHooksActive &&
+      (result === undefined ||
+        result === null ||
+        typeof result === "number" ||
+        typeof result === "string" ||
+        typeof result === "boolean")
+    ) {
+      return createFulfilledPromiseObject(
+        realm.promisePrototype,
+        result,
+        realm,
+      );
+    }
+    const promise = createPromiseObject(realm.promisePrototype, realm);
+    const record = promiseData(promise);
+    if (record === undefined) throw "ASYNC_PROMISE_INVARIANT";
+    initializePromise<unknown>(record, protocol);
+    try {
+      resolveOwnedPromise<unknown>(record, result, protocol, undefined);
+    } catch (error) {
+      rejectOwnedPromise<unknown>(
+        record,
+        rejectEngineAbort(realm, error),
+        protocol,
+      );
+    }
+    return promise;
+  };
+  const fn = createCallableObject<ScriptPropertyKey, unknown>(
+    realm.asyncFunctionPrototype,
+    invokeList,
+    createSourceExecutionContext(realm),
+  );
+  const entryContext = functionExecutionContext(realm);
+  fn.internalRegisterCall = {
+    context: entryContext,
+    traceName: name,
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: false,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+    invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
+      const trace = enterExecutionName(
+        agent,
+        name,
+        entryContext.scriptOrModule,
+      );
+      try {
+        const args: readonly unknown[] =
+          count === 0
+            ? emptyAsyncArgs
+            : count === 1
+              ? [first]
+              : [first, second];
+        return invokeList(receiver, args);
+      } finally {
+        leaveExecutionName(agent, trace);
+      }
+    },
+  };
+  self = fn;
+  if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
+  builtinProperty(fn, "length", length, false, true, hooks);
+  builtinProperty(fn, "name", name, false, true, hooks);
+  return fn;
 }
 
 /** Dynamic async bodies can supply a carrier-owned promise without adding
@@ -175,16 +257,9 @@ function driveAsyncContinuation(
   scriptOrModule: unknown,
 ): void {
   const context = { realm, scriptOrModule };
+  const agent = realm.agent;
   let continuation: GeneratorContinuation | undefined = initial;
-  // One pair serves every await of this call.
-  const onFulfilled = (value: unknown): void => resume("next", value);
-  const onRejected = (reason: unknown): void => resume("throw", reason);
-  function resume(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
-    const agent = realm.agent;
-    const previous = agent.activeContext;
-    const depth = agent.executionContextDepth;
-    agent.executionContextDepth = depth + 1;
-    agent.activeContext = context;
+  function step(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
     let kind = resumeKind;
     let value = resumeValue;
     try {
@@ -204,9 +279,47 @@ function driveAsyncContinuation(
           else if (functions !== undefined) functions.resolve(outcome.value);
           return;
         }
+        const awaited = outcome.result;
+        if (
+          !agent.asyncHooksActive &&
+          (awaited === undefined ||
+            awaited === null ||
+            typeof awaited === "number" ||
+            typeof awaited === "string" ||
+            typeof awaited === "boolean")
+        ) {
+          enqueueScriptJobDirectArg(
+            agent,
+            onFulfilled,
+            awaited,
+            realm,
+            agent.asyncContext,
+          );
+          return;
+        }
+        const object = viewObjectValue(awaited, realm.objectPrototype);
+        if (object !== undefined) {
+          const pRecord = promiseData(object);
+          if (
+            pRecord !== undefined &&
+            pRecord.asyncId === 0 &&
+            pRecord.state === "fulfilled" &&
+            hasDefaultPromiseSpecies(object, realm)
+          ) {
+            pRecord.handled = true;
+            enqueueScriptJobDirectArg(
+              agent,
+              onFulfilled,
+              pRecord.result,
+              realm,
+              agent.asyncContext,
+            );
+            return;
+          }
+        }
         try {
           awaitScriptValue(
-            outcome.result,
+            awaited,
             onFulfilled,
             onRejected,
             realm,
@@ -226,12 +339,42 @@ function driveAsyncContinuation(
       if (record !== undefined)
         rejectOwnedPromise<unknown>(record, rejected, protocol);
       else if (functions !== undefined) functions.reject(rejected);
+    }
+  }
+  // One pair serves every await of this call.
+  const onFulfilled: (value: unknown) => void = (value: unknown): void => {
+    const previous = agent.activeContext;
+    if (previous === context) {
+      step("next", value);
+      return;
+    }
+    const depth = agent.executionContextDepth;
+    agent.executionContextDepth = depth + 1;
+    agent.activeContext = context;
+    try {
+      step("next", value);
     } finally {
       agent.executionContextDepth = depth;
       agent.activeContext = previous;
     }
-  }
-  resume("next", undefined);
+  };
+  const onRejected: (reason: unknown) => void = (reason: unknown): void => {
+    const previous = agent.activeContext;
+    if (previous === context) {
+      step("throw", reason);
+      return;
+    }
+    const depth = agent.executionContextDepth;
+    agent.executionContextDepth = depth + 1;
+    agent.activeContext = context;
+    try {
+      step("throw", reason);
+    } finally {
+      agent.executionContextDepth = depth;
+      agent.activeContext = previous;
+    }
+  };
+  onFulfilled(undefined);
 }
 
 function createAsyncFunction(

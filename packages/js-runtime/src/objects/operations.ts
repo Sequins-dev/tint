@@ -152,7 +152,10 @@ export function unwrapContractView<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): OrdinaryObject<Key, Value> {
   if ((object.internalFlags & objectFlagContractView) === 0) return object;
-  return object.internalRareSlots?.internalContractView?.target ?? object;
+  return (
+    object.internalRareSlots?.internalColdSlots?.internalContractView?.target ??
+    object
+  );
 }
 export const contractObservationEpoch = { value: 1 };
 export const objectFlagsPackedArray =
@@ -247,6 +250,18 @@ export interface OrdinaryColdSlots<Key, Value> {
   internalTimerId: number;
   /** Host-owned state retained on a fired/closed timeout handle for refresh/unref. */
   internalFiredTimer: FiredTimerData<Key, Value> | undefined;
+  internalPropertyContract: PropertyWriteContract<Key, Value> | undefined;
+  internalContractView: ContractViewData<Key, Value> | undefined;
+  /** Packed elements retained read-only after attaching a property contract.
+   * Moving elements out of `internalArrayElements` forces every inline element
+   * store to miss to the contract-checked path while preserving O(1) reads and
+   * avoiding eager Map allocation until the first mutation. */
+  internalContractedElements: ArrayElements<Key, Value> | undefined;
+  /** Epoch at which `internalValidatedSchema0/1` were confirmed valid. */
+  internalValidatedEpoch: number;
+  internalValidatedSchema0: number;
+  internalValidatedSchema1: number;
+  internalDataAliases: Map<Key, DataAlias<Value>> | undefined;
 }
 /** Generic internal slots present only on specialized ordinary objects.
  * Allocated lazily via ensureRareSlots so plain instances stay compact. */
@@ -267,25 +282,16 @@ export interface OrdinaryRareSlots<Key, Value> {
   /** [[PromiseState]] and the other promise slots. Kept out of the exotic
    * slots because promises are allocated far more often than other builtins. */
   internalPromiseData: PromiseRecord<unknown> | undefined;
+  /** Target PromiseRecord for builtin resolve/reject functions; never makes
+   * the function itself pass `promiseData()` brand checks. */
+  internalResolveTarget: PromiseRecord<unknown> | undefined;
   /** Built-in [[InitialName]], independent of the mutable public name property. */
   internalInitialName: string | undefined;
   /** Lazy numeric-key view of own descriptor storage. Null is an empty view. */
   internalIndexedProperties: IndexedPropertyLayout<Value> | null | undefined;
-  internalPropertyContract: PropertyWriteContract<Key, Value> | undefined;
-  internalContractView: ContractViewData<Key, Value> | undefined;
-  /** Packed elements retained read-only after attaching a property contract.
-   * Moving elements out of `internalArrayElements` forces every inline element
-   * store to miss to the contract-checked path while preserving O(1) reads and
-   * avoiding eager Map allocation until the first mutation. */
-  internalContractedElements: ArrayElements<Key, Value> | undefined;
-  /** Epoch at which `internalValidatedSchema0/1` were confirmed valid. */
-  internalValidatedEpoch: number;
-  internalValidatedSchema0: number;
-  internalValidatedSchema1: number;
-  internalDataAliases: Map<Key, DataAlias<Value>> | undefined;
   readonly internalExecutionContext: ObjectExecutionContext<Value> | undefined;
   /** Lazily allocated cold generic slots (slack tracking, private elements,
-   * bound target, home object, timers, etc.). */
+   * bound target, home object, timers, contracts, data aliases, etc.). */
   internalColdSlots: OrdinaryColdSlots<Key, Value> | undefined;
 }
 export interface FiredTimerData<Key, Value> {
@@ -966,15 +972,9 @@ export function ensureRareSlots<Key, Value>(
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalPromiseData: undefined,
+    internalResolveTarget: undefined,
     internalInitialName: undefined,
     internalIndexedProperties: undefined,
-    internalPropertyContract: undefined,
-    internalContractView: undefined,
-    internalContractedElements: undefined,
-    internalValidatedEpoch: 0,
-    internalValidatedSchema0: 0,
-    internalValidatedSchema1: 0,
-    internalDataAliases: undefined,
     internalExecutionContext: undefined,
     internalColdSlots: undefined,
   };
@@ -1008,6 +1008,13 @@ export function ensureColdSlots<Key, Value>(
     internalArrayChildShape: undefined,
     internalTimerId: 0,
     internalFiredTimer: undefined,
+    internalPropertyContract: undefined,
+    internalContractView: undefined,
+    internalContractedElements: undefined,
+    internalValidatedEpoch: 0,
+    internalValidatedSchema0: 0,
+    internalValidatedSchema1: 0,
+    internalDataAliases: undefined,
   };
   rare.internalColdSlots = created;
   return created;
@@ -1090,7 +1097,7 @@ export function acceptsPropertyContract<Key, Value>(
       (object.internalFlags & objectFlagArrayData) !== 0 ||
       object.internalMethods.typedView !== undefined) &&
     (rare === undefined ||
-      (rare.internalDataAliases === undefined &&
+      (rare.internalColdSlots?.internalDataAliases === undefined &&
         !(rare.internalColdSlots?.internalArgumentsData ?? false) &&
         (allowCallable ||
           (rare.internalCall === undefined &&
@@ -1103,8 +1110,8 @@ export function readableArrayElements<Key, Value>(
 ): ArrayElements<Key, Value> | undefined {
   const direct = object.internalArrayElements;
   if (direct !== undefined) return direct;
-  const rare = object.internalRareSlots;
-  return rare === undefined ? undefined : rare.internalContractedElements;
+  const cold = coldSlots<Key, Value>(object);
+  return cold === undefined ? undefined : cold.internalContractedElements;
 }
 function contractedOfShape<Key, Value>(
   shape: OrdinaryPropertyShape<Key, Value>,
@@ -1138,11 +1145,11 @@ export function noteObservedObjectMutation<Key, Value>(
     contractObservationEpoch.value++;
   object.internalFlags =
     flags & ~(objectFlagContractObserved | objectFlagContractObservedChild);
-  const rare = object.internalRareSlots;
-  if (rare !== undefined) {
-    rare.internalValidatedEpoch = 0;
-    rare.internalValidatedSchema0 = 0;
-    rare.internalValidatedSchema1 = 0;
+  const cold = coldSlots<Key, Value>(object);
+  if (cold !== undefined) {
+    cold.internalValidatedEpoch = 0;
+    cold.internalValidatedSchema0 = 0;
+    cold.internalValidatedSchema1 = 0;
   }
 }
 export function observeObjectForContractCache(
@@ -1176,8 +1183,8 @@ export function observeObjectForContractCache(
       }
       const elements = object.internalArrayElements;
       if (elements !== undefined) {
-        const rare = ensureRareSlots<ScriptPropertyKey, unknown>(object);
-        rare.internalContractedElements = elements;
+        const cold = ensureColdSlots<ScriptPropertyKey, unknown>(object);
+        cold.internalContractedElements = elements;
         object.internalArrayElements = undefined;
         const arrayShape = object.internalShape;
         object.internalShape = undefined;
@@ -1194,12 +1201,16 @@ export function observeObjectForContractCache(
   if (exotic !== undefined) {
     const mapData = exotic.internalMapData;
     if (mapData !== undefined) {
-      mapData.observedTarget = rare;
+      mapData.observedTarget = ensureColdSlots<ScriptPropertyKey, unknown>(
+        object,
+      );
       if (asChild) mapData.observedEpochCell = contractObservationEpoch;
     }
     const setData = exotic.internalSetData;
     if (setData !== undefined) {
-      setData.observedTarget = rare;
+      setData.observedTarget = ensureColdSlots<ScriptPropertyKey, unknown>(
+        object,
+      );
       if (asChild) setData.observedEpochCell = contractObservationEpoch;
     }
   }
@@ -1207,11 +1218,11 @@ export function observeObjectForContractCache(
 function unpackContractedElements<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): void {
-  const rare = object.internalRareSlots;
-  if (rare === undefined) return;
-  const elements = rare.internalContractedElements;
+  const cold = coldSlots<Key, Value>(object);
+  if (cold === undefined) return;
+  const elements = cold.internalContractedElements;
   if (elements === undefined) return;
-  rare.internalContractedElements = undefined;
+  cold.internalContractedElements = undefined;
   unpackArrayElements<Key, Value>(object, elements);
 }
 /** Publish a previously validated contract and invalidate any direct cell. */
@@ -1222,8 +1233,8 @@ export function attachPropertyContract<Key, Value>(
 ): void {
   if (!acceptsPropertyContract<Key, Value>(object, allowCallable))
     throw "PROPERTY_CONTRACT_OBJECT_INVARIANT";
-  const rare = ensureRareSlots<Key, Value>(object);
-  rare.internalPropertyContract = contract;
+  const cold = ensureColdSlots<Key, Value>(object);
+  cold.internalPropertyContract = contract;
   object.internalFlags |= objectFlagContracted;
   // Keep shape-mode objects on a distinct contracted shape (never entered into
   // inline store caches) and keep packed arrays in internalContractedElements
@@ -1236,7 +1247,7 @@ export function attachPropertyContract<Key, Value>(
   }
   const elements = object.internalArrayElements;
   if (elements !== undefined) {
-    rare.internalContractedElements = elements;
+    cold.internalContractedElements = elements;
     object.internalArrayElements = undefined;
     const arrayShape = object.internalShape;
     object.internalShape = undefined;
@@ -1250,13 +1261,13 @@ export function attachPropertyContract<Key, Value>(
 export function restoreObservedPackedArray<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): ArrayElements<Key, Value> | undefined {
-  const rare = object.internalRareSlots;
+  const cold = coldSlots<Key, Value>(object);
   const elements =
-    rare === undefined ? undefined : rare.internalContractedElements;
-  if (elements === undefined || rare === undefined) return undefined;
+    cold === undefined ? undefined : cold.internalContractedElements;
+  if (elements === undefined || cold === undefined) return undefined;
   noteObservedObjectMutation<Key, Value>(object);
   object.internalFlags &= ~objectFlagContracted;
-  rare.internalContractedElements = undefined;
+  cold.internalContractedElements = undefined;
   object.internalArrayElements = elements;
   const shape = object.internalShape;
   object.internalShape = undefined;
@@ -1295,7 +1306,10 @@ export function aliasDataProperty<Key, Value>(
   alias: DataAlias<Value>,
 ): void {
   const rare = object.internalRareSlots;
-  const aliases = rare === undefined ? undefined : rare.internalDataAliases;
+  const aliases =
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalDataAliases;
   const properties = rare === undefined ? undefined : rare.properties;
   const descriptor = properties === undefined ? undefined : properties.get(key);
   if (
@@ -1339,15 +1353,9 @@ function attachCallableSlots(
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalPromiseData: undefined,
+    internalResolveTarget: undefined,
     internalInitialName,
     internalIndexedProperties: undefined,
-    internalPropertyContract: undefined,
-    internalContractView: undefined,
-    internalContractedElements: undefined,
-    internalValidatedEpoch: 0,
-    internalValidatedSchema0: 0,
-    internalValidatedSchema1: 0,
-    internalDataAliases: undefined,
     internalExecutionContext,
     internalColdSlots: undefined,
   };
@@ -1467,17 +1475,33 @@ export function createContractViewObject<Key, Value>(
       internalConstruct,
       internalExoticSlots: undefined,
       internalPromiseData: undefined,
+      internalResolveTarget: undefined,
       internalInitialName: undefined,
       internalIndexedProperties: undefined,
-      internalPropertyContract: undefined,
-      internalContractView: { target, schema },
-      internalContractedElements: undefined,
-      internalValidatedEpoch: 0,
-      internalValidatedSchema0: 0,
-      internalValidatedSchema1: 0,
-      internalDataAliases: undefined,
       internalExecutionContext: undefined,
-      internalColdSlots: undefined,
+      internalColdSlots: {
+        internalChildShapes: undefined,
+        internalSlackCount: 8,
+        internalSettledCapacity: -1,
+        internalSlackMaxKeys: 0,
+        internalSlackSample: undefined,
+        internalImmutablePrototype: false,
+        internalArgumentsData: false,
+        internalPrivateElements: undefined,
+        internalTailDispatch: undefined,
+        internalBoundTarget: undefined,
+        internalHomeObject: undefined,
+        internalArrayChildShape: undefined,
+        internalTimerId: 0,
+        internalFiredTimer: undefined,
+        internalPropertyContract: undefined,
+        internalContractView: { target, schema },
+        internalContractedElements: undefined,
+        internalValidatedEpoch: 0,
+        internalValidatedSchema0: 0,
+        internalValidatedSchema1: 0,
+        internalDataAliases: undefined,
+      },
     },
     internalValue0: undefined,
     internalValue1: undefined,
@@ -1536,17 +1560,36 @@ function allocateObject<Key, Value>(
           internalConstruct,
           internalExoticSlots: undefined,
           internalPromiseData: undefined,
+          internalResolveTarget: undefined,
           internalInitialName: undefined,
           internalIndexedProperties: undefined,
-          internalPropertyContract: undefined,
-          internalContractView: undefined,
-          internalContractedElements: undefined,
-          internalValidatedEpoch: 0,
-          internalValidatedSchema0: 0,
-          internalValidatedSchema1: 0,
-          internalDataAliases,
           internalExecutionContext,
-          internalColdSlots: undefined,
+          internalColdSlots:
+            internalDataAliases === undefined
+              ? undefined
+              : {
+                  internalChildShapes: undefined,
+                  internalSlackCount: 8,
+                  internalSettledCapacity: -1,
+                  internalSlackMaxKeys: 0,
+                  internalSlackSample: undefined,
+                  internalImmutablePrototype: false,
+                  internalArgumentsData: false,
+                  internalPrivateElements: undefined,
+                  internalTailDispatch: undefined,
+                  internalBoundTarget: undefined,
+                  internalHomeObject: undefined,
+                  internalArrayChildShape: undefined,
+                  internalTimerId: 0,
+                  internalFiredTimer: undefined,
+                  internalPropertyContract: undefined,
+                  internalContractView: undefined,
+                  internalContractedElements: undefined,
+                  internalValidatedEpoch: 0,
+                  internalValidatedSchema0: 0,
+                  internalValidatedSchema1: 0,
+                  internalDataAliases,
+                },
         };
   return {
     // A fast object starts at its prototype's root shape once one exists.
@@ -1609,7 +1652,10 @@ export function ordinaryGetOwnProperty<Key, Value>(
   const properties = rare === undefined ? undefined : rare.properties;
   const descriptor = properties === undefined ? undefined : properties.get(key);
   if (descriptor === undefined) return undefined;
-  const aliases = rare === undefined ? undefined : rare.internalDataAliases;
+  const aliases =
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalDataAliases;
   const alias = aliases === undefined ? undefined : aliases.get(key);
   if (alias === undefined) return descriptor;
   return {
@@ -1644,7 +1690,9 @@ export function ordinaryDefineOwnProperty<Key, Value>(
   if ((object.internalFlags & objectFlagContracted) !== 0) {
     const rare = object.internalRareSlots;
     const contract =
-      rare === undefined ? undefined : rare.internalPropertyContract;
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalPropertyContract;
     if (contract === undefined) {
       if (restoreObservedPackedArray<Key, Value>(object) === undefined) {
         noteObservedObjectMutation<Key, Value>(object);
@@ -1659,7 +1707,9 @@ export function ordinaryDefineOwnProperty<Key, Value>(
       }
     } else {
       const contracted =
-        rare === undefined ? undefined : rare.internalContractedElements;
+        rare === undefined
+          ? undefined
+          : rare.internalColdSlots?.internalContractedElements;
       if (contracted !== undefined) {
         if (key === contracted.keys.lengthKey) {
           const result = applyDescriptor<Value>(
@@ -1906,7 +1956,10 @@ export function ordinaryDefineOwnProperty<Key, Value>(
     return "accepted";
   }
   const rare = object.internalRareSlots;
-  const aliases = rare === undefined ? undefined : rare.internalDataAliases;
+  const aliases =
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalDataAliases;
   const alias = aliases === undefined ? undefined : aliases.get(key);
   let applied = update;
   if (
@@ -1932,7 +1985,9 @@ export function ordinaryDefineOwnProperty<Key, Value>(
   if (result.status === "accepted") {
     if (descriptor === undefined) throw "ACCEPTED_DESCRIPTOR_INVARIANT";
     const contract =
-      rare === undefined ? undefined : rare.internalPropertyContract;
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalPropertyContract;
     if (contract !== undefined)
       contract.beforeDefine(
         key,
@@ -2189,8 +2244,8 @@ export function createDataProperty<Key, Value>(
     const existing = rare === undefined ? undefined : rare.properties;
     if (
       (rare === undefined ||
-        (rare.internalDataAliases === undefined &&
-          rare.internalPropertyContract === undefined)) &&
+        (rare.internalColdSlots?.internalDataAliases === undefined &&
+          rare.internalColdSlots?.internalPropertyContract === undefined)) &&
       (existing === undefined || !existing.has(key))
     ) {
       const descriptor: Descriptor<Value> = {
@@ -3154,7 +3209,9 @@ export function ordinaryDeleteProperty<Key, Value>(
   if ((object.internalFlags & objectFlagContracted) !== 0) {
     const rare = object.internalRareSlots;
     const contract =
-      rare === undefined ? undefined : rare.internalPropertyContract;
+      rare === undefined
+        ? undefined
+        : rare.internalColdSlots?.internalPropertyContract;
     if (contract === undefined) {
       if (restoreObservedPackedArray<Key, Value>(object) === undefined) {
         noteObservedObjectMutation<Key, Value>(object);
@@ -3169,7 +3226,9 @@ export function ordinaryDeleteProperty<Key, Value>(
       }
     } else {
       const contracted =
-        rare === undefined ? undefined : rare.internalContractedElements;
+        rare === undefined
+          ? undefined
+          : rare.internalColdSlots?.internalContractedElements;
       if (contracted !== undefined) {
         if (key === contracted.keys.lengthKey)
           return failPropertyOperation(4, key);
@@ -3219,7 +3278,9 @@ export function ordinaryDeleteProperty<Key, Value>(
   if (descriptor === undefined) return true;
   if (!descriptor.configurable) return failPropertyOperation(4, key);
   const contract =
-    rare === undefined ? undefined : rare.internalPropertyContract;
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalPropertyContract;
   if (contract !== undefined && !contract.canDelete(key))
     return failPropertyOperation(4, key);
   if (properties !== undefined) properties.delete(key);
@@ -3228,7 +3289,10 @@ export function ordinaryDeleteProperty<Key, Value>(
   if (deletedWatch !== undefined && (deletedWatch & 1) !== 0)
     globalConstantEpoch.propertyEpochTick++;
   noteStructureChange<Key, Value>(object);
-  const aliases = rare === undefined ? undefined : rare.internalDataAliases;
+  const aliases =
+    rare === undefined
+      ? undefined
+      : rare.internalColdSlots?.internalDataAliases;
   if (aliases !== undefined) aliases.delete(key);
   return true;
 }
@@ -3238,7 +3302,10 @@ export function preventExtensions<Key, Value>(
   const method = object.internalMethods?.preventExtensions;
   if (method !== undefined) return method(object);
   // Cached transitions rely on fast-mode objects being extensible.
-  if (object.internalRareSlots?.internalContractedElements !== undefined)
+  if (
+    object.internalRareSlots?.internalColdSlots?.internalContractedElements !==
+    undefined
+  )
     unpackContractedElements<Key, Value>(object);
   useDictionaryProperties<Key, Value>(object);
   object.internalShape = undefined;
@@ -3282,11 +3349,11 @@ export function setPrototype<Key, Value>(
   }
   object.prototype = prototype;
   noteObservedObjectMutation<Key, Value>(object);
-  if (rare?.internalPropertyContract !== undefined)
+  if (rare?.internalColdSlots?.internalPropertyContract !== undefined)
     contractObservationEpoch.value++;
   if (
     (object.internalFlags & objectFlagContracted) !== 0 &&
-    rare?.internalPropertyContract === undefined
+    rare?.internalColdSlots?.internalPropertyContract === undefined
   ) {
     object.internalFlags &= ~objectFlagContracted;
     if ((object.internalFlags & objectFlagDictionary) === 0) {
@@ -3409,8 +3476,8 @@ export function refreshPropertyCell<Key, Value>(
     (object.internalFlags & objectFlagDictionary) === 0 ||
     object.internalMethods !== undefined ||
     (rare !== undefined &&
-      (rare.internalDataAliases !== undefined ||
-        rare.internalPropertyContract !== undefined))
+      (rare.internalColdSlots?.internalDataAliases !== undefined ||
+        rare.internalColdSlots?.internalPropertyContract !== undefined))
   )
     return undefined;
   const properties = rare === undefined ? undefined : rare.properties;
@@ -4251,7 +4318,7 @@ function cacheableShape(
   const rare = object.internalRareSlots;
   if (
     (object.internalArrayElements !== undefined ||
-      rare?.internalContractedElements !== undefined) &&
+      rare?.internalColdSlots?.internalContractedElements !== undefined) &&
     rare?.properties === undefined &&
     !hasCustomPropertyGet<ScriptPropertyKey, unknown>(object) &&
     key !== "length" &&
@@ -4652,7 +4719,8 @@ export function lookupCachedScriptProperty(
   slotWord: number,
 ): ScriptObject | undefined {
   if ((object.internalFlags & objectFlagContractView) !== 0) {
-    const cv = object.internalRareSlots?.internalContractView;
+    const cv =
+      object.internalRareSlots?.internalColdSlots?.internalContractView;
     if (cv === undefined || cv.schema.hasResultCheckedFields === true)
       return undefined;
     object = cv.target;
@@ -4815,12 +4883,16 @@ export function lookupCachedScriptProperty(
         }
       } else {
         const rare = current.internalRareSlots;
-        if (rare !== undefined && rare.internalDataAliases !== undefined)
+        if (
+          rare !== undefined &&
+          rare.internalColdSlots?.internalDataAliases !== undefined
+        )
           return undefined;
         // Packed array prototype with numeric/length key stays on ordinary path.
         if (
           (current.internalArrayElements !== undefined ||
-            rare?.internalContractedElements !== undefined) &&
+            rare?.internalColdSlots?.internalContractedElements !==
+              undefined) &&
           (key === "length" || !fastKey<string>(key))
         )
           return undefined;
@@ -4904,7 +4976,10 @@ export function lookupCachedStringPrimitiveProperty(
       }
     } else {
       const rare = current.internalRareSlots;
-      if (rare !== undefined && rare.internalDataAliases !== undefined)
+      if (
+        rare !== undefined &&
+        rare.internalColdSlots?.internalDataAliases !== undefined
+      )
         return false;
       const properties = rare === undefined ? undefined : rare.properties;
       const descriptor =
@@ -5132,7 +5207,8 @@ export function getProperty<Key, Value>(
 ): Value {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
   if ((cursor.internalFlags & objectFlagContractView) !== 0) {
-    const cv = cursor.internalRareSlots?.internalContractView;
+    const cv =
+      cursor.internalRareSlots?.internalColdSlots?.internalContractView;
     if (cv !== undefined && cv.schema.hasResultCheckedFields !== true) {
       const target = cv.target;
       if (
@@ -5234,7 +5310,9 @@ export function setProperty<Key, Value>(
         if ((object.internalFlags & objectFlagContracted) !== 0) {
           const rare = object.internalRareSlots;
           const contract =
-            rare === undefined ? undefined : rare.internalPropertyContract;
+            rare === undefined
+              ? undefined
+              : rare.internalColdSlots?.internalPropertyContract;
           if (contract === undefined) {
             noteObservedObjectMutation<Key, Value>(object);
             object.internalFlags &= ~objectFlagContracted;
@@ -5297,12 +5375,16 @@ export function setProperty<Key, Value>(
       // [[Value]]. An entirely ordinary object without an arguments alias for
       // the key cannot observe that define, so store the result directly.
       const rare = object.internalRareSlots;
-      const aliases = rare === undefined ? undefined : rare.internalDataAliases;
+      const aliases =
+        rare === undefined
+          ? undefined
+          : rare.internalColdSlots?.internalDataAliases;
       if (
         cursor === object &&
         receiver.object === object &&
         object.internalMethods === undefined &&
-        (rare === undefined || rare.internalPropertyContract === undefined) &&
+        (rare === undefined ||
+          rare.internalColdSlots?.internalPropertyContract === undefined) &&
         (aliases === undefined || !aliases.has(key))
       ) {
         // The stored descriptor is this object's own cell (no alias built a
@@ -5528,7 +5610,8 @@ export function computeShapeGroupSlots(
     (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) !==
       0 ||
     object.internalMethods !== undefined ||
-    object.internalRareSlots?.internalPropertyContract !== undefined
+    object.internalRareSlots?.internalColdSlots?.internalPropertyContract !==
+      undefined
   )
     return -1;
   const shape = object.internalShape;

@@ -169,7 +169,8 @@ export function readCachedLengthValue(
     object === undefined
       ? undefined
       : (object.internalArrayElements ??
-        object.internalRareSlots?.internalContractedElements);
+        object.internalRareSlots?.internalColdSlots
+          ?.internalContractedElements);
   if (elements !== undefined) return elements.length;
   return readCachedObjectValueProperty(base, key, hooks, realm, cache);
 }

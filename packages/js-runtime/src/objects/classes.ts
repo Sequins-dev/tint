@@ -281,7 +281,8 @@ export function initializeClassFields(
     } else if (
       field.deferred === true &&
       value === undefined &&
-      receiver.internalRareSlots?.internalPropertyContract !== undefined &&
+      receiver.internalRareSlots?.internalColdSlots
+        ?.internalPropertyContract !== undefined &&
       pendingReadonlyFrames.length > 0
     ) {
       if (!defineDeferredClassFieldPlaceholder(receiver, field.name, hooks))

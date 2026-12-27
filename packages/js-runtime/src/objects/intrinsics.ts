@@ -88,6 +88,44 @@ export function builtinExecutionContext(
   realm.builtinContext = context;
   return context;
 }
+export function createBuiltinWithRegisterEntry(
+  realm: ErrorRealm,
+  name: string,
+  length: number,
+  implementation: ObjectCall<unknown>,
+  registerCall: ObjectRegisterEntry<unknown>,
+  hooks: ObjectHooks<unknown>,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const prototype = realm.functionPrototype;
+  const shape = realm.builtinFunctionShape;
+  if (shape !== undefined) {
+    return createShapedBuiltinFunction(
+      shape,
+      prototype,
+      realm.builtinFunctionFlags,
+      length,
+      name,
+      implementation,
+      registerCall,
+    );
+  }
+  const fn = createSizedCallableObject(
+    prototype,
+    2,
+    name,
+    implementation,
+    registerCall,
+  );
+  functionMetadata(fn, name, length, hooks);
+  if (
+    (fn.internalFlags & objectFlagDictionary) === 0 &&
+    fn.internalShape !== undefined
+  ) {
+    realm.builtinFunctionShape = fn.internalShape;
+    realm.builtinFunctionFlags = fn.internalFlags;
+  }
+  return fn;
+}
 export function builtinRegisterFunction(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,

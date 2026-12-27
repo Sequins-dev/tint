@@ -174,8 +174,8 @@ function recordGlobalCell<Key, Value>(
     (object.internalFlags & objectFlagDictionary) === 0 ||
     object.internalMethods !== undefined ||
     (rare !== undefined &&
-      (rare.internalDataAliases !== undefined ||
-        rare.internalPropertyContract !== undefined))
+      (rare.internalColdSlots?.internalDataAliases !== undefined ||
+        rare.internalColdSlots?.internalPropertyContract !== undefined))
   ) {
     cache.global = undefined;
     cache.cell = undefined;
@@ -435,7 +435,8 @@ export function resolveGlobalChain(
     if (
       findBinding<unknown>(global.lexical, rootName) === undefined &&
       globalObj.internalMethods === undefined &&
-      globalObj.internalRareSlots?.internalDataAliases === undefined
+      globalObj.internalRareSlots?.internalColdSlots?.internalDataAliases ===
+        undefined
     ) {
       const cell = ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(
         globalObj,
@@ -471,7 +472,8 @@ export function watchGlobalConstant(
   if (
     findBinding<unknown>(global.lexical, name) !== undefined ||
     globalObj.internalMethods !== undefined ||
-    globalObj.internalRareSlots?.internalDataAliases !== undefined
+    globalObj.internalRareSlots?.internalColdSlots?.internalDataAliases !==
+      undefined
   ) {
     site.constEpoch = -2;
     return;
@@ -505,8 +507,10 @@ export function watchGlobalConstant(
       nsObj === undefined ||
       nsObj.internalMethods !== undefined ||
       nsObj.internalArrayElements !== undefined ||
-      nsObj.internalRareSlots?.internalDataAliases !== undefined ||
-      nsObj.internalRareSlots?.internalContractedElements !== undefined
+      nsObj.internalRareSlots?.internalColdSlots?.internalDataAliases !==
+        undefined ||
+      nsObj.internalRareSlots?.internalColdSlots?.internalContractedElements !==
+        undefined
     ) {
       site.constEpoch = -2;
       return;

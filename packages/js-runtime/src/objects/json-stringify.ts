@@ -285,11 +285,14 @@ function objectSkipsToJSON(
 ): boolean {
   if (propertyEpoch.propertyEpochTick !== initialEpoch) return false;
   const rare = object.internalRareSlots;
-  if (rare !== undefined && rare.internalDataAliases !== undefined)
+  if (
+    rare !== undefined &&
+    rare.internalColdSlots?.internalDataAliases !== undefined
+  )
     return false;
   if (
     object.internalArrayElements !== undefined ||
-    rare?.internalContractedElements !== undefined
+    rare?.internalColdSlots?.internalContractedElements !== undefined
   ) {
     if (!arrayProtoClean || object.prototype !== realm.arrayPrototype)
       return false;
@@ -862,7 +865,7 @@ function serializeArray(
   const gap = s.gap;
   const packed =
     object.internalArrayElements ??
-    object.internalRareSlots?.internalContractedElements;
+    object.internalRareSlots?.internalColdSlots?.internalContractedElements;
   if (
     !s.hasReplacer &&
     packed !== undefined &&
@@ -1163,7 +1166,8 @@ function serializeObject(
     !s.hasReplacer &&
     propertyList === undefined &&
     methods === undefined &&
-    (rare === undefined || rare.internalDataAliases === undefined);
+    (rare === undefined ||
+      rare.internalColdSlots?.internalDataAliases === undefined);
 
   if (plain && (object.internalFlags & objectFlagDictionary) === 0) {
     const shape = object.internalShape;
@@ -1337,7 +1341,8 @@ function serializeObject(
     !s.hasReplacer &&
     list !== undefined &&
     object.internalMethods === undefined &&
-    (rare === undefined || rare.internalDataAliases === undefined) &&
+    (rare === undefined ||
+      rare.internalColdSlots?.internalDataAliases === undefined) &&
     (object.internalFlags & objectFlagDictionary) === 0
   ) {
     const shape = object.internalShape;
@@ -1426,7 +1431,7 @@ export function stringifyJSON(
     if (array === undefined) throw "JSON_REPLACER_INVARIANT";
     const rawPacked =
       array.internalArrayElements ??
-      array.internalRareSlots?.internalContractedElements;
+      array.internalRareSlots?.internalColdSlots?.internalContractedElements;
     const packedReplacer =
       rawPacked !== undefined &&
       array.prototype === realm.arrayPrototype &&
