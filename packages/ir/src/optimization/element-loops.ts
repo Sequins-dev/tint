@@ -760,3 +760,313 @@ export function versionElementLoops(
     versioned,
   };
 }
+
+interface CountedLoopBounds {
+  readonly indexSlot: number;
+  readonly limitSlot: number;
+  readonly lowerChecks: readonly number[];
+  readonly upperChecks: readonly {
+    readonly block: number;
+    readonly countSlot: number;
+  }[];
+  readonly countSlots: readonly number[];
+}
+
+function findInstructionById(
+  block: Block,
+  id: number,
+): { readonly op: Instruction; readonly index: number } | undefined {
+  for (let index = 0; index < block.instructions.length; index++) {
+    const op = block.instructions[index];
+    if (op !== undefined && instructionResult(op) === id) return { op, index };
+  }
+  return undefined;
+}
+
+function findCountedLoopBounds(
+  fn: FunctionIR,
+  loop: NaturalLoop,
+): CountedLoopBounds | undefined {
+  const header = fn.blocks[loop.header];
+  if (header === undefined) return undefined;
+  const headerTerm = header.terminator;
+  if (headerTerm.kind !== "branch") return undefined;
+  if (
+    !loop.body.has(headerTerm.consequent) ||
+    loop.body.has(headerTerm.alternate)
+  )
+    return undefined;
+  const condDef = findInstructionById(header, headerTerm.condition);
+  if (condDef === undefined) return undefined;
+  const condOp = condDef.op;
+  if (condOp.kind !== "binary" || condOp.operator !== "<") return undefined;
+  const indexSlot = loadedSlot(header, condOp.left, condDef.index);
+  const limitSlot = loadedSlot(header, condOp.right, condDef.index);
+  if (indexSlot < 0 || limitSlot < 0 || indexSlot === limitSlot)
+    return undefined;
+  if (loop.writes.has(limitSlot)) return undefined;
+  if (fn.slots[indexSlot] !== "number" || fn.slots[limitSlot] !== "number")
+    return undefined;
+  // Verify every write to indexSlot in loop.body is a +1 step on a backedge
+  // jumping directly to loop.header.
+  let hasStep = false;
+  const stepBlocks = new Set<number>();
+  for (const id of loop.body) {
+    const block = fn.blocks[id];
+    if (block === undefined) return undefined;
+    const term = block.terminator;
+    if (
+      (term.kind === "record" ||
+        term.kind === "record-cell" ||
+        term.kind === "cell") &&
+      term.slot === indexSlot
+    )
+      return undefined;
+    let storeCount = 0;
+    for (let i = 0; i < block.instructions.length; i++) {
+      const op = block.instructions[i];
+      if (op?.kind !== "store" || op.slot !== indexSlot) continue;
+      storeCount++;
+      if (storeCount > 1) return undefined;
+      if (term.kind !== "jump" || term.target !== loop.header) return undefined;
+      const valDef = findInstructionById(block, op.value);
+      if (valDef === undefined || valDef.index >= i) return undefined;
+      const valOp = valDef.op;
+      if (valOp.kind !== "binary" || valOp.operator !== "+") return undefined;
+      const leftSlot = loadedSlot(block, valOp.left, valDef.index);
+      const rightSlot = loadedSlot(block, valOp.right, valDef.index);
+      const leftDef = findInstructionById(block, valOp.left);
+      const rightDef = findInstructionById(block, valOp.right);
+      const leftOp = leftDef?.op;
+      const rightOp = rightDef?.op;
+      const leftIsOne =
+        leftOp !== undefined &&
+        leftOp.kind === "constant" &&
+        leftOp.value === 1;
+      const rightIsOne =
+        rightOp !== undefined &&
+        rightOp.kind === "constant" &&
+        rightOp.value === 1;
+      if (!(
+        (leftSlot === indexSlot && rightIsOne) ||
+        (rightSlot === indexSlot && leftIsOne)
+      ))
+        return undefined;
+      hasStep = true;
+      stepBlocks.add(id);
+    }
+  }
+  if (!hasStep) return undefined;
+  const lowerChecks: number[] = [];
+  const upperChecks: { readonly block: number; readonly countSlot: number }[] =
+    [];
+  const countSlotSet = new Set<number>();
+  for (const id of loop.body) {
+    if (id === loop.header || stepBlocks.has(id)) continue;
+    const block = fn.blocks[id];
+    if (block === undefined) continue;
+    const term = block.terminator;
+    if (term.kind !== "branch") continue;
+    const cmpDef = findInstructionById(block, term.condition);
+    if (cmpDef === undefined) continue;
+    const cmpOp = cmpDef.op;
+    if (cmpOp.kind !== "binary") continue;
+    if (cmpOp.operator === ">=") {
+      const lhs = loadedSlot(block, cmpOp.left, cmpDef.index);
+      const rhsDef = findInstructionById(block, cmpOp.right);
+      const rhsOp = rhsDef?.op;
+      if (
+        lhs === indexSlot &&
+        rhsOp !== undefined &&
+        rhsOp.kind === "constant" &&
+        rhsOp.value === 0
+      ) {
+        lowerChecks.push(id);
+      }
+    } else if (cmpOp.operator === "<") {
+      const lhs = loadedSlot(block, cmpOp.left, cmpDef.index);
+      const rhs = loadedSlot(block, cmpOp.right, cmpDef.index);
+      if (
+        lhs === indexSlot &&
+        rhs >= 0 &&
+        rhs !== indexSlot &&
+        rhs !== limitSlot &&
+        !loop.writes.has(rhs) &&
+        fn.slots[rhs] === "number"
+      ) {
+        upperChecks.push({ block: id, countSlot: rhs });
+        countSlotSet.add(rhs);
+      }
+    }
+  }
+  if (lowerChecks.length === 0 && upperChecks.length === 0) return undefined;
+  if (countSlotSet.size > 2) return undefined;
+  const countSlots: number[] = [];
+  for (const slot of countSlotSet) countSlots.push(slot);
+  return {
+    indexSlot,
+    limitSlot,
+    lowerChecks,
+    upperChecks,
+    countSlots,
+  };
+}
+
+/** Versions counted loops (`for (i = ...; i < limit; i += 1)`) whose bodies
+ * repeatedly check `i >= 0` or `i < count` against loop-invariant upper bounds,
+ * hoisting `i >= 0` and `limit <= count` ahead of the fast loop copy. */
+export function hoistCountedLoopBounds(
+  fn: FunctionIR,
+  budget: number,
+  remarks?: RemarkSink,
+): ElementLoops | undefined {
+  let visited = 0,
+    next = 0;
+  for (let index = 0; index < fn.blocks.length; index++) {
+    const block = fn.blocks[index];
+    if (block === undefined) throw "counted loop bounds block invariant";
+    if (block.id !== index) return { fn, visited, versioned: 0 };
+    for (const op of block.instructions) {
+      if (op === undefined) throw "counted loop bounds instruction invariant";
+      visited++;
+      const id = instructionResult(op);
+      if (id !== undefined && id >= next) next = id + 1;
+    }
+  }
+  if (visited > budget) return undefined;
+  if (fn.import === true) return { fn, visited, versioned: 0 };
+  const forest = naturalLoops(fn, Math.max(1, budget - visited));
+  if (forest === undefined) return undefined;
+  visited += forest.visited;
+  let current = fn,
+    versioned = 0;
+  for (const loop of innermostLoops(fn, forest.loops)) {
+    if (loop === undefined) throw "counted loop bounds invariant";
+    visited += loop.body.size;
+    if (visited > budget) return undefined;
+    if (!repeatsCheaply(current, loop, maxLoopInstructions)) continue;
+    const bounds = findCountedLoopBounds(current, loop);
+    if (bounds === undefined) continue;
+    const copied = copyLoop(current, loop, next);
+    const blocks = copied.blocks;
+    next = copied.nextValue;
+    const fastHeader = copied.copies.get(loop.header);
+    if (fastHeader === undefined) throw "counted loop copy header invariant";
+    for (const checkId of bounds.lowerChecks) {
+      const copyId = copied.copies.get(checkId);
+      if (copyId === undefined) continue;
+      const copyBlock = blocks[copyId];
+      if (copyBlock === undefined) continue;
+      const copyTerm = copyBlock.terminator;
+      if (copyTerm.kind !== "branch") continue;
+      blocks[copyId] = {
+        ...copyBlock,
+        terminator: {
+          kind: "jump",
+          target: copyTerm.consequent,
+          start: copyTerm.start,
+          end: copyTerm.end,
+        },
+      };
+    }
+    for (const check of bounds.upperChecks) {
+      const copyId = copied.copies.get(check.block);
+      if (copyId === undefined) continue;
+      const copyBlock = blocks[copyId];
+      if (copyBlock === undefined) continue;
+      const copyTerm = copyBlock.terminator;
+      if (copyTerm.kind !== "branch") continue;
+      blocks[copyId] = {
+        ...copyBlock,
+        terminator: {
+          kind: "jump",
+          target: copyTerm.consequent,
+          start: copyTerm.start,
+          end: copyTerm.end,
+        },
+      };
+    }
+    const headerTerm = current.blocks[loop.header]?.terminator;
+    const at: Position = {
+      start: headerTerm?.start ?? 0,
+      end: headerTerm?.end ?? 0,
+    };
+    // Build preheader guard chain in reverse so each guard jumps to the next
+    // guard (or fastHeader) on success and to loop.header on failure.
+    let target = fastHeader;
+    for (let i = bounds.countSlots.length - 1; i >= 0; i--) {
+      const countSlot = bounds.countSlots[i];
+      if (countSlot === undefined) continue;
+      const limitVal = next++,
+        countVal = next++,
+        cmpVal = next++,
+        guardId = blocks.length;
+      blocks.push({
+        id: guardId,
+        instructions: [
+          load(limitVal, bounds.limitSlot, at),
+          load(countVal, countSlot, at),
+          {
+            kind: "binary",
+            id: cmpVal,
+            operator: "<=",
+            left: limitVal,
+            right: countVal,
+            start: at.start,
+            end: at.end,
+          },
+        ],
+        terminator: branch(cmpVal, target, loop.header, at),
+      });
+      target = guardId;
+    }
+    if (bounds.lowerChecks.length > 0) {
+      const initVal = next++,
+        zeroVal = next++,
+        cmpVal = next++,
+        guardId = blocks.length;
+      blocks.push({
+        id: guardId,
+        instructions: [
+          load(initVal, bounds.indexSlot, at),
+          {
+            kind: "constant",
+            id: zeroVal,
+            value: 0,
+            start: at.start,
+            end: at.end,
+          },
+          compare(cmpVal, ">=", initVal, zeroVal, at),
+        ],
+        terminator: branch(cmpVal, target, loop.header, at),
+      });
+      target = guardId;
+    }
+    redirectEntries(current, blocks, loop, target);
+    current = { ...current, blocks };
+    versioned++;
+    if (remarks !== undefined) {
+      remarks({
+        pass: "hoist-counted-loop-bounds",
+        outcome: "applied",
+        function: fn.name,
+        start: at.start,
+        end: at.end,
+        message:
+          "hoisted counted loop bounds for slot s" + String(bounds.indexSlot),
+      });
+    }
+  }
+  if (versioned === 0) return { fn, visited, versioned };
+  const compacted = compactReachableBlocks(
+    current,
+    current.blocks,
+    Math.max(1, budget - visited),
+  );
+  if (compacted === undefined) return undefined;
+  return {
+    fn: compacted.fn,
+    visited: visited + compacted.visited,
+    versioned,
+  };
+}
