@@ -2471,10 +2471,19 @@ let emitArrCacheReceiver: ScriptObject | undefined = undefined;
 let emitArrCacheState: ScriptObject | undefined = undefined;
 let emitArrCacheName: string | undefined = undefined;
 let emitArrCacheSlot: ScriptObject | undefined = undefined;
+let emitArrCacheContext: ScriptExecutionContext | undefined = undefined;
+let emitArrCacheFn0: ScriptObject | undefined = undefined;
+let emitArrCacheScript0: ObjectScriptCall<unknown> | undefined = undefined;
+let emitArrCacheFn1: ScriptObject | undefined = undefined;
+let emitArrCacheScript1: ObjectScriptCall<unknown> | undefined = undefined;
+let emitArrCacheFn2: ScriptObject | undefined = undefined;
+let emitArrCacheScript2: ObjectScriptCall<unknown> | undefined = undefined;
 let onOffCacheReceiver: ScriptObject | undefined = undefined;
 let onOffCacheState: ScriptObject | undefined = undefined;
 let onOffCacheListeners: ScriptObject | undefined = undefined;
 let onOffCacheMap: ScriptMap | undefined = undefined;
+let onOffCacheListener: ScriptObject | undefined = undefined;
+let onOffCacheName: string | undefined = undefined;
 
 /** Fast register-call dispatch for EventEmitter.prototype.emit (0..2 payload args).
  * Returns 1 if listeners were invoked, 0 if no listeners, -1 to use JS fallback. */
@@ -2578,11 +2587,29 @@ function tryDispatchEmit(
       emitArrCacheState = directState;
       emitArrCacheName = name;
       emitArrCacheSlot = slotObj;
+      emitArrCacheContext = undefined;
+      emitArrCacheFn0 = undefined;
+      emitArrCacheScript0 = undefined;
+      emitArrCacheFn1 = undefined;
+      emitArrCacheScript1 = undefined;
+      emitArrCacheFn2 = undefined;
+      emitArrCacheScript2 = undefined;
     }
     const len = elements.generalCount;
     const tags = elements.generalTags;
     const refs = elements.generalRefs;
     const numbers = elements.numbers;
+    let cFn0: ScriptObject | undefined = undefined;
+    let cSc0: ObjectScriptCall<unknown> | undefined = undefined;
+    let cFn1: ScriptObject | undefined = undefined;
+    let cSc1: ObjectScriptCall<unknown> | undefined = undefined;
+    let cFn2: ScriptObject | undefined = undefined;
+    let cSc2: ObjectScriptCall<unknown> | undefined = undefined;
+    const tryCache3 =
+      isHotMatch &&
+      directState !== undefined &&
+      len === 3 &&
+      active !== undefined;
     for (let i = 0; i < len; i++) {
       const entry = readGeneralSlot(tags, refs, numbers, i);
       if (entry === undefined) continue;
@@ -2599,6 +2626,18 @@ function tryDispatchEmit(
               active.realm === reg.context.realm &&
               active.scriptOrModule === reg.context.scriptOrModule))
         ) {
+          if (tryCache3) {
+            if (i === 0) {
+              cFn0 = entryObj;
+              cSc0 = scriptInvoke;
+            } else if (i === 1) {
+              cFn1 = entryObj;
+              cSc1 = scriptInvoke;
+            } else {
+              cFn2 = entryObj;
+              cSc2 = scriptInvoke;
+            }
+          }
           runScript(scriptInvoke, entryObj, receiver, payloadCount, a0, a1);
           continue;
         }
@@ -2606,6 +2645,23 @@ function tryDispatchEmit(
       } else {
         callRegisterObjectValue(realm, payloadCount, entry, receiver, a0, a1);
       }
+    }
+    if (
+      tryCache3 &&
+      cFn0 !== undefined &&
+      cSc0 !== undefined &&
+      cFn1 !== undefined &&
+      cSc1 !== undefined &&
+      cFn2 !== undefined &&
+      cSc2 !== undefined
+    ) {
+      emitArrCacheContext = active;
+      emitArrCacheFn0 = cFn0;
+      emitArrCacheScript0 = cSc0;
+      emitArrCacheFn1 = cFn1;
+      emitArrCacheScript1 = cSc1;
+      emitArrCacheFn2 = cFn2;
+      emitArrCacheScript2 = cSc2;
     }
     return 1;
   }
@@ -2625,12 +2681,16 @@ function tryFastAddListener(
     (eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1)
   )
     return false;
-  const listenerObj = viewObjectValue(listener, global);
-  if (
-    listenerObj === undefined ||
-    !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
-  )
-    return false;
+  if (listener !== onOffCacheListener) {
+    const listenerObj = viewObjectValue(listener, global);
+    if (
+      listenerObj === undefined ||
+      !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
+    )
+      return false;
+    onOffCacheListener = listenerObj;
+  }
+  onOffCacheName = name;
   let stateObj: ScriptObject | undefined;
   let mapData: ScriptMap | undefined;
   const cachedRecv = onOffCacheReceiver;
@@ -2688,12 +2748,16 @@ function tryFastRemoveListener(
     (name.length === 14 && name === "removeListener")
   )
     return false;
-  const listenerObj = viewObjectValue(listener, global);
-  if (
-    listenerObj === undefined ||
-    !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
-  )
-    return false;
+  if (listener !== onOffCacheListener) {
+    const listenerObj = viewObjectValue(listener, global);
+    if (
+      listenerObj === undefined ||
+      !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
+    )
+      return false;
+    onOffCacheListener = listenerObj;
+  }
+  onOffCacheName = name;
   let stateObj: ScriptObject | undefined;
   let mapData: ScriptMap | undefined;
   const cachedRecv = onOffCacheReceiver;
@@ -2765,8 +2829,37 @@ function createFastEventEmitterAddListener(
       return callObjectValueOrThrow(fallback, receiver, args, global, realm);
     },
     (_callee, receiver, _newTarget, count, first, second): unknown => {
-      if (count >= 2 && tryFastAddListener(global, receiver, first, second))
-        return receiver;
+      if (count >= 2) {
+        const cachedRecv = onOffCacheReceiver;
+        const cachedState = onOffCacheState;
+        const cachedMap = onOffCacheMap;
+        const cachedName = onOffCacheName;
+        if (
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedState !== undefined &&
+          cachedRecv.internalValue0 === cachedState &&
+          cachedState.internalValue0 === cachedRecv &&
+          onOffCacheListeners !== undefined &&
+          cachedState.internalValue1 === onOffCacheListeners &&
+          cachedMap !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
+          onOffCacheListener !== undefined &&
+          second === onOffCacheListener &&
+          cachedState.internalValue4 !== true &&
+          cachedState.internalValue6 === undefined &&
+          cachedState.internalValue2 !== cachedName &&
+          !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1) &&
+          scriptMapSetStringIfAbsent(cachedMap, cachedName, second)
+        ) {
+          cachedState.internalValue2 = cachedName;
+          cachedState.internalValue3 = second;
+          return receiver;
+        }
+        if (tryFastAddListener(global, receiver, first, second))
+          return receiver;
+      }
       return callRegisterObjectValue(
         realm,
         count,
@@ -2800,8 +2893,36 @@ function createFastEventEmitterRemoveListener(
       return callObjectValueOrThrow(fallback, receiver, args, global, realm);
     },
     (_callee, receiver, _newTarget, count, first, second): unknown => {
-      if (count >= 2 && tryFastRemoveListener(global, receiver, first, second))
-        return receiver;
+      if (count >= 2) {
+        const cachedRecv = onOffCacheReceiver;
+        const cachedState = onOffCacheState;
+        const cachedMap = onOffCacheMap;
+        const cachedName = onOffCacheName;
+        if (
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedState !== undefined &&
+          cachedRecv.internalValue0 === cachedState &&
+          cachedState.internalValue0 === cachedRecv &&
+          onOffCacheListeners !== undefined &&
+          cachedState.internalValue1 === onOffCacheListeners &&
+          cachedMap !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
+          onOffCacheListener !== undefined &&
+          second === onOffCacheListener &&
+          cachedState.internalValue5 !== true &&
+          cachedState.internalValue2 === cachedName &&
+          cachedState.internalValue3 === second
+        ) {
+          deleteScriptMapString(cachedMap, cachedName);
+          cachedState.internalValue2 = undefined;
+          cachedState.internalValue3 = undefined;
+          return receiver;
+        }
+        if (tryFastRemoveListener(global, receiver, first, second))
+          return receiver;
+      }
       return callRegisterObjectValue(
         realm,
         count,
@@ -2937,6 +3058,31 @@ function createFastEventEmitterEmit(
           const tags = elements.generalTags;
           const refs = elements.generalRefs;
           const numbers = elements.numbers;
+          const cFn0 = emitArrCacheFn0;
+          const cSc0 = emitArrCacheScript0;
+          const cFn1 = emitArrCacheFn1;
+          const cSc1 = emitArrCacheScript1;
+          const cFn2 = emitArrCacheFn2;
+          const cSc2 = emitArrCacheScript2;
+          if (
+            len === 3 &&
+            runScript !== undefined &&
+            active === emitArrCacheContext &&
+            cFn0 !== undefined &&
+            cSc0 !== undefined &&
+            cFn1 !== undefined &&
+            cSc1 !== undefined &&
+            cFn2 !== undefined &&
+            cSc2 !== undefined &&
+            readGeneralSlot(tags, refs, numbers, 0) === cFn0 &&
+            readGeneralSlot(tags, refs, numbers, 1) === cFn1 &&
+            readGeneralSlot(tags, refs, numbers, 2) === cFn2
+          ) {
+            runScript(cSc0, cFn0, receiver, 2, second, third);
+            runScript(cSc1, cFn1, receiver, 2, second, third);
+            runScript(cSc2, cFn2, receiver, 2, second, third);
+            return true;
+          }
           for (let i = 0; i < len; i++) {
             const entry = readGeneralSlot(tags, refs, numbers, i);
             if (entry === undefined) continue;
