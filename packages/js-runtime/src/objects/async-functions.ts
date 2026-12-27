@@ -124,6 +124,9 @@ export function createSourceAsyncFunction(
     keepsCallerScript: false,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
     invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
       const trace = enterExecutionName(
         agent,
@@ -234,6 +237,9 @@ export function createRegisterSourceAsyncFunction(
     keepsCallerScript: false,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
     invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
       const trace = enterExecutionName(
         agent,
@@ -568,6 +574,9 @@ function createAsyncFunction(
     keepsCallerScript: false,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
     invoke: (_callee, receiver, _newTarget, count, first, second): unknown => {
       const trace = enterExecutionName(
         agent,

@@ -75,18 +75,18 @@ function findBigIntEntry(
 // dispatch on the hot number and string paths, flat lookup/update paths, and
 // cold insertion/rehash split out to keep hot frames compact).
 export interface ScriptMapEntry {
-  readonly key: unknown;
+  key: unknown;
   /** Non-NaN numeric key payload (with -0 normalized to +0), or NaN for
    * non-number / NaN keys so numeric lookups compare a typed double directly
    * (`entry.numberKey === key`) without reading the 16-byte general `key`. */
-  readonly numberKey: number;
+  numberKey: number;
   hash: number;
   value: unknown;
   next: ScriptMapEntry | undefined;
   previous: ScriptMapEntry | undefined;
   /** The next entry in the same bucket. */
   chain: ScriptMapEntry | undefined;
-  readonly order: number;
+  order: number;
 }
 
 export interface ObservedValidationTarget {
@@ -130,6 +130,8 @@ export interface ScriptMap {
   flatUsed: number;
   head: ScriptMapEntry | undefined;
   tail: ScriptMapEntry | undefined;
+  freeEntry: ScriptMapEntry | undefined;
+  hasCursor: boolean;
   size: number;
   order: number;
   beforeSet: ((key: unknown, value: unknown) => void) | undefined;
@@ -166,6 +168,8 @@ export function createScriptMap(): ScriptMap {
     flatUsed: 0,
     head: undefined,
     tail: undefined,
+    freeEntry: undefined,
+    hasCursor: false,
     size: 0,
     order: 0,
     beforeSet: undefined,
@@ -454,16 +458,31 @@ function insertScriptMapEntry(
   if (map.order >= 9007199254740991) throw "MAP_ORDER_LIMIT";
   const order = map.order + 1;
   const tail = map.tail;
-  const entry: ScriptMapEntry = {
-    key,
-    numberKey,
-    hash,
-    value,
-    next: undefined,
-    previous: tail,
-    chain: undefined,
-    order,
-  };
+  const recycled = map.freeEntry;
+  let entry: ScriptMapEntry;
+  if (recycled !== undefined) {
+    map.freeEntry = undefined;
+    recycled.key = key;
+    recycled.numberKey = numberKey;
+    recycled.hash = hash;
+    recycled.value = value;
+    recycled.next = undefined;
+    recycled.previous = tail;
+    recycled.chain = undefined;
+    recycled.order = order;
+    entry = recycled;
+  } else {
+    entry = {
+      key,
+      numberKey,
+      hash,
+      value,
+      next: undefined,
+      previous: tail,
+      chain: undefined,
+      order,
+    };
+  }
   if (tail === undefined) map.head = entry;
   else tail.next = entry;
   map.order = order;
@@ -1046,6 +1065,101 @@ export function deleteScriptMap(map: ScriptMap, key: unknown): boolean {
   if (next === undefined) map.tail = previous;
   else next.previous = previous;
   map.size = map.size - 1;
+  if (!map.hasCursor && map.freeEntry === undefined) {
+    target.key = undefined;
+    target.value = undefined;
+    target.next = undefined;
+    target.previous = undefined;
+    target.chain = undefined;
+    map.freeEntry = target;
+  }
+  return true;
+}
+
+/** Delete a known-string key without generic `typeof` / `flatMode` dispatch. */
+export function deleteScriptMapString(map: ScriptMap, key: string): boolean {
+  const beforeMutate = map.beforeMutate;
+  if (beforeMutate !== undefined) beforeMutate();
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
+  if (map.size === 0 || map.flatMode) return false;
+  if (map.numDirty) syncScriptMapNumbers(map);
+  const buckets = map.buckets;
+  let entry: ScriptMapEntry | undefined;
+  if (buckets !== undefined) {
+    const hash = hashMapString(key);
+    entry = buckets[bucketOf(hash, map.mask)];
+    while (entry !== undefined) {
+      if (
+        entry.hash === hash &&
+        typeof entry.key === "string" &&
+        entry.key === key
+      )
+        break;
+      entry = entry.chain;
+    }
+  } else {
+    entry = map.head;
+    while (entry !== undefined) {
+      if (typeof entry.key === "string" && entry.key === key) break;
+      entry = entry.next;
+    }
+  }
+  if (entry === undefined) return false;
+  const target = entry;
+  if (buckets !== undefined) {
+    const bucket = bucketOf(target.hash, map.mask);
+    let current = buckets[bucket];
+    if (current === target) buckets[bucket] = target.chain;
+    else
+      while (current !== undefined) {
+        if (current.chain === target) {
+          current.chain = target.chain;
+          break;
+        }
+        current = current.chain;
+      }
+    target.chain = undefined;
+    const numKeys = map.numKeys;
+    const numVals = map.numVals;
+    const numKind = map.numKind;
+    if (map.mask > 0) {
+      const head = buckets[bucket];
+      if (head === undefined) {
+        numKeys[bucket] = Number.NaN;
+        numKind[bucket] = 0;
+      } else if (
+        head.chain === undefined &&
+        head.numberKey === head.numberKey
+      ) {
+        numKeys[bucket] = head.numberKey;
+        const val = head.value;
+        if (typeof val === "number") {
+          numVals[bucket] = val;
+          numKind[bucket] = 1;
+        } else {
+          numKind[bucket] = 2;
+        }
+      } else {
+        numKeys[bucket] = Number.NaN;
+        numKind[bucket] = 3;
+      }
+    }
+  }
+  const previous = target.previous;
+  const next = target.next;
+  if (previous === undefined) map.head = next;
+  else previous.next = next;
+  if (next === undefined) map.tail = previous;
+  else next.previous = previous;
+  map.size = map.size - 1;
+  if (!map.hasCursor && map.freeEntry === undefined) {
+    target.key = undefined;
+    target.value = undefined;
+    target.next = undefined;
+    target.previous = undefined;
+    target.chain = undefined;
+    map.freeEntry = target;
+  }
   return true;
 }
 
@@ -1068,6 +1182,7 @@ export function clearScriptMap(map: ScriptMap): void {
   map.flatUsed = 0;
   map.head = undefined;
   map.tail = undefined;
+  map.freeEntry = undefined;
   map.size = 0;
 }
 
@@ -1082,6 +1197,8 @@ export interface ScriptMapCursor {
 }
 
 export function createScriptMapCursor(map: ScriptMap): ScriptMapCursor {
+  map.hasCursor = true;
+  map.freeEntry = undefined;
   if (map.flatMode || map.numDirty) syncScriptMapNumbers(map);
   return {
     map,
