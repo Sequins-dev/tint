@@ -292,7 +292,7 @@ export function createScriptPromiseHooks(
         agent.activeContext !== queue.fastContext
       )
         return false;
-      const targetAsync = reaction.asyncContext ?? agent.asyncContext;
+      const targetAsync = reaction.cold?.asyncContext ?? agent.asyncContext;
       if (targetAsync !== queue.fastAsyncContext) return false;
       const object = viewObjectValue(callback, realm.objectPrototype);
       const targetRealm = object === undefined ? undefined : jobRealm(object);
