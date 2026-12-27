@@ -383,18 +383,17 @@ function checkRead(
       end: op.end,
     });
   }
-  const body = blocks.length;
+  const body = blocks.length,
+    term = block.terminator;
   const bodyTerm: Terminator =
-    absentTest >= 0 &&
-    block.terminator.kind === "branch" &&
-    block.terminator.condition === absentTest
+    absentTest >= 0 && term.kind === "branch" && term.condition === absentTest
       ? {
           kind: "jump",
-          target: block.terminator.alternate,
-          start: block.terminator.start,
-          end: block.terminator.end,
+          target: term.alternate,
+          start: term.start,
+          end: term.end,
         }
-      : block.terminator;
+      : term;
   blocks.push({
     ...block,
     id: body,

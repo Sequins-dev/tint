@@ -2073,20 +2073,21 @@ export function selectArrayAccesses(
       blocks.push(block);
       continue;
     }
-    let rawTerminator: Terminator = block.terminator;
+    const blockTerm = block.terminator;
+    let rawTerminator: Terminator = blockTerm;
     if (
-      block.terminator.kind === "branch" &&
-      foldedBooleans.has(block.terminator.condition)
+      blockTerm.kind === "branch" &&
+      foldedBooleans.has(blockTerm.condition)
     ) {
       foldedBranch = true;
       rawTerminator = {
         kind: "jump",
         target:
-          foldedBooleans.get(block.terminator.condition) === true
-            ? block.terminator.consequent
-            : block.terminator.alternate,
-        start: block.terminator.start,
-        end: block.terminator.end,
+          foldedBooleans.get(blockTerm.condition) === true
+            ? blockTerm.consequent
+            : blockTerm.alternate,
+        start: blockTerm.start,
+        end: blockTerm.end,
       };
     }
     if (replaced.size === 0) {
