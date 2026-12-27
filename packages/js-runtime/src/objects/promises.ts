@@ -12,9 +12,9 @@ import {
   createShapedPromiseObject,
   createSizedObject,
   createSizedObjectWithRoot,
-  ensureRareSlots,
   getProperty,
   objectFlagDictionary,
+  setPromiseData,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -60,13 +60,11 @@ export function createPromiseObject(
       promise.internalShape !== undefined
     )
       realm.promiseObjectShape = promise.internalShape;
-    ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
-      createPromiseRecord<unknown>(promise, undefined);
+    setPromiseData(promise, createPromiseRecord<unknown>(promise, undefined));
     return promise;
   }
   const promise = createSizedObject(prototype, 0);
-  ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
-    createPromiseRecord<unknown>(promise, undefined);
+  setPromiseData(promise, createPromiseRecord<unknown>(promise, undefined));
   return promise;
 }
 
@@ -91,13 +89,17 @@ export function createFulfilledPromiseObject(
       promise.internalShape !== undefined
     )
       realm.promiseObjectShape = promise.internalShape;
-    ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
-      createFulfilledPromiseRecord<unknown>(promise, value);
+    setPromiseData(
+      promise,
+      createFulfilledPromiseRecord<unknown>(promise, value),
+    );
     return promise;
   }
   const promise = createSizedObject(prototype, 0);
-  ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
-    createFulfilledPromiseRecord<unknown>(promise, value);
+  setPromiseData(
+    promise,
+    createFulfilledPromiseRecord<unknown>(promise, value),
+  );
   return promise;
 }
 

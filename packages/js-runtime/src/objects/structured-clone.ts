@@ -50,6 +50,7 @@ import {
   getProperty,
   hasProperty,
   ownKeys,
+  promiseData,
   propertyAccessor,
   propertyEnumerable,
   propertyMapKeys,
@@ -156,6 +157,7 @@ function createMarkedOrdinaryObject(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -259,8 +261,6 @@ function unsupportedObjectMessage(object: ScriptObject): string {
       const fnName = typeof ownName === "string" ? ownName : "";
       return "function " + fnName + "() {} could not be cloned.";
     }
-    if (rare.internalPromiseData !== undefined)
-      return "#<Promise> could not be cloned.";
     const exotic = rare.internalExoticSlots;
     if (exotic !== undefined) {
       const weak = exotic.internalWeakData;
@@ -274,6 +274,8 @@ function unsupportedObjectMessage(object: ScriptObject): string {
         return "#<Proxy> could not be cloned.";
     }
   }
+  if (promiseData(object) !== undefined)
+    return "#<Promise> could not be cloned.";
   return "The object could not be cloned";
 }
 
@@ -282,9 +284,9 @@ function unsupportedObject(object: ScriptObject): boolean {
   if (
     object.internalRareSlots?.internalCall !== undefined ||
     object.internalRareSlots?.internalConstruct !== undefined ||
+    promiseData(object) !== undefined ||
     (rare !== undefined &&
-      ((rare.internalColdSlots?.internalArgumentsData ?? false) ||
-        rare.internalPromiseData !== undefined))
+      (rare.internalColdSlots?.internalArgumentsData ?? false))
   )
     return true;
   const exotic = object.internalRareSlots?.internalExoticSlots;

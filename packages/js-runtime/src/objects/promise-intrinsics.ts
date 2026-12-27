@@ -18,6 +18,8 @@ import {
   createObject,
   createDataProperty,
   createShapedPromiseObject,
+  createShapedSharedSourceFunction,
+  createSharedCallableRareSlots,
   promiseData,
   getProperty,
   defineOwnProperty,
@@ -96,6 +98,11 @@ export function installPromiseIntrinsics(
   const delegatedResolveCall: ObjectCall<unknown> = (): unknown => {
     throw "DELEGATED_LIST_CALL_INVARIANT";
   };
+  const sharedResolveRare = createSharedCallableRareSlots(
+    delegatedResolveCall,
+    realm.functionPrototype.internalRareSlots?.internalExecutionContext,
+    "",
+  );
   const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
     traceName: "",
@@ -107,7 +114,7 @@ export function installPromiseIntrinsics(
     scriptInvoke: undefined,
     invoke: (callee, _receiver, _newTarget, count, first): unknown => {
       const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
+      const target = fn?.internalPromiseData;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         const val = count > 0 ? first : undefined;
@@ -130,7 +137,7 @@ export function installPromiseIntrinsics(
     },
     listInvoke: (_receiver, args, callee, _newTarget): unknown => {
       const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
+      const target = fn?.internalPromiseData;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
@@ -151,7 +158,7 @@ export function installPromiseIntrinsics(
     scriptInvoke: undefined,
     invoke: (callee, _receiver, _newTarget, count, first): unknown => {
       const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
+      const target = fn?.internalPromiseData;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         rejectPromiseDirect<unknown>(
@@ -164,7 +171,7 @@ export function installPromiseIntrinsics(
     },
     listInvoke: (_receiver, args, callee, _newTarget): unknown => {
       const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
+      const target = fn?.internalPromiseData;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         rejectPromiseDirect<unknown>(target, args[0], protocol);
@@ -205,30 +212,51 @@ export function installPromiseIntrinsics(
       record = found;
       initializePromise<unknown>(record, protocol);
     }
-    const resolve = createBuiltinWithRegisterEntry(
-      realm,
-      "",
-      1,
-      delegatedResolveCall,
-      resolveRegisterEntry,
-      hooks,
-    );
-    const resolveRare = resolve.internalRareSlots;
-    if (resolveRare !== undefined) resolveRare.internalResolveTarget = record;
+    const fnShape = realm.builtinFunctionShape;
+    const resolve =
+      fnShape !== undefined
+        ? createShapedSharedSourceFunction(
+            fnShape,
+            realm.functionPrototype,
+            realm.builtinFunctionFlags,
+            1,
+            "",
+            resolveRegisterEntry,
+            sharedResolveRare,
+          )
+        : createBuiltinWithRegisterEntry(
+            realm,
+            "",
+            1,
+            delegatedResolveCall,
+            resolveRegisterEntry,
+            hooks,
+          );
+    resolve.internalPromiseData = record;
     const execReg = executorObj?.internalRegisterCall;
     const ignoresSecond = execReg !== undefined && execReg.ignoresSecondArg;
     let reject: unknown = undefined;
     if (!ignoresSecond) {
-      const rejectFn = createBuiltinWithRegisterEntry(
-        realm,
-        "",
-        1,
-        delegatedResolveCall,
-        rejectRegisterEntry,
-        hooks,
-      );
-      const rejectRare = rejectFn.internalRareSlots;
-      if (rejectRare !== undefined) rejectRare.internalResolveTarget = record;
+      const rejectFn =
+        fnShape !== undefined
+          ? createShapedSharedSourceFunction(
+              fnShape,
+              realm.functionPrototype,
+              realm.builtinFunctionFlags,
+              1,
+              "",
+              rejectRegisterEntry,
+              sharedResolveRare,
+            )
+          : createBuiltinWithRegisterEntry(
+              realm,
+              "",
+              1,
+              delegatedResolveCall,
+              rejectRegisterEntry,
+              hooks,
+            );
+      rejectFn.internalPromiseData = record;
       reject = rejectFn;
     }
     try {

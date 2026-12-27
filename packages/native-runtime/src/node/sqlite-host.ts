@@ -594,6 +594,7 @@ function readRowWithShape(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0: v0,
     internalValue1: v1,
     internalValue2: v2,
