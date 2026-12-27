@@ -406,9 +406,9 @@ export function installPromiseIntrinsics(
           fastShape,
           derivedRecord,
         );
+        const asyncContext = realm.agent.asyncContext;
         const reaction: PromiseReaction<unknown> = {
           source: record,
-          asyncContext: realm.agent.asyncContext,
           onFulfilled:
             onFulfilled !== undefined &&
             isCallableObject<ScriptPropertyKey, unknown>(
@@ -423,10 +423,16 @@ export function installPromiseIntrinsics(
             )
               ? onRejected
               : undefined,
-          internalFulfilled: undefined,
-          internalRejected: undefined,
           derived: derivedRecord,
-          capability: undefined,
+          cold:
+            asyncContext === undefined
+              ? undefined
+              : {
+                  asyncContext,
+                  internalFulfilled: undefined,
+                  internalRejected: undefined,
+                  capability: undefined,
+                },
           next: undefined,
         };
         const last = record.lastReaction;

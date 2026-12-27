@@ -8,21 +8,26 @@ export interface PromiseResolvingFunctions<Value> {
 export interface AsyncContextSnapshot {
   readonly value: unknown;
 }
+/** Cold fields of a `PromiseReaction` only allocated when an async context,
+ * internal await callbacks, or non-derived capability are attached. */
+export interface PromiseReactionCold<Value> {
+  readonly asyncContext: AsyncContextSnapshot | undefined;
+  readonly internalFulfilled: ((value: Value) => void) | undefined;
+  readonly internalRejected: ((reason: Value) => void) | undefined;
+  /** Resolving functions of any other result capability. */
+  readonly capability: PromiseResolvingFunctions<Value> | undefined;
+}
 /** One `then` or `await` registration: both handlers and the promise it
  * settles, in the FIFO list of the promise it observes. */
 export interface PromiseReaction<Value> {
   /** The observed promise, whose settled state and result the job reads. */
   readonly source: PromiseRecord<Value>;
-  readonly asyncContext: AsyncContextSnapshot | undefined;
   /** Callable handlers only; undefined passes the settlement on. */
   readonly onFulfilled: Value | undefined;
   readonly onRejected: Value | undefined;
-  readonly internalFulfilled: ((value: Value) => void) | undefined;
-  readonly internalRejected: ((reason: Value) => void) | undefined;
   /** The promise `then` returned, when only this reaction can resolve it. */
   readonly derived: PromiseRecord<Value> | undefined;
-  /** Resolving functions of any other result capability. */
-  readonly capability: PromiseResolvingFunctions<Value> | undefined;
+  readonly cold: PromiseReactionCold<Value> | undefined;
   next: PromiseReaction<Value> | undefined;
 }
 export interface PromiseRecord<Value> {
@@ -257,10 +262,10 @@ export function performPromiseThen<Value>(
   capability: PromiseResolvingFunctions<Value> | undefined,
   hooks: PromiseHooks<Value>,
 ): void {
+  const asyncContext = hooks.captureAsyncContext?.();
   addReaction<Value>(
     {
       source: promise,
-      asyncContext: hooks.captureAsyncContext?.(),
       onFulfilled:
         onFulfilled !== undefined && hooks.isCallable(onFulfilled)
           ? onFulfilled
@@ -269,10 +274,16 @@ export function performPromiseThen<Value>(
         onRejected !== undefined && hooks.isCallable(onRejected)
           ? onRejected
           : undefined,
-      internalFulfilled: undefined,
-      internalRejected: undefined,
       derived: undefined,
-      capability,
+      cold:
+        asyncContext === undefined && capability === undefined
+          ? undefined
+          : {
+              asyncContext,
+              internalFulfilled: undefined,
+              internalRejected: undefined,
+              capability,
+            },
       next: undefined,
     },
     hooks,
@@ -288,10 +299,10 @@ export function performDerivedPromiseThen<Value>(
   hooks: PromiseHooks<Value>,
 ): void {
   initializePromise<Value>(derived, hooks);
+  const asyncContext = hooks.captureAsyncContext?.();
   addReaction<Value>(
     {
       source: promise,
-      asyncContext: hooks.captureAsyncContext?.(),
       onFulfilled:
         onFulfilled !== undefined && hooks.isCallable(onFulfilled)
           ? onFulfilled
@@ -300,10 +311,16 @@ export function performDerivedPromiseThen<Value>(
         onRejected !== undefined && hooks.isCallable(onRejected)
           ? onRejected
           : undefined,
-      internalFulfilled: undefined,
-      internalRejected: undefined,
       derived,
-      capability: undefined,
+      cold:
+        asyncContext === undefined
+          ? undefined
+          : {
+              asyncContext,
+              internalFulfilled: undefined,
+              internalRejected: undefined,
+              capability: undefined,
+            },
       next: undefined,
     },
     hooks,
@@ -321,13 +338,15 @@ export function performInternalPromiseThen<Value>(
   addReaction<Value>(
     {
       source: promise,
-      asyncContext: hooks.captureAsyncContext?.(),
       onFulfilled: undefined,
       onRejected: undefined,
-      internalFulfilled: onFulfilled,
-      internalRejected: onRejected,
       derived: undefined,
-      capability: undefined,
+      cold: {
+        asyncContext: hooks.captureAsyncContext?.(),
+        internalFulfilled: onFulfilled,
+        internalRejected: onRejected,
+        capability: undefined,
+      },
       next: undefined,
     },
     hooks,
@@ -392,15 +411,16 @@ function enqueueReaction<Value>(
     reaction.source.state === "fulfilled"
       ? reaction.onFulfilled
       : reaction.onRejected;
+  const asyncContext = reaction.cold?.asyncContext;
   const enqueueDirect = hooks.enqueueReaction;
   if (enqueueDirect !== undefined) {
-    enqueueDirect(reaction, handler, reaction.asyncContext);
+    enqueueDirect(reaction, handler, asyncContext);
     return;
   }
   hooks.enqueue(
     (): void => runPromiseReactionJob<Value>(reaction, hooks),
     handler,
-    reaction.asyncContext,
+    asyncContext,
   );
 }
 /** NewPromiseReactionJob's steps for a reaction whose source has settled. */
@@ -429,12 +449,15 @@ function runReaction<Value>(
     const promise = reaction.source;
     const value = promise.result;
     const fulfilled = promise.state === "fulfilled";
-    const internalHandler = fulfilled
-      ? reaction.internalFulfilled
-      : reaction.internalRejected;
-    if (internalHandler !== undefined) {
-      internalHandler(value);
-      return;
+    const cold = reaction.cold;
+    if (cold !== undefined) {
+      const internalHandler = fulfilled
+        ? cold.internalFulfilled
+        : cold.internalRejected;
+      if (internalHandler !== undefined) {
+        internalHandler(value);
+        return;
+      }
     }
     const handler = fulfilled ? reaction.onFulfilled : reaction.onRejected;
     if (handler === undefined) {
@@ -537,7 +560,7 @@ function completeReaction<Value>(
     } else rejectOwnedPromise<Value>(derived, value, hooks);
     return;
   }
-  const capability = reaction.capability;
+  const capability = reaction.cold?.capability;
   if (capability === undefined) {
     if (!normal) throw "PROMISE_INTERNAL_REACTION_INVARIANT";
   } else if (normal) capability.resolve(value);
