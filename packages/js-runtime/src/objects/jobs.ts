@@ -139,6 +139,8 @@ export interface ScriptJobQueue {
   fastScriptOrModule: unknown;
   fastJobArg: ((value: unknown) => void) | undefined;
   fastArg: unknown;
+  fastRunReaction: ((reaction: PromiseReaction<unknown>) => void) | undefined;
+  fastReaction: PromiseReaction<unknown> | undefined;
 }
 export interface AsyncHookDispatcher {
   readonly init: (
@@ -326,6 +328,8 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
       fastScriptOrModule: undefined,
       fastJobArg: undefined,
       fastArg: undefined,
+      fastRunReaction: undefined,
+      fastReaction: undefined,
     },
   };
 }
@@ -667,12 +671,13 @@ function flushFastJob(queue: ScriptJobQueue): void {
   queue.fastHasJob = false;
   const asyncContext = queue.fastAsyncContext;
   if (asyncContext === undefined) return;
+  const fastReact = queue.fastReaction;
   const node: QueuedScriptJob = {
     job: undefined,
-    jobArg: queue.fastJobArg,
-    arg: queue.fastArg,
-    runReaction: undefined,
-    reaction: undefined,
+    jobArg: fastReact === undefined ? queue.fastJobArg : undefined,
+    arg: fastReact === undefined ? queue.fastArg : undefined,
+    runReaction: fastReact !== undefined ? queue.fastRunReaction : undefined,
+    reaction: fastReact,
     asyncContext,
     execution: undefined,
     directRealm: queue.fastRealm,
@@ -681,6 +686,7 @@ function flushFastJob(queue: ScriptJobQueue): void {
     next: undefined,
   };
   queue.fastArg = undefined;
+  queue.fastReaction = undefined;
   const tail = queue.tail;
   if (tail === undefined) queue.head = node;
   else tail.next = node;
@@ -783,6 +789,7 @@ export function enqueueScriptJobDirectArg(
     queue.fastHasJob = true;
     if (queue.fastJobArg !== jobArg) queue.fastJobArg = jobArg;
     queue.fastArg = arg;
+    queue.fastReaction = undefined;
     queue.size++;
     return;
   }
@@ -810,8 +817,26 @@ export function enqueueScriptReaction(
   asyncContext: AsyncContextSnapshot,
 ): void {
   const active = agent.activeContext;
+  const queue = agent.jobs;
+  if (
+    realm !== undefined &&
+    queue.fastActive &&
+    !queue.fastHasJob &&
+    queue.head === undefined &&
+    realm === queue.fastRealm &&
+    asyncContext === queue.fastAsyncContext &&
+    active === queue.fastContext
+  ) {
+    queue.fastHasJob = true;
+    if (queue.fastRunReaction !== runReaction)
+      queue.fastRunReaction = runReaction;
+    queue.fastReaction = reaction;
+    queue.fastArg = undefined;
+    queue.size++;
+    return;
+  }
   allocScriptJobNode(
-    agent.jobs,
+    queue,
     undefined,
     undefined,
     undefined,
@@ -925,10 +950,17 @@ export function drainScriptJobs(
             if (queue.fastHasJob) {
               queue.fastHasJob = false;
               queue.size--;
-              const nextFn = queue.fastJobArg;
-              const nextA = queue.fastArg;
-              queue.fastArg = undefined;
-              if (nextFn !== undefined) nextFn(nextA);
+              const nextReact = queue.fastReaction;
+              if (nextReact !== undefined) {
+                const nextRunReact = queue.fastRunReaction;
+                queue.fastReaction = undefined;
+                if (nextRunReact !== undefined) nextRunReact(nextReact);
+              } else {
+                const nextFn = queue.fastJobArg;
+                const nextA = queue.fastArg;
+                queue.fastArg = undefined;
+                if (nextFn !== undefined) nextFn(nextA);
+              }
               count++;
               continue;
             }
@@ -977,6 +1009,8 @@ export function drainScriptJobs(
           queue.fastActive = false;
           queue.fastJobArg = undefined;
           queue.fastArg = undefined;
+          queue.fastRunReaction = undefined;
+          queue.fastReaction = undefined;
           queue.fastRealm = undefined;
           queue.fastContext = undefined;
           queue.fastAsyncContext = undefined;
