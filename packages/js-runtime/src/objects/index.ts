@@ -609,6 +609,7 @@ export { awaitScriptValue } from "./await.ts";
 export type { PromiseRecord } from "../promises/index.ts";
 export {
   newPromiseCapability,
+  isCleanPromiseIntrinsic,
   type ScriptPromiseCapability,
 } from "./promise-capability.ts";
 export { installPromiseIntrinsics } from "./promise-intrinsics.ts";

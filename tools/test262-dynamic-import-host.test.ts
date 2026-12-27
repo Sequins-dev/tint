@@ -727,6 +727,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "createSourceAsyncCellFunction",
     "resolveDirectAsyncResult",
     "rejectDirectAsyncError",
+    "isCleanPromiseIntrinsic",
     "constructRegisterObjectValue",
   ];
   const old = {
@@ -800,7 +801,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // classes add createLiteralObject0; typed-array loop-hoisted view fast paths
   // add scriptFastFloat64View, scriptFastUint8View and scriptFastInt32View;
   // scalar-replaced receivers add warmConstructedMethod.
-  assert.equal(current.values.length, 248);
+  assert.equal(current.values.length, 249);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

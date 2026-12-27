@@ -266,6 +266,7 @@ export interface ErrorRealm {
   arrayConstructor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   readonly promisePrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   promiseConstructor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  promiseResolve: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   readonly agent: ScriptAgent;
   readonly executionContext: ObjectExecutionContext<unknown>;
   cachedAnonymousContextKey: ScriptExecutionContext | undefined;
@@ -730,6 +731,7 @@ export function createErrorRealm(
     arrayConstructor: undefined,
     promisePrototype: createObject<ScriptPropertyKey, unknown>(objectPrototype),
     promiseConstructor: undefined,
+    promiseResolve: undefined,
     agent,
     executionContext,
     cachedAnonymousContextKey: undefined,

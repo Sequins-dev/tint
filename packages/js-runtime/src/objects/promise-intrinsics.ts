@@ -564,24 +564,39 @@ export function installPromiseIntrinsics(
     capability.reject(reason);
     return capability.promise;
   }
-  builtinProperty(
-    constructor,
+  const resolveMethod = builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
     "resolve",
-    builtinRegisterFunction(
-      realm.functionPrototype,
-      realm,
-      "resolve",
-      1,
-      (receiver, args): unknown =>
-        promiseResolve(receiver, args[0], realm, hooks),
-      (callee, receiver, newTarget, count, first, second): unknown =>
-        promiseResolve(receiver, count > 0 ? first : undefined, realm, hooks),
-      hooks,
-    ),
-    true,
-    true,
+    1,
+    (receiver, args): unknown =>
+      promiseResolve(receiver, args[0], realm, hooks),
+    (callee, receiver, newTarget, count, first, second): unknown => {
+      const val = count > 0 ? first : undefined;
+      if (
+        receiver === constructor &&
+        !realm.agent.asyncHooksActive &&
+        (val === undefined ||
+          val === null ||
+          typeof val === "number" ||
+          typeof val === "string" ||
+          typeof val === "boolean")
+      ) {
+        const shape = realm.promiseObjectShape;
+        if (shape !== undefined) {
+          return createShapedPromiseObject(
+            realm.promisePrototype,
+            shape,
+            createFulfilledPromiseRecord<unknown>(undefined, val),
+          );
+        }
+      }
+      return promiseResolve(receiver, val, realm, hooks);
+    },
     hooks,
   );
+  realm.promiseResolve = resolveMethod;
+  builtinProperty(constructor, "resolve", resolveMethod, true, true, hooks);
   builtinProperty(
     constructor,
     "reject",
