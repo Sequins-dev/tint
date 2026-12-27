@@ -28,7 +28,7 @@ const maxRounds = 4;
  * slot (`a && b` results, inlined boolean returns, class method override
  * guards) to the branch using it. It cannot throw or write memory, so
  * executing a copy elsewhere, or skipping its loads, is unobservable. */
-function thinBlock(block: Block): boolean {
+function thinBlock(block: Block, allowGeneralValue: boolean = false): boolean {
   if (block.exception !== undefined) return false;
   if (block.instructions.length > maxThinInstructions) return false;
   const loaded = new Set<number>(),
@@ -39,6 +39,13 @@ function thinBlock(block: Block): boolean {
       loaded.add(op.id);
       pure.add(op.id);
     } else if (op.kind === "constant") pure.add(op.id);
+    else if (
+      allowGeneralValue &&
+      op.kind === "general-value" &&
+      op.type === "boolean" &&
+      loaded.has(op.value)
+    )
+      pure.add(op.id);
     else if (
       op.kind === "binary" &&
       (op.operator === "===" || op.operator === "!==") &&
@@ -202,17 +209,52 @@ export function threadBranches(
         if (
           target.id === block.id ||
           branch.kind !== "branch" ||
-          !thinBlock(target)
+          !thinBlock(target, true)
         )
           continue;
         const renamed = new Map<number, number>(),
-          instructions: Instruction[] = block.instructions.slice();
+          instructions: Instruction[] = block.instructions.slice(),
+          // Track slots whose last write in `block` stored `general-wrap(bool)`
+          // so a cloned `load` + `general-value type=boolean` resolves directly
+          // to `bool` (exposing comparisons like `k < 100` to `bounds.ts`).
+          wrappedBool = new Map<number, number>(),
+          boolValues = new Set<number>(),
+          wrapOf = new Map<number, number>();
+        for (const bop of block.instructions) {
+          if (bop === undefined) continue;
+          if (
+            (bop.kind === "binary" &&
+              (bop.operator === "<" ||
+                bop.operator === "<=" ||
+                bop.operator === ">" ||
+                bop.operator === ">=" ||
+                bop.operator === "===" ||
+                bop.operator === "!==" ||
+                bop.operator === "==" ||
+                bop.operator === "!=")) ||
+            (bop.kind === "unary" &&
+              (bop.operator === "!" || bop.operator === "truthy")) ||
+            bop.kind === "general-is" ||
+            (bop.kind === "constant" && typeof bop.value === "boolean") ||
+            (bop.kind === "load" && fn.slots[bop.slot] === "boolean")
+          )
+            boolValues.add(bop.id);
+          else if (bop.kind === "general-wrap" && boolValues.has(bop.value))
+            wrapOf.set(bop.id, bop.value);
+          else if (bop.kind === "store") {
+            const inner = wrapOf.get(bop.value);
+            if (inner !== undefined) wrappedBool.set(bop.slot, inner);
+            else wrappedBool.delete(bop.slot);
+          }
+        }
+        const targetLoadedSlot = new Map<number, number>();
         for (const op of target.instructions) {
           if (op === undefined) throw "branch threading instruction invariant";
           visited++;
           if (op.kind === "load") {
             const id = nextId++;
             renamed.set(op.id, id);
+            targetLoadedSlot.set(op.id, op.slot);
             instructions.push({
               kind: "load",
               id,
@@ -246,7 +288,24 @@ export function threadBranches(
             const id = nextId++;
             renamed.set(op.id, id);
             instructions.push({ ...op, id, operand });
+          } else if (op.kind === "general-value") {
+            const srcSlot = targetLoadedSlot.get(op.value);
+            const unwrapped =
+              op.type === "boolean" && srcSlot !== undefined
+                ? wrappedBool.get(srcSlot)
+                : undefined;
+            if (unwrapped !== undefined) {
+              renamed.set(op.id, unwrapped);
+              continue;
+            }
+            const value = renamed.get(op.value);
+            if (value === undefined)
+              throw "branch threading general-value invariant";
+            const id = nextId++;
+            renamed.set(op.id, id);
+            instructions.push({ ...op, id, value });
           } else if (op.kind === "store") {
+            wrappedBool.delete(op.slot);
             const value = renamed.get(op.value);
             if (value === undefined) throw "branch threading copy invariant";
             instructions.push({

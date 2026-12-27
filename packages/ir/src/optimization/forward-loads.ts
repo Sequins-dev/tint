@@ -716,3 +716,223 @@ export function forwardLocalLoads(
     forwarded,
   };
 }
+
+interface CseBlockExpr {
+  readonly at: number;
+  readonly id: number;
+  readonly key: string;
+  readonly slotA: number;
+  readonly slotB: number;
+}
+
+/** Eliminates duplicate pure binary numeric operations (`*`, `+`, `-`, `/`)
+ * across short single-predecessor block chains (e.g., `x*x` and `y*y`
+ * computed in a loop condition block and repeated in the loop body) by
+ * carrying the dominating result in a fresh `number` slot. */
+export function cseDominatedBinary(
+  fn: FunctionIR,
+  budget: number,
+): ForwardedLoads | undefined {
+  const count = fn.blocks.length;
+  if (count < 2) return { fn, visited: count, forwarded: 0 };
+  let visited = count;
+  if (visited > budget) return undefined;
+  const predCount = new Int32Array(count);
+  const solePred = new Int32Array(count);
+  solePred.fill(-1);
+  for (let i = 0; i < count; i++) {
+    const blk = fn.blocks[i];
+    if (blk === undefined || blk.id !== i) return { fn, visited, forwarded: 0 };
+    if (blk.exception !== undefined) {
+      const target = blk.exception.target;
+      if (target >= 0 && target < count) predCount[target] = 2;
+    }
+    for (const succ of blockSuccessors(blk)) {
+      if (succ !== undefined && succ >= 0 && succ < count) {
+        predCount[succ] = (predCount[succ] ?? 0) + 1;
+        solePred[succ] = i;
+      }
+    }
+  }
+  predCount[fn.entry] = 2;
+
+  const isPureArith = (op: string): boolean =>
+    op === "*" || op === "+" || op === "-" || op === "/";
+  const exprKey = (op: string, a: number, b: number): string =>
+    op === "*" || op === "+"
+      ? op + ":" + String(Math.min(a, b)) + ":" + String(Math.max(a, b))
+      : op + ":" + String(a) + ":" + String(b);
+
+  // Extract pure binary arithmetic ops on unmodified number-slot loads per block.
+  const extractExprs = (
+    blk: Block,
+  ): { readonly exprs: CseBlockExpr[]; readonly written: Set<number> } => {
+    const exprs: CseBlockExpr[] = [];
+    const written = new Set<number>();
+    const loadSlot = new Map<number, number>();
+    const loadValid = new Map<number, boolean>();
+    for (let at = 0; at < blk.instructions.length; at++) {
+      const op = blk.instructions[at];
+      if (op === undefined) continue;
+      if (op.kind === "load") {
+        if (fn.slots[op.slot] === "number") {
+          loadSlot.set(op.id, op.slot);
+          loadValid.set(op.id, !written.has(op.slot));
+        }
+      } else if (op.kind === "store") {
+        written.add(op.slot);
+        // Any earlier load of this slot is no longer valid after this store.
+        for (const [id, slot] of loadSlot)
+          if (slot === op.slot) loadValid.set(id, false);
+      } else if (op.kind === "binary" && isPureArith(op.operator)) {
+        const sA = loadSlot.get(op.left),
+          sB = loadSlot.get(op.right);
+        if (
+          sA !== undefined &&
+          sB !== undefined &&
+          loadValid.get(op.left) === true &&
+          loadValid.get(op.right) === true &&
+          !written.has(sA) &&
+          !written.has(sB)
+        ) {
+          exprs.push({
+            at,
+            id: op.id,
+            key: exprKey(op.operator, sA, sB),
+            slotA: sA,
+            slotB: sB,
+          });
+        }
+      }
+    }
+    return { exprs, written };
+  };
+
+  // Map from "ancId:ancAt" -> allocated cseSlot, and per-block rewrites.
+  const cseSlots = new Map<string, number>();
+  const ancInserts = new Map<number, Map<number, number>>();
+  const blockReplaces = new Map<number, Map<number, number>>();
+  const slots: ScalarType[] = fn.slots.slice();
+  const cachedInfo = new Map<
+    number,
+    { readonly exprs: CseBlockExpr[]; readonly written: Set<number> }
+  >();
+  const getInfo = (
+    id: number,
+  ): { readonly exprs: CseBlockExpr[]; readonly written: Set<number> } => {
+    let info = cachedInfo.get(id);
+    if (info === undefined) {
+      const blk = fn.blocks[id];
+      if (blk === undefined) throw "cse block invariant";
+      visited += blk.instructions.length;
+      info = extractExprs(blk);
+      cachedInfo.set(id, info);
+    }
+    return info;
+  };
+
+  let forwarded = 0;
+  for (let bId = 0; bId < count; bId++) {
+    if ((predCount[bId] ?? 0) !== 1) continue;
+    const bBlk = fn.blocks[bId];
+    if (bBlk === undefined || bBlk.exception !== undefined) continue;
+    const bInfo = getInfo(bId);
+    if (visited > budget) return undefined;
+    if (bInfo.exprs.length === 0) continue;
+
+    // Walk up to 3 single-predecessor hops.
+    const writtenBetween = new Set<number>();
+    let cur = solePred[bId] ?? -1;
+    for (let hop = 0; hop < 3 && cur >= 0 && cur !== bId; hop++) {
+      const ancBlk = fn.blocks[cur];
+      if (ancBlk === undefined || ancBlk.exception !== undefined) break;
+      const ancInfo = getInfo(cur);
+      if (visited > budget) return undefined;
+
+      for (const bExpr of bInfo.exprs) {
+        if (
+          writtenBetween.has(bExpr.slotA) ||
+          writtenBetween.has(bExpr.slotB) ||
+          ancInfo.written.has(bExpr.slotA) ||
+          ancInfo.written.has(bExpr.slotB)
+        )
+          continue;
+        const existingReplace = blockReplaces.get(bId);
+        if (existingReplace !== undefined && existingReplace.has(bExpr.at))
+          continue;
+        for (const aExpr of ancInfo.exprs) {
+          if (aExpr.key !== bExpr.key) continue;
+          const tag = String(cur) + ":" + String(aExpr.at);
+          let slot = cseSlots.get(tag);
+          if (slot === undefined) {
+            slot = slots.length;
+            slots.push("number");
+            cseSlots.set(tag, slot);
+            let insMap = ancInserts.get(cur);
+            if (insMap === undefined) {
+              insMap = new Map<number, number>();
+              ancInserts.set(cur, insMap);
+            }
+            insMap.set(aExpr.at, slot);
+          }
+          let repMap = blockReplaces.get(bId);
+          if (repMap === undefined) {
+            repMap = new Map<number, number>();
+            blockReplaces.set(bId, repMap);
+          }
+          repMap.set(bExpr.at, slot);
+          forwarded++;
+          break;
+        }
+      }
+
+      for (const s of ancInfo.written) writtenBetween.add(s);
+      if ((predCount[cur] ?? 0) !== 1) break;
+      cur = solePred[cur] ?? -1;
+    }
+  }
+
+  if (forwarded === 0) return { fn, visited, forwarded: 0 };
+  const blocks: Block[] = [];
+  for (let i = 0; i < count; i++) {
+    const blk = fn.blocks[i];
+    if (blk === undefined) throw "cse block invariant";
+    const insMap = ancInserts.get(i);
+    const repMap = blockReplaces.get(i);
+    if (insMap === undefined && repMap === undefined) {
+      blocks.push(blk);
+      continue;
+    }
+    const instructions: Instruction[] = [];
+    for (let at = 0; at < blk.instructions.length; at++) {
+      const op = blk.instructions[at];
+      if (op === undefined) continue;
+      const repSlot = repMap?.get(at);
+      if (repSlot !== undefined && op.kind === "binary") {
+        instructions.push({
+          kind: "load",
+          id: op.id,
+          slot: repSlot,
+          start: op.start,
+          end: op.end,
+          ...(op.inline === undefined ? {} : { inline: op.inline }),
+        });
+      } else {
+        instructions.push(op);
+      }
+      const insSlot = insMap?.get(at);
+      if (insSlot !== undefined && op.kind === "binary") {
+        instructions.push({
+          kind: "store",
+          slot: insSlot,
+          value: op.id,
+          start: op.start,
+          end: op.end,
+          ...(op.inline === undefined ? {} : { inline: op.inline }),
+        });
+      }
+    }
+    blocks.push({ ...blk, instructions });
+  }
+  return { fn: { ...fn, slots, blocks }, visited, forwarded };
+}

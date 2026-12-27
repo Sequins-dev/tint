@@ -30,7 +30,7 @@ export { alwaysInitializedCells, proveCellStates } from "./cell-states.ts";
 import { foldSSAConstants } from "./ssa.ts";
 export { foldSSAConstants } from "./ssa.ts";
 import { unary, binary, type Constant } from "./constants.ts";
-import { forwardLocalLoads } from "./forward-loads.ts";
+import { cseDominatedBinary, forwardLocalLoads } from "./forward-loads.ts";
 import { propagateSlotCopies } from "./slot-copies.ts";
 import { cacheListVectors } from "./list-vectors.ts";
 export { cacheListVectors } from "./list-vectors.ts";
@@ -1011,11 +1011,16 @@ export function runFinalLocalBatch(
 
   const r1 = boundCountedLoops(current, budget - spent);
   if (r1 === undefined) return undefined;
-  spent += r1.visited;
-  const v1 = r1.visited,
-    w1 = r1.bounded;
-  if (w1 > 0 && r1.fn !== current) {
-    current = r1.fn;
+  const r1Cse = cseDominatedBinary(
+    r1.fn,
+    Math.max(1, budget - spent - r1.visited),
+  );
+  if (r1Cse === undefined) return undefined;
+  const v1 = r1.visited + r1Cse.visited,
+    w1 = r1.bounded + r1Cse.forwarded;
+  spent += v1;
+  if (w1 > 0 && r1Cse.fn !== current) {
+    current = r1Cse.fn;
     changed = true;
     boundChanged = true;
   }
@@ -3910,14 +3915,18 @@ export function optimizeModuleVersion(
     boundChanges,
     (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
       const result = boundCountedLoops(fn, budget, remarks);
-      return result === undefined
-        ? undefined
-        : {
-            fn: result.fn,
-            visited: result.visited,
-            rewritten: result.bounded,
-            refused: false,
-          };
+      if (result === undefined) return undefined;
+      const cse = cseDominatedBinary(
+        result.fn,
+        Math.max(1, budget - result.visited),
+      );
+      if (cse === undefined) return undefined;
+      return {
+        fn: cse.fn,
+        visited: result.visited + cse.visited,
+        rewritten: result.bounded + cse.forwarded,
+        refused: false,
+      };
     },
   );
   // An exhausted bound pass reports the work it completed.

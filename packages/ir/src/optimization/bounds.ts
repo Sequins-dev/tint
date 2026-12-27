@@ -2027,12 +2027,66 @@ export function selectArrayAccesses(
         } else if (isComparisonOperator(op.operator)) {
           const leftId = replaced.get(op.left) ?? op.left,
             rightId = replaced.get(op.right) ?? op.right;
-          const outcome = decide(
+          let outcome = decide(
             leftId === op.left && rightId === op.right
               ? op
               : { ...op, left: leftId, right: rightId },
             values,
           );
+          // `(c / x) === -Infinity` (the `-0` test emitted by counted-loops)
+          // is always false when `c > 0` is finite and `x` is a proven
+          // non-negative-zero integer (finite, never -0).
+          if (
+            outcome === undefined &&
+            (op.operator === "===" || op.operator === "!==")
+          ) {
+            let negInfSide = -1;
+            for (let k = instructions.length - 1; k >= 0; k--) {
+              const prev = instructions[k];
+              if (
+                prev !== undefined &&
+                prev.kind === "constant" &&
+                prev.value === -Infinity
+              ) {
+                if (prev.id === rightId) {
+                  negInfSide = leftId;
+                  break;
+                }
+                if (prev.id === leftId) {
+                  negInfSide = rightId;
+                  break;
+                }
+              }
+            }
+            if (negInfSide >= 0) {
+              for (let k = instructions.length - 1; k >= 0; k--) {
+                const prev = instructions[k];
+                if (
+                  prev !== undefined &&
+                  prev.kind === "binary" &&
+                  prev.id === negInfSide &&
+                  prev.operator === "/"
+                ) {
+                  const num = constantOf(values.get(prev.left)),
+                    den = values.get(prev.right);
+                  if (
+                    num !== undefined &&
+                    num > 0 &&
+                    Number.isFinite(num) &&
+                    den !== undefined &&
+                    den.integer &&
+                    !den.negativeZero
+                  ) {
+                    outcome = op.operator === "!==";
+                    // Remove the dead division if this comparison was its sole use.
+                    if ((uses.get(prev.id) ?? 0) === 1)
+                      instructions.splice(k, 1);
+                  }
+                  break;
+                }
+              }
+            }
+          }
           if (outcome !== undefined) {
             instructions.push({
               kind: "constant",
