@@ -2472,12 +2472,65 @@ function tryDispatchEmit(
   if (typeof name !== "string" || name === "error") return -1;
   const receiverObj = viewObjectValue(receiver, global);
   if (receiverObj === undefined) return -1;
-  const slot = lookupEmitSlot(global, hooks, receiverObj, name);
+  let slot: unknown = emitFallbackSentinel;
+  const rShape = receiverObj.internalShape;
+  if (
+    rShape !== undefined &&
+    rShape === lastEmitterShape &&
+    lastEmitterSlot === 0 &&
+    ((receiverObj.internalFlags >>> 9) & 15) < 8
+  ) {
+    const stateObj = viewObjectValue(receiverObj.internalValue0, global);
+    if (
+      stateObj !== undefined &&
+      stateObj.internalShape === lastStateShape &&
+      lastStateDirect &&
+      ((stateObj.internalFlags >>> 9) & 15) === 0
+    ) {
+      if (
+        stateObj.internalValue0 === receiverObj &&
+        stateObj.internalValue7 !== true
+      ) {
+        if (stateObj.internalValue2 === name) {
+          slot = stateObj.internalValue3;
+        } else {
+          const listenersObj = viewObjectValue(stateObj.internalValue1, global);
+          const mapData =
+            listenersObj === undefined
+              ? undefined
+              : exoticSlots(listenersObj).internalMapData;
+          if (mapData !== undefined) {
+            slot = mapData.size === 0 ? undefined : scriptMapGet(mapData, name);
+          }
+        }
+      }
+    } else {
+      slot = lookupEmitSlot(global, hooks, receiverObj, name);
+    }
+  } else {
+    slot = lookupEmitSlot(global, hooks, receiverObj, name);
+  }
   if (slot === undefined) return 0;
   if (slot === emitFallbackSentinel) return -1;
   const slotObj = viewObjectValue(slot, global);
   if (slotObj === undefined) return -1;
+  const runScript = realm.agent.invokeScriptEntry;
+  const active = realm.agent.activeContext;
   if (isCallableObject<ScriptPropertyKey, unknown>(slotObj)) {
+    const reg = slotObj.internalRegisterCall;
+    const scriptInvoke = reg === undefined ? undefined : reg.scriptInvoke;
+    if (
+      reg !== undefined &&
+      scriptInvoke !== undefined &&
+      runScript !== undefined &&
+      (slotObj.internalRareSlots?.internalExecutionContext === undefined ||
+        (active !== undefined &&
+          active.realm === reg.context.realm &&
+          active.scriptOrModule === reg.context.scriptOrModule))
+    ) {
+      runScript(scriptInvoke, slotObj, receiver, payloadCount, a0, a1);
+      return 1;
+    }
     invokeEmitListenerFast(realm, payloadCount, slotObj, receiver, a0, a1);
     return 1;
   }
@@ -2496,10 +2549,25 @@ function tryDispatchEmit(
       const entry = readGeneralSlot(tags, refs, numbers, i);
       if (entry === undefined) continue;
       const entryObj = viewObjectValue(entry, global);
-      if (entryObj !== undefined)
+      if (entryObj !== undefined) {
+        const reg = entryObj.internalRegisterCall;
+        const scriptInvoke = reg === undefined ? undefined : reg.scriptInvoke;
+        if (
+          reg !== undefined &&
+          scriptInvoke !== undefined &&
+          runScript !== undefined &&
+          (entryObj.internalRareSlots?.internalExecutionContext === undefined ||
+            (active !== undefined &&
+              active.realm === reg.context.realm &&
+              active.scriptOrModule === reg.context.scriptOrModule))
+        ) {
+          runScript(scriptInvoke, entryObj, receiver, payloadCount, a0, a1);
+          continue;
+        }
         invokeEmitListenerFast(realm, payloadCount, entryObj, receiver, a0, a1);
-      else
+      } else {
         callRegisterObjectValue(realm, payloadCount, entry, receiver, a0, a1);
+      }
     }
     return 1;
   }
