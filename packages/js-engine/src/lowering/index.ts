@@ -4205,6 +4205,7 @@ function lowerScriptEntry(
   let usesUnaryFallback = false;
   let usesRegExpLiterals = false;
   let usesDirectAsync = false;
+  let usesRegisterConstruct = false;
   let usesLooseEqualityFallback = false;
   let usesPrimitiveContracts = false;
   const hoistedSchemas = new Map<string, string>();
@@ -8080,19 +8081,34 @@ function lowerScriptEntry(
     const { entry, accepts } = scriptEntryGuard(target, true, span);
     const result = uninitializedGeneralTemporary(span);
     const general = statements.length;
+    if (actuals.length <= 2) usesRegisterConstruct = true;
+    const fallbackValue: Expression =
+      actuals.length <= 2
+        ? runtimeCall(
+            "constructRegisterObjectValue",
+            [
+              id("$errors", span),
+              scalarNumber(actuals.length, span),
+              target,
+              actuals[0] ?? id("undefined", span),
+              actuals[1] ?? id("undefined", span),
+            ],
+            span,
+          )
+        : checkedRuntimeValue(
+            "constructObjectValue",
+            [
+              target,
+              { ...at(span), kind: "array", elements: actuals },
+              member(id("$global"), "object", span),
+            ],
+            span,
+          );
     expression({
       ...at(span),
       kind: "assignment",
       target: result,
-      value: checkedRuntimeValue(
-        "constructObjectValue",
-        [
-          target,
-          { ...at(span), kind: "array", elements: actuals },
-          member(id("$global"), "object", span),
-        ],
-        span,
-      ),
+      value: fallbackValue,
     });
     const alternate: BlockStatement = {
       ...at(span),
@@ -16612,23 +16628,26 @@ function lowerScriptEntry(
           arguments: bridgeArguments,
         },
       };
+      const ignoresSecondArg =
+        arrow &&
+        parameters.length <= 1 &&
+        !parameters.some((p) => p !== undefined && p.rest);
+      const nativeArgs: Expression[] = [
+        bridge,
+        nativeBody,
+        { ...at(span), kind: "boolean", value: tailEnabled },
+        constructible,
+        id("$errors"),
+        member(id("$global"), "hooks", span),
+        nativeName,
+        scalarNumber(length, span),
+        homeObject ?? id("undefined"),
+        callerPolicy,
+      ];
+      if (ignoresSecondArg)
+        nativeArgs.push({ ...at(span), kind: "boolean", value: true });
       let createdNative = retainSource(
-        runtimeCall(
-          "createNativeSourceFunction",
-          [
-            bridge,
-            nativeBody,
-            { ...at(span), kind: "boolean", value: tailEnabled },
-            constructible,
-            id("$errors"),
-            member(id("$global"), "hooks", span),
-            nativeName,
-            scalarNumber(length, span),
-            homeObject ?? id("undefined"),
-            callerPolicy,
-          ],
-          span,
-        ),
+        runtimeCall("createNativeSourceFunction", nativeArgs, span),
         retainedSpan,
       );
       if (
@@ -23073,6 +23092,7 @@ function lowerScriptEntry(
     globalChainInitializers.length !== 0,
     entryKind !== "module" || usesRegExpLiterals,
     usesDirectAsync,
+    usesRegisterConstruct,
   );
   const imports: ImportDeclaration[] = [];
   for (const imp of runtimeImports) if (imp !== undefined) imports.push(imp);

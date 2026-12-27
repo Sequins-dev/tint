@@ -166,69 +166,93 @@ export function installPromiseIntrinsics(
       return undefined;
     },
   };
+  function constructPromise(
+    executor: unknown,
+    newTarget: unknown,
+  ): OrdinaryObject<ScriptPropertyKey, unknown> {
+    const executorObj = viewObjectValue(executor, realm.objectPrototype);
+    if (!isCallableObject<ScriptPropertyKey, unknown>(executorObj))
+      return typeError();
+    const prototype =
+      newTarget === constructor
+        ? realm.promisePrototype
+        : constructorPrototype(newTarget, "promise", realm, hooks);
+    const promise = createPromiseObject(prototype, realm);
+    const record = promiseData(promise);
+    if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
+    initializePromise<unknown>(record, protocol);
+    const resolve = createBuiltinWithRegisterEntry(
+      realm,
+      "",
+      1,
+      delegatedResolveCall,
+      resolveRegisterEntry,
+      hooks,
+    );
+    const resolveRare = resolve.internalRareSlots;
+    if (resolveRare !== undefined) resolveRare.internalResolveTarget = record;
+    const execReg = executorObj?.internalRegisterCall;
+    let reject: unknown = undefined;
+    if (execReg === undefined || execReg.ignoresSecondArg !== true) {
+      const rejectFn = createBuiltinWithRegisterEntry(
+        realm,
+        "",
+        1,
+        delegatedResolveCall,
+        rejectRegisterEntry,
+        hooks,
+      );
+      const rejectRare = rejectFn.internalRareSlots;
+      if (rejectRare !== undefined) rejectRare.internalResolveTarget = record;
+      reject = rejectFn;
+    }
+    try {
+      const scriptInvoke = execReg?.scriptInvoke;
+      const runScript = realm.agent.invokeScriptEntry;
+      const active = realm.agent.activeContext;
+      if (
+        execReg !== undefined &&
+        scriptInvoke !== undefined &&
+        runScript !== undefined &&
+        active !== undefined &&
+        active.realm === execReg.context.realm &&
+        active.scriptOrModule === execReg.context.scriptOrModule
+      ) {
+        runScript(scriptInvoke, executor, undefined, 2, resolve, reject);
+      } else {
+        callRegisterObjectValue(realm, 2, executor, undefined, resolve, reject);
+      }
+    } catch (error) {
+      if (!record.resolved) {
+        record.resolved = true;
+        rejectPromiseDirect<unknown>(
+          record,
+          rejectEngineAbort(realm, error),
+          protocol,
+        );
+      }
+    }
+    return promise;
+  }
   const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =
     createConstructorObject<ScriptPropertyKey, unknown>(
       realm.functionPrototype,
       (receiver, args): unknown => typeError(),
-      (args, newTarget): unknown => {
-        const executor = args[0];
-        if (
-          !isCallableObject<ScriptPropertyKey, unknown>(
-            viewObjectValue(executor, realm.objectPrototype),
-          )
-        )
-          return typeError();
-        const prototype =
-          newTarget === constructor
-            ? realm.promisePrototype
-            : constructorPrototype(newTarget, "promise", realm, hooks);
-        const promise = createPromiseObject(prototype, realm);
-        const record = promiseData(promise);
-        if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
-        initializePromise<unknown>(record, protocol);
-        const resolve = createBuiltinWithRegisterEntry(
-          realm,
-          "",
-          1,
-          delegatedResolveCall,
-          resolveRegisterEntry,
-          hooks,
-        );
-        const resolveRare = resolve.internalRareSlots;
-        if (resolveRare !== undefined)
-          resolveRare.internalResolveTarget = record;
-        const reject = createBuiltinWithRegisterEntry(
-          realm,
-          "",
-          1,
-          delegatedResolveCall,
-          rejectRegisterEntry,
-          hooks,
-        );
-        const rejectRare = reject.internalRareSlots;
-        if (rejectRare !== undefined) rejectRare.internalResolveTarget = record;
-        try {
-          callRegisterObjectValue(
-            realm,
-            2,
-            executor,
-            undefined,
-            resolve,
-            reject,
-          );
-        } catch (error) {
-          if (!record.resolved) {
-            record.resolved = true;
-            rejectPromiseDirect<unknown>(
-              record,
-              rejectEngineAbort(realm, error),
-              protocol,
-            );
-          }
-        }
-        return promise;
-      },
+      (args, newTarget): unknown => constructPromise(args[0], newTarget),
     );
+  constructor.internalRegisterCall = {
+    context: builtinExecutionContext(realm),
+    traceName: "Promise",
+    callerPolicy: "opaque",
+    constructible: true,
+    forwardingTag: 0,
+    keepsCallerScript: true,
+    invoke: undefined,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+    constructInvoke: (_callee, newTarget, count, first): unknown =>
+      constructPromise(count > 0 ? first : undefined, newTarget),
+  };
   realm.promiseConstructor = constructor;
   builtinFunctionMetadata(constructor, "Promise", 1, hooks);
   builtinProperty(

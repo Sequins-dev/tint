@@ -2078,6 +2078,42 @@ export function callRegisterObjectValue(
   return result.value;
 }
 
+/** Positional `new` sites (0–2 arguments) dispatch directly to a builtin
+ * constructor's register construct entry without allocating an argument array,
+ * receiver box, or `{ error, value }` result. */
+export function constructRegisterObjectValue(
+  realm: ErrorRealm,
+  count: number,
+  value: unknown,
+  first: unknown,
+  second: unknown,
+): unknown {
+  const object = viewObjectValue(value, realm.objectPrototype);
+  const entry = object?.internalRegisterCall;
+  const constructInvoke = entry?.constructInvoke;
+  if (
+    object !== undefined &&
+    entry !== undefined &&
+    constructInvoke !== undefined
+  )
+    return constructInvoke(value, value, count, first, second);
+  const args: readonly unknown[] =
+    count === 0 ? [] : count === 1 ? [first] : [first, second];
+  const result = constructObjectCore<ScriptPropertyKey, unknown>(
+    object,
+    args,
+    { value, object },
+    undefined,
+  );
+  if (result.error !== "none")
+    throw createRuntimeError(
+      realm,
+      "type",
+      describeRuntimeValue(value) + " is not a constructor",
+    );
+  return result.value;
+}
+
 /** Same-Script calls to wide positional bodies keep all actual operands
  * outside the managed heap. Other callees receive exactly the supplied list. */
 export function callWideRegisterObjectValue(
