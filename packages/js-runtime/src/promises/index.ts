@@ -72,6 +72,13 @@ export interface PromiseHooks<Value> {
     callback: Value | undefined,
     asyncContext: AsyncContextSnapshot | undefined,
   ) => void;
+  /** True when `reaction` can run inline immediately inside the current
+   * empty-queue same-context drain turn instead of round-tripping through
+   * the job queue. */
+  readonly canContinueReaction?: (
+    reaction: PromiseReaction<Value>,
+    callback: Value | undefined,
+  ) => boolean;
   readonly rejectionTracker: (
     promise: PromiseRecord<Value>,
     operation: "reject" | "handle",
@@ -411,44 +418,85 @@ export function runPromiseReactionJob<Value>(
     );
 }
 function runReaction<Value>(
-  reaction: PromiseReaction<Value>,
+  initial: PromiseReaction<Value>,
   hooks: PromiseHooks<Value>,
 ): void {
-  const promise = reaction.source;
-  const value = promise.result;
-  const fulfilled = promise.state === "fulfilled";
-  const internalHandler = fulfilled
-    ? reaction.internalFulfilled
-    : reaction.internalRejected;
-  if (internalHandler !== undefined) {
-    internalHandler(value);
-    return;
-  }
-  const handler = fulfilled ? reaction.onFulfilled : reaction.onRejected;
-  if (handler === undefined) {
-    completeReaction<Value>(reaction, fulfilled, value, hooks);
-    return;
-  }
   const callHandlerRaw = hooks.callHandlerRaw;
   const checkRejection = hooks.checkRejection;
-  if (callHandlerRaw !== undefined && checkRejection !== undefined) {
-    let result: Value;
-    try {
-      result = callHandlerRaw(handler, value);
-    } catch (reason) {
-      completeReaction<Value>(reaction, false, checkRejection(reason), hooks);
+  const canContinue = hooks.canContinueReaction;
+  let reaction: PromiseReaction<Value> = initial;
+  for (;;) {
+    const promise = reaction.source;
+    const value = promise.result;
+    const fulfilled = promise.state === "fulfilled";
+    const internalHandler = fulfilled
+      ? reaction.internalFulfilled
+      : reaction.internalRejected;
+    if (internalHandler !== undefined) {
+      internalHandler(value);
       return;
     }
-    completeReaction<Value>(reaction, true, result, hooks);
+    const handler = fulfilled ? reaction.onFulfilled : reaction.onRejected;
+    if (handler === undefined) {
+      completeReaction<Value>(reaction, fulfilled, value, hooks);
+      return;
+    }
+    if (callHandlerRaw !== undefined && checkRejection !== undefined) {
+      let result: Value;
+      try {
+        result = callHandlerRaw(handler, value);
+      } catch (reason) {
+        completeReaction<Value>(reaction, false, checkRejection(reason), hooks);
+        return;
+      }
+      const derived = reaction.derived;
+      if (
+        derived !== undefined &&
+        !derived.resolved &&
+        derived.asyncId === 0 &&
+        derived.state === "pending" &&
+        (result === undefined ||
+          result === null ||
+          typeof result === "number" ||
+          typeof result === "string" ||
+          typeof result === "boolean")
+      ) {
+        derived.resolved = true;
+        derived.result = result;
+        derived.state = "fulfilled";
+        let nextReaction = derived.firstReaction;
+        if (nextReaction !== undefined) {
+          derived.firstReaction = undefined;
+          derived.lastReaction = undefined;
+          if (
+            nextReaction.next === undefined &&
+            canContinue !== undefined &&
+            canContinue(nextReaction, nextReaction.onFulfilled)
+          ) {
+            reaction = nextReaction;
+            continue;
+          }
+          while (nextReaction !== undefined) {
+            const after: PromiseReaction<Value> | undefined = nextReaction.next;
+            nextReaction.next = undefined;
+            enqueueReaction<Value>(nextReaction, hooks);
+            nextReaction = after;
+          }
+        }
+        return;
+      }
+      completeReaction<Value>(reaction, true, result, hooks);
+      return;
+    }
+    const completion = hooks.callHandler(handler, value);
+    completeReaction<Value>(
+      reaction,
+      completion.kind === "normal",
+      completion.value,
+      hooks,
+    );
     return;
   }
-  const completion = hooks.callHandler(handler, value);
-  completeReaction<Value>(
-    reaction,
-    completion.kind === "normal",
-    completion.value,
-    hooks,
-  );
 }
 function completeReaction<Value>(
   reaction: PromiseReaction<Value>,
