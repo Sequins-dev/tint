@@ -70,23 +70,8 @@ export function planDirectGeneralTargets(
     const valId = sOp.value;
     const valIdx = internValue(valId);
     if (foldedConstants[valIdx] === 1 || targets.has(valId)) continue;
-    let expectedUses = 1;
-    if (fusionAccessId === valId && fusionTestId !== undefined) {
-      for (let tIdx = 0; tIdx < instructions.length; tIdx++) {
-        const tOp = instructions[tIdx];
-        if (
-          tOp !== undefined &&
-          tOp.kind === "general-is" &&
-          tOp.id === fusionTestId &&
-          tOp.value === valId
-        ) {
-          expectedUses = 2;
-          break;
-        }
-      }
-    }
-    if ((valueUses[valIdx] ?? 0) !== expectedUses) continue;
     const destOffset = slotOffset(sOp.slot);
+    let expectedUses = 1;
     let defIdx = -1;
     let safe = true;
     for (let k = sIdx - 1; k >= 0; k--) {
@@ -154,6 +139,27 @@ export function planDirectGeneralTargets(
       }
     }
     if (!safe || defIdx < 0) continue;
+    // Allow general-is and general-value uses of valId in the same block
+    // before any overwrite of destOffset, so property-load + store + type/value
+    // extraction doesn't spill a dead SSA temporary copy to the stack.
+    for (let tIdx = defIdx + 1; tIdx < instructions.length; tIdx++) {
+      if (tIdx === sIdx) continue;
+      const tOp = instructions[tIdx];
+      if (tOp === undefined) break;
+      if (
+        (tOp.kind === "general-is" || tOp.kind === "general-value") &&
+        tOp.value === valId
+      ) {
+        expectedUses++;
+        continue;
+      }
+      if (tOp.kind === "store") {
+        const tType = slots[tOp.slot];
+        const tBytes = tType === undefined ? 16 : scalarByteLength(tType);
+        if (overlaps(slotOffset(tOp.slot), tBytes, destOffset, 16)) break;
+      }
+    }
+    if ((valueUses[valIdx] ?? 0) !== expectedUses) continue;
     targets.set(valId, destOffset);
     directAtIndex.set(defIdx, destOffset);
   }
@@ -249,6 +255,9 @@ export interface GeneralElementEmitContext {
   readonly rawTarget: (id: number, fallback: number) => number;
   readonly saveRaw: (register: number, id: number) => void;
   readonly rememberDeferred: () => void;
+  readonly useColdStubs?: boolean;
+  readonly pushColdStub?: (stub: () => void) => void;
+  readonly farBranch?: (index: number, instruction: MachineInstruction) => void;
 }
 
 export interface PropertyStoreEmitContext {
@@ -807,6 +816,9 @@ export function emitGeneralElementAccess(
     rawTarget,
     saveRaw,
     rememberDeferred,
+    useColdStubs,
+    pushColdStub,
+    farBranch,
   } = ctx;
   const isElement =
     op.kind === "general-element-load" || op.kind === "general-element-store";
@@ -1144,6 +1156,112 @@ export function emitGeneralElementAccess(
       });
     const offset = directTargetOffset ?? valueOffset(op.id);
     generalPair(9, offset, false);
+    const emitColdTags = (): void => {
+      // Tag 3 (string) shares refLoad.
+      emit({
+        op: "sub-imm",
+        width: 64,
+        rd: "zr",
+        rn: 9,
+        immediate: 3,
+        shift: 0,
+        setFlags: true,
+      });
+      emit({
+        op: "b.cond",
+        condition: "eq",
+        displacement: (refLoad - instructionCount()) * 4,
+      });
+      // Tag 1 (number): read from numbers[index].
+      emit({
+        op: "sub-imm",
+        width: 64,
+        rd: "zr",
+        rn: 9,
+        immediate: 1,
+        shift: 0,
+        setFlags: true,
+      });
+      const notNum = instructionCount();
+      emit({ op: "b.cond", condition: "ne", displacement: 0 });
+      loadFieldOrVal(11, numbersOffset, slotNumbers);
+      emit({
+        op: "ldr",
+        width: 64,
+        rt: 11,
+        rn: 11,
+        offset: nativeArrayDataOffset,
+      });
+      emit({
+        op: "ldr-indexed",
+        size: 3,
+        fp: false,
+        rt: 10,
+        rn: 11,
+        rm: index,
+        scaled: true,
+      });
+      emit({
+        op: "b",
+        displacement: (storeResult - instructionCount()) * 4,
+      });
+      patchInstruction(notNum, {
+        op: "b.cond",
+        condition: "ne",
+        displacement: (instructionCount() - notNum) * 4,
+      });
+      // Tag 6 (boolean true) -> tag 2, payload 1.
+      emit({
+        op: "sub-imm",
+        width: 64,
+        rd: "zr",
+        rn: 9,
+        immediate: 6,
+        shift: 0,
+        setFlags: true,
+      });
+      const notTrue = instructionCount();
+      emit({ op: "b.cond", condition: "ne", displacement: 0 });
+      imm(9, 2);
+      imm(10, 1);
+      emit({
+        op: "b",
+        displacement: (storeResult - instructionCount()) * 4,
+      });
+      patchInstruction(notTrue, {
+        op: "b.cond",
+        condition: "ne",
+        displacement: (instructionCount() - notTrue) * 4,
+      });
+      // Tag 0 (undefined), 2 (false), or 4 (null): payload 0.
+      emit({
+        op: "orr-reg",
+        width: 64,
+        rd: 10,
+        rn: "zr",
+        rm: "zr",
+      });
+      emit({
+        op: "b",
+        displacement: (storeResult - instructionCount()) * 4,
+      });
+    };
+    if (
+      op.kind === "general-slot-load" &&
+      useColdStubs === true &&
+      pushColdStub !== undefined &&
+      farBranch !== undefined
+    ) {
+      pushColdStub((): void => {
+        farBranch(notRef5, {
+          op: "b.cond",
+          condition: "ne",
+          displacement: (instructionCount() - notRef5) * 4,
+        });
+        emitColdTags();
+      });
+      return;
+    }
     const doneFromHit = instructionCount();
     emit({ op: "b", displacement: 0 });
     patchInstruction(notRef5, {
@@ -1151,94 +1269,7 @@ export function emitGeneralElementAccess(
       condition: "ne",
       displacement: (instructionCount() - notRef5) * 4,
     });
-    // Tag 3 (string) shares refLoad.
-    emit({
-      op: "sub-imm",
-      width: 64,
-      rd: "zr",
-      rn: 9,
-      immediate: 3,
-      shift: 0,
-      setFlags: true,
-    });
-    emit({
-      op: "b.cond",
-      condition: "eq",
-      displacement: (refLoad - instructionCount()) * 4,
-    });
-    // Tag 1 (number): read from numbers[index].
-    emit({
-      op: "sub-imm",
-      width: 64,
-      rd: "zr",
-      rn: 9,
-      immediate: 1,
-      shift: 0,
-      setFlags: true,
-    });
-    const notNum = instructionCount();
-    emit({ op: "b.cond", condition: "ne", displacement: 0 });
-    loadFieldOrVal(11, numbersOffset, slotNumbers);
-    emit({
-      op: "ldr",
-      width: 64,
-      rt: 11,
-      rn: 11,
-      offset: nativeArrayDataOffset,
-    });
-    emit({
-      op: "ldr-indexed",
-      size: 3,
-      fp: false,
-      rt: 10,
-      rn: 11,
-      rm: index,
-      scaled: true,
-    });
-    emit({
-      op: "b",
-      displacement: (storeResult - instructionCount()) * 4,
-    });
-    patchInstruction(notNum, {
-      op: "b.cond",
-      condition: "ne",
-      displacement: (instructionCount() - notNum) * 4,
-    });
-    // Tag 6 (boolean true) -> tag 2, payload 1.
-    emit({
-      op: "sub-imm",
-      width: 64,
-      rd: "zr",
-      rn: 9,
-      immediate: 6,
-      shift: 0,
-      setFlags: true,
-    });
-    const notTrue = instructionCount();
-    emit({ op: "b.cond", condition: "ne", displacement: 0 });
-    imm(9, 2);
-    imm(10, 1);
-    emit({
-      op: "b",
-      displacement: (storeResult - instructionCount()) * 4,
-    });
-    patchInstruction(notTrue, {
-      op: "b.cond",
-      condition: "ne",
-      displacement: (instructionCount() - notTrue) * 4,
-    });
-    // Tag 0 (undefined), 2 (false), or 4 (null): payload 0.
-    emit({
-      op: "orr-reg",
-      width: 64,
-      rd: 10,
-      rn: "zr",
-      rm: "zr",
-    });
-    emit({
-      op: "b",
-      displacement: (storeResult - instructionCount()) * 4,
-    });
+    emitColdTags();
     if (isElement && fusedMiss === undefined) {
       for (const site of misses)
         patchInstruction(site, {

@@ -1395,6 +1395,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           }
           if (
             (mid.kind === "binary" ||
+              (!isIntSlot &&
+                mid.kind === "general-value" &&
+                mid.type === "number") ||
               (isIntSlot &&
                 mid.kind === "unary" &&
                 mid.operator === "uint32")) &&
@@ -1429,7 +1432,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           }
         }
         if (!safe || defIdx < 0) continue;
-        let ins = b.instructions[defIdx],
+        let ins: IRInstruction | undefined = b.instructions[defIdx],
           targetValId = sOp.value,
           targetValIdx = valIdx,
           bypassOrIdx = -1;
@@ -1494,6 +1497,22 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               targetValIdx = innerIdx;
             }
           }
+        }
+        if (
+          ins !== undefined &&
+          !isIntSlot &&
+          ins.kind === "general-value" &&
+          ins.type === "number" &&
+          useTotal === 1
+        ) {
+          if (defIdx > (claimedUntil.get(destReg) ?? -1)) {
+            directFloatTarget[targetValIdx] = destReg + 1;
+            claimedUntil.set(
+              destReg,
+              Math.max(claimedUntil.get(destReg) ?? -1, sIdx),
+            );
+          }
+          continue;
         }
         if (
           ins === undefined ||
@@ -2706,8 +2725,14 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             // property-load's miss: undefined's tag with payload 1. A
             // fused test is the load's own miss branches.
             if (fusion !== undefined && fusion.test === op.id) break;
-            rawValue(9, op.value);
-            rawLoad(10, value(op.value).offset + 8);
+            const directOff = directGeneralTarget?.get(op.value);
+            if (directOff !== undefined) {
+              rawLoad(9, directOff);
+              rawLoad(10, directOff + 8);
+            } else {
+              rawValue(9, op.value);
+              rawLoad(10, value(op.value).offset + 8);
+            }
             emit({
               op: "sub-imm",
               width: 64,
@@ -2755,7 +2780,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                     : op.type === "null" || op.type === "nullish"
                       ? 4
                       : 5;
-          rawValue(9, op.value);
+          const directTagOff = directGeneralTarget?.get(op.value);
+          if (directTagOff !== undefined) rawLoad(9, directTagOff);
+          else rawValue(9, op.value);
           emit({
             op: "sub-imm",
             width: 64,
@@ -2796,7 +2823,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           // array of 1-byte elements, as general-value checks.
           const nonObject = instructions.length;
           emit({ op: "b.cond", condition: "ne", displacement: 0 });
-          rawLoad(9, value(op.value).offset + 8);
+          rawLoad(
+            9,
+            (directGeneralTarget?.get(op.value) ?? value(op.value).offset) + 8,
+          );
           const absent = instructions.length;
           emit({ op: "cbz", width: 64, rt: 9, displacement: 0 });
           emit({ op: "ldr", width: 64, rt: 10, rn: 9, offset: 0 });
@@ -3145,7 +3175,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         }
         case "error-is": {
-          rawValue(9, op.value);
+          const directTagOff = directGeneralTarget?.get(op.value);
+          if (directTagOff !== undefined) rawLoad(9, directTagOff);
+          else rawValue(9, op.value);
           emit({
             op: "sub-imm",
             width: 64,
@@ -3668,8 +3700,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                 : op.type === "string"
                   ? 3
                   : 5;
+          const directValOff = directGeneralTarget?.get(op.value);
           if (op.unchecked !== true) {
-            rawValue(9, op.value);
+            if (directValOff !== undefined) rawLoad(9, directValOff);
+            else rawValue(9, op.value);
             emit({
               op: "sub-imm",
               width: 64,
@@ -3681,7 +3715,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             });
             trapIf({ op: "b.cond", condition: "ne" });
           }
-          rawLoad(9, value(op.value).offset + 8);
+          rawLoad(9, (directValOff ?? value(op.value).offset) + 8);
           const marker = typedArrayMarker(op.type);
           if (marker !== 0) {
             // The object's header marker (bits 0-47) must be 2:
@@ -3705,6 +3739,17 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               setFlags: true,
             });
             trapIf({ op: "b.cond", condition: "ne" });
+          }
+          if (op.type === "number") {
+            const gvIdx = valueIds.intern(op.id),
+              direct = directFloatTarget[gvIdx] ?? 0;
+            if (direct !== 0) {
+              emit({ op: "fmov-d-x", rd: direct - 1, rn: 9 });
+              emittedDirectStore[gvIdx] = 1;
+              if (tracker !== undefined)
+                tracker.saved(op.id, instructions.length * 4, direct - 1);
+              break;
+            }
           }
           saveRaw(9, op.id);
           break;
@@ -4326,7 +4371,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         case "string-present":
           if (op.id === foldedPresent) break;
-          rawValue(9, op.value);
+          const directTagOff = directGeneralTarget?.get(op.value);
+          if (directTagOff !== undefined) rawLoad(9, directTagOff);
+          else rawValue(9, op.value);
           emit({
             op: "sub-imm",
             width: 64,
@@ -4546,9 +4593,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           break;
         }
         case "constant": {
+          const constIdx = valueIds.intern(op.id);
           if (
-            foldedConstants[valueIds.intern(op.id)] === 1 ||
-            hoistedFloatConst.has(op.id)
+            foldedConstants[constIdx] === 1 ||
+            hoistedFloatConst.has(op.id) ||
+            (typeof op.value === "boolean" && (valueUses[constIdx] ?? 0) === 0)
           )
             break;
           const constant = op.value,
@@ -5321,6 +5370,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           if (directOffset !== undefined)
             emittedDirectStore[valueIds.intern(op.id)] = 1;
           const owner = fn.id;
+          const genObj = objectOpsCtx();
           emitGeneralElementAccess(
             {
               records: module.records,
@@ -5356,6 +5406,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               rememberDeferred: (): void => {
                 rememberObject(deferRememberSlow());
               },
+              useColdStubs: genObj.coldStubsAvailable(),
+              pushColdStub: genObj.pushColdStub,
+              farBranch: genObj.farBranch,
             },
             op,
           );
