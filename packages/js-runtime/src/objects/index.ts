@@ -608,6 +608,7 @@ export { installPromiseIntrinsics } from "./promise-intrinsics.ts";
 
 export {
   createSourceAsyncFunction,
+  createRegisterSourceAsyncFunction,
   createSourceAsyncDispatchFunction,
   createSourceAsyncContinuationFunction,
 } from "./async-functions.ts";

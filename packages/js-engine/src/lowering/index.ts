@@ -14179,10 +14179,11 @@ function lowerScriptEntry(
     }
     const derived = options.derived ?? false;
     const generator = options.generator ?? false;
-    const suspending = generator || (options.async ?? false);
-    const resultContract = suspending ? 0 : contract(options.resultType);
+    const isAsync = options.async ?? false;
+    const isSuspended = generator || isAsync;
+    const resultContract = isSuspended ? 0 : contract(options.resultType);
     const resultSchema =
-      !suspending && resultContract === 0
+      !isSuspended && resultContract === 0
         ? buildValueContractSchema(options.resultType, span, true)
         : undefined;
     const declaresResult = resultContract !== 0 || resultSchema !== undefined;
@@ -14225,11 +14226,139 @@ function lowerScriptEntry(
       suspendedArguments?.[generator ? 1 : 0],
     );
     const resumeContract = generator ? contract(suspendedArguments?.[2]) : 0;
+    function exprMaySuspend(expr: Expression | undefined): boolean {
+      if (expr === undefined) return false;
+      switch (expr.kind) {
+        case "await":
+        case "yield":
+          return true;
+        case "identifier":
+        case "number":
+        case "string":
+        case "boolean":
+        case "null":
+        case "bigint":
+        case "regexp":
+        case "this":
+        case "super":
+        case "new-target":
+        case "import-meta":
+        case "arrow":
+        case "function-expression":
+        case "elision":
+          return false;
+        case "binary":
+          return exprMaySuspend(expr.left) || exprMaySuspend(expr.right);
+        case "assignment":
+          return exprMaySuspend(expr.target) || exprMaySuspend(expr.value);
+        case "unary":
+          return exprMaySuspend(expr.operand);
+        case "update":
+          return exprMaySuspend(expr.target);
+        case "group":
+          return exprMaySuspend(expr.expression);
+        case "spread":
+          return exprMaySuspend(expr.value);
+        case "conditional":
+          return (
+            exprMaySuspend(expr.test) ||
+            exprMaySuspend(expr.consequent) ||
+            exprMaySuspend(expr.alternate)
+          );
+        case "call":
+        case "new":
+          if (exprMaySuspend(expr.callee)) return true;
+          for (const arg of expr.arguments)
+            if (exprMaySuspend(arg)) return true;
+          return false;
+        case "member":
+          return exprMaySuspend(expr.object);
+        case "index":
+          return exprMaySuspend(expr.object) || exprMaySuspend(expr.index);
+        case "array":
+          for (const el of expr.elements) if (exprMaySuspend(el)) return true;
+          return false;
+        case "object":
+          for (const prop of expr.properties) {
+            if (prop === undefined) continue;
+            if (prop.kind === "spread") {
+              if (exprMaySuspend(prop.value)) return true;
+            } else {
+              if (
+                prop.keyExpression !== undefined &&
+                exprMaySuspend(prop.keyExpression)
+              )
+                return true;
+              if (exprMaySuspend(prop.value)) return true;
+            }
+          }
+          return false;
+        default:
+          return true;
+      }
+    }
+    function stmtMaySuspend(stmt: Statement | undefined): boolean {
+      if (stmt === undefined) return false;
+      switch (stmt.kind) {
+        case "empty":
+        case "break":
+        case "continue":
+        case "debugger":
+        case "function":
+          return false;
+        case "return":
+          return exprMaySuspend(stmt.expression);
+        case "throw":
+          return exprMaySuspend(stmt.expression);
+        case "expression":
+          return exprMaySuspend(stmt.expression);
+        case "block":
+          for (const child of stmt.statements)
+            if (stmtMaySuspend(child)) return true;
+          return false;
+        case "variable":
+          for (const decl of stmt.declarations)
+            if (decl !== undefined && exprMaySuspend(decl.initializer))
+              return true;
+          return false;
+        case "if":
+          return (
+            exprMaySuspend(stmt.test) ||
+            stmtMaySuspend(stmt.consequent) ||
+            stmtMaySuspend(stmt.alternate)
+          );
+        case "while":
+        case "do-while":
+          return exprMaySuspend(stmt.test) || stmtMaySuspend(stmt.body);
+        case "for":
+          return (
+            stmtMaySuspend(stmt.initializer) ||
+            exprMaySuspend(stmt.test) ||
+            exprMaySuspend(stmt.update) ||
+            stmtMaySuspend(stmt.body)
+          );
+        case "try":
+          return (
+            stmtMaySuspend(stmt.body) ||
+            stmtMaySuspend(stmt.handler?.body) ||
+            stmtMaySuspend(stmt.finalizer)
+          );
+        default:
+          return true;
+      }
+    }
+    const raw = options.raw ?? false;
+    const directAsync =
+      !generator &&
+      isAsync &&
+      !raw &&
+      completionContract === 0 &&
+      !(body.kind === "block" ? stmtMaySuspend(body) : exprMaySuspend(body));
+    const suspending = generator || (isAsync && !directAsync);
     const inputName = "$resumeValue" + serial++;
     const kindName = "$resumeKind" + serial++;
     suspensionInput = suspending ? inputName : undefined;
     const method = options.method ?? false,
-      raw = options.raw ?? false,
       inferredName = options.inferredName,
       codeStrict = options.codeStrict ?? strict,
       functionName = options.functionName,
@@ -14250,7 +14379,7 @@ function lowerScriptEntry(
     const localTailEnds = new Map<number, number>();
     if (
       !raw &&
-      !suspending &&
+      !isSuspended &&
       resultContract === 0 &&
       resultSchema === undefined &&
       !options.baseConstructor
@@ -14266,7 +14395,7 @@ function lowerScriptEntry(
     const numericLoopBody =
       !compactResults &&
       !raw &&
-      !suspending &&
+      !isSuspended &&
       !tailEnabled &&
       !derived &&
       !options.packed &&
@@ -14281,7 +14410,7 @@ function lowerScriptEntry(
       selfDeclarationName !== undefined &&
       !compactResults &&
       !raw &&
-      !suspending &&
+      !isSuspended &&
       !tailEnabled &&
       !derived &&
       !options.packed &&
@@ -14309,7 +14438,7 @@ function lowerScriptEntry(
       !compactResults &&
       !raw &&
       !derived &&
-      !suspending &&
+      !isSuspended &&
       !options.packed;
     const forwardingSites =
       nativeEntry && hasArguments && !arrow && body.kind === "block"
@@ -14329,7 +14458,7 @@ function lowerScriptEntry(
           )
         : undefined;
     if (nativeEntry) usesNativeScriptCalls = true;
-    const wideRegister = codeStrict && parameters.length > 2;
+    const wideRegister = !directAsync && codeStrict && parameters.length > 2;
     const register =
       !nativeEntry &&
       !compactResults &&
@@ -16337,7 +16466,11 @@ function lowerScriptEntry(
             ? "createSourceAsyncGeneratorFunction"
             : generator
               ? "createSourceGeneratorFunction"
-              : "createSourceAsyncContinuationFunction",
+              : directAsync
+                ? register
+                  ? "createRegisterSourceAsyncFunction"
+                  : "createSourceAsyncFunction"
+                : "createSourceAsyncContinuationFunction",
           suspensionArguments,
           span,
         ),

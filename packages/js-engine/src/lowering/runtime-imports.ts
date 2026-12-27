@@ -257,6 +257,8 @@ export function scriptRuntimeImports(
         "runAsyncGeneratorSteps",
         "createSourceGeneratorFunction",
         "createSourceAsyncContinuationFunction",
+        "createSourceAsyncFunction",
+        "createRegisterSourceAsyncFunction",
         "createIteratorResult",
         "createDelegatingContinuation",
         "createAsyncDelegatingContinuation",
