@@ -4060,6 +4060,19 @@ function lowerScriptEntry(
   }
   /** A site's property cache; a method site (`o.m()`) caches the
    * receiver's own properties among its inherited entries. */
+  let functionHoistedCaches: Map<number, string> | undefined = undefined;
+  function propertyCacheRef(index: number, span: Span): Expression {
+    const caches = functionHoistedCaches;
+    if (caches !== undefined && enclosingLoopAssigned !== undefined) {
+      let local = caches.get(index);
+      if (local === undefined) {
+        local = "$pcs" + String(index);
+        caches.set(index, local);
+      }
+      return id(local, span);
+    }
+    return slotField("$pc", index, span);
+  }
   function propertyCache(
     name: string,
     span: Span,
@@ -4080,7 +4093,7 @@ function lowerScriptEntry(
         : undefined;
     if (sharedKey !== undefined) {
       const existing = sharedPropertyCaches.get(sharedKey);
-      if (existing !== undefined) return slotField("$pc", existing, span);
+      if (existing !== undefined) return propertyCacheRef(existing, span);
     }
     const index = propertyCacheInitializers.length;
     propertyCacheInitializers.push(
@@ -4091,7 +4104,7 @@ function lowerScriptEntry(
       ),
     );
     if (sharedKey !== undefined) sharedPropertyCaches.set(sharedKey, index);
-    return slotField("$pc", index, span);
+    return propertyCacheRef(index, span);
   }
   function withGlobalIdentifierCache(
     args: readonly Expression[],
@@ -14667,11 +14680,14 @@ function lowerScriptEntry(
       outerActiveShapeGroups = activeShapeGroups,
       outerThisShapeGroup = thisShapeGroup,
       outerBindingShapeGroups = bindingShapeGroups,
-      outerEnclosingLoopAssigned = enclosingLoopAssigned;
+      outerEnclosingLoopAssigned = enclosingLoopAssigned,
+      outerFunctionHoistedCaches = functionHoistedCaches;
     activeShapeGroups = [];
     thisShapeGroup = undefined;
     bindingShapeGroups = new Map<number, ActiveShapeGroup>();
     enclosingLoopAssigned = undefined;
+    functionHoistedCaches =
+      !suspending && !compactResults ? new Map<number, string>() : undefined;
     const outerVariableScope = variableScope,
       outerCatchRecords = catchRecords,
       outerInheritedCatches = inheritedCatches;
@@ -16541,10 +16557,36 @@ function lowerScriptEntry(
         });
       }
     }
+    const splicedStmts = statements.splice(start);
+    let bodyStmts: Statement[] = splicedStmts;
+    const hoistedCaches = functionHoistedCaches;
+    if (hoistedCaches !== undefined && hoistedCaches.size > 0) {
+      const cacheDecls: Statement[] = [];
+      for (const [cacheIndex, localName] of hoistedCaches) {
+        cacheDecls.push({
+          ...at(span),
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...at(span),
+              name: localName,
+              type: undefined,
+              initializer: slotField("$pc", cacheIndex, span),
+            },
+          ],
+        });
+      }
+      for (const stmt of splicedStmts) {
+        if (stmt !== undefined) cacheDecls.push(stmt);
+      }
+      bodyStmts = cacheDecls;
+    }
     const callbackBody: BlockStatement = {
       ...at(span),
       kind: "block",
-      statements: statements.splice(start),
+      statements: bodyStmts,
     };
     scope = outerScope;
     lexical = outerLexical;
@@ -16554,6 +16596,7 @@ function lowerScriptEntry(
     thisShapeGroup = outerThisShapeGroup;
     bindingShapeGroups = outerBindingShapeGroups;
     enclosingLoopAssigned = outerEnclosingLoopAssigned;
+    functionHoistedCaches = outerFunctionHoistedCaches;
     variableScope = outerVariableScope;
     catchRecords = outerCatchRecords;
     inheritedCatches = outerInheritedCatches;
