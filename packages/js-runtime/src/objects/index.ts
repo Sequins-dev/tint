@@ -55,6 +55,7 @@ export {
 export {
   createScriptMap,
   deleteScriptMap,
+  deleteScriptMapString,
   scriptMapGet,
   scriptMapGetFast,
   scriptMapHas,

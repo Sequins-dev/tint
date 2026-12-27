@@ -36,6 +36,7 @@ import {
   readPropertyValueSlot,
   registeredSymbol,
   rejectUnsupportedExecution,
+  deleteScriptMapString,
   scriptMapGet,
   scriptMapSetStringIfAbsent,
   symbolDescriptiveString,
@@ -2469,7 +2470,8 @@ function tryDispatchEmit(
   a0: unknown,
   a1: unknown,
 ): number {
-  if (typeof name !== "string" || name === "error") return -1;
+  if (typeof name !== "string" || (name.length === 5 && name === "error"))
+    return -1;
   const receiverObj = viewObjectValue(receiver, global);
   if (receiverObj === undefined) return -1;
   let slot: unknown = emitFallbackSentinel;
@@ -2582,8 +2584,8 @@ function tryFastAddListener(
 ): boolean {
   if (
     typeof name !== "string" ||
-    name === "newListener" ||
-    name === "removeListener" ||
+    (name.length === 11 && name === "newListener") ||
+    (name.length === 14 && name === "removeListener") ||
     (eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1)
   )
     return false;
@@ -2622,8 +2624,8 @@ function tryFastRemoveListener(
 ): boolean {
   if (
     typeof name !== "string" ||
-    name === "newListener" ||
-    name === "removeListener"
+    (name.length === 11 && name === "newListener") ||
+    (name.length === 14 && name === "removeListener")
   )
     return false;
   const listenerObj = viewObjectValue(listener, global);
@@ -2649,7 +2651,7 @@ function tryFastRemoveListener(
   const slot = isHot ? stateObj.internalValue3 : scriptMapGet(mapData, name);
   if (slot === undefined) return true;
   if (slot === listener) {
-    deleteScriptMap(mapData, name);
+    deleteScriptMapString(mapData, name);
     if (isHot) {
       stateObj.internalValue2 = undefined;
       stateObj.internalValue3 = undefined;

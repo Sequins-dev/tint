@@ -563,6 +563,9 @@ export function createBaseClass(
       invoke: undefined,
       invokeWide: undefined,
       scriptInvoke,
+      listInvoke: undefined,
+      constructInvoke: undefined,
+      ignoresSecondArg: false,
     };
   }
   return constructor;
