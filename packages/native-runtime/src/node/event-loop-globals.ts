@@ -37,7 +37,7 @@ import {
   registeredSymbol,
   rejectUnsupportedExecution,
   scriptMapGet,
-  scriptMapSet,
+  scriptMapSetStringIfAbsent,
   symbolDescriptiveString,
   viewBigIntValue,
   viewObjectValue,
@@ -2608,9 +2608,7 @@ function tryFastAddListener(
   if (listenersObj === undefined) return false;
   const mapData = exoticSlots(listenersObj).internalMapData;
   if (mapData === undefined) return false;
-  if (mapData.size > 0 && scriptMapGet(mapData, name) !== undefined)
-    return false;
-  scriptMapSet(mapData, name, listener);
+  if (!scriptMapSetStringIfAbsent(mapData, name, listener)) return false;
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
   return true;
