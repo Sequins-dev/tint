@@ -2,6 +2,8 @@ import { speciesConstructor } from "./species.ts";
 import { constructorPrototype } from "./functions.ts";
 import { combinePromises } from "./promise-combinators.ts";
 import {
+  createFulfilledPromiseRecord,
+  createPromiseRecord,
   initializePromise,
   performDerivedPromiseThen,
   performPromiseThen,
@@ -14,6 +16,7 @@ import {
   createConstructorObject,
   createObject,
   createDataProperty,
+  createShapedPromiseObject,
   promiseData,
   getProperty,
   defineOwnProperty,
@@ -177,14 +180,30 @@ export function installPromiseIntrinsics(
     const executorObj = viewObjectValue(executor, realm.objectPrototype);
     if (!isCallableObject<ScriptPropertyKey, unknown>(executorObj))
       return typeError();
-    const prototype =
-      newTarget === constructor
-        ? realm.promisePrototype
-        : constructorPrototype(newTarget, "promise", realm, hooks);
-    const promise = createPromiseObject(prototype, realm);
-    const record = promiseData(promise);
-    if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
-    initializePromise<unknown>(record, protocol);
+    let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
+    let record: PromiseRecord<unknown>;
+    const fastShape =
+      newTarget === constructor && !realm.agent.asyncHooksActive
+        ? realm.promiseObjectShape
+        : undefined;
+    if (fastShape !== undefined) {
+      record = createPromiseRecord<unknown>(undefined, undefined);
+      promise = createShapedPromiseObject(
+        realm.promisePrototype,
+        fastShape,
+        record,
+      );
+    } else {
+      const prototype =
+        newTarget === constructor
+          ? realm.promisePrototype
+          : constructorPrototype(newTarget, "promise", realm, hooks);
+      promise = createPromiseObject(prototype, realm);
+      const found = promiseData(promise);
+      if (found === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
+      record = found;
+      initializePromise<unknown>(record, protocol);
+    }
     const resolve = createBuiltinWithRegisterEntry(
       realm,
       "",
@@ -196,8 +215,9 @@ export function installPromiseIntrinsics(
     const resolveRare = resolve.internalRareSlots;
     if (resolveRare !== undefined) resolveRare.internalResolveTarget = record;
     const execReg = executorObj?.internalRegisterCall;
+    const ignoresSecond = execReg !== undefined && execReg.ignoresSecondArg;
     let reject: unknown = undefined;
-    if (execReg === undefined || execReg.ignoresSecondArg !== true) {
+    if (!ignoresSecond) {
       const rejectFn = createBuiltinWithRegisterEntry(
         realm,
         "",
@@ -222,9 +242,23 @@ export function installPromiseIntrinsics(
         active.realm === execReg.context.realm &&
         active.scriptOrModule === execReg.context.scriptOrModule
       ) {
-        runScript(scriptInvoke, executor, undefined, 2, resolve, reject);
+        runScript(
+          scriptInvoke,
+          executor,
+          undefined,
+          ignoresSecond ? 1 : 2,
+          resolve,
+          reject,
+        );
       } else {
-        callRegisterObjectValue(realm, 2, executor, undefined, resolve, reject);
+        callRegisterObjectValue(
+          realm,
+          ignoresSecond ? 1 : 2,
+          executor,
+          undefined,
+          resolve,
+          reject,
+        );
       }
     } catch (error) {
       if (!record.resolved) {
@@ -472,8 +506,28 @@ export function installPromiseIntrinsics(
       1,
       (receiver, args): unknown =>
         promiseResolve(receiver, args[0], realm, hooks),
-      (callee, receiver, newTarget, count, first, second): unknown =>
-        promiseResolve(receiver, count > 0 ? first : undefined, realm, hooks),
+      (callee, receiver, newTarget, count, first, second): unknown => {
+        const val = count > 0 ? first : undefined;
+        if (
+          receiver === constructor &&
+          !realm.agent.asyncHooksActive &&
+          (val === undefined ||
+            val === null ||
+            typeof val === "number" ||
+            typeof val === "string" ||
+            typeof val === "boolean")
+        ) {
+          const shape = realm.promiseObjectShape;
+          if (shape !== undefined) {
+            return createShapedPromiseObject(
+              realm.promisePrototype,
+              shape,
+              createFulfilledPromiseRecord<unknown>(undefined, val),
+            );
+          }
+        }
+        return promiseResolve(receiver, val, realm, hooks);
+      },
       hooks,
     ),
     true,
