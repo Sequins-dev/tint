@@ -15,6 +15,7 @@ import {
   callObjectValue,
   callObjectValueOrThrow,
   callRegisterObjectValue,
+  callWideRegisterObjectValue,
   createCallableObject,
   createDataProperty,
   createObject,
@@ -2714,5 +2715,43 @@ function createFastEventEmitterEmit(
       );
     },
     hooks,
+    (
+      _callee,
+      receiver,
+      _newTarget,
+      count,
+      first,
+      second,
+      third,
+      fourth,
+      fifth,
+      sixth,
+    ): unknown => {
+      if (count === 3) {
+        const res = tryDispatchEmit(
+          global,
+          realm,
+          hooks,
+          receiver,
+          first,
+          2,
+          second,
+          third,
+        );
+        if (res >= 0) return res === 1;
+      }
+      return callWideRegisterObjectValue(
+        realm,
+        count,
+        fallback,
+        receiver,
+        first,
+        second,
+        third,
+        fourth,
+        fifth,
+        sixth,
+      );
+    },
   );
 }
