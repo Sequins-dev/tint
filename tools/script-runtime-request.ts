@@ -206,6 +206,8 @@ export function createScriptRuntimeRequest(
       "readCallEntry",
       "readCallInvoke",
       "readCallWideInvoke",
+      "createSourceAsyncFunction",
+      "createRegisterSourceAsyncFunction",
       "scriptMapGet",
       "scriptMapGetFast",
       "scriptMapHas",

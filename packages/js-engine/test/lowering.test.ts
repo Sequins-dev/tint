@@ -830,7 +830,9 @@ test("async declarations and expressions lower through the Promise call boundary
         if (
           node.kind === "call" &&
           node.callee.kind === "identifier" &&
-          node.callee.name === "createSourceAsyncContinuationFunction"
+          (node.callee.name === "createSourceAsyncContinuationFunction" ||
+            node.callee.name === "createSourceAsyncFunction" ||
+            node.callee.name === "createRegisterSourceAsyncFunction")
         )
           found = true;
         return node;

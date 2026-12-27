@@ -90,6 +90,7 @@ export function scriptRuntimeImports(
   usesUnaryFallback: boolean = false,
   usesGlobalChains: boolean = false,
   usesRegExpLiterals: boolean = true,
+  usesDirectAsync: boolean = false,
 ): readonly ImportDeclaration[] {
   if (
     (usesImportMeta && declarations !== "module") ||
@@ -257,6 +258,9 @@ export function scriptRuntimeImports(
         "runAsyncGeneratorSteps",
         "createSourceGeneratorFunction",
         "createSourceAsyncContinuationFunction",
+        ...(usesDirectAsync || declarations === "all"
+          ? ["createSourceAsyncFunction", "createRegisterSourceAsyncFunction"]
+          : []),
         "createIteratorResult",
         "createDelegatingContinuation",
         "createAsyncDelegatingContinuation",
