@@ -284,13 +284,13 @@ export function performIntrinsicPromiseThen1(
       const reaction: PromiseReaction<unknown> = {
         source: record,
         onFulfilled,
-        onRejected: undefined,
         derived: derivedRecord,
         cold:
           asyncContext === undefined
             ? undefined
             : {
                 asyncContext,
+                onRejected: undefined,
                 internalFulfilled: undefined,
                 internalRejected: undefined,
                 capability: undefined,

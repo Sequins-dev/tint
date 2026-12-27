@@ -392,6 +392,13 @@ export function installPromiseIntrinsics(
           derivedRecord,
         );
         const asyncContext = realm.agent.asyncContext;
+        const rejected =
+          onRejected !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(
+            viewObjectValue(onRejected, realm.objectPrototype),
+          )
+            ? onRejected
+            : undefined;
         const reaction: PromiseReaction<unknown> = {
           source: record,
           onFulfilled:
@@ -401,19 +408,13 @@ export function installPromiseIntrinsics(
             )
               ? onFulfilled
               : undefined,
-          onRejected:
-            onRejected !== undefined &&
-            isCallableObject<ScriptPropertyKey, unknown>(
-              viewObjectValue(onRejected, realm.objectPrototype),
-            )
-              ? onRejected
-              : undefined,
           derived: derivedRecord,
           cold:
-            asyncContext === undefined
+            asyncContext === undefined && rejected === undefined
               ? undefined
               : {
                   asyncContext,
+                  onRejected: rejected,
                   internalFulfilled: undefined,
                   internalRejected: undefined,
                   capability: undefined,
