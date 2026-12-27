@@ -244,7 +244,7 @@ export function rejectDirectAsyncError(
 /** Register-call boundary for a non-suspending async body with at most two
  * fixed parameters and no arguments binding (zero per-call args array). */
 export function createRegisterSourceAsyncFunction(
-  implementation: ObjectRegisterCall<unknown>,
+  implementation: ObjectRegisterCall<unknown> | undefined,
   realm: ErrorRealm,
   hooks: ObjectHooks<unknown>,
   name: string = "",
@@ -252,14 +252,71 @@ export function createRegisterSourceAsyncFunction(
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
   scriptInvoke?: ObjectScriptCall<unknown>,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
+  const agent = realm.agent;
+  let self: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined;
+  const entryContext = functionExecutionContext(realm);
+  if (implementation === undefined) {
+    if (scriptInvoke === undefined) throw "ASYNC_SCRIPT_INVOKE_INVARIANT";
+    const invokeScript = scriptInvoke;
+    const fn = createCallableObject<ScriptPropertyKey, unknown>(
+      realm.asyncFunctionPrototype,
+      (receiver, args): unknown =>
+        invokeScript(self, receiver, undefined, args),
+      createSourceExecutionContext(realm),
+    );
+    fn.internalRegisterCall = {
+      context: entryContext,
+      scriptInvoke: invokeScript,
+      constructible: false,
+      ignoresSecondArg: false,
+      cold: {
+        traceName: name,
+        callerPolicy: "opaque",
+        forwardingTag: 0,
+        keepsCallerScript: false,
+        invokeWide: undefined,
+        listInvoke: undefined,
+        constructInvoke: undefined,
+        invoke: (
+          _callee,
+          receiver,
+          _newTarget,
+          count,
+          first,
+          second,
+        ): unknown => {
+          const trace = enterExecutionName(
+            agent,
+            name,
+            entryContext.scriptOrModule,
+          );
+          try {
+            const args: readonly unknown[] =
+              count === 0
+                ? emptyAsyncArgs
+                : count === 1
+                  ? [first]
+                  : [first, second];
+            return invokeScript(self, receiver, undefined, args);
+          } finally {
+            leaveExecutionName(agent, trace);
+          }
+        },
+      },
+    };
+    self = fn;
+    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
+    builtinProperty(fn, "length", length, false, true, hooks);
+    builtinProperty(fn, "name", name, false, true, hooks);
+    return fn;
+  }
+  const registerImpl = implementation;
   const protocol = createScriptPromiseHooks(
     realm,
     hooks,
     (promise, operation): void =>
       realm.promiseRejectionTracker(promise, operation),
   );
-  const agent = realm.agent;
-  let self: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined;
   const invokeReg = (
     receiver: unknown,
     count: number,
@@ -268,7 +325,7 @@ export function createRegisterSourceAsyncFunction(
   ): unknown => {
     let result: unknown;
     try {
-      result = implementation(self, receiver, undefined, count, first, second);
+      result = registerImpl(self, receiver, undefined, count, first, second);
     } catch (error) {
       const promise = createPromiseObject(realm.promisePrototype, realm);
       const record = promiseData(promise);
@@ -316,7 +373,6 @@ export function createRegisterSourceAsyncFunction(
       invokeReg(receiver, args.length, args[0], args[1]),
     createSourceExecutionContext(realm),
   );
-  const entryContext = functionExecutionContext(realm);
   fn.internalRegisterCall = {
     context: entryContext,
     scriptInvoke,
@@ -345,7 +401,7 @@ export function createRegisterSourceAsyncFunction(
         );
         let result: unknown;
         try {
-          result = implementation(
+          result = registerImpl(
             self,
             receiver,
             undefined,
