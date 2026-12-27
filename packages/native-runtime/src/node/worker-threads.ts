@@ -1831,14 +1831,18 @@ export function createNodeWorkerThreads(
         read(tintEvents, "listeners"),
         realm.objectPrototype,
       );
-      if (
-        listenersObj !== undefined &&
-        ownKeys<ScriptPropertyKey, unknown>(
-          listenersObj,
-          scriptPropertyKeyOrder,
-        ).length > 0
-      )
-        return false;
+      if (listenersObj !== undefined) {
+        const mapData = exoticSlots(listenersObj).internalMapData;
+        if (
+          mapData !== undefined
+            ? mapData.size > 0
+            : ownKeys<ScriptPropertyKey, unknown>(
+                listenersObj,
+                scriptPropertyKeyOrder,
+              ).length > 0
+        )
+          return false;
+      }
     }
     return read(target, "emit") === activeEeEmit;
   }
