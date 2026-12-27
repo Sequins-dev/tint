@@ -16181,16 +16181,12 @@ function lowerScriptEntry(
             asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
           ),
           arguments: [
-            object(
-              ["kind", "next", "inputKind", "value"],
-              [
-                text("transfer", body),
-                id(resumeName),
-                id(kindName),
-                id(inputName),
-              ],
-              body,
-            ),
+            {
+              ...at(body),
+              kind: "call",
+              callee: id(resumeName),
+              arguments: [id(kindName), id(inputName)],
+            },
           ],
           typeArguments: instantiation(
             asyncGenerator ? "runAsyncGeneratorSteps" : "runGeneratorSteps",
@@ -22903,16 +22899,12 @@ function lowerScriptEntry(
               body: runtimeCall(
                 "runGeneratorSteps",
                 [
-                  object(
-                    ["kind", "next", "inputKind", "value"],
-                    [
-                      text("transfer"),
-                      id(resumeName),
-                      id(kindName),
-                      id(inputName),
-                    ],
-                    generated,
-                  ),
+                  {
+                    ...generated,
+                    kind: "call",
+                    callee: id(resumeName),
+                    arguments: [id(kindName), id(inputName)],
+                  },
                 ],
                 generated,
               ),

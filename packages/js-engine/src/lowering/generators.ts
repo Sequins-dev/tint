@@ -1113,6 +1113,22 @@ export function generatorContinuation(
         ),
         catcher,
       );
+      const bodyName = resumeName + "$body" + serial++;
+      statements.push({
+        ...span,
+        kind: "variable",
+        mode: "let",
+        exported: false,
+        declarations: [
+          {
+            ...span,
+            name: headName,
+            type: stepType(),
+            initializer: id(afterName),
+          },
+        ],
+      });
+      statements.push(bindStep(bodyName, loopBody));
       const head = step(
         [
           {
@@ -1127,23 +1143,30 @@ export function generatorContinuation(
             consequent: invoke(id(afterName)),
             alternate: undefined,
           },
-          invoke(loopBody),
+          catcher === undefined
+            ? {
+                ...span,
+                kind: "return",
+                expression: {
+                  ...span,
+                  kind: "call",
+                  callee: id(bodyName),
+                  arguments: [text("next"), id("undefined")],
+                },
+              }
+            : invoke(id(bodyName)),
         ],
         catcher,
       );
       statements.push({
         ...span,
-        kind: "variable",
-        mode: "let",
-        exported: false,
-        declarations: [
-          {
-            ...span,
-            name: headName,
-            type: stepType(),
-            initializer: head,
-          },
-        ],
+        kind: "expression",
+        expression: {
+          ...span,
+          kind: "assignment",
+          target: id(headName),
+          value: head,
+        },
       });
       statements.push(invoke(id(headName)));
       return;
