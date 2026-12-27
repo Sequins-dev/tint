@@ -600,6 +600,7 @@ function driveAsyncContinuation(
     const segment = continuation;
     if (activeCell === undefined && segment === undefined) return;
     const queue = agent.jobs;
+    const keptAlive = agent.keptAlive;
     const canFastInline =
       queue.fastActive &&
       queue.fastRealm === realm &&
@@ -607,6 +608,116 @@ function driveAsyncContinuation(
     let kind = resumeKind;
     let value = resumeValue;
     try {
+      if (activeCell !== undefined && canFastInline) {
+        while (true) {
+          const raw = activeCell.step(kind, value);
+          if (raw.kind === "yield") {
+            const awaited = raw.result;
+            if (
+              !agent.asyncHooksActive &&
+              (typeof awaited === "number" ||
+                awaited === undefined ||
+                awaited === null ||
+                typeof awaited === "string" ||
+                typeof awaited === "boolean")
+            ) {
+              if (
+                !queue.fastHasJob &&
+                queue.head === undefined &&
+                queue.fastAsyncContext === agent.asyncContext &&
+                keptAlive.length === 0
+              ) {
+                kind = "next";
+                value = awaited;
+                continue;
+              }
+              enqueueScriptJobDirectArg(
+                agent,
+                onFulfilled,
+                awaited,
+                realm,
+                agent.asyncContext,
+              );
+              return;
+            }
+            const object = viewObjectValue(awaited, realm.objectPrototype);
+            if (object !== undefined) {
+              const pRecord = promiseData(object);
+              if (
+                pRecord !== undefined &&
+                pRecord.asyncId === 0 &&
+                pRecord.state === "fulfilled" &&
+                hasDefaultPromiseSpecies(object, realm)
+              ) {
+                pRecord.handled = true;
+                if (
+                  !queue.fastHasJob &&
+                  queue.head === undefined &&
+                  queue.fastAsyncContext === agent.asyncContext &&
+                  keptAlive.length === 0
+                ) {
+                  kind = "next";
+                  value = pRecord.result;
+                  continue;
+                }
+                enqueueScriptJobDirectArg(
+                  agent,
+                  onFulfilled,
+                  pRecord.result,
+                  realm,
+                  agent.asyncContext,
+                );
+                return;
+              }
+            }
+            try {
+              awaitScriptValue(
+                awaited,
+                onFulfilled,
+                onRejected,
+                realm,
+                hooks,
+                protocol,
+              );
+              return;
+            } catch (error) {
+              kind = "throw";
+              value = rejectEngineAbort(realm, error);
+              continue;
+            }
+          }
+          const outcome =
+            raw.kind === "return" ? raw : runGeneratorSteps<unknown>(raw);
+          if (outcome.kind === "return") {
+            continuation = undefined;
+            cell = undefined;
+            if (record !== undefined)
+              resolveOwnedPromise<unknown>(
+                record,
+                outcome.value,
+                protocol,
+                acceptsFulfillment,
+              );
+            else if (functions !== undefined) functions.resolve(outcome.value);
+            return;
+          }
+          const awaited = outcome.result;
+          try {
+            awaitScriptValue(
+              awaited,
+              onFulfilled,
+              onRejected,
+              realm,
+              hooks,
+              protocol,
+            );
+            return;
+          } catch (error) {
+            kind = "throw";
+            value = rejectEngineAbort(realm, error);
+          }
+        }
+      }
       while (true) {
         let outcome: GeneratorOutcome<unknown>;
         if (activeCell !== undefined) {
