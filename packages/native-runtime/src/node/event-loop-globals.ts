@@ -2956,6 +2956,7 @@ function createFastEventEmitterEmit(
   hooks: ObjectHooks<unknown>,
   fallback: unknown,
 ): ScriptObject {
+  const agent = realm.agent;
   return builtinRegisterFunction(
     realm.functionPrototype,
     realm,
@@ -2982,23 +2983,23 @@ function createFastEventEmitterEmit(
       if (count >= 1) {
         const cachedRecv = emitCacheReceiver;
         const cachedState = emitCacheState;
+        const cachedName = emitCacheName;
         const cachedScript = emitCacheScriptInvoke;
         const cachedSlot = emitCacheSlot;
-        const runScript = realm.agent.invokeScriptEntry;
+        const runScript = agent.invokeScriptEntry;
         if (
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
           cachedState !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
           cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          cachedState.internalValue7 !== true &&
-          cachedState.internalValue2 === emitCacheName &&
-          first === emitCacheName &&
+          cachedState.internalValue2 === cachedName &&
           cachedState.internalValue3 === cachedSlot &&
           cachedScript !== undefined &&
           cachedSlot !== undefined &&
           runScript !== undefined &&
-          realm.agent.activeContext === emitCacheContext
+          agent.activeContext === emitCacheContext
         ) {
           runScript(
             cachedScript,
@@ -3047,6 +3048,7 @@ function createFastEventEmitterEmit(
       if (count === 3) {
         const cachedRecv = emitArrCacheReceiver;
         const cachedState = emitArrCacheState;
+        const cachedName = emitArrCacheName;
         const cachedSlot = emitArrCacheSlot;
         const elements =
           cachedSlot === undefined
@@ -3056,18 +3058,17 @@ function createFastEventEmitterEmit(
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
           cachedState !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
           cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          cachedState.internalValue7 !== true &&
-          cachedState.internalValue2 === emitArrCacheName &&
-          first === emitArrCacheName &&
+          cachedState.internalValue2 === cachedName &&
           cachedState.internalValue3 === cachedSlot &&
           elements !== undefined &&
           elements.generalCount > 0 &&
           elements.generalCount === elements.length
         ) {
-          const runScript = realm.agent.invokeScriptEntry;
-          const active = realm.agent.activeContext;
+          const runScript = agent.invokeScriptEntry;
+          const active = agent.activeContext;
           const len = elements.generalCount;
           const tags = elements.generalTags;
           const refs = elements.generalRefs;
