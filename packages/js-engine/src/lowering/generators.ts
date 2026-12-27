@@ -322,6 +322,46 @@ function simpleBinding(binding: VariableBinding): Binding | undefined {
  * preceding segment's live lexical cells through ordinary closure conversion.
  * Structured paths join through stack-bounded transfers. Protected segments
  * route exceptions before transferring outside their catch scope. */
+function hasContinueInStatement(node: Statement): boolean {
+  switch (node.kind) {
+    case "continue":
+      return true;
+    case "block":
+      for (const child of node.statements)
+        if (child !== undefined && hasContinueInStatement(child)) return true;
+      return false;
+    case "if":
+      return (
+        hasContinueInStatement(node.consequent) ||
+        (node.alternate !== undefined && hasContinueInStatement(node.alternate))
+      );
+    case "while":
+    case "do-while":
+    case "for":
+    case "for-in":
+    case "for-of":
+    case "with":
+    case "label":
+      return hasContinueInStatement(node.body);
+    case "switch":
+      for (const clause of node.clauses) {
+        if (clause === undefined) continue;
+        for (const child of clause.statements)
+          if (child !== undefined && hasContinueInStatement(child)) return true;
+      }
+      return false;
+    case "try":
+      return (
+        hasContinueInStatement(node.body) ||
+        (node.handler !== undefined &&
+          hasContinueInStatement(node.handler.body)) ||
+        (node.finalizer !== undefined && hasContinueInStatement(node.finalizer))
+      );
+    default:
+      return false;
+  }
+}
+
 export function generatorContinuation(
   body: BlockStatement,
   resumeName: string,
@@ -1101,16 +1141,38 @@ export function generatorContinuation(
       const afterName = resumeName + "$exit" + serial++;
       const headName = resumeName + "$head" + serial++;
       statements.push(bindStep(afterName, nextStep()));
+      const loopTargets = labelledTargets(
+        { ...targets, exit: id(afterName), head: id(headName) },
+        labels,
+        id(afterName),
+        id(headName),
+      );
+      if (catcher === undefined && !hasContinueInStatement(unlabelled.body)) {
+        const loopRuns = splitRuns(statementsOf(unlabelled.body), true);
+        const lastRun = loopRuns[loopRuns.length - 1];
+        if (
+          loopRuns.length >= 2 &&
+          lastRun !== undefined &&
+          lastRun.terminator === undefined
+        ) {
+          const fusedLoop = segmentFromRunsOrUndefined(
+            loopRuns,
+            undefined,
+            loopTargets,
+            undefined,
+            { test: unlabelled.test, exit: id(afterName) },
+          );
+          if (fusedLoop !== undefined) {
+            statements.push(invoke(fusedLoop));
+            return;
+          }
+        }
+      }
       const loopBody = segment(
         statementsOf(unlabelled.body),
         true,
         id(headName),
-        labelledTargets(
-          { ...targets, exit: id(afterName), head: id(headName) },
-          labels,
-          id(afterName),
-          id(headName),
-        ),
+        loopTargets,
         catcher,
       );
       const bodyName = resumeName + "$body" + serial++;
@@ -1224,6 +1286,25 @@ export function generatorContinuation(
     targets: CompletionTargets,
     catcher: Expression | undefined,
   ): Expression {
+    const result = segmentFromRunsOrUndefined(
+      runs,
+      following,
+      targets,
+      catcher,
+      undefined,
+    );
+    if (result === undefined) throw "GENERATOR_SEGMENT_INVARIANT";
+    return result;
+  }
+
+  function segmentFromRunsOrUndefined(
+    runs: readonly SegmentRun[],
+    following: Expression | undefined,
+    targets: CompletionTargets,
+    catcher: Expression | undefined,
+    fusedLoop:
+      { readonly test: Expression; readonly exit: Expression } | undefined,
+  ): Expression | undefined {
     if (runs.length === 0) {
       return step(
         [
@@ -1362,6 +1443,13 @@ export function generatorContinuation(
                   decl === undefined ? undefined : simpleBinding(decl);
                 if (simple === undefined) continue;
                 if (liveAfter.has(simple.name)) {
+                  if (
+                    fusedLoop !== undefined &&
+                    simple.capture === "reference"
+                  ) {
+                    barrier = true;
+                    break;
+                  }
                   const info = hoistedDefault(simple);
                   if (info === undefined) throw "GENERATOR_HOIST_INVARIANT";
                   runHoistedNames.push(simple.name);
@@ -1400,6 +1488,18 @@ export function generatorContinuation(
                         value: simpleInit,
                       },
                     });
+                  } else if (fusedLoop !== undefined) {
+                    prefixOut.push({
+                      start: simple.start,
+                      end: simple.end,
+                      kind: "expression",
+                      expression: {
+                        ...span,
+                        kind: "assignment",
+                        target: id(simple.name),
+                        value: info.value,
+                      },
+                    });
                   }
                 } else {
                   prefixOut.push(
@@ -1430,6 +1530,8 @@ export function generatorContinuation(
       for (const declStmt of runHoisted) hoistedDecls.push(declStmt);
       rewrittenPrefixes.push(prefixOut);
     }
+
+    if (fusedLoop !== undefined && groupEnd !== runs.length) return undefined;
 
     // If the very first run hit a barrier, emit a direct step without a switch
     // and flatten the remaining runs inside its continuation.
@@ -1475,6 +1577,20 @@ export function generatorContinuation(
       if (run === undefined || prefix === undefined)
         throw "GENERATOR_SEGMENT_INVARIANT";
       const bodyStatements: Statement[] = [];
+      if (fusedLoop !== undefined && j === 0) {
+        bodyStatements.push({
+          ...span,
+          kind: "if",
+          test: {
+            ...span,
+            kind: "unary",
+            operator: "!",
+            operand: fusedLoop.test,
+          },
+          consequent: invoke(fusedLoop.exit),
+          alternate: undefined,
+        });
+      }
       if (!run.initial) {
         bodyStatements.push(
           completionTest("throw", {
@@ -1512,6 +1628,22 @@ export function generatorContinuation(
             ? { stateName, dispatchName, nextIndex: j + 1 }
             : undefined,
         );
+      } else if (fusedLoop !== undefined) {
+        bodyStatements.push({
+          ...span,
+          kind: "expression",
+          expression: {
+            ...span,
+            kind: "assignment",
+            target: id(stateName),
+            value: numberLiteral(0),
+          },
+        });
+        bodyStatements.push({
+          ...span,
+          kind: "continue",
+          label: undefined,
+        });
       } else {
         bodyStatements.push(
           following === undefined
@@ -1532,15 +1664,30 @@ export function generatorContinuation(
       });
     }
 
-    let dispatchBodyStatements: Statement[] = [
-      {
+    const switchStmt: Statement = {
+      ...span,
+      kind: "switch",
+      expression: id(stateName),
+      clauses,
+    };
+    let dispatchBodyStatements: Statement[];
+    if (fusedLoop !== undefined) {
+      const loopTest: Expression = { ...span, kind: "boolean", value: true };
+      const loopBodyBlock: BlockStatement = {
         ...span,
-        kind: "switch",
-        expression: id(stateName),
-        clauses,
-      },
-      returned(id("undefined")),
-    ];
+        kind: "block",
+        statements: [switchStmt, returned(id("undefined"))],
+      };
+      const loopStmt: Statement = {
+        ...span,
+        kind: "while",
+        test: loopTest,
+        body: loopBodyBlock,
+      };
+      dispatchBodyStatements = [loopStmt, returned(id("undefined"))];
+    } else {
+      dispatchBodyStatements = [switchStmt, returned(id("undefined"))];
+    }
     const activeCatcher = catcher;
     if (activeCatcher !== undefined) {
       const caught = resumeName + "$caught" + serial++;
