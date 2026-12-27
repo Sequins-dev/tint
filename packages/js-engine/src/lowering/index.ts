@@ -211,6 +211,8 @@ export const propertyCacheNames: readonly string[] = [
   "probeCallDispatch",
   "readCallCallee",
   "readCallEntry",
+  "readCallInvoke",
+  "readCallWideInvoke",
   "packedArrayLength",
   "allocOrdinaryObject0",
   "allocOrdinaryObject1",
@@ -405,6 +407,20 @@ export function propertyCacheBindings(
       name: "readCallEntry",
       operation: "slot-read",
       field: "callEntry0",
+      count: 4,
+    },
+    {
+      module,
+      name: "readCallInvoke",
+      operation: "slot-read",
+      field: "callInvoke0",
+      count: 4,
+    },
+    {
+      module,
+      name: "readCallWideInvoke",
+      operation: "slot-read",
+      field: "callWideInvoke0",
       count: 4,
     },
     {
@@ -10957,6 +10973,85 @@ function lowerScriptEntry(
       kind: "block",
       statements: statements.splice(slowStart),
     };
+    let elseBranch: Statement = alternate;
+    if (actuals.length <= wideRegisterActuals) {
+      const wide = actuals.length > 2;
+      const width = wide ? wideRegisterActuals : 2;
+      const cdInvName = "$cdinv" + serial++;
+      const regArgs: Expression[] = [
+        id(cdcName, callSpan),
+        recv,
+        id("undefined", callSpan),
+        scalarNumber(actuals.length, callSpan),
+      ];
+      for (let i = 0; i < width; i++)
+        regArgs.push(actuals[i] ?? id("undefined", callSpan));
+      elseBranch = block(
+        [
+          {
+            ...at(callSpan),
+            kind: "if",
+            test: scalarBinary(
+              ">=",
+              id(cdiName, callSpan),
+              scalarNumber(0, callSpan),
+              callSpan,
+            ),
+            consequent: block(
+              [
+                {
+                  ...at(callSpan),
+                  kind: "variable",
+                  mode: "const",
+                  exported: false,
+                  declarations: [
+                    {
+                      ...at(callSpan),
+                      name: cdInvName,
+                      type: undefined,
+                      initializer: runtimeCall(
+                        wide ? "readCallWideInvoke" : "readCallInvoke",
+                        [{ ...cdSite }, id(cdiName, callSpan)],
+                        callSpan,
+                      ),
+                    },
+                  ],
+                },
+                {
+                  ...at(callSpan),
+                  kind: "if",
+                  test: scalarBinary(
+                    "!==",
+                    id(cdInvName, callSpan),
+                    id("undefined", callSpan),
+                    callSpan,
+                  ),
+                  consequent: {
+                    ...at(callSpan),
+                    kind: "expression",
+                    expression: {
+                      ...at(callSpan),
+                      kind: "assignment",
+                      target: result,
+                      value: {
+                        ...at(callSpan),
+                        kind: "call",
+                        callee: id(cdInvName, callSpan),
+                        arguments: regArgs,
+                      },
+                    },
+                  },
+                  alternate,
+                },
+              ],
+              callSpan,
+            ),
+            alternate,
+          },
+        ],
+        callSpan,
+      );
+    }
     const operands: Expression[] = [
       id(cdcName, callSpan),
       recv,
@@ -10992,7 +11087,7 @@ function lowerScriptEntry(
           },
         },
       },
-      alternate,
+      alternate: elseBranch,
     });
     return result;
   }
