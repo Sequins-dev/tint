@@ -91,6 +91,7 @@ export function scriptRuntimeImports(
   usesGlobalChains: boolean = false,
   usesRegExpLiterals: boolean = true,
   usesDirectAsync: boolean = false,
+  usesRegisterConstruct: boolean = false,
 ): readonly ImportDeclaration[] {
   if (
     (usesImportMeta && declarations !== "module") ||
@@ -271,6 +272,9 @@ export function scriptRuntimeImports(
         "GeneratorOutcome",
         "GeneratorResumeKind",
         "constructObjectValue",
+        ...(usesRegisterConstruct || declarations === "all"
+          ? ["constructRegisterObjectValue"]
+          : []),
         "instanceOfValue",
         "objectValueHasProperty",
         "looselyEqual",

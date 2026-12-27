@@ -298,6 +298,7 @@ export function createNativeSourceFunction(
   length: number,
   home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined,
   callerPolicy: SourceCallerPolicy,
+  ignoresSecondArg: boolean = false,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   if (!constructible && !tailCalls && callerPolicy !== "legacy") {
     const context = createSourceExecutionContext(realm, name, false);
@@ -318,7 +319,8 @@ export function createNativeSourceFunction(
       cachedEntry !== undefined &&
       realm.cachedNativeEntryScript === scriptInvoke &&
       realm.cachedNativeEntryContext === entryContext &&
-      cachedEntry.listInvoke === implementation
+      cachedEntry.listInvoke === implementation &&
+      cachedEntry.ignoresSecondArg === ignoresSecondArg
     ) {
       fn.internalRegisterCall = cachedEntry;
       return fn;
@@ -334,6 +336,7 @@ export function createNativeSourceFunction(
       invokeWide: undefined,
       scriptInvoke,
       listInvoke: implementation,
+      ignoresSecondArg,
     };
     if (name === "" && callerPolicy === "opaque") {
       realm.cachedNativeEntryScript = scriptInvoke;
