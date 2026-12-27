@@ -371,11 +371,17 @@ export function generatorContinuation(
   delegate: (value: Expression, following: Expression) => Expression,
   unsupported: (node: Span) => never,
   asyncGenerator: boolean = false,
+  resumeCell: boolean = false,
 ): Expression {
   const span: Span = { start: body.start, end: body.end };
   let serial: number = 0;
   function id(name: string): Expression {
     return { ...span, kind: "identifier", name };
+  }
+  function resumeRef(): Expression {
+    return resumeCell
+      ? { ...span, kind: "member", object: id(resumeName), property: "step" }
+      : id(resumeName);
   }
   function named(name: string): TypeNode {
     return { ...span, kind: "named", name };
@@ -824,7 +830,7 @@ export function generatorContinuation(
           expression: {
             ...span,
             kind: "assignment",
-            target: id(resumeName),
+            target: resumeRef(),
             value: id(flatNext.dispatchName),
           },
         });
@@ -916,7 +922,7 @@ export function generatorContinuation(
         expression: {
           ...span,
           kind: "assignment",
-          target: id(resumeName),
+          target: resumeRef(),
           value: continuation,
         },
       });
@@ -925,7 +931,7 @@ export function generatorContinuation(
         end: node.end,
         kind: "return",
         expression: delegatedYield
-          ? transfer(id(resumeName))
+          ? transfer(resumeRef())
           : yieldNode.kind === "await"
             ? outcome("await", "value", value)
             : asyncGenerator

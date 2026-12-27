@@ -263,6 +263,7 @@ export function scriptRuntimeImports(
           ? [
               "createSourceAsyncFunction",
               "createRegisterSourceAsyncFunction",
+              "createSourceAsyncCellFunction",
               "resolveDirectAsyncResult",
               "rejectDirectAsyncError",
             ]

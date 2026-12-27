@@ -6,7 +6,12 @@ import {
   type PromiseResolvingFunctions,
   type PromiseHooks,
 } from "../promises/index.ts";
-import type { GeneratorResumeKind } from "../iterators/index.ts";
+import {
+  runGeneratorSteps,
+  type GeneratorOutcome,
+  type GeneratorResumeKind,
+  type GeneratorStep,
+} from "../iterators/index.ts";
 import type { GeneratorContinuation } from "./generators.ts";
 import { awaitScriptValue } from "./await.ts";
 import {
@@ -383,6 +388,56 @@ export function createSourceAsyncDispatchFunction(
   );
 }
 
+/** Mutable step cell for suspending async functions, allowing
+ * `driveAsyncContinuation` to invoke the active segment directly without an
+ * intermediate wrapper closure on every `await`. */
+export interface AsyncStepCell {
+  step: GeneratorStep<unknown>;
+}
+
+/** Suspending async function backed by a mutable step cell. */
+export function createSourceAsyncCellFunction(
+  initialize: (
+    receiver: unknown,
+    args: readonly unknown[],
+    callee: unknown,
+    newTarget: unknown,
+  ) => AsyncStepCell,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  name: string = "",
+  length: number = 0,
+  home: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = undefined,
+  fulfillmentContract: number = 0,
+): OrdinaryObject<ScriptPropertyKey, unknown> {
+  return createAsyncFunction(
+    (receiver, args, callee, record, protocol, acceptsFulfillment): void => {
+      const active = realm.agent.activeContext;
+      const scriptOrModule =
+        active === undefined ? undefined : active.scriptOrModule;
+      const cell = initialize(receiver, args, callee, undefined);
+      driveAsyncContinuation(
+        undefined,
+        cell,
+        record,
+        undefined,
+        acceptsFulfillment,
+        realm,
+        hooks,
+        protocol,
+        scriptOrModule,
+      );
+    },
+    realm,
+    hooks,
+    name,
+    length,
+    home,
+    undefined,
+    fulfillmentContract,
+  );
+}
+
 /** Native segments use the generator continuation contract. A yield carries the
  * awaited value directly; it is not an observable iterator-result object. */
 export function createSourceAsyncContinuationFunction(
@@ -407,6 +462,7 @@ export function createSourceAsyncContinuationFunction(
       const initial = initialize(receiver, args, callee, undefined);
       driveAsyncContinuation(
         initial,
+        undefined,
         record,
         undefined,
         acceptsFulfillment,
@@ -439,6 +495,7 @@ export function runAsyncContinuation(
   driveAsyncContinuation(
     initial,
     undefined,
+    undefined,
     functions,
     undefined,
     realm,
@@ -449,7 +506,8 @@ export function runAsyncContinuation(
 }
 
 function driveAsyncContinuation(
-  initial: GeneratorContinuation,
+  initial: GeneratorContinuation | undefined,
+  initialCell: AsyncStepCell | undefined,
   record: PromiseRecord<unknown> | undefined,
   functions: PromiseResolvingFunctions<unknown> | undefined,
   acceptsFulfillment: ((value: unknown) => boolean) | undefined,
@@ -461,9 +519,11 @@ function driveAsyncContinuation(
   const context = { realm, scriptOrModule };
   const agent = realm.agent;
   let continuation: GeneratorContinuation | undefined = initial;
+  let cell: AsyncStepCell | undefined = initialCell;
   function step(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
+    const activeCell = cell;
     const segment = continuation;
-    if (segment === undefined) return;
+    if (activeCell === undefined && segment === undefined) return;
     const queue = agent.jobs;
     const canFastInline =
       queue.fastActive &&
@@ -473,9 +533,21 @@ function driveAsyncContinuation(
     let value = resumeValue;
     try {
       while (true) {
-        const outcome = segment(kind, value);
+        let outcome: GeneratorOutcome<unknown>;
+        if (activeCell !== undefined) {
+          const raw = activeCell.step(kind, value);
+          outcome =
+            raw.kind === "yield" || raw.kind === "return"
+              ? raw
+              : runGeneratorSteps<unknown>(raw);
+        } else if (segment !== undefined) {
+          outcome = segment(kind, value);
+        } else {
+          return;
+        }
         if (outcome.kind === "return") {
           continuation = undefined;
+          cell = undefined;
           if (record !== undefined)
             resolveOwnedPromise<unknown>(
               record,
@@ -564,6 +636,7 @@ function driveAsyncContinuation(
       }
     } catch (error) {
       continuation = undefined;
+      cell = undefined;
       const rejected = rejectEngineAbort(realm, error);
       if (record !== undefined)
         rejectOwnedPromise<unknown>(record, rejected, protocol);

@@ -620,6 +620,8 @@ export {
   rejectDirectAsyncError,
   createSourceAsyncDispatchFunction,
   createSourceAsyncContinuationFunction,
+  createSourceAsyncCellFunction,
+  type AsyncStepCell,
 } from "./async-functions.ts";
 
 export {
