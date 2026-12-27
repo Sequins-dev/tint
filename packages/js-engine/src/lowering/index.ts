@@ -16537,14 +16537,8 @@ function lowerScriptEntry(
         !compactResults
       ) {
         usesNativeScriptCalls = true;
-        const bodyRef = temporary(callback);
-        const asyncCallee = "$ac" + serial++;
-        const asyncRecv = "$ar" + serial++;
-        const asyncNewTarget = "$ant" + serial++;
         const asyncList = "$al" + serial++;
-        const asyncCount = "$an" + serial++;
         const asyncErr = "$ae" + serial++;
-        const asyncRes = "$av" + serial++;
         const optionalList: TypeNode = {
           ...at(span),
           kind: "union",
@@ -16556,64 +16550,205 @@ function lowerScriptEntry(
           id("undefined", span),
           span,
         );
-        const countExpr: Expression = {
-          ...at(span),
-          kind: "conditional",
-          test: listIsUndefined,
-          consequent: nativeArgumentCount(span),
-          alternate: member(id(asyncList, span), "length", span),
-        };
-        const argExpr = (idx: number): Expression => ({
-          ...at(span),
-          kind: "conditional",
-          test: listIsUndefined,
-          consequent: {
-            ...at(span),
-            kind: "conditional",
-            test: scalarBinary(
-              ">",
-              id(asyncCount, span),
-              scalarNumber(idx, span),
-              span,
-            ),
-            consequent: nativeArgument(scalarNumber(idx, span), span),
-            alternate: id("undefined", span),
-          },
-          alternate: {
-            ...at(span),
-            kind: "index",
-            object: id(asyncList, span),
-            index: scalarNumber(idx, span),
-          },
-        });
-        const asyncTryBody: BlockStatement = {
-          ...at(span),
-          kind: "block",
-          statements: [
-            {
-              ...at(span),
-              kind: "expression",
-              expression: {
-                ...at(span),
-                kind: "assignment",
-                target: id(asyncRes, span),
-                value: {
-                  ...at(span),
-                  kind: "call",
-                  callee: bodyRef,
-                  arguments: [
-                    id(asyncCallee, span),
-                    id(asyncRecv, span),
-                    id("undefined", span),
-                    id(asyncCount, span),
-                    argExpr(0),
-                    argExpr(1),
+        function hasFinallyClause(stmt: Statement): boolean {
+          switch (stmt.kind) {
+            case "block":
+              return stmt.statements.some(
+                (item) => item !== undefined && hasFinallyClause(item),
+              );
+            case "if":
+              return (
+                hasFinallyClause(stmt.consequent) ||
+                (stmt.alternate !== undefined &&
+                  hasFinallyClause(stmt.alternate))
+              );
+            case "while":
+            case "do-while":
+            case "for":
+            case "for-of":
+            case "for-in":
+            case "for-of-assignment":
+            case "for-in-assignment":
+            case "with":
+            case "label":
+              return hasFinallyClause(stmt.body);
+            case "switch":
+              return stmt.clauses.some(
+                (entry) =>
+                  entry !== undefined &&
+                  entry.statements.some(
+                    (item) => item !== undefined && hasFinallyClause(item),
+                  ),
+              );
+            case "try":
+              return (
+                stmt.finalizer !== undefined ||
+                hasFinallyClause(stmt.body) ||
+                (stmt.handler !== undefined &&
+                  hasFinallyClause(stmt.handler.body))
+              );
+            default:
+              return false;
+          }
+        }
+        function wrapBlock(block: BlockStatement): BlockStatement {
+          const next: Statement[] = [];
+          for (const item of block.statements) {
+            if (item !== undefined) next.push(wrapReturns(item));
+          }
+          return {
+            ...at(block),
+            kind: "block",
+            statements: next,
+          };
+        }
+        function wrapReturns(stmt: Statement): Statement {
+          switch (stmt.kind) {
+            case "return":
+              return {
+                ...at(stmt),
+                kind: "return",
+                expression: runtimeCall(
+                  "resolveDirectAsyncResult",
+                  [
+                    id("$errors", stmt),
+                    member(id("$global"), "hooks", stmt),
+                    stmt.expression ?? id("undefined", stmt),
                   ],
-                },
-              },
-            },
-          ],
-        };
+                  stmt,
+                ),
+              };
+            case "block":
+              return wrapBlock(stmt);
+            case "if":
+              return {
+                ...at(stmt),
+                kind: "if",
+                test: stmt.test,
+                consequent: wrapReturns(stmt.consequent),
+                alternate:
+                  stmt.alternate === undefined
+                    ? undefined
+                    : wrapReturns(stmt.alternate),
+              };
+            case "while":
+              return {
+                ...at(stmt),
+                kind: "while",
+                test: stmt.test,
+                body: wrapReturns(stmt.body),
+              };
+            case "do-while":
+              return {
+                ...at(stmt),
+                kind: "do-while",
+                test: stmt.test,
+                body: wrapReturns(stmt.body),
+              };
+            case "for":
+              return {
+                ...at(stmt),
+                kind: "for",
+                initializer: stmt.initializer,
+                test: stmt.test,
+                update: stmt.update,
+                body: wrapReturns(stmt.body),
+              };
+            case "for-of":
+              return {
+                ...at(stmt),
+                kind: "for-of",
+                await: stmt.await,
+                disposal: stmt.disposal,
+                mode: stmt.mode,
+                binding: stmt.binding,
+                iterable: stmt.iterable,
+                body: wrapReturns(stmt.body),
+              };
+            case "for-in":
+              return {
+                ...at(stmt),
+                kind: "for-in",
+                await: stmt.await,
+                disposal: stmt.disposal,
+                mode: stmt.mode,
+                binding: stmt.binding,
+                iterable: stmt.iterable,
+                body: wrapReturns(stmt.body),
+              };
+            case "for-of-assignment":
+              return {
+                ...at(stmt),
+                kind: "for-of-assignment",
+                await: stmt.await,
+                target: stmt.target,
+                iterable: stmt.iterable,
+                body: wrapReturns(stmt.body),
+              };
+            case "for-in-assignment":
+              return {
+                ...at(stmt),
+                kind: "for-in-assignment",
+                await: stmt.await,
+                target: stmt.target,
+                iterable: stmt.iterable,
+                body: wrapReturns(stmt.body),
+              };
+            case "with":
+              return {
+                ...at(stmt),
+                kind: "with",
+                object: stmt.object,
+                body: wrapReturns(stmt.body),
+              };
+            case "label":
+              return {
+                ...at(stmt),
+                kind: "label",
+                name: stmt.name,
+                body: wrapReturns(stmt.body),
+              };
+            case "switch": {
+              const clauses = stmt.clauses.map((entry) => {
+                if (entry === undefined) return entry;
+                const next: Statement[] = [];
+                for (const item of entry.statements) {
+                  if (item !== undefined) next.push(wrapReturns(item));
+                }
+                return {
+                  ...at(entry),
+                  test: entry.test,
+                  statements: next,
+                };
+              });
+              return {
+                ...at(stmt),
+                kind: "switch",
+                expression: stmt.expression,
+                clauses,
+              };
+            }
+            case "try": {
+              const handler = stmt.handler;
+              return {
+                ...at(stmt),
+                kind: "try",
+                body: wrapBlock(stmt.body),
+                handler:
+                  handler === undefined
+                    ? undefined
+                    : {
+                        ...at(handler),
+                        binding: handler.binding,
+                        body: wrapBlock(handler.body),
+                      },
+                finalizer: undefined,
+              };
+            }
+            default:
+              return stmt;
+          }
+        }
         const asyncCatchBody: BlockStatement = {
           ...at(span),
           kind: "block",
@@ -16643,11 +16778,13 @@ function lowerScriptEntry(
           },
           body: asyncCatchBody,
         };
-        const asyncEntryBody: BlockStatement = {
-          ...at(span),
-          kind: "block",
-          statements: [
-            {
+        if (!hasFinallyClause(callbackBody)) {
+          const entryStatements: Statement[] = [];
+          for (let i = 0; i < parameters.length; i++) {
+            const regName = registerArguments[i];
+            if (regName === undefined)
+              throw "SCRIPT_REGISTER_ARGUMENT_INVARIANT";
+            entryStatements.push({
               ...at(span),
               kind: "variable",
               mode: "const",
@@ -16655,64 +16792,210 @@ function lowerScriptEntry(
               declarations: [
                 {
                   ...at(span),
-                  name: asyncCount,
-                  type: named("number"),
-                  initializer: countExpr,
-                },
-              ],
-            },
-            {
-              ...at(span),
-              kind: "variable",
-              mode: "let",
-              exported: false,
-              declarations: [
-                {
-                  ...at(span),
-                  name: asyncRes,
+                  name: regName,
                   type: named("unknown"),
-                  initializer: id("undefined", span),
+                  initializer: {
+                    ...at(span),
+                    kind: "conditional",
+                    test: listIsUndefined,
+                    consequent: nativeArgument(scalarNumber(i, span), span),
+                    alternate: {
+                      ...at(span),
+                      kind: "index",
+                      object: id(asyncList, span),
+                      index: scalarNumber(i, span),
+                    },
+                  },
                 },
               ],
-            },
-            {
+            });
+          }
+          const wrappedStatements: Statement[] = [];
+          for (const stmt of callbackBody.statements) {
+            if (stmt !== undefined) wrappedStatements.push(wrapReturns(stmt));
+          }
+          wrappedStatements.push({
+            ...at(span),
+            kind: "return",
+            expression: runtimeCall(
+              "resolveDirectAsyncResult",
+              [
+                id("$errors", span),
+                member(id("$global"), "hooks", span),
+                id("undefined", span),
+              ],
+              span,
+            ),
+          });
+          const tryBody: BlockStatement = {
+            ...at(span),
+            kind: "block",
+            statements: wrappedStatements,
+          };
+          entryStatements.push({
+            ...at(span),
+            kind: "try",
+            body: tryBody,
+            handler: asyncHandler,
+            finalizer: undefined,
+          });
+          const asyncEntryBody: BlockStatement = {
+            ...at(span),
+            kind: "block",
+            statements: entryStatements,
+          };
+          const asyncEntry: Expression = {
+            ...at(span),
+            kind: "arrow",
+            scriptEntry: true,
+            noLegacyArguments: true,
+            parameters: [
+              { ...at(span), name: calleeName, type: named("unknown") },
+              { ...at(span), name: receiverName, type: named("unknown") },
+              { ...at(span), name: newTargetName, type: named("unknown") },
+              { ...at(span), name: asyncList, type: optionalList },
+            ],
+            returnType: named("unknown"),
+            body: asyncEntryBody,
+          };
+          suspensionArguments[0] = id("undefined", span);
+          suspensionArguments.push(temporary(asyncEntry));
+        } else {
+          const bodyRef = temporary(callback);
+          const asyncCallee = "$ac" + serial++;
+          const asyncRecv = "$ar" + serial++;
+          const asyncNewTarget = "$ant" + serial++;
+          const asyncCount = "$an" + serial++;
+          const asyncRes = "$av" + serial++;
+          const countExpr: Expression = {
+            ...at(span),
+            kind: "conditional",
+            test: listIsUndefined,
+            consequent: nativeArgumentCount(span),
+            alternate: member(id(asyncList, span), "length", span),
+          };
+          const argExpr = (idx: number): Expression => ({
+            ...at(span),
+            kind: "conditional",
+            test: listIsUndefined,
+            consequent: {
               ...at(span),
-              kind: "try",
-              body: asyncTryBody,
-              handler: asyncHandler,
-              finalizer: undefined,
-            },
-            {
-              ...at(span),
-              kind: "return",
-              expression: runtimeCall(
-                "resolveDirectAsyncResult",
-                [
-                  id("$errors", span),
-                  member(id("$global"), "hooks", span),
-                  id(asyncRes, span),
-                ],
+              kind: "conditional",
+              test: scalarBinary(
+                ">",
+                id(asyncCount, span),
+                scalarNumber(idx, span),
                 span,
               ),
+              consequent: nativeArgument(scalarNumber(idx, span), span),
+              alternate: id("undefined", span),
             },
-          ],
-        };
-        const asyncEntry: Expression = {
-          ...at(span),
-          kind: "arrow",
-          scriptEntry: true,
-          noLegacyArguments: true,
-          parameters: [
-            { ...at(span), name: asyncCallee, type: named("unknown") },
-            { ...at(span), name: asyncRecv, type: named("unknown") },
-            { ...at(span), name: asyncNewTarget, type: named("unknown") },
-            { ...at(span), name: asyncList, type: optionalList },
-          ],
-          returnType: named("unknown"),
-          body: asyncEntryBody,
-        };
-        suspensionArguments[0] = bodyRef;
-        suspensionArguments.push(temporary(asyncEntry));
+            alternate: {
+              ...at(span),
+              kind: "index",
+              object: id(asyncList, span),
+              index: scalarNumber(idx, span),
+            },
+          });
+          const asyncTryBody: BlockStatement = {
+            ...at(span),
+            kind: "block",
+            statements: [
+              {
+                ...at(span),
+                kind: "expression",
+                expression: {
+                  ...at(span),
+                  kind: "assignment",
+                  target: id(asyncRes, span),
+                  value: {
+                    ...at(span),
+                    kind: "call",
+                    callee: bodyRef,
+                    arguments: [
+                      id(asyncCallee, span),
+                      id(asyncRecv, span),
+                      id("undefined", span),
+                      id(asyncCount, span),
+                      argExpr(0),
+                      argExpr(1),
+                    ],
+                  },
+                },
+              },
+            ],
+          };
+          const asyncEntryBody: BlockStatement = {
+            ...at(span),
+            kind: "block",
+            statements: [
+              {
+                ...at(span),
+                kind: "variable",
+                mode: "const",
+                exported: false,
+                declarations: [
+                  {
+                    ...at(span),
+                    name: asyncCount,
+                    type: named("number"),
+                    initializer: countExpr,
+                  },
+                ],
+              },
+              {
+                ...at(span),
+                kind: "variable",
+                mode: "let",
+                exported: false,
+                declarations: [
+                  {
+                    ...at(span),
+                    name: asyncRes,
+                    type: named("unknown"),
+                    initializer: id("undefined", span),
+                  },
+                ],
+              },
+              {
+                ...at(span),
+                kind: "try",
+                body: asyncTryBody,
+                handler: asyncHandler,
+                finalizer: undefined,
+              },
+              {
+                ...at(span),
+                kind: "return",
+                expression: runtimeCall(
+                  "resolveDirectAsyncResult",
+                  [
+                    id("$errors", span),
+                    member(id("$global"), "hooks", span),
+                    id(asyncRes, span),
+                  ],
+                  span,
+                ),
+              },
+            ],
+          };
+          const asyncEntry: Expression = {
+            ...at(span),
+            kind: "arrow",
+            scriptEntry: true,
+            noLegacyArguments: true,
+            parameters: [
+              { ...at(span), name: asyncCallee, type: named("unknown") },
+              { ...at(span), name: asyncRecv, type: named("unknown") },
+              { ...at(span), name: asyncNewTarget, type: named("unknown") },
+              { ...at(span), name: asyncList, type: optionalList },
+            ],
+            returnType: named("unknown"),
+            body: asyncEntryBody,
+          };
+          suspensionArguments[0] = bodyRef;
+          suspensionArguments.push(temporary(asyncEntry));
+        }
       }
       return retainSource(
         runtimeCall(
