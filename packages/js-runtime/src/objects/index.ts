@@ -61,6 +61,7 @@ export {
   scriptMapHasFast,
   scriptMapSet,
   scriptMapSetFast,
+  scriptMapSetStringIfAbsent,
   scriptSetAdd,
   scriptSetAddFast,
   type ScriptMap,
