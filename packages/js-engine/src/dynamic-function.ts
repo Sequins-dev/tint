@@ -25,6 +25,7 @@ import {
 } from "@tint/abi/function";
 import {
   getObjectValueProperty,
+  invokeObjectCallRaw,
   setObjectValueProperty,
   constructorPrototype,
   createSourceFunction,
@@ -264,11 +265,11 @@ export function createDynamicFunctionCompiler(
       callee: unknown,
       newTarget: unknown,
     ): unknown => {
-      const call = carrier.internalRareSlots?.internalCall;
-      if (call === undefined) throw "DYNAMIC_BODY_CARRIER_INVARIANT";
+      if (carrier.internalRareSlots?.internalCall === undefined)
+        throw "DYNAMIC_BODY_CARRIER_INVARIANT";
       const packed: unknown[] = [callee, newTarget];
       for (const value of args) packed.push(value);
-      return call(receiver, packed);
+      return invokeObjectCallRaw(carrier, receiver, packed, undefined);
     };
     const ensureCompiled = (): void => {
       ensureDomain();

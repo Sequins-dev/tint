@@ -25,6 +25,7 @@ import {
   createSourceFunction,
   createSourceGeneratorFunction,
   enterExecutionName,
+  invokeObjectCallRaw,
   leaveExecutionName,
   registerScriptOrigin,
   retainFunctionSource,
@@ -389,11 +390,11 @@ export function createScriptDynamicFunctionCompiler(
       newTarget: unknown,
     ): unknown => {
       const carrier = ensureCarrier();
-      const call = carrier.internalRareSlots?.internalCall;
-      if (call === undefined) throw "DYNAMIC_BODY_CARRIER_INVARIANT";
+      if (carrier.internalRareSlots?.internalCall === undefined)
+        throw "DYNAMIC_BODY_CARRIER_INVARIANT";
       const packed: unknown[] = [callee, newTarget];
       for (const value of args) packed.push(value);
-      return call(receiver, packed);
+      return invokeObjectCallRaw(carrier, receiver, packed, undefined);
     };
     const execute: SourceFunctionCall = (
       receiver,

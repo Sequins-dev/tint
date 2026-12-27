@@ -581,6 +581,14 @@ export interface ObjectRegisterEntry<Value> {
    * active context of the callee's realm runs `invoke` as is, and a call from
    * another realm takes the list path, which enters the callee's realm. */
   readonly keepsCallerScript: boolean;
+  /** Optional list-call entry receiving `callee` directly so source functions
+   * and builtin resolving functions can avoid per-instance wrapper closures. */
+  readonly listInvoke?: (
+    receiver: Value,
+    arguments_: readonly Value[],
+    callee: unknown,
+    newTarget: Value,
+  ) => Value;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |

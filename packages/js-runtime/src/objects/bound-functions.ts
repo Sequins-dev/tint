@@ -7,6 +7,7 @@ import {
   type ObjectCall,
   type ObjectCallDispatch,
 } from "./operations.ts";
+import { invokeObjectCallRaw } from "./call.ts";
 /** Bound call/construct capabilities. Metadata belongs to the language embedding. */
 export function createBoundFunction<Key, Value>(
   target: OrdinaryObject<Key, Value>,
@@ -29,7 +30,12 @@ export function createBoundFunction<Key, Value>(
     return values;
   }
   const invoke: ObjectCall<Value> = (ignored, args): Value =>
-    call(receiver, argumentsFor(args));
+    invokeObjectCallRaw<Key, Value>(
+      target,
+      receiver,
+      argumentsFor(args),
+      undefinedValue,
+    );
   const bound: OrdinaryObject<Key, Value> =
     construct === undefined
       ? createCallableObject<Key, Value>(
