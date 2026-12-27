@@ -4191,8 +4191,6 @@ function lowerScriptEntry(
   let usesTailCalls = false;
   let usesRegisterCalls = false;
   let usesWideRegisterCalls = false;
-  /** Actual counts of the module's cross-context call helpers. */
-  const crossCallArities = new Set<number>();
   let usesNativeScriptCalls: boolean = false;
   let usesIndexedWrites: boolean = false;
   let usesElementAccess: boolean = false;
@@ -9772,145 +9770,23 @@ function lowerScriptEntry(
         ],
         span,
       );
-    usesNativeScriptCalls = true;
-    if (actuals.length > 2) usesWideRegisterCalls = true;
+    const wide = actuals.length > 2;
+    if (wide) usesWideRegisterCalls = true;
     else usesRegisterCalls = true;
-    crossCallArities.add(actuals.length);
-    const operands: Expression[] = [id("$errors", span), target, thisValue];
-    for (const actual of actuals) {
-      if (actual === undefined) throw "SCRIPT_ARGUMENT_INVARIANT";
-      operands.push(actual);
-    }
-    return call("$crossCall" + actuals.length, operands, span);
-  }
-  /** `function $crossCall<count>(realm, callee, receiver, a0, …)`: a native
-   * entry of another context runs between enterScriptCallContext and
-   * leaveScriptCallContext; every other callee takes the positional runtime
-   * call. */
-  function crossCallHelper(count: number): Statement {
-    const realm = id("$realm"),
-      callee = id("$callee"),
-      receiver = id("$receiver");
-    const parameters: Parameter[] = [
-      { ...generated, name: "$realm", type: named("ErrorRealm") },
-      { ...generated, name: "$callee", type: named("unknown") },
-      { ...generated, name: "$receiver", type: named("unknown") },
-    ];
-    const actuals: Expression[] = [];
-    for (let index = 0; index < count; index++) {
-      parameters.push({
-        ...generated,
-        name: "$a" + index,
-        type: named("unknown"),
-      });
-      actuals.push(id("$a" + index));
-    }
-    const constant = (name: string, initializer: Expression): Statement => ({
-      ...generated,
-      kind: "variable",
-      mode: "const",
-      exported: false,
-      declarations: [{ ...generated, name, type: undefined, initializer }],
-    });
-    const returned = (value: Expression): Statement => ({
-      ...generated,
-      kind: "return",
-      expression: value,
-    });
-    const width = count > 2 ? wideRegisterActuals : 2;
-    const positional: Expression[] = [
-      realm,
-      scalarNumber(count, generated),
-      callee,
-      receiver,
+    const width = wide ? wideRegisterActuals : 2;
+    const operands: Expression[] = [
+      id("$errors", span),
+      scalarNumber(actuals.length, span),
+      target,
+      thisValue,
     ];
     for (let index = 0; index < width; index++)
-      positional.push(actuals[index] ?? id("undefined"));
-    const operands: Expression[] = [
-      callee,
-      receiver,
-      id("undefined"),
-      id("undefined"),
-    ];
-    for (const actual of actuals)
-      if (actual !== undefined) operands.push(actual);
-    const callStatement: Statement = returned({
-      ...generated,
-      kind: "call",
-      scriptCall: true,
-      callee: id("$entry"),
-      arguments: operands,
-    });
-    const tryBody: BlockStatement = {
-      ...generated,
-      kind: "block",
-      statements: [callStatement],
-    };
-    const leaveStatement: Statement = {
-      ...generated,
-      kind: "expression",
-      expression: runtimeCall(
-        "leaveScriptCallContext",
-        [realm, id("$previous")],
-        generated,
-      ),
-    };
-    const tryFinalizer: BlockStatement = {
-      ...generated,
-      kind: "block",
-      statements: [leaveStatement],
-    };
-    const tryStatement: Statement = {
-      ...generated,
-      kind: "try",
-      body: tryBody,
-      handler: undefined,
-      finalizer: tryFinalizer,
-    };
-    const fallbackCheck: Statement = {
-      ...generated,
-      kind: "if",
-      test: {
-        ...generated,
-        kind: "binary",
-        operator: "===",
-        left: id("$entry"),
-        right: id("undefined"),
-      },
-      consequent: returned(
-        runtimeCall(
-          count > 2 ? "callWideRegisterObjectValue" : "callRegisterObjectValue",
-          positional,
-          generated,
-        ),
-      ),
-      alternate: undefined,
-    };
-    const fnBody: BlockStatement = {
-      ...generated,
-      kind: "block",
-      statements: [
-        constant(
-          "$entry",
-          runtimeCall("resolveCrossContextEntry", [callee, realm], generated),
-        ),
-        fallbackCheck,
-        constant(
-          "$previous",
-          runtimeCall("enterScriptCallContext", [callee, realm], generated),
-        ),
-        tryStatement,
-      ],
-    };
-    return {
-      ...generated,
-      kind: "function",
-      name: "$crossCall" + count,
-      exported: false,
-      parameters,
-      returnType: named("unknown"),
-      body: fnBody,
-    };
+      operands.push(actuals[index] ?? id("undefined", span));
+    return runtimeCall(
+      wide ? "callWideRegisterObjectValue" : "callRegisterObjectValue",
+      operands,
+      span,
+    );
   }
   /** `evaluated`, when given, holds `args` already evaluated in order (no
    * spread), as an inline builtin call's fallback passes them. */
@@ -23466,8 +23342,6 @@ function lowerScriptEntry(
       returnType: named("ModuleRecord"),
       body: factoryBody,
     });
-    for (let count = 0; count <= wideRegisterActuals; count++)
-      if (crossCallArities.has(count)) output.push(crossCallHelper(count));
     for (const helper of specLoopHelpers) {
       if (helper !== undefined) output.push(helper);
     }
@@ -23506,8 +23380,6 @@ function lowerScriptEntry(
   for (const schemaStmt of hoistedSchemaStatements) {
     if (schemaStmt !== undefined) output.push(schemaStmt);
   }
-  for (let count = 0; count <= wideRegisterActuals; count++)
-    if (crossCallArities.has(count)) output.push(crossCallHelper(count));
   for (const helper of specLoopHelpers) {
     if (helper !== undefined) output.push(helper);
   }
