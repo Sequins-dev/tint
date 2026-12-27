@@ -289,7 +289,6 @@ export function createScriptPromiseHooks(
         queue.fastHasJob ||
         queue.head !== undefined ||
         agent.keptAlive.length !== 0 ||
-        agent.registries.length !== 0 ||
         agent.activeContext !== queue.fastContext
       )
         return false;

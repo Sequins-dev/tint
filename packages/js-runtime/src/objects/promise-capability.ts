@@ -103,6 +103,18 @@ export function hasDefaultPromiseSpecies(
   promise: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
 ): boolean {
+  const constructor = realm.promiseConstructor;
+  if (constructor === undefined) return false;
+  const promiseShape = realm.promiseObjectShape;
+  const epoch = propertyEpoch.propertyEpochTick;
+  const constructorEpoch = constructor.internalPropertyEpoch;
+  if (
+    promiseShape !== undefined &&
+    promise.internalShape === promiseShape &&
+    realm.cleanPromiseSpeciesEpoch === epoch &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
+  )
+    return true;
   if (
     promise.prototype !== realm.promisePrototype ||
     (promise.internalFlags & objectFlagDictionary) !== 0
@@ -110,10 +122,6 @@ export function hasDefaultPromiseSpecies(
     return false;
   const shape = promise.internalShape;
   if (shape !== undefined && shape.keys.length !== 0) return false;
-  const constructor = realm.promiseConstructor;
-  if (constructor === undefined) return false;
-  const epoch = propertyEpoch.propertyEpochTick;
-  const constructorEpoch = constructor.internalPropertyEpoch;
   if (
     realm.cleanPromiseSpeciesEpoch === epoch &&
     realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch

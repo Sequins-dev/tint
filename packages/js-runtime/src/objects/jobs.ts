@@ -936,9 +936,7 @@ export function drainScriptJobs(
               };
         agent.activeContext = activeDrainContext;
         const canFastArg =
-          checkpoint === undefined &&
-          agent.keptAlive.length === 0 &&
-          agent.registries.length === 0;
+          checkpoint === undefined && agent.keptAlive.length === 0;
         if (canFastArg) {
           queue.fastRealm = directRealm;
           queue.fastContext = activeDrainContext;
@@ -952,11 +950,7 @@ export function drainScriptJobs(
           else if (jobArg !== undefined) jobArg(arg);
           else if (job !== undefined) job();
           count++;
-          while (
-            checkpoint === undefined &&
-            agent.keptAlive.length === 0 &&
-            agent.registries.length === 0
-          ) {
+          while (checkpoint === undefined && agent.keptAlive.length === 0) {
             if (queue.fastHasJob) {
               queue.fastHasJob = false;
               queue.size--;

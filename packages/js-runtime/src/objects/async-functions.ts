@@ -464,8 +464,7 @@ function driveAsyncContinuation(
             queue.fastRealm === realm &&
             queue.fastAsyncContext === agent.asyncContext &&
             queue.fastScriptOrModule === scriptOrModule &&
-            agent.keptAlive.length === 0 &&
-            agent.registries.length === 0
+            agent.keptAlive.length === 0
           ) {
             kind = "next";
             value = awaited;
@@ -497,8 +496,7 @@ function driveAsyncContinuation(
               queue.fastRealm === realm &&
               queue.fastAsyncContext === agent.asyncContext &&
               queue.fastScriptOrModule === scriptOrModule &&
-              agent.keptAlive.length === 0 &&
-              agent.registries.length === 0
+              agent.keptAlive.length === 0
             ) {
               kind = "next";
               value = pRecord.result;
