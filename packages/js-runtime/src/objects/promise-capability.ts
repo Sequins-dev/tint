@@ -148,30 +148,10 @@ export function hasDefaultPromiseSpecies(
   return true;
 }
 
-/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
- * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
- * unmodified, and (when `method !== undefined`) `method` is the intrinsic
- * `%Promise.resolve%`. */
-export function isCleanPromiseIntrinsic(
+function verifyCleanPromiseIntrinsicSlow(
   realm: ErrorRealm,
-  ctor: unknown,
-  method: unknown,
+  constructor: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): boolean {
-  const constructor = realm.promiseConstructor;
-  if (
-    constructor === undefined ||
-    ctor !== constructor ||
-    realm.agent.asyncHooksActive
-  )
-    return false;
-  if (method !== undefined && method !== realm.promiseResolve) return false;
-  const epoch = propertyEpoch.propertyEpochTick;
-  const constructorEpoch = constructor.internalPropertyEpoch;
-  if (
-    realm.cleanPromiseSpeciesEpoch === epoch &&
-    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
-  )
-    return true;
   const inherited = getOwnProperty<ScriptPropertyKey, unknown>(
     realm.promisePrototype,
     "constructor",
@@ -188,9 +168,34 @@ export function isCleanPromiseIntrinsic(
   );
   if (species === undefined || species.get !== realm.promiseSpeciesGetter)
     return false;
-  realm.cleanPromiseSpeciesEpoch = epoch;
-  realm.cleanPromiseSpeciesCtorEpoch = constructorEpoch;
+  realm.cleanPromiseSpeciesEpoch = propertyEpoch.propertyEpochTick;
+  realm.cleanPromiseSpeciesCtorEpoch = constructor.internalPropertyEpoch;
   return true;
+}
+
+/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
+ * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
+ * unmodified, and (when `method !== undefined`) `method` is the intrinsic
+ * `%Promise.resolve%`. */
+export function isCleanPromiseIntrinsic(
+  realm: ErrorRealm,
+  ctor: unknown,
+  method: unknown,
+): boolean {
+  const constructor = realm.promiseConstructor;
+  if (
+    constructor === undefined ||
+    ctor !== constructor ||
+    realm.agent.asyncHooksActive ||
+    (method !== undefined && method !== realm.promiseResolve)
+  )
+    return false;
+  if (
+    realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructor.internalPropertyEpoch
+  )
+    return true;
+  return verifyCleanPromiseIntrinsicSlow(realm, constructor);
 }
 
 /** PromiseResolve is shared by the static method and finally's cleanup path. */
