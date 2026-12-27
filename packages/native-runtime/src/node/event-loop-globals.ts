@@ -2003,6 +2003,11 @@ export function installNodeEventLoopGlobals(
         if (typeof limit === "number") eventEmitterDefaultLimit = limit;
         return undefined;
       }
+      if (mode === 4) {
+        emitCacheReceiver = undefined;
+        emitArrCacheReceiver = undefined;
+        return undefined;
+      }
       return createFastEventEmitterEmit(global, realm, hooks, factoryArgs[0]);
     }),
   );
@@ -2740,6 +2745,8 @@ function tryFastAddListener(
   }
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
+  emitCacheReceiver = undefined;
+  emitArrCacheReceiver = undefined;
   return true;
 }
 
@@ -2809,6 +2816,8 @@ function tryFastRemoveListener(
     if (isHot) {
       stateObj.internalValue2 = undefined;
       stateObj.internalValue3 = undefined;
+      emitCacheReceiver = undefined;
+      emitArrCacheReceiver = undefined;
     } else {
       deleteScriptMapString(mapData, name);
     }
@@ -2868,6 +2877,10 @@ function createFastEventEmitterAddListener(
             ) {
               cachedState.internalValue2 = cachedName;
               cachedState.internalValue3 = second;
+              if (emitCacheReceiver !== undefined)
+                emitCacheReceiver = undefined;
+              if (emitArrCacheReceiver !== undefined)
+                emitArrCacheReceiver = undefined;
               return receiver;
             }
           }
@@ -2931,6 +2944,9 @@ function createFastEventEmitterRemoveListener(
           ) {
             cachedState.internalValue2 = undefined;
             cachedState.internalValue3 = undefined;
+            if (emitCacheReceiver !== undefined) emitCacheReceiver = undefined;
+            if (emitArrCacheReceiver !== undefined)
+              emitArrCacheReceiver = undefined;
             return receiver;
           }
         }
@@ -2982,7 +2998,6 @@ function createFastEventEmitterEmit(
     (_callee, receiver, _newTarget, count, first, second): unknown => {
       if (count >= 1) {
         const cachedRecv = emitCacheReceiver;
-        const cachedState = emitCacheState;
         const cachedName = emitCacheName;
         const cachedScript = emitCacheScriptInvoke;
         const cachedSlot = emitCacheSlot;
@@ -2990,12 +3005,8 @@ function createFastEventEmitterEmit(
         if (
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
-          cachedState !== undefined &&
           cachedName !== undefined &&
           first === cachedName &&
-          cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue2 === cachedName &&
-          cachedState.internalValue3 === cachedSlot &&
           cachedScript !== undefined &&
           cachedSlot !== undefined &&
           runScript !== undefined &&
@@ -3047,8 +3058,34 @@ function createFastEventEmitterEmit(
     ): unknown => {
       if (count === 3) {
         const cachedRecv = emitArrCacheReceiver;
-        const cachedState = emitArrCacheState;
         const cachedName = emitArrCacheName;
+        const runScript = agent.invokeScriptEntry;
+        const cFn0 = emitArrCacheFn0;
+        const cSc0 = emitArrCacheScript0;
+        const cFn1 = emitArrCacheFn1;
+        const cSc1 = emitArrCacheScript1;
+        const cFn2 = emitArrCacheFn2;
+        const cSc2 = emitArrCacheScript2;
+        if (
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedName !== undefined &&
+          first === cachedName &&
+          runScript !== undefined &&
+          agent.activeContext === emitArrCacheContext &&
+          cFn0 !== undefined &&
+          cSc0 !== undefined &&
+          cFn1 !== undefined &&
+          cSc1 !== undefined &&
+          cFn2 !== undefined &&
+          cSc2 !== undefined
+        ) {
+          runScript(cSc0, cFn0, receiver, 2, second, third);
+          runScript(cSc1, cFn1, receiver, 2, second, third);
+          runScript(cSc2, cFn2, receiver, 2, second, third);
+          return true;
+        }
+        const cachedState = emitArrCacheState;
         const cachedSlot = emitArrCacheSlot;
         const elements =
           cachedSlot === undefined
@@ -3067,37 +3104,11 @@ function createFastEventEmitterEmit(
           elements.generalCount > 0 &&
           elements.generalCount === elements.length
         ) {
-          const runScript = agent.invokeScriptEntry;
           const active = agent.activeContext;
           const len = elements.generalCount;
           const tags = elements.generalTags;
           const refs = elements.generalRefs;
           const numbers = elements.numbers;
-          const cFn0 = emitArrCacheFn0;
-          const cSc0 = emitArrCacheScript0;
-          const cFn1 = emitArrCacheFn1;
-          const cSc1 = emitArrCacheScript1;
-          const cFn2 = emitArrCacheFn2;
-          const cSc2 = emitArrCacheScript2;
-          if (
-            len === 3 &&
-            runScript !== undefined &&
-            active === emitArrCacheContext &&
-            cFn0 !== undefined &&
-            cSc0 !== undefined &&
-            cFn1 !== undefined &&
-            cSc1 !== undefined &&
-            cFn2 !== undefined &&
-            cSc2 !== undefined &&
-            readGeneralSlot(tags, refs, numbers, 0) === cFn0 &&
-            readGeneralSlot(tags, refs, numbers, 1) === cFn1 &&
-            readGeneralSlot(tags, refs, numbers, 2) === cFn2
-          ) {
-            runScript(cSc0, cFn0, receiver, 2, second, third);
-            runScript(cSc1, cFn1, receiver, 2, second, third);
-            runScript(cSc2, cFn2, receiver, 2, second, third);
-            return true;
-          }
           for (let i = 0; i < len; i++) {
             const entry = readGeneralSlot(tags, refs, numbers, i);
             if (entry === undefined) continue;
