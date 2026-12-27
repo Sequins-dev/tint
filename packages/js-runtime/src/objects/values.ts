@@ -1348,10 +1348,16 @@ export function warmCallDispatch(
     site.dispatchMisses++;
     return entry;
   }
+  const rawReg =
+    entry === undefined ? calleeObj.internalRegisterCall : undefined;
+  const active = realm.agent.activeContext;
   const reg =
-    entry === undefined &&
-    calleeObj.internalRareSlots?.internalExecutionContext === undefined
-      ? calleeObj.internalRegisterCall
+    rawReg !== undefined &&
+    (calleeObj.internalRareSlots?.internalExecutionContext === undefined ||
+      (active !== undefined &&
+        active.realm === rawReg.context.realm &&
+        rawReg.keepsCallerScript))
+      ? rawReg
       : undefined;
   const regInvoke = reg === undefined ? undefined : reg.invoke;
   const regWide = reg === undefined ? undefined : reg.invokeWide;
