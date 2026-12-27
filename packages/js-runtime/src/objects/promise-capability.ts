@@ -148,6 +148,51 @@ export function hasDefaultPromiseSpecies(
   return true;
 }
 
+/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
+ * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
+ * unmodified, and (when `method !== undefined`) `method` is the intrinsic
+ * `%Promise.resolve%`. */
+export function isCleanPromiseIntrinsic(
+  realm: ErrorRealm,
+  ctor: unknown,
+  method: unknown,
+): boolean {
+  const constructor = realm.promiseConstructor;
+  if (
+    constructor === undefined ||
+    ctor !== constructor ||
+    realm.agent.asyncHooksActive
+  )
+    return false;
+  if (method !== undefined && method !== realm.promiseResolve) return false;
+  const epoch = propertyEpoch.propertyEpochTick;
+  const constructorEpoch = constructor.internalPropertyEpoch;
+  if (
+    realm.cleanPromiseSpeciesEpoch === epoch &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
+  )
+    return true;
+  const inherited = getOwnProperty<ScriptPropertyKey, unknown>(
+    realm.promisePrototype,
+    "constructor",
+  );
+  if (
+    inherited === undefined ||
+    inherited.accessor ||
+    inherited.value !== constructor
+  )
+    return false;
+  const species = getOwnProperty<ScriptPropertyKey, unknown>(
+    constructor,
+    wellKnownSymbol(realm.symbolRegistry, "species"),
+  );
+  if (species === undefined || species.get !== realm.promiseSpeciesGetter)
+    return false;
+  realm.cleanPromiseSpeciesEpoch = epoch;
+  realm.cleanPromiseSpeciesCtorEpoch = constructorEpoch;
+  return true;
+}
+
 /** PromiseResolve is shared by the static method and finally's cleanup path. */
 export function promiseResolve(
   constructor: unknown,

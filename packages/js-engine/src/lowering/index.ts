@@ -628,6 +628,45 @@ function numericArrayRead(
   );
 }
 
+/** Returns true when `expr` inside `(r) => r(expr)` does not reference `paramName`
+ * and contains no suspension (`await`/`yield`) or nested function/class/eval. */
+function isSimpleArrowResolveArg(expr: Expression, paramName: string): boolean {
+  switch (expr.kind) {
+    case "number":
+    case "string":
+    case "boolean":
+    case "null":
+    case "this":
+      return true;
+    case "identifier":
+      return expr.name !== paramName && expr.name !== "eval";
+    case "group":
+      return isSimpleArrowResolveArg(expr.expression, paramName);
+    case "unary":
+      return isSimpleArrowResolveArg(expr.operand, paramName);
+    case "binary":
+      return (
+        isSimpleArrowResolveArg(expr.left, paramName) &&
+        isSimpleArrowResolveArg(expr.right, paramName)
+      );
+    case "conditional":
+      return (
+        isSimpleArrowResolveArg(expr.test, paramName) &&
+        isSimpleArrowResolveArg(expr.consequent, paramName) &&
+        isSimpleArrowResolveArg(expr.alternate, paramName)
+      );
+    case "member":
+      return isSimpleArrowResolveArg(expr.object, paramName);
+    case "index":
+      return (
+        isSimpleArrowResolveArg(expr.object, paramName) &&
+        isSimpleArrowResolveArg(expr.index, paramName)
+      );
+    default:
+      return false;
+  }
+}
+
 /** These expressions cannot call user code once the parameters are numbers. */
 function numericLeafExpression(
   node: Expression,
@@ -20236,6 +20275,342 @@ function lowerScriptEntry(
             operand = operand.expression;
           }
           if (count > 1) return awaitChain(operand, count, node);
+          if (
+            !compactResults &&
+            operand.kind === "call" &&
+            !operand.optional &&
+            operand.arguments.length <= 1
+          ) {
+            const callee = operand.callee;
+            if (
+              callee.kind === "member" &&
+              !callee.optional &&
+              !callee.private &&
+              callee.property === "resolve"
+            ) {
+              const calleeObj = callee.object;
+              const firstArg = operand.arguments[0];
+              if (
+                calleeObj.kind === "identifier" &&
+                calleeObj.name === "Promise" &&
+                (firstArg === undefined || firstArg.kind !== "spread")
+              ) {
+                usesDirectAsync = true;
+                const recv = temporary(value(calleeObj), true);
+                const method = temporary(
+                  readProperty(recv, text("resolve", callee), callee, true),
+                  true,
+                );
+                const argVal =
+                  firstArg !== undefined
+                    ? temporary(value(firstArg), true)
+                    : id("undefined", operand);
+                const awaitedResult = uninitializedGeneralTemporary(node);
+                const fastBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: [
+                    {
+                      ...at(node),
+                      kind: "expression",
+                      expression: {
+                        ...at(node),
+                        kind: "assignment",
+                        target: awaitedResult,
+                        value: argVal,
+                      },
+                    },
+                  ],
+                };
+                const slowBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: [
+                    {
+                      ...at(node),
+                      kind: "expression",
+                      expression: {
+                        ...at(node),
+                        kind: "assignment",
+                        target: awaitedResult,
+                        value: runtimeCall(
+                          "callRegisterObjectValue",
+                          [
+                            id("$errors", operand),
+                            scalarNumber(
+                              firstArg !== undefined ? 1 : 0,
+                              operand,
+                            ),
+                            method,
+                            recv,
+                            argVal,
+                            id("undefined", operand),
+                          ],
+                          operand,
+                        ),
+                      },
+                    },
+                  ],
+                };
+                statements.push({
+                  ...at(node),
+                  kind: "if",
+                  test: runtimeCall(
+                    "isCleanPromiseIntrinsic",
+                    [id("$errors", operand), recv, method],
+                    operand,
+                  ),
+                  consequent: fastBody,
+                  alternate: slowBody,
+                });
+                return awaitLoweredValue(awaitedResult, node);
+              }
+            }
+          }
+          if (
+            !compactResults &&
+            operand.kind === "new" &&
+            operand.arguments.length === 1
+          ) {
+            const newCallee = operand.callee;
+            const exec = operand.arguments[0];
+            if (
+              newCallee.kind === "identifier" &&
+              newCallee.name === "Promise" &&
+              exec !== undefined &&
+              exec.kind === "arrow" &&
+              !exec.async &&
+              exec.returnType === undefined &&
+              exec.parameters.length === 1
+            ) {
+              const execBody = exec.body;
+              const param = exec.parameters[0];
+              if (
+                execBody.kind === "call" &&
+                !execBody.optional &&
+                execBody.arguments.length <= 1 &&
+                param !== undefined &&
+                param.kind !== "pattern-parameter" &&
+                !param.rest &&
+                param.initializer === undefined &&
+                param.type === undefined
+              ) {
+                const bodyCallee = execBody.callee;
+                const resolveArg = execBody.arguments[0];
+                if (
+                  bodyCallee.kind === "identifier" &&
+                  bodyCallee.name === param.name &&
+                  (resolveArg === undefined ||
+                    (resolveArg.kind !== "spread" &&
+                      isSimpleArrowResolveArg(resolveArg, param.name)))
+                ) {
+                  usesDirectAsync = true;
+                  usesRegisterConstruct = true;
+                  const ctor = temporary(value(newCallee), true);
+                  const awaitedResult = uninitializedGeneralTemporary(node);
+                  const fastStart = statements.length;
+                  const valExpr =
+                    resolveArg !== undefined
+                      ? temporary(value(resolveArg), true)
+                      : id("undefined", operand);
+                  const primTest: Expression = scalarBinary(
+                    "||",
+                    scalarBinary(
+                      "===",
+                      {
+                        ...at(node),
+                        kind: "unary",
+                        operator: "typeof",
+                        operand: valExpr,
+                      },
+                      text("number", node),
+                      node,
+                    ),
+                    scalarBinary(
+                      "||",
+                      scalarBinary("===", valExpr, id("undefined", node), node),
+                      scalarBinary(
+                        "||",
+                        scalarBinary(
+                          "===",
+                          valExpr,
+                          { ...at(node), kind: "null" },
+                          node,
+                        ),
+                        scalarBinary(
+                          "||",
+                          scalarBinary(
+                            "===",
+                            {
+                              ...at(node),
+                              kind: "unary",
+                              operator: "typeof",
+                              operand: valExpr,
+                            },
+                            text("string", node),
+                            node,
+                          ),
+                          scalarBinary(
+                            "===",
+                            {
+                              ...at(node),
+                              kind: "unary",
+                              operator: "typeof",
+                              operand: valExpr,
+                            },
+                            text("boolean", node),
+                            node,
+                          ),
+                          node,
+                        ),
+                        node,
+                      ),
+                      node,
+                    ),
+                    node,
+                  );
+                  const primBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: [
+                      {
+                        ...at(node),
+                        kind: "expression",
+                        expression: {
+                          ...at(node),
+                          kind: "assignment",
+                          target: awaitedResult,
+                          value: valExpr,
+                        },
+                      },
+                    ],
+                  };
+                  const objBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: [
+                      {
+                        ...at(node),
+                        kind: "expression",
+                        expression: {
+                          ...at(node),
+                          kind: "assignment",
+                          target: awaitedResult,
+                          value: runtimeCall(
+                            "resolveDirectAsyncResult",
+                            [
+                              id("$errors", node),
+                              member(id("$global"), "hooks", node),
+                              valExpr,
+                            ],
+                            node,
+                          ),
+                        },
+                      },
+                    ],
+                  };
+                  statements.push({
+                    ...at(node),
+                    kind: "if",
+                    test: primTest,
+                    consequent: primBody,
+                    alternate: objBody,
+                  });
+                  const tryBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: statements.splice(fastStart),
+                  };
+                  const errName = "$npe" + serial++;
+                  const catchBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: [
+                      {
+                        ...at(node),
+                        kind: "expression",
+                        expression: {
+                          ...at(node),
+                          kind: "assignment",
+                          target: awaitedResult,
+                          value: runtimeCall(
+                            "rejectDirectAsyncError",
+                            [
+                              id("$errors", node),
+                              member(id("$global"), "hooks", node),
+                              id(errName, node),
+                            ],
+                            node,
+                          ),
+                        },
+                      },
+                    ],
+                  };
+                  const fastBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: [
+                      {
+                        ...at(node),
+                        kind: "try",
+                        body: tryBody,
+                        handler: {
+                          ...at(node),
+                          binding: {
+                            ...at(node),
+                            name: errName,
+                            type: undefined,
+                            initializer: undefined,
+                          },
+                          body: catchBody,
+                        },
+                        finalizer: undefined,
+                      },
+                    ],
+                  };
+                  const slowStart = statements.length;
+                  const execVal = temporary(value(exec), true);
+                  statements.push({
+                    ...at(node),
+                    kind: "expression",
+                    expression: {
+                      ...at(node),
+                      kind: "assignment",
+                      target: awaitedResult,
+                      value: runtimeCall(
+                        "constructRegisterObjectValue",
+                        [
+                          id("$errors", operand),
+                          scalarNumber(1, operand),
+                          ctor,
+                          execVal,
+                          id("undefined", operand),
+                        ],
+                        operand,
+                      ),
+                    },
+                  });
+                  const slowBody: BlockStatement = {
+                    ...at(node),
+                    kind: "block",
+                    statements: statements.splice(slowStart),
+                  };
+                  statements.push({
+                    ...at(node),
+                    kind: "if",
+                    test: runtimeCall(
+                      "isCleanPromiseIntrinsic",
+                      [id("$errors", operand), ctor, id("undefined", operand)],
+                      operand,
+                    ),
+                    consequent: fastBody,
+                    alternate: slowBody,
+                  });
+                  return awaitLoweredValue(awaitedResult, node);
+                }
+              }
+            }
+          }
         }
         const operand =
           node.expression === undefined

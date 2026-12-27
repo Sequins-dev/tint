@@ -266,6 +266,7 @@ export function scriptRuntimeImports(
               "createSourceAsyncCellFunction",
               "resolveDirectAsyncResult",
               "rejectDirectAsyncError",
+              "isCleanPromiseIntrinsic",
             ]
           : []),
         "createIteratorResult",
