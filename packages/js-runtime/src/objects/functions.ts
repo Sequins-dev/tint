@@ -53,6 +53,7 @@ import {
   type ObjectExecutionContext,
   type ObjectHooks,
   type OrdinaryObject,
+  type OrdinaryRareSlots,
 } from "./operations.ts";
 import { makeMethod } from "./methods.ts";
 import { constructObject } from "./call.ts";
@@ -286,6 +287,39 @@ const delegatedListCall: ObjectCall<unknown> = (): unknown => {
   throw "DELEGATED_LIST_CALL_INVARIANT";
 };
 
+const sharedNativeTailInvoke = (
+  target: OrdinaryObject<ScriptPropertyKey, unknown>,
+  receiver: unknown,
+  args: readonly unknown[],
+): ObjectCallDispatch<ScriptPropertyKey, unknown> => {
+  const reg = target.internalRegisterCall;
+  const listInvoke = reg?.listInvoke;
+  const ctx = target.internalRareSlots?.internalExecutionContext;
+  if (reg === undefined || listInvoke === undefined || ctx === undefined)
+    throw "TAIL_CALL_DISPATCH_INVARIANT";
+  const realm = reg.context.realm;
+  const agent = realm.agent;
+  const policy = reg.callerPolicy;
+  return runSourceTailCallStep(
+    (): unknown => {
+      if (policy === "none")
+        return listInvoke(receiver, args, target, undefined);
+      const depth = enterSourceCall(
+        agent,
+        policy === "opaque" ? undefined : target,
+        undefined,
+      );
+      try {
+        return listInvoke(receiver, args, target, undefined);
+      } finally {
+        exitSourceCall(agent, depth);
+      }
+    },
+    ctx,
+    realm,
+  );
+};
+
 /** A source function with a native script entry (`scriptInvoke`) and its
  * list bridge (`implementation`). A body with tail calls requests them
  * from its list invocation's trampoline (`tailCalls`). */
@@ -302,7 +336,12 @@ export function createNativeSourceFunction(
   callerPolicy: SourceCallerPolicy,
   ignoresSecondArg: boolean = false,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  if (!constructible && !tailCalls && callerPolicy !== "legacy") {
+  if (
+    !constructible &&
+    callerPolicy !== "legacy" &&
+    (!tailCalls ||
+      (home === undefined && realm.builtinFunctionShape !== undefined))
+  ) {
     const context = createSourceExecutionContext(realm, name, false);
     const entryContext = functionExecutionContext(realm);
     const cachedEntry = realm.cachedNativeEntry;
@@ -340,14 +379,31 @@ export function createNativeSourceFunction(
     }
     const shape = realm.builtinFunctionShape;
     if (home === undefined && shape !== undefined) {
-      let sharedRare = realm.cachedAnonymousRareSlots;
-      if (
-        sharedRare === undefined ||
-        realm.cachedAnonymousRareSlotsKey !== context
-      ) {
-        sharedRare = createSharedCallableRareSlots(delegatedListCall, context);
-        realm.cachedAnonymousRareSlotsKey = context;
-        realm.cachedAnonymousRareSlots = sharedRare;
+      let sharedRare: OrdinaryRareSlots<ScriptPropertyKey, unknown>;
+      if (tailCalls) {
+        let cached = realm.cachedTailRareSlots;
+        if (cached === undefined || realm.cachedTailRareSlotsKey !== context) {
+          cached = createSharedCallableRareSlots(
+            delegatedListCall,
+            context,
+            undefined,
+            sharedNativeTailInvoke,
+          );
+          realm.cachedTailRareSlotsKey = context;
+          realm.cachedTailRareSlots = cached;
+        }
+        sharedRare = cached;
+      } else {
+        let cached = realm.cachedAnonymousRareSlots;
+        if (
+          cached === undefined ||
+          realm.cachedAnonymousRareSlotsKey !== context
+        ) {
+          cached = createSharedCallableRareSlots(delegatedListCall, context);
+          realm.cachedAnonymousRareSlotsKey = context;
+          realm.cachedAnonymousRareSlots = cached;
+        }
+        sharedRare = cached;
       }
       return createShapedSharedSourceFunction(
         shape,
@@ -394,7 +450,7 @@ export function createNativeSourceFunction(
     scriptInvoke,
     listInvoke: undefined,
     constructInvoke: undefined,
-    ignoresSecondArg: false,
+    ignoresSecondArg,
   };
   return fn;
 }

@@ -275,6 +275,9 @@ export interface ErrorRealm {
   cachedAnonymousRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
   cachedAnonymousRareSlots:
     OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
+  cachedTailRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
+  cachedTailRareSlots:
+    OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
   readonly generatorFunctionPrototype: OrdinaryObject<
     ScriptPropertyKey,
     unknown
@@ -734,6 +737,8 @@ export function createErrorRealm(
     cachedNativeEntry: undefined,
     cachedAnonymousRareSlotsKey: undefined,
     cachedAnonymousRareSlots: undefined,
+    cachedTailRareSlotsKey: undefined,
+    cachedTailRareSlots: undefined,
     generatorFunctionPrototype: createObject<ScriptPropertyKey, unknown>(
       functionPrototype,
     ),

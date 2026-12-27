@@ -11873,8 +11873,37 @@ function lowerScriptEntry(
       return selectByInvocation(
         listName,
         request,
-        (): Expression =>
-          checkedRuntimeValue(
+        (): Expression => {
+          if (arguments_.kind === "array") {
+            const elements = arguments_.elements;
+            let simple = elements.length <= 2;
+            if (simple) {
+              for (const element of elements) {
+                if (element === undefined || element.kind === "spread") {
+                  simple = false;
+                  break;
+                }
+              }
+            }
+            if (simple) {
+              usesRegisterCalls = true;
+              const first: Expression = elements[0] ?? id("undefined", span);
+              const second: Expression = elements[1] ?? id("undefined", span);
+              return runtimeCall(
+                "callRegisterObjectValue",
+                [
+                  id("$errors", span),
+                  scalarNumber(elements.length, span),
+                  callee,
+                  receiver,
+                  first,
+                  second,
+                ],
+                span,
+              );
+            }
+          }
+          return checkedRuntimeValue(
             "callObjectValue",
             [
               callee,
@@ -11883,7 +11912,8 @@ function lowerScriptEntry(
               member(id("$global"), "object", span),
             ],
             span,
-          ),
+          );
+        },
         span,
       );
     }

@@ -228,6 +228,8 @@ export function callObjectValueOrThrow(
     const implementation = rare?.internalCall;
     if (
       implementation !== undefined &&
+      object.internalRegisterCall?.listInvoke === undefined &&
+      rare?.internalTailInvoke === undefined &&
       rare?.internalColdSlots?.internalTailDispatch === undefined
     ) {
       const context = rare?.internalExecutionContext;
