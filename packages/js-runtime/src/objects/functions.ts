@@ -35,6 +35,8 @@ import {
   createCallableObject,
   createConstructorObject,
   createShapedSourceFunction,
+  createShapedSharedSourceFunction,
+  createSharedCallableRareSlots,
   createSizedSourceFunction,
   ensureColdSlots,
   ensureExoticSlots,
@@ -302,17 +304,9 @@ export function createNativeSourceFunction(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   if (!constructible && !tailCalls && callerPolicy !== "legacy") {
     const context = createSourceExecutionContext(realm, name, false);
-    const fn = allocateNonConstructibleFunction(
-      realm,
-      name,
-      length,
-      delegatedListCall,
-      context,
-      hooks,
-    );
-    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
     const entryContext = functionExecutionContext(realm);
     const cachedEntry = realm.cachedNativeEntry;
+    let entry: ObjectRegisterEntry<unknown>;
     if (
       name === "" &&
       callerPolicy === "opaque" &&
@@ -322,28 +316,58 @@ export function createNativeSourceFunction(
       cachedEntry.listInvoke === implementation &&
       cachedEntry.ignoresSecondArg === ignoresSecondArg
     ) {
-      fn.internalRegisterCall = cachedEntry;
-      return fn;
+      entry = cachedEntry;
+    } else {
+      entry = {
+        context: entryContext,
+        traceName: name,
+        callerPolicy,
+        constructible: false,
+        forwardingTag: 0,
+        keepsCallerScript: false,
+        invoke: undefined,
+        invokeWide: undefined,
+        scriptInvoke,
+        listInvoke: implementation,
+        constructInvoke: undefined,
+        ignoresSecondArg,
+      };
+      if (name === "" && callerPolicy === "opaque") {
+        realm.cachedNativeEntryScript = scriptInvoke;
+        realm.cachedNativeEntryContext = entryContext;
+        realm.cachedNativeEntry = entry;
+      }
     }
-    const entry: ObjectRegisterEntry<unknown> = {
-      context: entryContext,
-      traceName: name,
-      callerPolicy,
-      constructible: false,
-      forwardingTag: 0,
-      keepsCallerScript: false,
-      invoke: undefined,
-      invokeWide: undefined,
-      scriptInvoke,
-      listInvoke: implementation,
-      constructInvoke: undefined,
-      ignoresSecondArg,
-    };
-    if (name === "" && callerPolicy === "opaque") {
-      realm.cachedNativeEntryScript = scriptInvoke;
-      realm.cachedNativeEntryContext = entryContext;
-      realm.cachedNativeEntry = entry;
+    const shape = realm.builtinFunctionShape;
+    if (home === undefined && shape !== undefined) {
+      let sharedRare = realm.cachedAnonymousRareSlots;
+      if (
+        sharedRare === undefined ||
+        realm.cachedAnonymousRareSlotsKey !== context
+      ) {
+        sharedRare = createSharedCallableRareSlots(delegatedListCall, context);
+        realm.cachedAnonymousRareSlotsKey = context;
+        realm.cachedAnonymousRareSlots = sharedRare;
+      }
+      return createShapedSharedSourceFunction(
+        shape,
+        realm.functionPrototype,
+        realm.builtinFunctionFlags,
+        length,
+        name,
+        entry,
+        sharedRare,
+      );
     }
+    const fn = allocateNonConstructibleFunction(
+      realm,
+      name,
+      length,
+      delegatedListCall,
+      context,
+      hooks,
+    );
+    if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
     fn.internalRegisterCall = entry;
     return fn;
   }
