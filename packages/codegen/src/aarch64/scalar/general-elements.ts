@@ -1832,7 +1832,11 @@ export function emitSpecializedGeneralEqual(
     saveRaw(9, opId);
     return false;
   }
-  rawValue(9, otherId);
+  generalPair(9, valueOffset(otherId), true);
+  let payloadReg = 11;
+  if (knownPayloadId !== undefined)
+    payloadReg = rawRegister(knownPayloadId, 11);
+  else rawLoad(11, valueOffset(knownId) + 8);
   emit({
     op: "sub-imm",
     width: 64,
@@ -1842,11 +1846,97 @@ export function emitSpecializedGeneralEqual(
     shift: 0,
     setFlags: true,
   });
+  if (compareForBranch === true && branchFalse !== undefined) {
+    branchFalse();
+    emit({
+      op: "sub-reg",
+      width: 64,
+      rd: "zr",
+      rn: 10,
+      rm: payloadReg,
+      shift: "lsl",
+      amount: 0,
+      setFlags: true,
+    });
+    const samePtr = instructionCount();
+    emit({ op: "b.cond", condition: "eq", displacement: 0 });
+    emit({
+      op: "orr-reg",
+      width: 64,
+      rd: 9,
+      rn: "zr",
+      rm: 10,
+      shift: "lsl",
+      amount: 0,
+    });
+    emit({
+      op: "orr-reg",
+      width: 64,
+      rd: 10,
+      rn: "zr",
+      rm: payloadReg,
+      shift: "lsl",
+      amount: 0,
+    });
+    stringEqual();
+    emit({
+      op: "sub-imm",
+      width: 64,
+      rd: "zr",
+      rn: 9,
+      immediate: 1,
+      shift: 0,
+      setFlags: true,
+    });
+    patchInstruction(samePtr, {
+      op: "b.cond",
+      condition: "eq",
+      displacement: (instructionCount() - samePtr) * 4,
+    });
+    clearStackWords();
+    return true;
+  }
   const mismatch = instructionCount();
   emit({ op: "b.cond", condition: "ne", displacement: 0 });
-  rawLoad(9, valueOffset(otherId) + 8);
-  rawLoad(10, valueOffset(knownId) + 8);
+  emit({
+    op: "sub-reg",
+    width: 64,
+    rd: "zr",
+    rn: 10,
+    rm: payloadReg,
+    shift: "lsl",
+    amount: 0,
+    setFlags: true,
+  });
+  const samePtr = instructionCount();
+  emit({ op: "b.cond", condition: "eq", displacement: 0 });
+  emit({
+    op: "orr-reg",
+    width: 64,
+    rd: 9,
+    rn: "zr",
+    rm: 10,
+    shift: "lsl",
+    amount: 0,
+  });
+  emit({
+    op: "orr-reg",
+    width: 64,
+    rd: 10,
+    rn: "zr",
+    rm: payloadReg,
+    shift: "lsl",
+    amount: 0,
+  });
   stringEqual();
+  const doneEqual = instructionCount();
+  emit({ op: "b", displacement: 0 });
+  patchInstruction(samePtr, {
+    op: "b.cond",
+    condition: "eq",
+    displacement: (instructionCount() - samePtr) * 4,
+  });
+  imm(9, 1);
   const done = instructionCount();
   emit({ op: "b", displacement: 0 });
   patchInstruction(mismatch, {
@@ -1855,9 +1945,14 @@ export function emitSpecializedGeneralEqual(
     displacement: (instructionCount() - mismatch) * 4,
   });
   imm(9, 0);
+  const end = instructionCount();
+  patchInstruction(doneEqual, {
+    op: "b",
+    displacement: (end - doneEqual) * 4,
+  });
   patchInstruction(done, {
     op: "b",
-    displacement: (instructionCount() - done) * 4,
+    displacement: (end - done) * 4,
   });
   clearStackWords();
   saveRaw(9, opId);

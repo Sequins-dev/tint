@@ -3660,7 +3660,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const directOffset = directGeneralTarget?.get(op.id);
           if (
             directOffset === undefined &&
-            (tag === 1 || tag === 2 || tag === 5) &&
+            (tag === 1 || tag === 2 || tag === 3 || tag === 5) &&
             (useCounts[valueIds.intern(op.id)] ?? 0) === 1
           ) {
             const nextOp = b.instructions[operationIndex + 1];
