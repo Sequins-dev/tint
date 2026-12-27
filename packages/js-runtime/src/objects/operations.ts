@@ -280,6 +280,13 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
   /** Internal [[Call]], never a named/inherited JavaScript property. */
   readonly internalCall: ObjectCall<Value> | undefined;
+  readonly internalTailInvoke:
+    | ((
+        target: OrdinaryObject<Key, Value>,
+        receiver: Value,
+        arguments_: readonly Value[],
+      ) => ObjectCallDispatch<Key, Value>)
+    | undefined;
   readonly internalConstruct: ObjectConstruct<Value> | undefined;
   /** Lazily allocated side record for rarely-present builtin and exotic
    * internal slots. Undefined on ordinary objects; read via exoticSlots and
@@ -1006,6 +1013,7 @@ export function ensureRareSlots<Key, Value>(
       properties: existing.properties,
       internalChildShape: existing.internalChildShape,
       internalCall: existing.internalCall,
+      internalTailInvoke: existing.internalTailInvoke,
       internalConstruct: existing.internalConstruct,
       internalExoticSlots: existing.internalExoticSlots,
       internalInitialName: existing.internalInitialName,
@@ -1021,6 +1029,7 @@ export function ensureRareSlots<Key, Value>(
     properties: undefined,
     internalChildShape: undefined,
     internalCall: undefined,
+    internalTailInvoke: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalInitialName: undefined,
@@ -1403,6 +1412,7 @@ function attachCallableSlots(
     properties: undefined,
     internalChildShape: undefined,
     internalCall,
+    internalTailInvoke: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalInitialName,
@@ -1513,11 +1523,17 @@ export function createSharedCallableRareSlots(
   internalCall: ObjectCall<unknown>,
   internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
   internalInitialName: string | undefined = undefined,
+  internalTailInvoke?: (
+    target: OrdinaryObject<ScriptPropertyKey, unknown>,
+    receiver: unknown,
+    arguments_: readonly unknown[],
+  ) => ObjectCallDispatch<ScriptPropertyKey, unknown>,
 ): OrdinaryRareSlots<ScriptPropertyKey, unknown> {
   return {
     properties: undefined,
     internalChildShape: undefined,
     internalCall,
+    internalTailInvoke,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
     internalInitialName,
@@ -1582,6 +1598,7 @@ export function createContractViewObject<Key, Value>(
       properties: undefined,
       internalChildShape: undefined,
       internalCall,
+      internalTailInvoke: undefined,
       internalConstruct,
       internalExoticSlots: undefined,
       internalInitialName: undefined,
@@ -1667,6 +1684,7 @@ function allocateObject<Key, Value>(
             : undefined,
           internalChildShape: undefined,
           internalCall,
+          internalTailInvoke: undefined,
           internalConstruct,
           internalExoticSlots: undefined,
           internalInitialName: undefined,

@@ -21,6 +21,13 @@ export function invokeObjectCallRaw<Key, Value>(
   const reg = target.internalRegisterCall;
   const listInvoke = reg?.listInvoke;
   if (listInvoke !== undefined && reg !== undefined) {
+    if (target.internalRareSlots?.internalTailInvoke !== undefined)
+      return callObjectCore<Key, Value>(
+        target,
+        receiver,
+        arguments_,
+        undefinedValue,
+      ).value;
     if (reg.keepsCallerScript || reg.callerPolicy === "none")
       return listInvoke(receiver, arguments_, target, undefinedValue);
     const agent = reg.context.realm.agent;
@@ -57,6 +64,15 @@ export function callObjectCore<Key, Value>(
     if (implementation === undefined)
       return { error: "type", value: undefinedValue };
     const rare = target.internalRareSlots;
+    const tailInvoke = rare?.internalTailInvoke;
+    if (tailInvoke !== undefined) {
+      const step = tailInvoke(target, currentReceiver, currentArguments);
+      if (step.kind === "return") return { error: "none", value: step.value };
+      target = step.target;
+      currentReceiver = step.receiver;
+      currentArguments = step.arguments;
+      continue;
+    }
     const dispatch = rare?.internalColdSlots?.internalTailDispatch;
     if (dispatch !== undefined) {
       const step = dispatch(currentReceiver, currentArguments);
