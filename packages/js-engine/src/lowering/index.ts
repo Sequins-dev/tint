@@ -4208,6 +4208,77 @@ function lowerScriptEntry(
   let usesPrimitiveContracts = false;
   const hoistedSchemas = new Map<string, string>();
   const hoistedSchemaStatements: Statement[] = [];
+  const hoistedNativeBodies: Statement[] = [];
+  function canHoistNativeBody(arrow: Expression): boolean {
+    const declared = new Set<string>();
+    const wrapper: Module = {
+      start: 0,
+      end: 0,
+      imports: [],
+      statements: [{ start: 0, end: 0, kind: "expression", expression: arrow }],
+    };
+    const addParameters = (params: readonly Parameter[]): void => {
+      for (const param of params) {
+        if (param !== undefined && param.kind !== "pattern-parameter")
+          declared.add(param.name);
+      }
+    };
+    rewriteModule(wrapper, {
+      statement: (stmt: Statement): Statement => {
+        if (stmt.kind === "variable") {
+          for (const decl of stmt.declarations)
+            if (
+              decl !== undefined &&
+              decl.kind !== "object-binding" &&
+              decl.kind !== "array-binding"
+            )
+              declared.add(decl.name);
+        } else if (stmt.kind === "function") {
+          declared.add(stmt.name);
+          addParameters(stmt.parameters);
+        } else if (stmt.kind === "try") {
+          const handler = stmt.handler;
+          const binding = handler === undefined ? undefined : handler.binding;
+          if (
+            binding !== undefined &&
+            binding.kind !== "object-binding" &&
+            binding.kind !== "array-binding"
+          )
+            declared.add(binding.name);
+        }
+        return stmt;
+      },
+      expression: (expr: Expression): Expression => {
+        if (expr.kind === "arrow") addParameters(expr.parameters);
+        else if (expr.kind === "function-expression") {
+          if (expr.name !== undefined) declared.add(expr.name);
+          addParameters(expr.parameters);
+        }
+        return expr;
+      },
+    });
+    let ok = true;
+    rewriteModule(wrapper, {
+      expression: (expr: Expression): Expression => {
+        if (!ok) return expr;
+        if (expr.kind === "this" || expr.kind === "super") {
+          ok = false;
+        } else if (expr.kind === "identifier") {
+          const name = expr.name;
+          if (
+            name !== "$global" &&
+            name !== "$errors" &&
+            name.startsWith("$") &&
+            !declared.has(name)
+          ) {
+            ok = false;
+          }
+        }
+        return expr;
+      },
+    });
+    return ok;
+  }
   const sharedContractRules: Expression[] =
     contractPool !== undefined ? contractPool.rules : [];
   const sharedContractRuleKinds: string[] =
@@ -16650,7 +16721,7 @@ function lowerScriptEntry(
       }
       const noLegacyArguments: true | undefined =
         callerPolicyName !== "legacy" ? true : undefined;
-      const nativeBody = temporary({
+      const nativeArrow: Expression = {
         ...at(span),
         kind: "arrow",
         scriptEntry: true,
@@ -16662,7 +16733,32 @@ function lowerScriptEntry(
           kind: "block",
           statements: statements.splice(begin),
         },
-      });
+      };
+      let nativeBody: Expression;
+      if (
+        functionDepth > 0 &&
+        !compactResults &&
+        canHoistNativeBody(nativeArrow)
+      ) {
+        const hoistedName = "$hb" + String(hoistedNativeBodies.length);
+        hoistedNativeBodies.push({
+          ...generated,
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...generated,
+              name: hoistedName,
+              type: undefined,
+              initializer: nativeArrow,
+            },
+          ],
+        });
+        nativeBody = id(hoistedName, span);
+      } else {
+        nativeBody = temporary(nativeArrow);
+      }
       if (options.baseConstructor) {
         const classBridgeParameters: Parameter[] = [
           { ...at(span), name: receiverName, type: named("unknown") },
@@ -23509,6 +23605,8 @@ function lowerScriptEntry(
     }
     for (const schemaStmt of hoistedSchemaStatements)
       if (schemaStmt !== undefined) factoryStatements.push(schemaStmt);
+    for (const bodyStmt of hoistedNativeBodies)
+      if (bodyStmt !== undefined) factoryStatements.push(bodyStmt);
     factoryStatements.push({
       ...generated,
       kind: "variable",
@@ -23737,6 +23835,9 @@ function lowerScriptEntry(
   for (const site of sitePrologue) {
     if (site === undefined) throw "SCRIPT_SITE_PROLOGUE_INVARIANT";
     contextualStatements.push(site);
+  }
+  for (const bodyStmt of hoistedNativeBodies) {
+    if (bodyStmt !== undefined) contextualStatements.push(bodyStmt);
   }
   if (compactResults)
     for (const cache of caches) {

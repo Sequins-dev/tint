@@ -366,10 +366,10 @@ export function createNativeSourceFunction(
     let entry: ObjectRegisterEntry<unknown>;
     if (
       name === "" &&
-      callerPolicy === "opaque" &&
       cachedEntry !== undefined &&
       realm.cachedNativeEntryScript === scriptInvoke &&
       realm.cachedNativeEntryContext === entryContext &&
+      cachedEntry.callerPolicy === callerPolicy &&
       cachedEntry.listInvoke === implementation &&
       cachedEntry.listScript === listScript &&
       cachedEntry.ignoresSecondArg === ignoresSecondArg
@@ -391,7 +391,7 @@ export function createNativeSourceFunction(
         constructInvoke: undefined,
         ignoresSecondArg,
       };
-      if (name === "" && callerPolicy === "opaque") {
+      if (name === "") {
         realm.cachedNativeEntryScript = scriptInvoke;
         realm.cachedNativeEntryContext = entryContext;
         realm.cachedNativeEntry = entry;
