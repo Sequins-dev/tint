@@ -80,7 +80,7 @@ export interface ScriptMapEntry {
    * non-number / NaN keys so numeric lookups compare a typed double directly
    * (`entry.numberKey === key`) without reading the 16-byte general `key`. */
   readonly numberKey: number;
-  readonly hash: number;
+  hash: number;
   value: unknown;
   next: ScriptMapEntry | undefined;
   previous: ScriptMapEntry | undefined;
@@ -406,6 +406,10 @@ function rebuild(map: ScriptMap, size: number): void {
   for (let i = 0; i < capacity; i++) buckets.push(undefined);
   let entry = map.head;
   while (entry !== undefined) {
+    if (entry.hash === 0) {
+      const entryKey = entry.key;
+      if (typeof entryKey === "string") entry.hash = hashMapString(entryKey);
+    }
     const bucket = bucketOf(entry.hash, mask);
     entry.chain = buckets[bucket];
     buckets[bucket] = entry;
@@ -523,8 +527,8 @@ function hasScriptMapSlow(map: ScriptMap, key: unknown): boolean {
     return findNaNEntry(map) !== undefined;
   }
   if (typeof key === "string") {
-    const hash = hashMapString(key);
     if (buckets !== undefined) {
+      const hash = hashMapString(key);
       let entry = buckets[(Math.imul(hash, 0x9e3779b1) >>> 0) & map.mask];
       while (entry !== undefined) {
         if (
@@ -539,12 +543,7 @@ function hasScriptMapSlow(map: ScriptMap, key: unknown): boolean {
     }
     let entry = map.head;
     while (entry !== undefined) {
-      if (
-        entry.hash === hash &&
-        typeof entry.key === "string" &&
-        entry.key === key
-      )
-        return true;
+      if (typeof entry.key === "string" && entry.key === key) return true;
       entry = entry.next;
     }
     return false;
@@ -603,8 +602,8 @@ function getScriptMapSlow(map: ScriptMap, key: unknown): unknown {
     return found === undefined ? undefined : found.value;
   }
   if (typeof key === "string") {
-    const hash = hashMapString(key);
     if (buckets !== undefined) {
+      const hash = hashMapString(key);
       let entry = buckets[(Math.imul(hash, 0x9e3779b1) >>> 0) & map.mask];
       while (entry !== undefined) {
         if (
@@ -619,11 +618,7 @@ function getScriptMapSlow(map: ScriptMap, key: unknown): unknown {
     }
     let entry = map.head;
     while (entry !== undefined) {
-      if (
-        entry.hash === hash &&
-        typeof entry.key === "string" &&
-        entry.key === key
-      )
+      if (typeof entry.key === "string" && entry.key === key)
         return entry.value;
       entry = entry.next;
     }
@@ -731,8 +726,8 @@ function setScriptMapSlow(
     return insertScriptMapEntry(map, key, Number.NaN, 0, value);
   }
   if (typeof key === "string") {
-    const hash = hashMapString(key);
     if (buckets !== undefined) {
+      const hash = hashMapString(key);
       let entry = buckets[(Math.imul(hash, 0x9e3779b1) >>> 0) & map.mask];
       while (entry !== undefined) {
         if (
@@ -745,21 +740,17 @@ function setScriptMapSlow(
         }
         entry = entry.chain;
       }
-    } else {
-      let entry = map.head;
-      while (entry !== undefined) {
-        if (
-          entry.hash === hash &&
-          typeof entry.key === "string" &&
-          entry.key === key
-        ) {
-          entry.value = value;
-          return false;
-        }
-        entry = entry.next;
-      }
+      return insertScriptMapEntry(map, key, Number.NaN, hash, value);
     }
-    return insertScriptMapEntry(map, key, Number.NaN, hash, value);
+    let entry = map.head;
+    while (entry !== undefined) {
+      if (typeof entry.key === "string" && entry.key === key) {
+        entry.value = value;
+        return false;
+      }
+      entry = entry.next;
+    }
+    return insertScriptMapEntry(map, key, Number.NaN, 0, value);
   }
   const bigint = viewBigIntValue(key);
   if (bigint !== undefined) {
@@ -777,6 +768,40 @@ function setScriptMapSlow(
     return false;
   }
   return insertScriptMapEntry(map, key, Number.NaN, 0, value);
+}
+
+export function scriptMapSetStringIfAbsent(
+  map: ScriptMap,
+  key: string,
+  value: unknown,
+): boolean {
+  const beforeSet = map.beforeSet;
+  if (beforeSet !== undefined) beforeSet(key, value);
+  if (map.observedTarget !== undefined) invalidateObservedCollection(map);
+  if (map.flatMode) materializeFlatNumericMap(map);
+  const buckets = map.buckets;
+  if (buckets !== undefined) {
+    const hash = hashMapString(key);
+    let entry = buckets[(Math.imul(hash, 0x9e3779b1) >>> 0) & map.mask];
+    while (entry !== undefined) {
+      if (
+        entry.hash === hash &&
+        typeof entry.key === "string" &&
+        entry.key === key
+      )
+        return false;
+      entry = entry.chain;
+    }
+    insertScriptMapEntry(map, key, Number.NaN, hash, value);
+    return true;
+  }
+  let entry = map.head;
+  while (entry !== undefined) {
+    if (typeof entry.key === "string" && entry.key === key) return false;
+    entry = entry.next;
+  }
+  insertScriptMapEntry(map, key, Number.NaN, 0, value);
+  return true;
 }
 
 export function setScriptMap(
@@ -851,8 +876,8 @@ function addScriptSetSlow(map: ScriptMap, value: unknown): void {
     return;
   }
   if (typeof value === "string") {
-    const hash = hashMapString(value);
     if (buckets !== undefined) {
+      const hash = hashMapString(value);
       let entry = buckets[(Math.imul(hash, 0x9e3779b1) >>> 0) & map.mask];
       while (entry !== undefined) {
         if (
@@ -863,19 +888,15 @@ function addScriptSetSlow(map: ScriptMap, value: unknown): void {
           return;
         entry = entry.chain;
       }
-    } else {
-      let entry = map.head;
-      while (entry !== undefined) {
-        if (
-          entry.hash === hash &&
-          typeof entry.key === "string" &&
-          entry.key === value
-        )
-          return;
-        entry = entry.next;
-      }
+      insertScriptMapEntry(map, value, Number.NaN, hash, value);
+      return;
     }
-    insertScriptMapEntry(map, value, Number.NaN, hash, value);
+    let entry = map.head;
+    while (entry !== undefined) {
+      if (typeof entry.key === "string" && entry.key === value) return;
+      entry = entry.next;
+    }
+    insertScriptMapEntry(map, value, Number.NaN, 0, value);
     return;
   }
   const bigint = viewBigIntValue(value);
@@ -951,17 +972,24 @@ export function deleteScriptMap(map: ScriptMap, key: unknown): boolean {
       entry = findNaNEntry(map);
     }
   } else if (typeof key === "string") {
-    const hash = hashMapString(key);
-    entry =
-      buckets === undefined ? map.head : buckets[bucketOf(hash, map.mask)];
-    while (entry !== undefined) {
-      if (
-        entry.hash === hash &&
-        typeof entry.key === "string" &&
-        entry.key === key
-      )
-        break;
-      entry = buckets === undefined ? entry.next : entry.chain;
+    if (buckets !== undefined) {
+      const hash = hashMapString(key);
+      entry = buckets[bucketOf(hash, map.mask)];
+      while (entry !== undefined) {
+        if (
+          entry.hash === hash &&
+          typeof entry.key === "string" &&
+          entry.key === key
+        )
+          break;
+        entry = entry.chain;
+      }
+    } else {
+      entry = map.head;
+      while (entry !== undefined) {
+        if (typeof entry.key === "string" && entry.key === key) break;
+        entry = entry.next;
+      }
     }
   } else {
     const bigint = viewBigIntValue(key);
