@@ -1117,9 +1117,13 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         const tail = b.instructions[scan];
         if (
           tail !== undefined &&
-          tail.kind === "store" &&
-          tail.value !== condId &&
-          (integerSlots[tail.slot] !== 1 || storedAsInteger(tail.value))
+          ((tail.kind === "store" &&
+            tail.value !== condId &&
+            (integerSlots[tail.slot] !== 1 || storedAsInteger(tail.value))) ||
+            (tail.kind === "general-value" &&
+              tail.unchecked === true &&
+              tail.type === "number" &&
+              tail.value !== condId))
         )
           scan--;
         else break;
@@ -2781,13 +2785,18 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
                       ? 4
                       : 5;
           const directTagOff = directGeneralTarget?.get(op.value);
-          if (directTagOff !== undefined) rawLoad(9, directTagOff);
-          else rawValue(9, op.value);
+          const tagOff = directTagOff ?? value(op.value).offset;
+          const tagHome = scalarRegisters?.[tagOff / 8] ?? 0;
+          const tagReg = tagHome >= 32 ? tagHome - 32 : 9;
+          if (tagHome < 32) {
+            if (directTagOff !== undefined) rawLoad(9, directTagOff);
+            else rawValue(9, op.value);
+          }
           emit({
             op: "sub-imm",
             width: 64,
             rd: "zr",
-            rn: 9,
+            rn: tagReg,
             immediate: tag,
             shift: 0,
             setFlags: true,
@@ -2799,7 +2808,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             emit({
               op: "ccmp-imm",
               width: 64,
-              rn: 9,
+              rn: tagReg,
               immediate: 0,
               nzcv: 4,
               condition: "ne",
@@ -3715,12 +3724,15 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             });
             trapIf({ op: "b.cond", condition: "ne" });
           }
-          rawLoad(9, (directValOff ?? value(op.value).offset) + 8);
+          const payloadOff = (directValOff ?? value(op.value).offset) + 8;
+          const payloadHome = scalarRegisters?.[payloadOff / 8] ?? 0;
+          const payloadReg = payloadHome >= 32 ? payloadHome - 32 : 9;
+          if (payloadHome < 32) rawLoad(9, payloadOff);
           const marker = typedArrayMarker(op.type);
           if (marker !== 0) {
             // The object's header marker (bits 0-47) must be 2:
             // a typed array of 1-byte elements (any storage kind).
-            emit({ op: "ldr", width: 64, rt: 10, rn: 9, offset: 0 });
+            emit({ op: "ldr", width: 64, rt: 10, rn: payloadReg, offset: 0 });
             emit({
               op: "ubfm",
               width: 64,
@@ -3744,14 +3756,14 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             const gvIdx = valueIds.intern(op.id),
               direct = directFloatTarget[gvIdx] ?? 0;
             if (direct !== 0) {
-              emit({ op: "fmov-d-x", rd: direct - 1, rn: 9 });
+              emit({ op: "fmov-d-x", rd: direct - 1, rn: payloadReg });
               emittedDirectStore[gvIdx] = 1;
               if (tracker !== undefined)
                 tracker.saved(op.id, instructions.length * 4, direct - 1);
               break;
             }
           }
-          saveRaw(9, op.id);
+          saveRaw(payloadReg, op.id);
           break;
         }
         case "array-subarray": {
