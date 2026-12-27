@@ -1011,11 +1011,16 @@ export function runFinalLocalBatch(
 
   const r1 = boundCountedLoops(current, budget - spent);
   if (r1 === undefined) return undefined;
-  spent += r1.visited;
-  const v1 = r1.visited,
-    w1 = r1.bounded;
-  if (w1 > 0 && r1.fn !== current) {
-    current = r1.fn;
+  const r1Cse = cseDominatedBinary(
+    r1.fn,
+    Math.max(1, budget - spent - r1.visited),
+  );
+  if (r1Cse === undefined) return undefined;
+  const v1 = r1.visited + r1Cse.visited,
+    w1 = r1.bounded + r1Cse.forwarded;
+  spent += v1;
+  if (w1 > 0 && r1Cse.fn !== current) {
+    current = r1Cse.fn;
     changed = true;
     boundChanged = true;
   }
