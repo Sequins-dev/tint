@@ -98,8 +98,8 @@ export function installPromiseIntrinsics(
     invokeWide: undefined,
     scriptInvoke: undefined,
     invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = callee as OrdinaryObject<ScriptPropertyKey, unknown>;
-      const target = fn.internalRareSlots?.internalResolveTarget;
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         resolvePromiseDirect<unknown>(
@@ -122,8 +122,8 @@ export function installPromiseIntrinsics(
     invokeWide: undefined,
     scriptInvoke: undefined,
     invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = callee as OrdinaryObject<ScriptPropertyKey, unknown>;
-      const target = fn.internalRareSlots?.internalResolveTarget;
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
         rejectPromiseDirect<unknown>(
