@@ -2016,11 +2016,11 @@ export function callRegisterObjectValue(
   const active = realm.agent.activeContext;
   if (entry !== undefined && invoke !== undefined) {
     if (
-      object.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
         (entry.keepsCallerScript ||
-          active.scriptOrModule === entry.context.scriptOrModule))
+          active.scriptOrModule === entry.context.scriptOrModule)) ||
+      object.internalRareSlots?.internalExecutionContext === undefined
     )
       return invoke(value, receiver, undefined, count, first, second);
     if (!entry.keepsCallerScript) {
@@ -2042,10 +2042,10 @@ export function callRegisterObjectValue(
     const runScript = realm.agent.invokeScriptEntry;
     if (runScript !== undefined) {
       if (
-        object.internalRareSlots?.internalExecutionContext === undefined ||
         (active !== undefined &&
           active.realm === entry.context.realm &&
-          active.scriptOrModule === entry.context.scriptOrModule)
+          active.scriptOrModule === entry.context.scriptOrModule) ||
+        object.internalRareSlots?.internalExecutionContext === undefined
       )
         return runScript(scriptInvoke, value, receiver, count, first, second);
       const agent = entry.context.realm.agent;
@@ -2140,11 +2140,11 @@ export function callWideRegisterObjectValue(
   const active = realm.agent.activeContext;
   if (entry !== undefined && invoke !== undefined) {
     if (
-      object.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
         (entry.keepsCallerScript ||
-          active.scriptOrModule === entry.context.scriptOrModule))
+          active.scriptOrModule === entry.context.scriptOrModule)) ||
+      object.internalRareSlots?.internalExecutionContext === undefined
     ) {
       return invoke(
         value,
@@ -2189,10 +2189,10 @@ export function callWideRegisterObjectValue(
     const runScript = realm.agent.invokeWideScriptEntry;
     if (runScript !== undefined) {
       if (
-        object.internalRareSlots?.internalExecutionContext === undefined ||
         (active !== undefined &&
           active.realm === entry.context.realm &&
-          active.scriptOrModule === entry.context.scriptOrModule)
+          active.scriptOrModule === entry.context.scriptOrModule) ||
+        object.internalRareSlots?.internalExecutionContext === undefined
       ) {
         return runScript(
           scriptInvoke,
