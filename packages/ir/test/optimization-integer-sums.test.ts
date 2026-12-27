@@ -91,9 +91,9 @@ test("the new slots that hold integers are recorded as such", () => {
   const fn = accumulate("+", true, 0),
     known = split({ ...fn, integerSlots: [1] }).fn,
     unknown = split(fn).fn;
-  // The converted operand and the total; and, when known, the total before.
+  // The converted operand and the total; and, when known, the original total slot.
   assert.equal(unknown.integerSlots?.length, 2);
-  assert.equal(known.integerSlots?.length, 4);
+  assert.equal(known.integerSlots?.length, 3);
   for (const slot of known.integerSlots ?? [])
     assert.equal(known.slots[slot], "number");
 });

@@ -1827,7 +1827,21 @@ export function emitBinaryOp(
               op.operator === "!=") &&
             operationIndex > 0
           ) {
-            const prev = b.instructions[operationIndex - 1];
+            let prev = b.instructions[operationIndex - 1];
+            if (
+              prev !== undefined &&
+              prev.kind === "store" &&
+              fn.slots[prev.slot] === "number" &&
+              operationIndex > 1
+            ) {
+              const beforeStore = b.instructions[operationIndex - 2];
+              if (
+                beforeStore !== undefined &&
+                beforeStore.kind === "binary" &&
+                beforeStore.id === prev.value
+              )
+                prev = beforeStore;
+            }
             if (
               prev !== undefined &&
               prev.kind === "binary" &&
@@ -1854,6 +1868,60 @@ export function emitBinaryOp(
             }
           }
           if (fjcvtzsSrc >= 0) {
+            const term = b.terminator;
+            const binObj = ctx.objectOpsCtx();
+            if (
+              op.id === comparisonValue &&
+              blockDiamond === undefined &&
+              term.kind === "branch" &&
+              binObj.coldStubsAvailable()
+            ) {
+              const isEq = op.operator === "===" || op.operator === "==",
+                hotTarget = isEq ? term.consequent : term.alternate,
+                coldTarget = isEq ? term.alternate : term.consequent,
+                fltHome = homeOf(fjcvtzsSrc),
+                fltAlias = directFloatAlias.get(fjcvtzsSrc),
+                fltFixedReg =
+                  fltAlias !== undefined
+                    ? fltAlias
+                    : fltHome > 0 && fltHome < 32
+                      ? fltHome
+                      : -1,
+                fltOff = fltFixedReg < 0 ? value(fjcvtzsSrc).offset : 0,
+                negZeroCheck = instructions.length;
+              ctx.forwardable.delete(hotTarget);
+              ctx.forwardable.delete(coldTarget);
+              emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              if (hotTarget !== nextBlock)
+                branch({ op: "b" }, fn.id, hotTarget);
+              binObj.pushColdStub((): void => {
+                binObj.farBranch(negZeroCheck, {
+                  op: "b.cond",
+                  condition: "ne",
+                  displacement: (instructions.length - negZeroCheck) * 4,
+                });
+                let fltReg = fltFixedReg;
+                if (fltReg < 0) {
+                  emit({ op: "ldr-d", rt: 0, rn: "sp", offset: fltOff });
+                  fltReg = 0;
+                }
+                emit({ op: "fmov-x-d", rd: 10, rn: fltReg });
+                emit({
+                  op: "add-reg",
+                  width: 64,
+                  rd: "zr",
+                  rn: 10,
+                  rm: 10,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: true,
+                });
+                branch({ op: "b.cond", condition: "eq" }, fn.id, hotTarget);
+                branch({ op: "b" }, fn.id, coldTarget);
+              });
+              comparisonBranch = "emitted";
+              break;
+            }
             const doneJump = instructions.length;
             emit({ op: "b.cond", condition: "eq", displacement: 0 });
             const fltReg = floatOperand(fjcvtzsSrc, 0);

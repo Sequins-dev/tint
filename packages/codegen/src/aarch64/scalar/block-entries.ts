@@ -32,8 +32,34 @@ function prefersAlternateFallthrough(block: Block): boolean {
   ) {
     const op = block.instructions[i];
     if (op === undefined) continue;
-    if (op.kind === "binary" && op.id === condition)
-      return op.operator === "===" || op.operator === "==";
+    if (op.kind === "general-is" && op.id === condition)
+      return (
+        op.type === "undefined" || op.type === "null" || op.type === "nullish"
+      );
+    if (op.kind === "binary" && op.id === condition) {
+      if (op.operator !== "===" && op.operator !== "==") return false;
+      // Exact-integer guards like `x === (x | 0)` or `x === trunc(x)` are
+      // hot on the consequent (integer) path, not the alternate fallback.
+      for (let j = i - 1; j >= 0 && j >= i - 4; j--) {
+        const prev = block.instructions[j];
+        if (prev === undefined) continue;
+        if (
+          prev.kind === "binary" &&
+          (prev.id === op.left || prev.id === op.right) &&
+          (prev.operator === "|" ||
+            prev.operator === "^" ||
+            prev.operator === ">>>")
+        )
+          return false;
+        if (
+          prev.kind === "unary" &&
+          prev.operator === "trunc" &&
+          (prev.id === op.left || prev.id === op.right)
+        )
+          return false;
+      }
+      return true;
+    }
   }
   return false;
 }

@@ -310,7 +310,9 @@ export function splitIntegerSums(
       types = new Map<number, ScalarType>(),
       needed = new Set<number>([sum.left, sum.right]),
       // Loads of slots known to hold integers.
-      loads = new Set<number>();
+      loads = new Set<number>(),
+      loadSlots = new Map<number, number>(),
+      writtenBeforeWrap = new Set<number>();
     const need = (value: number): void => {
       if (defined.has(value)) needed.add(value);
     };
@@ -325,9 +327,13 @@ export function splitIntegerSums(
         continue;
       }
       head.push(op);
+      if (op.kind === "store") writtenBeforeWrap.add(op.slot);
       const result = instructionResult(op);
       if (result === undefined) continue;
-      if (op.kind === "load" && known.has(op.slot)) loads.add(result);
+      if (op.kind === "load") {
+        if (known.has(op.slot)) loads.add(result);
+        loadSlots.set(result, op.slot);
+      }
       defined.add(result);
       const type: ScalarType | undefined =
         op.kind === "load"
@@ -345,6 +351,11 @@ export function splitIntegerSums(
     if (!typed) continue;
     const held = new Map<number, number>();
     const hold = (value: number, type: ScalarType): void => {
+      const existing = loadSlots.get(value);
+      if (existing !== undefined && !writtenBeforeWrap.has(existing)) {
+        held.set(value, existing);
+        return;
+      }
       const slot = slots.length;
       slots.push(type);
       held.set(value, slot);
@@ -353,23 +364,45 @@ export function splitIntegerSums(
     for (const value of needed) {
       const type = types.get(value);
       if (type === undefined) throw "integer sum type invariant";
-      if (loads.has(value)) facts.push(slots.length);
+      const existing = loadSlots.get(value);
+      if (
+        (existing === undefined || writtenBeforeWrap.has(existing)) &&
+        loads.has(value)
+      )
+        facts.push(slots.length);
       hold(value, type);
     }
+    const term = block.terminator;
+    const firstTail = tail[0];
+    const directStoreSlot =
+      tail.length === 1 &&
+      firstTail !== undefined &&
+      firstTail.kind === "store" &&
+      firstTail.value === wrap.id &&
+      term.kind === "jump"
+        ? firstTail.slot
+        : -1;
     const zero = next++,
       integer = next++,
       exact = next++;
+    const integerSlot = slots.length;
+    slots.push("number");
+    facts.push(integerSlot);
+    const total = directStoreSlot >= 0 ? directStoreSlot : slots.length;
+    if (directStoreSlot < 0) {
+      slots.push("number");
+      facts.push(total);
+    }
     head.push(constant(zero, 0, wrap));
     head.push(binary(integer, "|", found.value, zero, wrap));
-    head.push(binary(exact, "===", found.value, integer, wrap));
-    const integerSlot = slots.length,
-      total = integerSlot + 1;
-    slots.push("number", "number");
-    facts.push(integerSlot, total);
     head.push(store(integerSlot, integer, wrap));
+    head.push(binary(exact, "===", found.value, integer, wrap));
     const integerPath = blocks.length,
       doublePath = integerPath + 1,
-      rest = integerPath + 2;
+      rest =
+        directStoreSlot >= 0 && term.kind === "jump"
+          ? term.target
+          : integerPath + 2;
     for (const direct of [true, false]) {
       const instructions: Instruction[] = [];
       const operand = (value: number): number => {
@@ -401,23 +434,25 @@ export function splitIntegerSums(
         },
       });
     }
-    // The rest of the block reads what it needs back from slots.
-    const reloaded: Instruction[] = [];
-    held.set(wrap.id, total);
-    for (const [value, slot] of held) {
-      const result = next++;
-      renamed[value] = result + 1;
-      reloaded.push(load(result, slot, wrap));
+    if (directStoreSlot < 0) {
+      // The rest of the block reads what it needs back from slots.
+      const reloaded: Instruction[] = [];
+      held.set(wrap.id, total);
+      for (const [value, slot] of held) {
+        const result = next++;
+        renamed[value] = result + 1;
+        reloaded.push(load(result, slot, wrap));
+      }
+      blocks.push({
+        ...block,
+        id: rest,
+        instructions: reloaded.concat(
+          tail.map((op) => substituteInstructionValues(op, renamed)),
+        ),
+        terminator: substituteTerminatorValues(block.terminator, renamed),
+      });
+      for (const [value] of held) renamed[value] = 0;
     }
-    blocks.push({
-      ...block,
-      id: rest,
-      instructions: reloaded.concat(
-        tail.map((op) => substituteInstructionValues(op, renamed)),
-      ),
-      terminator: substituteTerminatorValues(block.terminator, renamed),
-    });
-    for (const [value] of held) renamed[value] = 0;
     blocks[id] = {
       ...block,
       instructions: head,
