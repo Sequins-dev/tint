@@ -132,6 +132,10 @@ export interface ScriptJobQueue {
   /** Single-slot zero-allocation fast path active only inside drainScriptJobs's
    * same-context inner loop when `head === undefined`. */
   fastActive: boolean;
+  /** True only while a resumed async continuation is running on the active
+   * microtask drain turn (never during an async function's initial synchronous
+   * call), allowing primitive awaits to stay inline when the queue is empty. */
+  fastInlineAwait: boolean;
   fastHasJob: boolean;
   fastRealm: ErrorRealm | undefined;
   fastContext: ScriptExecutionContext | undefined;
@@ -331,6 +335,7 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
       size: 0,
       draining: false,
       fastActive: false,
+      fastInlineAwait: false,
       fastHasJob: false,
       fastRealm: undefined,
       fastContext: undefined,

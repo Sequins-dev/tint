@@ -633,6 +633,7 @@ function driveAsyncContinuation(
   const agent = realm.agent;
   let continuation: GeneratorContinuation | undefined = initial;
   let cell: AsyncStepCell | undefined = initialCell;
+  let started = false;
   function step(resumeKind: GeneratorResumeKind, resumeValue: unknown): void {
     const activeCell = cell;
     const segment = continuation;
@@ -640,9 +641,12 @@ function driveAsyncContinuation(
     const queue = agent.jobs;
     const keptAlive = agent.keptAlive;
     const canFastInline =
+      started &&
       queue.fastActive &&
       queue.fastRealm === realm &&
       queue.fastScriptOrModule === scriptOrModule;
+    const prevInline = queue.fastInlineAwait;
+    queue.fastInlineAwait = canFastInline;
     let kind = resumeKind;
     let value = resumeValue;
     try {
@@ -865,6 +869,8 @@ function driveAsyncContinuation(
       if (record !== undefined)
         rejectOwnedPromise<unknown>(record, rejected, protocol);
       else if (functions !== undefined) functions.reject(rejected);
+    } finally {
+      queue.fastInlineAwait = prevInline;
     }
   }
   // One pair serves every await of this call.
@@ -911,6 +917,7 @@ function driveAsyncContinuation(
     }
   };
   onFulfilled(undefined);
+  started = true;
 }
 
 function createAsyncFunction(
