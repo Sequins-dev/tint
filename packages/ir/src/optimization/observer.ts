@@ -34,6 +34,7 @@ export interface PassStatistics {
     | "unswitch-loops"
     | "hoist-invariant-types"
     | "version-element-loops"
+    | "hoist-counted-loop-bounds"
     | "remove-dead-stores"
     | "shadow-general-numbers"
     | "lower-proven-record-reads"
