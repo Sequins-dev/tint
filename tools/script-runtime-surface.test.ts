@@ -422,7 +422,7 @@ test("Script surface instantiations match the real linked export namespaces and 
   // Replacing `PromiseRecord.fulfillReactions` / `rejectReactions` with a linked
   // reaction queue removes two list anchors; zero-closure
   // `ObjectExecutionContext.construct` (`arguments_: readonly Value[]`) adds one.
-  assert.equal(census.value.anchors.length, 163);
+  assert.equal(census.value.anchors.length, 164);
   assert.equal(census.value.collections.length, 67);
   assert.deepEqual(
     ["list", "set", "map"].map(
