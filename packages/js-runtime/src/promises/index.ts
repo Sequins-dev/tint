@@ -254,8 +254,14 @@ export function performPromiseThen<Value>(
     {
       source: promise,
       asyncContext: hooks.captureAsyncContext?.(),
-      onFulfilled: hooks.isCallable(onFulfilled) ? onFulfilled : undefined,
-      onRejected: hooks.isCallable(onRejected) ? onRejected : undefined,
+      onFulfilled:
+        onFulfilled !== undefined && hooks.isCallable(onFulfilled)
+          ? onFulfilled
+          : undefined,
+      onRejected:
+        onRejected !== undefined && hooks.isCallable(onRejected)
+          ? onRejected
+          : undefined,
       internalFulfilled: undefined,
       internalRejected: undefined,
       derived: undefined,
@@ -279,8 +285,14 @@ export function performDerivedPromiseThen<Value>(
     {
       source: promise,
       asyncContext: hooks.captureAsyncContext?.(),
-      onFulfilled: hooks.isCallable(onFulfilled) ? onFulfilled : undefined,
-      onRejected: hooks.isCallable(onRejected) ? onRejected : undefined,
+      onFulfilled:
+        onFulfilled !== undefined && hooks.isCallable(onFulfilled)
+          ? onFulfilled
+          : undefined,
+      onRejected:
+        onRejected !== undefined && hooks.isCallable(onRejected)
+          ? onRejected
+          : undefined,
       internalFulfilled: undefined,
       internalRejected: undefined,
       derived,
