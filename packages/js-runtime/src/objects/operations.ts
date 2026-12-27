@@ -601,6 +601,17 @@ export interface ObjectRegisterEntry<Value> {
         newTarget: Value,
       ) => Value)
     | undefined;
+  /** Optional agent-level list dispatcher for `scriptInvoke`, avoiding a
+   * per-function bridge closure when `listInvoke` is omitted. */
+  readonly listScript?:
+    | ((
+        entry: ObjectScriptCall<Value>,
+        callee: unknown,
+        receiver: Value,
+        newTarget: Value,
+        args: readonly Value[],
+      ) => Value)
+    | undefined;
   /** Optional register-call `[[Construct]]` entry for builtin constructors
    * (e.g. `Promise`) called with 0–2 positional arguments. */
   readonly constructInvoke:

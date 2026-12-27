@@ -16507,33 +16507,52 @@ function lowerScriptEntry(
         return classBridge;
       }
       if (nativeName === undefined) throw "SCRIPT_NATIVE_NAME_INVARIANT";
-      const bridgeParameters: Parameter[] = [];
-      const bridgeArguments: Expression[] = [];
-      for (const name of [receiverName, argsName, calleeName, newTargetName]) {
-        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
-        bridgeParameters.push({
+      const omitBridge =
+        !canConstruct &&
+        callerPolicyName !== "legacy" &&
+        (!tailEnabled || homeObject === undefined);
+      let bridge: Expression;
+      if (omitBridge) {
+        bridge = id("undefined", span);
+      } else {
+        const bridgeParameters: Parameter[] = [];
+        const bridgeArguments: Expression[] = [];
+        for (const name of [
+          receiverName,
+          argsName,
+          calleeName,
+          newTargetName,
+        ]) {
+          if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
+          bridgeParameters.push({
+            ...at(span),
+            name,
+            type: name === argsName ? list : named("unknown"),
+          });
+        }
+        for (const name of [
+          calleeName,
+          receiverName,
+          newTargetName,
+          argsName,
+        ]) {
+          if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
+          bridgeArguments.push(id(name, span));
+        }
+        bridge = {
           ...at(span),
-          name,
-          type: name === argsName ? list : named("unknown"),
-        });
+          kind: "arrow",
+          parameters: bridgeParameters,
+          returnType: named("unknown"),
+          body: {
+            ...at(span),
+            kind: "call",
+            scriptCall: true,
+            callee: nativeBody,
+            arguments: bridgeArguments,
+          },
+        };
       }
-      for (const name of [calleeName, receiverName, newTargetName, argsName]) {
-        if (name === undefined) throw "SCRIPT_NATIVE_BRIDGE_INVARIANT";
-        bridgeArguments.push(id(name, span));
-      }
-      const bridge: Expression = {
-        ...at(span),
-        kind: "arrow",
-        parameters: bridgeParameters,
-        returnType: named("unknown"),
-        body: {
-          ...at(span),
-          kind: "call",
-          scriptCall: true,
-          callee: nativeBody,
-          arguments: bridgeArguments,
-        },
-      };
       const ignoresSecondArg =
         arrow &&
         parameters.length <= 1 &&

@@ -1568,7 +1568,8 @@ function lowerGeneralProgram(
               const callee = mapped.callee;
               if (
                 callee.kind === "identifier" &&
-                callee.name === "__tintScriptCall"
+                (callee.name === "__tintScriptCall" ||
+                  callee.name === "__tintScriptListCall")
               ) {
                 const entryArg = mapped.arguments[0];
                 const calleeArg = mapped.arguments[1];
@@ -1579,6 +1580,18 @@ function lowerGeneralProgram(
                   receiverArg === undefined
                 )
                   throw "HOST_SCRIPT_CALL_INVARIANT";
+                if (callee.name === "__tintScriptListCall") {
+                  const newTargetArg = mapped.arguments[3];
+                  const argsArg = mapped.arguments[4];
+                  if (newTargetArg === undefined || argsArg === undefined)
+                    throw "HOST_SCRIPT_CALL_INVARIANT";
+                  return {
+                    ...mapped,
+                    callee: entryArg,
+                    scriptCall: true,
+                    arguments: [calleeArg, receiverArg, newTargetArg, argsArg],
+                  };
+                }
                 const undef: Expression = {
                   kind: "identifier",
                   name: "undefined",
@@ -3626,6 +3639,9 @@ function $invokeWideScriptEntry(entry:ObjectScriptCall<unknown>,callee:unknown,r
  if(count===5)return __tintScriptCall(entry,callee,receiver,a0,a1,a2,a3,a4);
  return __tintScriptCall(entry,callee,receiver,a0,a1,a2,a3,a4,a5);
 }
+function $invokeListScriptEntry(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,newTarget:unknown,args:readonly unknown[]):unknown{
+ return __tintScriptListCall(entry,callee,receiver,newTarget,args);
+}
 `
     : ""
 }function describe(value:unknown,hooks:ObjectHooks<unknown>,realm:ErrorRealm):string{
@@ -3639,7 +3655,7 @@ let current:ProgramRealm|undefined=undefined;
 export function programRealm():ProgramRealm{
  if(current!==undefined)return current;
  const core=programRealmCore(${workers === undefined ? "" : "true"}),object=core.object,hooks=core.hooks,realm=core.realm;
- realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;${nativeScriptCalls ? "\n realm.agent.invokeScriptEntry=$invokeScriptEntry;\n realm.agent.invokeWideScriptEntry=$invokeWideScriptEntry;" : ""}
+ realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;${nativeScriptCalls ? "\n realm.agent.invokeScriptEntry=$invokeScriptEntry;\n realm.agent.invokeWideScriptEntry=$invokeWideScriptEntry;\n realm.agent.invokeListScriptEntry=$invokeListScriptEntry;" : ""}
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
 ${installs}${evalSetup} const consoleProto=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);
