@@ -796,6 +796,7 @@ export function generatorContinuation(
       readonly stateName: string;
       readonly dispatchName: string;
       readonly nextIndex: number;
+      readonly canContinue: boolean;
     },
   ): void {
     const labels: string[] = [];
@@ -812,6 +813,208 @@ export function generatorContinuation(
       const delegatedYield = yieldNode.kind === "yield" && yieldNode.delegate;
       const value = yieldNode.expression ?? id("undefined");
       if (!delegatedYield && flatNext !== undefined) {
+        if (
+          flatNext.canContinue &&
+          resumeCell &&
+          !asyncGenerator &&
+          yieldNode.kind === "yield"
+        ) {
+          const valName = resumeName + "$av" + serial++;
+          const valId = id(valName);
+          const agentExpr: Expression = {
+            ...span,
+            kind: "member",
+            object: id("$errors"),
+            property: "agent",
+          };
+          const queueExpr: Expression = {
+            ...span,
+            kind: "member",
+            object: agentExpr,
+            property: "jobs",
+          };
+          const bin = (
+            operator: "&&" | "||" | "===",
+            left: Expression,
+            right: Expression,
+          ): Expression => ({
+            ...span,
+            kind: "binary",
+            operator,
+            left,
+            right,
+          });
+          const mem = (obj: Expression, property: string): Expression => ({
+            ...span,
+            kind: "member",
+            object: obj,
+            property,
+          });
+          const primTest: Expression = bin(
+            "||",
+            bin(
+              "===",
+              { ...span, kind: "unary", operator: "typeof", operand: valId },
+              text("number"),
+            ),
+            bin(
+              "||",
+              bin("===", valId, id("undefined")),
+              bin(
+                "||",
+                bin("===", valId, { ...span, kind: "null" }),
+                bin(
+                  "||",
+                  bin(
+                    "===",
+                    {
+                      ...span,
+                      kind: "unary",
+                      operator: "typeof",
+                      operand: valId,
+                    },
+                    text("string"),
+                  ),
+                  bin(
+                    "===",
+                    {
+                      ...span,
+                      kind: "unary",
+                      operator: "typeof",
+                      operand: valId,
+                    },
+                    text("boolean"),
+                  ),
+                ),
+              ),
+            ),
+          );
+          const inlineTest: Expression = bin(
+            "&&",
+            mem(queueExpr, "fastInlineAwait"),
+            bin(
+              "&&",
+              {
+                ...span,
+                kind: "unary",
+                operator: "!",
+                operand: mem(queueExpr, "fastHasJob"),
+              },
+              bin(
+                "&&",
+                bin("===", mem(queueExpr, "head"), id("undefined")),
+                bin(
+                  "&&",
+                  {
+                    ...span,
+                    kind: "unary",
+                    operator: "!",
+                    operand: mem(agentExpr, "asyncHooksActive"),
+                  },
+                  bin(
+                    "&&",
+                    bin(
+                      "===",
+                      mem(queueExpr, "fastAsyncContext"),
+                      mem(agentExpr, "asyncContext"),
+                    ),
+                    bin(
+                      "&&",
+                      bin(
+                        "===",
+                        mem(mem(agentExpr, "keptAlive"), "length"),
+                        numberLiteral(0),
+                      ),
+                      primTest,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+          statements.push({
+            start: node.start,
+            end: node.end,
+            kind: "variable",
+            mode: "const",
+            exported: false,
+            declarations: [
+              {
+                ...span,
+                name: valName,
+                type: named("unknown"),
+                initializer: value,
+              },
+            ],
+          });
+          statements.push({
+            start: node.start,
+            end: node.end,
+            kind: "expression",
+            expression: {
+              ...span,
+              kind: "assignment",
+              target: id(flatNext.stateName),
+              value: numberLiteral(flatNext.nextIndex),
+            },
+          });
+          const inlineBody: BlockStatement = {
+            ...span,
+            kind: "block",
+            statements: [
+              {
+                ...span,
+                kind: "expression",
+                expression: {
+                  ...span,
+                  kind: "assignment",
+                  target: id(kindName),
+                  value: text("next"),
+                },
+              },
+              {
+                ...span,
+                kind: "expression",
+                expression: {
+                  ...span,
+                  kind: "assignment",
+                  target: id(inputName),
+                  value: valId,
+                },
+              },
+              {
+                ...span,
+                kind: "continue",
+                label: undefined,
+              },
+            ],
+          };
+          statements.push({
+            ...span,
+            kind: "if",
+            test: inlineTest,
+            consequent: inlineBody,
+            alternate: undefined,
+          });
+          statements.push({
+            start: node.start,
+            end: node.end,
+            kind: "expression",
+            expression: {
+              ...span,
+              kind: "assignment",
+              target: resumeRef(),
+              value: id(flatNext.dispatchName),
+            },
+          });
+          statements.push({
+            start: node.start,
+            end: node.end,
+            kind: "return",
+            expression: outcome("yield", "result", iteratorResult(valId)),
+          });
+          return;
+        }
         statements.push({
           start: node.start,
           end: node.end,
@@ -1631,7 +1834,12 @@ export function generatorContinuation(
                   )
                 : (following ?? step([returned(id("undefined"))], catcher)),
           hasMoreInGroup
-            ? { stateName, dispatchName, nextIndex: j + 1 }
+            ? {
+                stateName,
+                dispatchName,
+                nextIndex: j + 1,
+                canContinue: fusedLoop !== undefined,
+              }
             : undefined,
         );
       } else if (fusedLoop !== undefined) {
