@@ -1426,6 +1426,10 @@ export function devirtualizeClosureCalls(
   function isReferenceField(record: number, field: number): boolean {
     return recordLayouts[record]?.fields[field]?.type === "reference";
   }
+  function isClosureField(record: number, field: number): boolean {
+    const type = recordLayouts[record]?.fields[field]?.type;
+    return type === "reference" || type === "optional-reference";
+  }
   function isClosedRecord(record: number): boolean {
     return (
       closedRecords && (openRecords === undefined || !openRecords.has(record))
@@ -1521,7 +1525,7 @@ export function devirtualizeClosureCalls(
             (op.kind === "function-new" && eligible(op.target)) ||
             (op.kind === "record-read" &&
               isClosedRecord(op.record) &&
-              isReferenceField(op.record, op.field)) ||
+              isClosureField(op.record, op.field)) ||
             (op.kind === "load" && isClosureSlot(fn.slots[op.slot])) ||
             (op.kind === "call" &&
               module.functions[op.target] !== undefined &&
@@ -1574,7 +1578,7 @@ export function devirtualizeClosureCalls(
       if (term.kind === "record" || term.kind === "record-cell") {
         if (
           isClosedRecord(term.record) &&
-          isReferenceField(term.record, term.field)
+          isClosureField(term.record, term.field)
         ) {
           if (term.operation === "read") {
             closureSource = true;
@@ -1600,7 +1604,7 @@ export function devirtualizeClosureCalls(
         else if (
           op.kind === "record-read" &&
           isClosedRecord(op.record) &&
-          isReferenceField(op.record, op.field)
+          isClosureField(op.record, op.field)
         ) {
           closureSource = true;
           if (seenFields !== undefined)
@@ -1617,7 +1621,7 @@ export function devirtualizeClosureCalls(
         ) {
           const fields = recordLayouts[op.record]?.fields;
           for (let field = 0; field < op.arguments.length; field++)
-            if (fields?.[field]?.type === "reference") {
+            if (isClosureSlot(fields?.[field]?.type)) {
               writesRefField = true;
               break;
             }
@@ -1673,19 +1677,29 @@ export function devirtualizeClosureCalls(
         // into every reference field they initialize or store.
         for (const block of fn.blocks) {
           if (block === undefined) throw "closure block invariant";
+          const absentIds = new Set<number>();
+          const absentSlots = new Set<number>();
           for (const op of block.instructions) {
             if (op === undefined) throw "closure instruction invariant";
+            if (op.kind === "reference-none") {
+              absentIds.add(op.id);
+              continue;
+            }
+            if (op.kind === "store" && isClosureSlot(fn.slots[op.slot])) {
+              if (absentIds.has(op.value)) absentSlots.add(op.slot);
+              else absentSlots.delete(op.slot);
+              continue;
+            }
             if (op.kind !== "record-new" || !isClosedRecord(op.record))
               continue;
             const fields = recordLayouts[op.record]?.fields;
             for (let field = 0; field < op.arguments.length; field++) {
               const meta = fields?.[field];
-              if (meta?.type !== "reference") continue;
-              if (
-                op.arguments[field] === undefined &&
-                meta.stateOffset !== undefined
-              )
+              if (!isClosureSlot(meta?.type)) continue;
+              const argument = op.arguments[field];
+              if (argument === undefined && meta?.stateOffset !== undefined)
                 continue;
+              if (argument !== undefined && absentIds.has(argument)) continue;
               staticUnknownFields.add(op.record * 65536 + field);
             }
           }
@@ -1694,7 +1708,8 @@ export function devirtualizeClosureCalls(
             (term.kind === "record" || term.kind === "record-cell") &&
             term.operation !== "read" &&
             isClosedRecord(term.record) &&
-            isReferenceField(term.record, term.field)
+            isClosureField(term.record, term.field) &&
+            !absentSlots.has(term.slot)
           )
             staticUnknownFields.add(term.record * 65536 + term.field);
         }
@@ -1864,7 +1879,7 @@ export function devirtualizeClosureCalls(
       )
         write(
           term.slot,
-          term.kind !== "cell" && fn.slots[term.slot] === "reference"
+          term.kind !== "cell" && isClosureSlot(fn.slots[term.slot])
             ? readField(term.record, term.field)
             : undefined,
         );
@@ -2111,18 +2126,28 @@ export function devirtualizeClosureCalls(
       const fnUnknown = new Set<number>();
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
+        const absentIds = new Set<number>();
+        const absentSlots = new Set<number>();
         for (const op of block.instructions) {
           if (op === undefined) throw "closure instruction invariant";
+          if (op.kind === "reference-none") {
+            absentIds.add(op.id);
+            continue;
+          }
+          if (op.kind === "store" && isClosureSlot(fn.slots[op.slot])) {
+            if (absentIds.has(op.value)) absentSlots.add(op.slot);
+            else absentSlots.delete(op.slot);
+            continue;
+          }
           if (op.kind !== "record-new" || !isClosedRecord(op.record)) continue;
           const fields = recordLayouts[op.record]?.fields;
           for (let field = 0; field < op.arguments.length; field++) {
             const meta = fields?.[field];
-            if (meta?.type !== "reference") continue;
-            if (
-              op.arguments[field] === undefined &&
-              meta.stateOffset !== undefined
-            )
+            if (!isClosureSlot(meta?.type)) continue;
+            const argument = op.arguments[field];
+            if (argument === undefined && meta?.stateOffset !== undefined)
               continue;
+            if (argument !== undefined && absentIds.has(argument)) continue;
             fnUnknown.add(op.record * 65536 + field);
           }
         }
@@ -2131,7 +2156,8 @@ export function devirtualizeClosureCalls(
           (term.kind === "record" || term.kind === "record-cell") &&
           term.operation !== "read" &&
           isClosedRecord(term.record) &&
-          isReferenceField(term.record, term.field)
+          isClosureField(term.record, term.field) &&
+          !absentSlots.has(term.slot)
         )
           fnUnknown.add(term.record * 65536 + term.field);
       }
@@ -2246,6 +2272,7 @@ export function devirtualizeClosureCalls(
       const local = new Map<number, KnownClosure>(),
         stored = new Map<number, KnownClosure>(),
         storedStamp = new Uint32Array(fn.slots.length),
+        storedAbsent = new Uint32Array(fn.slots.length),
         fnTargets = new Map<number, KnownClosure>(),
         fnUnknown = new Set<number>();
       const recordField = (
@@ -2269,6 +2296,7 @@ export function devirtualizeClosureCalls(
       for (const block of fn.blocks) {
         if (block === undefined) throw "closure block invariant";
         blockStamp++;
+        const absentIds = new Set<number>();
         for (const op of block.instructions) {
           if (op === undefined) throw "closure instruction invariant";
           if (visited >= budget) return undefined;
@@ -2278,7 +2306,14 @@ export function devirtualizeClosureCalls(
               target: op.target,
               environment: op.environment !== undefined,
             });
-          else if (op.kind === "record-read") {
+          else if (op.kind === "reference-none") absentIds.add(op.id);
+          else if (
+            op.kind === "reference-wrap" ||
+            op.kind === "reference-value"
+          ) {
+            const wrapped = local.get(op.value);
+            if (wrapped !== undefined) local.set(op.id, wrapped);
+          } else if (op.kind === "record-read") {
             const fieldKnown = fieldTarget(op.record, op.field);
             if (fieldKnown !== undefined) local.set(op.id, fieldKnown);
           } else if (op.kind === "call") {
@@ -2287,25 +2322,31 @@ export function devirtualizeClosureCalls(
               const retKnown = returnTargets.get(op.target);
               if (retKnown !== undefined) local.set(callId, retKnown);
             }
-          } else if (op.kind === "store" && fn.slots[op.slot] === "reference") {
+          } else if (op.kind === "store" && isClosureSlot(fn.slots[op.slot])) {
             const value = local.get(op.value);
             if (value === undefined) stored.delete(op.slot);
             else stored.set(op.slot, value);
             storedStamp[op.slot] = blockStamp;
-          } else if (op.kind === "load" && fn.slots[op.slot] === "reference") {
-            const value =
-              storedStamp[op.slot] === blockStamp
-                ? stored.get(op.slot)
-                : slotTarget(op.slot);
-            if (value !== undefined) local.set(op.id, value);
+            storedAbsent[op.slot] = absentIds.has(op.value) ? blockStamp : 0;
+          } else if (op.kind === "load" && isClosureSlot(fn.slots[op.slot])) {
+            if (storedAbsent[op.slot] === blockStamp) {
+              absentIds.add(op.id);
+            } else {
+              const value =
+                storedStamp[op.slot] === blockStamp
+                  ? stored.get(op.slot)
+                  : slotTarget(op.slot);
+              if (value !== undefined) local.set(op.id, value);
+            }
           } else if (op.kind === "record-new" && isClosedRecord(op.record)) {
             const fields = recordLayouts[op.record]?.fields;
             for (let field = 0; field < op.arguments.length; field++) {
               const meta = fields?.[field];
-              if (meta?.type !== "reference") continue;
+              if (!isClosureSlot(meta?.type)) continue;
               const argument = op.arguments[field];
-              if (argument === undefined && meta.stateOffset !== undefined)
+              if (argument === undefined && meta?.stateOffset !== undefined)
                 continue;
+              if (argument !== undefined && absentIds.has(argument)) continue;
               recordField(
                 op.record * 65536 + field,
                 argument === undefined ? undefined : local.get(argument),
@@ -2318,7 +2359,8 @@ export function devirtualizeClosureCalls(
           (term.kind === "record" || term.kind === "record-cell") &&
           term.operation !== "read" &&
           isClosedRecord(term.record) &&
-          isReferenceField(term.record, term.field)
+          isClosureField(term.record, term.field) &&
+          storedAbsent[term.slot] !== blockStamp
         )
           recordField(
             term.record * 65536 + term.field,
