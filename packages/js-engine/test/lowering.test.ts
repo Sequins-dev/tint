@@ -1088,7 +1088,7 @@ test("labelled sloppy block functions are instantiated before block statements",
   assert.deepEqual(realm.printed, ["42"]);
 });
 
-test("suspending callbacks enter their driver through a transfer record", () => {
+test("suspending callbacks invoke their resume step directly into the driver", () => {
   for (const source of [
     "function*g(){yield 1}",
     "async function h(){await 1}",
@@ -1105,13 +1105,11 @@ test("suspending callbacks enter their driver through a transfer record", () => 
           (node.callee.name === "runGeneratorSteps" ||
             node.callee.name === "runAsyncGeneratorSteps")
         ) {
-          const transfer = node.arguments[0];
-          assert.equal(transfer?.kind, "object");
-          if (transfer?.kind !== "object") throw Error("missing transfer");
-          assert.deepEqual(
-            transfer.properties.map((x) => ("name" in x ? x.name : undefined)),
-            ["kind", "next", "inputKind", "value"],
-          );
+          const stepCall = node.arguments[0];
+          assert.equal(stepCall?.kind, "call");
+          if (stepCall?.kind !== "call") throw Error("missing resume call");
+          assert.equal(stepCall.callee.kind, "identifier");
+          assert.equal(stepCall.arguments.length, 2);
           found++;
         }
         return node;

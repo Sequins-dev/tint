@@ -359,8 +359,18 @@ export function createNativeSourceFunction(
     (!tailCalls ||
       (home === undefined && realm.builtinFunctionShape !== undefined))
   ) {
-    const context = createSourceExecutionContext(realm, name, false);
-    const entryContext = functionExecutionContext(realm);
+    const active = realm.agent.activeContext;
+    const entryContext =
+      active !== undefined && active.realm === realm
+        ? active
+        : functionExecutionContext(realm);
+    const cachedExec = realm.cachedAnonymousExecution;
+    const context =
+      name === "" &&
+      cachedExec !== undefined &&
+      realm.cachedAnonymousContextKey === entryContext
+        ? cachedExec
+        : createSourceExecutionContext(realm, name, false);
     const listScript =
       implementation === undefined
         ? realm.agent.invokeListScriptEntry
