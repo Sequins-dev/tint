@@ -22,6 +22,7 @@ import {
   enqueueScriptJob,
   ensureColdSlots,
   ensureRareSlots,
+  exoticSlots,
   getProperty,
   isArrayValue,
   isCallableObject,
@@ -33,6 +34,7 @@ import {
   readPropertyValueSlot,
   registeredSymbol,
   rejectUnsupportedExecution,
+  scriptMapGet,
   symbolDescriptiveString,
   viewBigIntValue,
   viewObjectValue,
@@ -2207,9 +2209,8 @@ let lastStateShape: unknown = undefined;
 let lastOwnerSlot = -1;
 let lastCaptureSlot = -1;
 let lastListenersFieldSlot = -1;
-let lastListenersMapShape: unknown = undefined;
-let lastListenersMapName = "";
-let lastListenersMapSlot = -1;
+let lastHotNameSlot = -1;
+let lastHotSlotField = -1;
 
 function findEmitInlineDataSlot(obj: ScriptObject, key: string): number {
   const shape = obj.internalShape;
@@ -2252,22 +2253,48 @@ function lookupEmitSlot(
   let ownerVal: unknown;
   let captureVal: unknown;
   let listenersVal: unknown;
+  let hotNameVal: unknown;
+  let hotSlotVal: unknown;
   const sShape = stateObj.internalShape;
   if (sShape !== undefined && sShape === lastStateShape) {
     ownerVal = readPropertyValueSlot(stateObj, lastOwnerSlot);
     captureVal = readPropertyValueSlot(stateObj, lastCaptureSlot);
+    hotNameVal = readPropertyValueSlot(stateObj, lastHotNameSlot);
+    if (hotNameVal === name) {
+      if (ownerVal !== receiverObj || captureVal === true)
+        return emitFallbackSentinel;
+      return readPropertyValueSlot(stateObj, lastHotSlotField);
+    }
     listenersVal = readPropertyValueSlot(stateObj, lastListenersFieldSlot);
   } else {
     const oIdx = findEmitInlineDataSlot(stateObj, "owner");
     const cIdx = findEmitInlineDataSlot(stateObj, "capture");
     const lIdx = findEmitInlineDataSlot(stateObj, "listeners");
-    if (oIdx >= 0 && cIdx >= 0 && lIdx >= 0 && sShape !== undefined) {
+    const hnIdx = findEmitInlineDataSlot(stateObj, "hotName");
+    const hsIdx = findEmitInlineDataSlot(stateObj, "hotSlot");
+    if (
+      oIdx >= 0 &&
+      cIdx >= 0 &&
+      lIdx >= 0 &&
+      hnIdx >= 0 &&
+      hsIdx >= 0 &&
+      sShape !== undefined
+    ) {
       lastStateShape = sShape;
       lastOwnerSlot = oIdx;
       lastCaptureSlot = cIdx;
       lastListenersFieldSlot = lIdx;
+      lastHotNameSlot = hnIdx;
+      lastHotSlotField = hsIdx;
       ownerVal = readPropertyValueSlot(stateObj, oIdx);
       captureVal = readPropertyValueSlot(stateObj, cIdx);
+      hotNameVal = readPropertyValueSlot(stateObj, hnIdx);
+      hotSlotVal = readPropertyValueSlot(stateObj, hsIdx);
+      if (hotNameVal === name) {
+        if (ownerVal !== receiverObj || captureVal === true)
+          return emitFallbackSentinel;
+        return hotSlotVal;
+      }
       listenersVal = readPropertyValueSlot(stateObj, lIdx);
     } else {
       ownerVal = getProperty<ScriptPropertyKey, unknown>(
@@ -2294,27 +2321,12 @@ function lookupEmitSlot(
     return emitFallbackSentinel;
   const listenersObj = viewObjectValue(listenersVal, global);
   if (listenersObj === undefined) return emitFallbackSentinel;
-  const lShape = listenersObj.internalShape;
-  if (
-    lShape !== undefined &&
-    lShape === lastListenersMapShape &&
-    name === lastListenersMapName
-  ) {
-    return readPropertyValueSlot(listenersObj, lastListenersMapSlot);
+  const mapData = exoticSlots(listenersObj).internalMapData;
+  if (mapData !== undefined) {
+    if (mapData.size === 0) return undefined;
+    return scriptMapGet(mapData, name);
   }
-  const idx = findEmitInlineDataSlot(listenersObj, name);
-  if (idx >= 0 && lShape !== undefined) {
-    lastListenersMapShape = lShape;
-    lastListenersMapName = name;
-    lastListenersMapSlot = idx;
-    return readPropertyValueSlot(listenersObj, idx);
-  }
-  return getProperty<ScriptPropertyKey, unknown>(
-    listenersObj,
-    name,
-    listenersObj,
-    hooks,
-  );
+  return emitFallbackSentinel;
 }
 
 /** Fast register-call dispatch for EventEmitter.prototype.emit (0..2 payload args).

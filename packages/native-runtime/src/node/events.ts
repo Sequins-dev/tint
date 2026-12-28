@@ -26,10 +26,14 @@ interface IteratorOptions extends WaitOptions {
 }
 interface EmitterState {
   readonly owner: object;
-  listeners: Record<Name, ListenerSlot | undefined>;
+  listeners: Map<Name, ListenerSlot>;
+  hotName: Name | undefined;
+  hotSlot: ListenerSlot | undefined;
+  hasNewListener: boolean;
+  hasRemoveListener: boolean;
   limit: number | undefined;
   capture: boolean;
-  warned: Record<Name, boolean | undefined> | undefined;
+  warned: Map<Name, boolean> | undefined;
 }
 const dispose = Symbol.dispose;
 
@@ -158,14 +162,46 @@ function emitTargetMaxListenersWarning(
 }
 
 function createState(owner: object, capture: boolean): EmitterState {
-  const listeners: Record<Name, ListenerSlot | undefined> = Object.create(null);
   return {
     owner,
-    listeners,
+    listeners: new Map<Name, ListenerSlot>(),
+    hotName: undefined,
+    hotSlot: undefined,
+    hasNewListener: false,
+    hasRemoveListener: false,
     limit: undefined,
     capture,
     warned: undefined,
   };
+}
+
+function normalizeName(name: Name): Name {
+  return typeof name === "string" || typeof name === "symbol"
+    ? name
+    : String(name);
+}
+
+function getSlot(state: EmitterState, name: Name): ListenerSlot | undefined {
+  if (state.hotName === name) return state.hotSlot;
+  return state.listeners.get(name);
+}
+
+function setSlot(state: EmitterState, name: Name, slot: ListenerSlot): void {
+  state.listeners.set(name, slot);
+  state.hotName = name;
+  state.hotSlot = slot;
+  if (name === "newListener") state.hasNewListener = true;
+  else if (name === "removeListener") state.hasRemoveListener = true;
+}
+
+function deleteSlot(state: EmitterState, name: Name): void {
+  state.listeners.delete(name);
+  if (state.hotName === name) {
+    state.hotName = undefined;
+    state.hotSlot = undefined;
+  }
+  if (name === "newListener") state.hasNewListener = false;
+  else if (name === "removeListener") state.hasRemoveListener = false;
 }
 
 function attachState(target: object, state: EmitterState): EmitterState {
@@ -251,9 +287,9 @@ function emit0<Events>(
   state: EmitterState,
   name: Name,
 ): boolean {
-  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+  if (name === "error" && state.listeners.has(errorMonitor))
     emit0(emitter, state, errorMonitor);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) {
     if (name !== "error") return false;
     throwUnhandledError(undefined);
@@ -281,9 +317,9 @@ function emit1<Events>(
   name: Name,
   a0: unknown,
 ): boolean {
-  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+  if (name === "error" && state.listeners.has(errorMonitor))
     emit1(emitter, state, errorMonitor, a0);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) {
     if (name !== "error") return false;
     throwUnhandledError(a0);
@@ -312,9 +348,9 @@ function emit2<Events>(
   a0: unknown,
   a1: unknown,
 ): boolean {
-  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+  if (name === "error" && state.listeners.has(errorMonitor))
     emit2(emitter, state, errorMonitor, a0, a1);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) {
     if (name !== "error") return false;
     throwUnhandledError(a0);
@@ -344,9 +380,9 @@ function emit3<Events>(
   a1: unknown,
   a2: unknown,
 ): boolean {
-  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+  if (name === "error" && state.listeners.has(errorMonitor))
     emit3(emitter, state, errorMonitor, a0, a1, a2);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) {
     if (name !== "error") return false;
     throwUnhandledError(a0);
@@ -374,9 +410,9 @@ function emitMany<Events>(
   name: Name,
   args: unknown[],
 ): boolean {
-  if (name === "error" && state.listeners[errorMonitor] !== undefined)
+  if (name === "error" && state.listeners.has(errorMonitor))
     emitMany(emitter, state, errorMonitor, args);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) {
     if (name !== "error") return false;
     throwUnhandledError(args[0]);
@@ -423,24 +459,23 @@ function onceWrap<Events>(
 
 function addListenerImpl<Events>(
   emitter: EventEmitterBase<Events>,
-  name: Name,
+  rawName: Name,
   listener: RegisteredListener,
   prepend: boolean,
 ): EventEmitterBase<Events> {
   if (typeof listener !== "function")
     throw invalidArgument("listener", "of type function", listener);
+  const name = normalizeName(rawName);
   const state = ensureState(emitter);
-  if (state.listeners.newListener !== undefined)
+  if (state.hasNewListener)
     emit2(emitter, state, "newListener", name, listener.listener ?? listener);
-  const existing = state.listeners[name];
+  const existing = getSlot(state, name);
   let count: number;
   if (existing === undefined) {
-    state.listeners[name] = listener;
+    setSlot(state, name, listener);
     count = 1;
   } else if (typeof existing === "function") {
-    state.listeners[name] = prepend
-      ? [listener, existing]
-      : [existing, listener];
+    setSlot(state, name, prepend ? [listener, existing] : [existing, listener]);
     count = 2;
   } else {
     // Copy-on-write: keep listener arrays immutable so emit() can iterate
@@ -448,19 +483,18 @@ function addListenerImpl<Events>(
     const next = existing.slice();
     if (prepend) next.unshift(listener);
     else next.push(listener);
-    state.listeners[name] = next;
+    setSlot(state, name, next);
     count = next.length;
   }
   const limit = state.limit ?? defaultLimit;
   if (limit > 0 && count > limit) {
     let warned = state.warned;
     if (warned === undefined) {
-      const table: Record<Name, boolean | undefined> = Object.create(null);
-      warned = table;
+      warned = new Map<Name, boolean>();
       state.warned = warned;
     }
-    if (!warned[name]) {
-      warned[name] = true;
+    if (!warned.get(name)) {
+      warned.set(name, true);
       emitEmitterMaxListenersWarning(emitter, name, count, limit);
     }
   }
@@ -469,18 +503,19 @@ function addListenerImpl<Events>(
 
 function removeListenerImpl<Events>(
   emitter: EventEmitterBase<Events>,
-  name: Name,
+  rawName: Name,
   listener: Listener,
 ): EventEmitterBase<Events> {
   if (typeof listener !== "function")
     throw invalidArgument("listener", "of type function", listener);
+  const name = normalizeName(rawName);
   const state = ensureState(emitter);
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) return emitter;
   if (typeof slot === "function") {
     if (slot === listener || slot.listener === listener) {
-      delete state.listeners[name];
-      if (state.listeners.removeListener !== undefined)
+      deleteSlot(state, name);
+      if (state.hasRemoveListener)
         emit2(emitter, state, "removeListener", name, slot.listener ?? slot);
     }
     return emitter;
@@ -491,15 +526,17 @@ function removeListenerImpl<Events>(
       entry !== undefined &&
       (entry === listener || entry.listener === listener)
     ) {
-      if (slot.length === 1) delete state.listeners[name];
-      else if (slot.length === 2)
-        state.listeners[name] = slot[index === 0 ? 1 : 0];
-      else {
+      if (slot.length === 1) deleteSlot(state, name);
+      else if (slot.length === 2) {
+        const remaining = slot[index === 0 ? 1 : 0];
+        if (remaining !== undefined) setSlot(state, name, remaining);
+        else deleteSlot(state, name);
+      } else {
         const next = slot.slice();
         next.splice(index, 1);
-        state.listeners[name] = next;
+        setSlot(state, name, next);
       }
-      if (state.listeners.removeListener !== undefined)
+      if (state.hasRemoveListener)
         emit2(emitter, state, "removeListener", name, entry.listener ?? entry);
       break;
     }
@@ -512,10 +549,10 @@ function removeAllForName<Events>(
   state: EmitterState,
   name: Name,
 ): void {
-  const slot = state.listeners[name];
+  const slot = getSlot(state, name);
   if (slot === undefined) return;
-  if (state.listeners.removeListener === undefined) {
-    delete state.listeners[name];
+  if (!state.hasRemoveListener) {
+    deleteSlot(state, name);
     return;
   }
   if (typeof slot === "function") {
@@ -594,24 +631,32 @@ class EventEmitterBase<Events = unknown> {
     return removeListenerImpl(this, name, listener);
   }
   off(name: Name, listener: Listener): EventEmitterBase<Events> {
-    return this.removeListener(name, listener);
+    return removeListenerImpl(this, name, listener);
   }
   removeAllListeners(
     ...args: readonly (Name | undefined)[]
   ): EventEmitterBase<Events> {
     const state = ensureState(this);
     if (args.length === 0) {
-      for (const key of Reflect.ownKeys(state.listeners)) {
-        if (key !== "removeListener") removeAllForName(this, state, key);
+      const keys = Array.from(state.listeners.keys());
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        if (key !== undefined && key !== "removeListener")
+          removeAllForName(this, state, key);
       }
       removeAllForName(this, state, "removeListener");
     } else {
       const name = args[0];
-      removeAllForName(this, state, name === undefined ? "undefined" : name);
+      removeAllForName(
+        this,
+        state,
+        name === undefined ? "undefined" : normalizeName(name),
+      );
     }
     return this;
   }
-  emit(name: Name, ...args: unknown[]): boolean {
+  emit(rawName: Name, ...args: unknown[]): boolean {
+    const name = normalizeName(rawName);
     const existing = this._tintEvents;
     const state =
       existing !== undefined && existing.owner === this
@@ -621,7 +666,8 @@ class EventEmitterBase<Events = unknown> {
     if (argc === 1) {
       const a0 = args[0];
       if (name !== "error") {
-        const slot = state.listeners[name];
+        const slot =
+          state.hotName === name ? state.hotSlot : state.listeners.get(name);
         if (slot === undefined) return false;
         const capture = state.capture;
         if (typeof slot === "function") {
@@ -641,9 +687,35 @@ class EventEmitterBase<Events = unknown> {
       }
       return emit1(this, state, name, a0);
     }
+    if (argc === 2) {
+      const a0 = args[0];
+      const a1 = args[1];
+      if (name !== "error") {
+        const slot =
+          state.hotName === name ? state.hotSlot : state.listeners.get(name);
+        if (slot === undefined) return false;
+        const capture = state.capture;
+        if (typeof slot === "function") {
+          const result: unknown = slot.call(this, a0, a1);
+          if (capture && result !== undefined && result !== null)
+            observeRejection(this, state, result, name, args);
+          return true;
+        }
+        for (let i = 0; i < slot.length; i++) {
+          const entry = slot[i];
+          if (entry === undefined) continue;
+          const result: unknown = entry.call(this, a0, a1);
+          if (capture && result !== undefined && result !== null)
+            observeRejection(this, state, result, name, args);
+        }
+        return true;
+      }
+      return emit2(this, state, name, a0, a1);
+    }
     if (argc === 0) {
       if (name !== "error") {
-        const slot = state.listeners[name];
+        const slot =
+          state.hotName === name ? state.hotSlot : state.listeners.get(name);
         if (slot === undefined) return false;
         const capture = state.capture;
         if (typeof slot === "function") {
@@ -663,26 +735,25 @@ class EventEmitterBase<Events = unknown> {
       }
       return emit0(this, state, name);
     }
-    if (argc === 2) return emit2(this, state, name, args[0], args[1]);
     if (argc === 3) return emit3(this, state, name, args[0], args[1], args[2]);
     return emitMany(this, state, name, args);
   }
-  rawListeners(name: Name): Listener[] {
+  rawListeners(rawName: Name): Listener[] {
     const state = ensureState(this);
-    const slot = state.listeners[name];
+    const slot = getSlot(state, normalizeName(rawName));
     if (slot === undefined) return [];
     return typeof slot === "function" ? [slot] : slot.slice();
   }
-  listeners(name: Name): Listener[] {
+  listeners(rawName: Name): Listener[] {
     const state = ensureState(this);
-    const slot = state.listeners[name];
+    const slot = getSlot(state, normalizeName(rawName));
     if (slot === undefined) return [];
     if (typeof slot === "function") return [slot.listener ?? slot];
     return slot.map((entry: RegisteredListener) => entry.listener ?? entry);
   }
-  listenerCount(name: Name, listener?: Listener): number {
+  listenerCount(rawName: Name, listener?: Listener): number {
     const state = ensureState(this);
-    const slot = state.listeners[name];
+    const slot = getSlot(state, normalizeName(rawName));
     if (slot === undefined) return 0;
     if (typeof slot === "function") {
       if (listener === undefined) return 1;
@@ -702,7 +773,18 @@ class EventEmitterBase<Events = unknown> {
   }
   eventNames(): Name[] {
     const state = ensureState(this);
-    return Reflect.ownKeys(state.listeners);
+    const strings: Name[] = [];
+    const symbols: Name[] = [];
+    for (const key of state.listeners.keys()) {
+      if (typeof key === "symbol") symbols.push(key);
+      else strings.push(key);
+    }
+    if (symbols.length === 0) return strings;
+    for (let i = 0; i < symbols.length; i++) {
+      const sym = symbols[i];
+      if (sym !== undefined) strings.push(sym);
+    }
+    return strings;
   }
   setMaxListeners(value: number): EventEmitterBase<Events> {
     const state = ensureState(this);
