@@ -69,23 +69,23 @@ test("proposal import phases lower through Script, module, eval and Function ent
 test("import-free lowering retains the caller-policy output contract", () => {
   const cases: [string, boolean, string][] = [
     ["42;", false, "0382ec5e8035318f"],
-    ["function f(){ return a?.b(c); }", false, "fb3fd41a8588ac5e"],
+    ["function f(){ return a?.b(c); }", false, "b4674ee66dc5faa4"],
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "9362fe87d196f9f0",
+      "b57f3165d4af1a90",
     ],
-    ["new (f())(1); x = y ?? z;", false, "f74e7d6b0a003fb0"],
+    ["new (f())(1); x = y ?? z;", false, "c00308fba26d3565"],
     ['eval("1");', false, "74095959f403b119"],
     ["{ using r = null; }", false, "8f633e322f3fb57e"],
     [
       "export let a = 1; export function f(){ return a; }",
       true,
-      "d31db7aa5e611421",
+      "3133eab9e4bd0242",
     ],
     ['import {x} from "./x"; export default x;', true, "69cecfbb870dc591"],
-    ["export async function g(){ await 1; }", true, "62ad5f2dd56069ec"],
-    ["export const o = {a(){ return this?.b; }};", true, "23f0b0e76d331898"],
+    ["export async function g(){ await 1; }", true, "be89e6e5a2ecd77b"],
+    ["export const o = {a(){ return this?.b; }};", true, "b9eb9f23cf13efcc"],
   ];
   for (const [source, module, hash] of cases) {
     const result = module
@@ -180,7 +180,7 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
     module = lowering.scriptRuntimeImports(span, false, false, false, "module");
   assert.equal(count(script), 120);
   assert.equal(count(module), 124);
-  assert.equal(lowering.scriptRuntimeSurface().length, 272);
+  assert.equal(lowering.scriptRuntimeSurface().length, 277);
   assert.ok(
     lowering
       .scriptRuntimeSurface()

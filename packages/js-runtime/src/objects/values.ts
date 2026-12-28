@@ -2164,6 +2164,7 @@ export function callWideRegisterObjectValue(
   const active = realm.agent.activeContext;
   if (entry !== undefined && cold !== undefined && invoke !== undefined) {
     if (
+      entry.context === active ||
       (active !== undefined &&
         active.realm === entry.context.realm &&
         (cold.keepsCallerScript ||
@@ -2213,6 +2214,7 @@ export function callWideRegisterObjectValue(
     const runScript = realm.agent.invokeWideScriptEntry;
     if (runScript !== undefined) {
       if (
+        entry.context === active ||
         (active !== undefined &&
           active.realm === entry.context.realm &&
           active.scriptOrModule === entry.context.scriptOrModule) ||
