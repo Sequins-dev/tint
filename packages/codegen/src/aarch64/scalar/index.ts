@@ -17201,6 +17201,7 @@ function emitModuleForms(
               { readonly payloadOffset: number; readonly shapeOffset: number }
             >
           | undefined = undefined;
+        let joinEntryGeneralSlot: Map<number, number> | undefined = undefined;
         let missExitShape:
           | Map<
               number,
@@ -17673,6 +17674,124 @@ function emitModuleForms(
               joinEntryShape = jMap;
               missExitShape = mMap;
             }
+            // When every predecessor of a non-forwardable join block J is a
+            // fused property-load (or empty single-pred jump bridge from one)
+            // storing its result into the same unhomed general slot S with no
+            // trailing clobbers, every hit path arrives at J with x9/x10
+            // holding [sp, #slotOff] and [sp, #slotOff + 8].
+            const gMap = new Map<number, number>();
+            for (const jBlk of fn.blocks) {
+              if (
+                jBlk === undefined ||
+                jBlk.id === fn.entry ||
+                excTargets.has(jBlk.id) ||
+                forwardable.has(jBlk.id)
+              )
+                continue;
+              const jPreds = predLists[jBlk.id];
+              if (jPreds === undefined || jPreds.length < 2) continue;
+              let commonOff = -1;
+              let genOk = true;
+              for (const pId of jPreds) {
+                if (pId === undefined || mMap.has(pId)) {
+                  genOk = false;
+                  break;
+                }
+                const pBlk = fn.blocks[pId];
+                if (pBlk === undefined) {
+                  genOk = false;
+                  break;
+                }
+                const pTerm = pBlk.terminator;
+                let accessBlk: IRBlock | undefined = undefined;
+                let accessId = -1;
+                let testId = -1;
+                const directPf = fusedAccesses.get(pId);
+                if (
+                  directPf !== undefined &&
+                  directPf.access !== undefined &&
+                  directPf.test !== undefined &&
+                  directPf.hit === jBlk.id &&
+                  pTerm.kind === "branch"
+                ) {
+                  accessBlk = pBlk;
+                  accessId = directPf.access;
+                  testId = directPf.test;
+                } else if (
+                  pBlk.instructions.length === 0 &&
+                  pTerm.kind === "jump" &&
+                  pTerm.target === jBlk.id
+                ) {
+                  const pPreds = predLists[pId];
+                  if (pPreds !== undefined && pPreds.length === 1) {
+                    const gpId = pPreds[0];
+                    if (gpId !== undefined && !mMap.has(gpId)) {
+                      const gpBlk = fn.blocks[gpId];
+                      const gpPf = fusedAccesses.get(gpId);
+                      if (
+                        gpBlk !== undefined &&
+                        gpPf !== undefined &&
+                        gpPf.access !== undefined &&
+                        gpPf.test !== undefined &&
+                        gpPf.hit === pId &&
+                        gpBlk.terminator.kind === "branch"
+                      ) {
+                        accessBlk = gpBlk;
+                        accessId = gpPf.access;
+                        testId = gpPf.test;
+                      }
+                    }
+                  }
+                }
+                if (accessBlk === undefined || accessId < 0) {
+                  genOk = false;
+                  break;
+                }
+                let foundAccess = false;
+                let storedSlot = -1;
+                for (const pOp of accessBlk.instructions) {
+                  if (pOp === undefined) continue;
+                  if (!foundAccess) {
+                    if (pOp.kind === "property-load" && pOp.id === accessId)
+                      foundAccess = true;
+                    continue;
+                  }
+                  if (
+                    pOp.kind === "store" &&
+                    pOp.value === accessId &&
+                    fn.slots[pOp.slot] === "general" &&
+                    storedSlot < 0
+                  ) {
+                    storedSlot = pOp.slot;
+                    continue;
+                  }
+                  if (pOp.kind === "general-is" && pOp.id === testId) continue;
+                  genOk = false;
+                  break;
+                }
+                if (!genOk || !foundAccess || storedSlot < 0) {
+                  genOk = false;
+                  break;
+                }
+                const sOff = slotOffset(storedSlot);
+                if (
+                  sOff < 0 ||
+                  sOff + 8 > 32760 ||
+                  (scalarRegisters?.[sOff / 8] ?? 0) !== 0 ||
+                  (scalarRegisters?.[sOff / 8 + 1] ?? 0) !== 0
+                ) {
+                  genOk = false;
+                  break;
+                }
+                if (commonOff < 0) commonOff = sOff;
+                else if (commonOff !== sOff) {
+                  genOk = false;
+                  break;
+                }
+              }
+              if (genOk && commonOff >= 0) gMap.set(jBlk.id, commonOff);
+            }
+            if (gMap.size > 0) joinEntryGeneralSlot = gMap;
           }
           if (prodIds.size > 0) shapeProducerIds = prodIds;
         }
@@ -17878,6 +17997,7 @@ function emitModuleForms(
           edgeShapePayload,
           edgeWords,
           joinEntryShape,
+          joinEntryGeneralSlot,
           missExitShape,
           elementToDouble,
           elidedStoreSource,

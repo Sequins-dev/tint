@@ -310,6 +310,7 @@ export interface BlockEmitContext {
         { readonly payloadOffset: number; readonly shapeOffset: number }
       >
     | undefined;
+  readonly joinEntryGeneralSlot: ReadonlyMap<number, number> | undefined;
   readonly missExitShape:
     | Map<
         number,
@@ -658,6 +659,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     edgeShapePayload,
     edgeWords,
     joinEntryShape,
+    joinEntryGeneralSlot,
     missExitShape,
     elementToDouble,
     elidedStoreSource,
@@ -1015,6 +1017,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     const joinShape = joinEntryShape?.get(b.id);
     if (joinShape !== undefined)
       setCachedShapePayloadOffset(joinShape.payloadOffset);
+    const joinGeneral = joinEntryGeneralSlot?.get(b.id);
+    if (joinGeneral !== undefined && entry === undefined) {
+      stackWords.set(joinGeneral, 9);
+      stackWords.set(joinGeneral + 8, 10);
+    }
     offsets[b.id * 2] = instructions.length * 4;
     joinLabelRun(b.id, false);
     if (tracker !== undefined)
