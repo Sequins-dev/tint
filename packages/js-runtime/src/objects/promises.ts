@@ -240,17 +240,17 @@ export function createScriptPromiseHooks(
       const obj = viewObjectValue(handler, realm.objectPrototype);
       const entry = obj?.internalRegisterCall;
       const scriptInvoke = entry?.scriptInvoke;
-      const runScript = realm.agent.invokeScriptEntry;
+      const runScript1 = realm.agent.invokeScriptEntry1;
       const active = realm.agent.activeContext;
       if (
         entry !== undefined &&
         scriptInvoke !== undefined &&
-        runScript !== undefined &&
+        runScript1 !== undefined &&
         active !== undefined &&
         active.realm === entry.context.realm &&
         active.scriptOrModule === entry.context.scriptOrModule
       )
-        return runScript(scriptInvoke, handler, undefined, 1, value, undefined);
+        return runScript1(scriptInvoke, handler, undefined, value);
       return callRegisterObjectValue(
         active === undefined ? realm : active.realm,
         1,
