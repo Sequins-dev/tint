@@ -2059,3 +2059,497 @@ function promoteBitwiseAccumulators(
   }
   return { fn: current, visited, promoted };
 }
+
+export interface LatchGuardRotation {
+  readonly fn: FunctionIR;
+  readonly visited: number;
+  readonly rotated: number;
+}
+
+/** Rotates a secondary counted-loop guard (`while (pureCond && k < N) { ... k++; }`)
+ * from the loop head to the latch (`if (++k < N) goto head else goto exit`) when
+ * `k` is initialized to a constant `k0 < N` in the preheader and the primary header
+ * condition is pure and does not depend on `k`. Eliminates the unconditional latch
+ * jump on every iteration and avoids evaluating the dead `(N+1)`th header condition. */
+export function rotateCountedLatchGuards(
+  fn: FunctionIR,
+  budget: number,
+): LatchGuardRotation | undefined {
+  if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
+  const count = fn.blocks.length;
+  for (let index = 0; index < count; index++)
+    if (fn.blocks[index]?.id !== index) return { fn, visited: 0, rotated: 0 };
+  const forest = naturalLoops(fn, budget);
+  if (forest === undefined) return undefined;
+  let visited = forest.visited;
+  if (forest.loops.length === 0) return { fn, visited, rotated: 0 };
+  const predecessors: number[][] = [];
+  for (let index = 0; index < count; index++) predecessors.push([]);
+  let nextValue = 0;
+  for (const block of fn.blocks) {
+    if (block === undefined) throw "latch rotation block invariant";
+    for (const target of successors(block.terminator)) {
+      if (target === undefined) throw "latch rotation successor invariant";
+      predecessors[target]?.push(block.id);
+    }
+    if (block.exception !== undefined)
+      predecessors[block.exception.target]?.push(block.id);
+    for (const op of block.instructions) {
+      if (op === undefined) throw "latch rotation instruction invariant";
+      if (++visited > budget) return undefined;
+      const id = instructionResult(op);
+      if (id !== undefined && id >= nextValue) nextValue = id + 1;
+    }
+  }
+  let blocks: Block[] | undefined;
+  let rotated = 0;
+  const blockOf = (id: number): Block | undefined => (blocks ?? fn.blocks)[id];
+  for (const loop of forest.loops) {
+    // Innermost single-latch loops only.
+    if (loop.latches.length !== 1) continue;
+    const headerId = loop.header;
+    const latchId = loop.latches[0];
+    if (latchId === undefined || latchId === headerId) continue;
+    const headerPreds = predecessors[headerId];
+    if (headerPreds === undefined || headerPreds.length !== 2) continue;
+    const preheaderId =
+      headerPreds[0] === latchId ? headerPreds[1] : headerPreds[0];
+    if (
+      preheaderId === undefined ||
+      loop.body.has(preheaderId) ||
+      (headerPreds[0] !== latchId && headerPreds[1] !== latchId)
+    )
+      continue;
+    const header = blockOf(headerId);
+    const preheader = blockOf(preheaderId);
+    const latch = blockOf(latchId);
+    if (
+      header === undefined ||
+      preheader === undefined ||
+      latch === undefined ||
+      header.exception !== undefined ||
+      latch.exception !== undefined
+    )
+      continue;
+    const preheaderTerm = preheader.terminator;
+    const latchTerm = latch.terminator;
+    const hTerm = header.terminator;
+    if (
+      preheaderTerm.kind !== "jump" ||
+      preheaderTerm.target !== headerId ||
+      latchTerm.kind !== "jump" ||
+      latchTerm.target !== headerId ||
+      hTerm.kind !== "branch"
+    )
+      continue;
+    // Header branches to guard block inside loop and exit block outside loop.
+    const guardIsConsequent =
+      loop.body.has(hTerm.consequent) && !loop.body.has(hTerm.alternate);
+    const guardIsAlternate =
+      loop.body.has(hTerm.alternate) && !loop.body.has(hTerm.consequent);
+    if (!guardIsConsequent && !guardIsAlternate) continue;
+    const guardId = guardIsConsequent ? hTerm.consequent : hTerm.alternate;
+    if (guardId === headerId || guardId === latchId) continue;
+    const guardPreds = predecessors[guardId];
+    if (
+      guardPreds === undefined ||
+      guardPreds.length !== 1 ||
+      guardPreds[0] !== headerId
+    )
+      continue;
+    const guard = blockOf(guardId);
+    if (guard === undefined || guard.exception !== undefined) continue;
+    const gTerm = guard.terminator;
+    if (gTerm.kind !== "branch") continue;
+    let bodyId: number;
+    let guardExitId: number;
+    let guardNegated: boolean;
+    if (!loop.body.has(gTerm.alternate) && loop.body.has(gTerm.consequent)) {
+      bodyId = gTerm.consequent;
+      guardExitId = gTerm.alternate;
+      guardNegated = false;
+    } else if (
+      !loop.body.has(gTerm.consequent) &&
+      loop.body.has(gTerm.alternate)
+    ) {
+      bodyId = gTerm.alternate;
+      guardExitId = gTerm.consequent;
+      guardNegated = true;
+    } else {
+      continue;
+    }
+    if (bodyId === headerId || bodyId === guardId) continue;
+    // Guard block must compute `load(k) < constBound` (or negated `>=`) with no
+    // observable side effects (dead stores to slots never read outside `guard`
+    // are permitted).
+    const gDefs = new Map<number, Instruction>();
+    let guardPure = true;
+    for (const op of guard.instructions) {
+      if (op === undefined) {
+        guardPure = false;
+        break;
+      }
+      if (op.kind === "store") {
+        let readOutside = false;
+        for (const blk of fn.blocks) {
+          if (blk === undefined || blk.id === guardId) continue;
+          for (const bop of blk.instructions) {
+            if (
+              bop !== undefined &&
+              bop.kind === "load" &&
+              bop.slot === op.slot
+            ) {
+              readOutside = true;
+              break;
+            }
+          }
+          if (readOutside) break;
+        }
+        if (readOutside) {
+          guardPure = false;
+          break;
+        }
+        continue;
+      }
+      if (
+        op.kind !== "load" &&
+        op.kind !== "constant" &&
+        op.kind !== "binary" &&
+        op.kind !== "unary" &&
+        op.kind !== "general-wrap"
+      ) {
+        guardPure = false;
+        break;
+      }
+      const id = instructionResult(op);
+      if (id !== undefined) gDefs.set(id, op);
+    }
+    if (!guardPure) continue;
+    let condId = gTerm.condition;
+    let effNegated = guardNegated;
+    const maybeNot = gDefs.get(condId);
+    if (
+      maybeNot !== undefined &&
+      maybeNot.kind === "unary" &&
+      maybeNot.operator === "!"
+    ) {
+      condId = maybeNot.operand;
+      effNegated = !effNegated;
+    }
+    const cmpOp = gDefs.get(condId);
+    if (cmpOp === undefined || cmpOp.kind !== "binary") continue;
+    const wantOp = effNegated ? ">=" : "<";
+    if (cmpOp.operator !== wantOp) continue;
+    const leftOp = gDefs.get(cmpOp.left);
+    const rightOp = gDefs.get(cmpOp.right);
+    if (
+      leftOp === undefined ||
+      leftOp.kind !== "load" ||
+      rightOp === undefined ||
+      rightOp.kind !== "constant"
+    )
+      continue;
+    const constBound = rightOp.value;
+    if (
+      typeof constBound !== "number" ||
+      !Number.isInteger(constBound) ||
+      constBound <= 0 ||
+      constBound > maxWordBound
+    )
+      continue;
+    const kSlot = leftOp.slot;
+    if (fn.slots[kSlot] !== "number") continue;
+    // Re-check guard stores did not touch kSlot.
+    let guardStoresK = false;
+    for (const op of guard.instructions) {
+      if (op !== undefined && op.kind === "store" && op.slot === kSlot) {
+        guardStoresK = true;
+        break;
+      }
+    }
+    if (guardStoresK) continue;
+    // Header must be pure (no side effects/traps/stores) and not read `kSlot`.
+    let headerValid = true;
+    for (const op of header.instructions) {
+      if (op === undefined) {
+        headerValid = false;
+        break;
+      }
+      if (op.kind === "load") {
+        if (op.slot === kSlot) {
+          headerValid = false;
+          break;
+        }
+      } else if (op.kind === "store") {
+        // Pure CSE stores in header are only safe to skip on the final dead
+        // iteration if the stored slot is dead on exit (not read outside loop);
+        // simplest safe check: allow CSE stores only to slots never read in exit
+        // or simply disallow stores in header? Wait: cseDominatedBinary stores
+        // `x*x` and `y*y` into fresh CSE slots in header! Check if stored slot
+        // is only read inside `loop.body`.
+        let usedOutside = false;
+        for (const blk of fn.blocks) {
+          if (blk === undefined || loop.body.has(blk.id)) continue;
+          for (const bop of blk.instructions) {
+            if (
+              bop !== undefined &&
+              bop.kind === "load" &&
+              bop.slot === op.slot
+            ) {
+              usedOutside = true;
+              break;
+            }
+          }
+          if (usedOutside) break;
+        }
+        if (usedOutside || op.slot === kSlot) {
+          headerValid = false;
+          break;
+        }
+      } else if (
+        op.kind !== "constant" &&
+        op.kind !== "unary" &&
+        op.kind !== "binary"
+      ) {
+        headerValid = false;
+        break;
+      }
+    }
+    if (!headerValid) continue;
+    // Preheader (or its unique predecessor chain) must store a constant
+    // `0 <= k0 < constBound` into `kSlot` (following simple slot copies).
+    let preInitVal: number | undefined;
+    let traceSlot = kSlot;
+    let curPre: Block | undefined = preheader;
+    for (
+      let hop = 0;
+      hop < 4 && curPre !== undefined && preInitVal === undefined;
+      hop++
+    ) {
+      const preDefs = new Map<number, Instruction>();
+      for (const op of curPre.instructions) {
+        if (op === undefined) continue;
+        const id = instructionResult(op);
+        if (id !== undefined) preDefs.set(id, op);
+      }
+      let unresolvedWrite = false;
+      for (let i = curPre.instructions.length - 1; i >= 0; i--) {
+        const op = curPre.instructions[i];
+        if (op === undefined || op.kind !== "store" || op.slot !== traceSlot)
+          continue;
+        const src = preDefs.get(op.value);
+        if (src !== undefined && src.kind === "constant") {
+          const srcValue = src.value;
+          if (typeof srcValue === "number") {
+            preInitVal = srcValue;
+            break;
+          }
+        }
+        if (src !== undefined && src.kind === "load") {
+          traceSlot = src.slot;
+          continue;
+        }
+        unresolvedWrite = true;
+        break;
+      }
+      if (preInitVal !== undefined || unresolvedWrite) break;
+      const curPreds = predecessors[curPre.id];
+      const onlyPred =
+        curPreds !== undefined && curPreds.length === 1
+          ? curPreds[0]
+          : undefined;
+      if (onlyPred !== undefined) {
+        curPre = blockOf(onlyPred);
+      } else {
+        break;
+      }
+    }
+    const preKnownValid =
+      preInitVal !== undefined &&
+      Number.isInteger(preInitVal) &&
+      preInitVal >= 0 &&
+      preInitVal < constBound;
+    if (!preKnownValid && preheader.exception !== undefined) continue;
+    // Inside `loop.body`, `kSlot` must be written ONLY once: `k = k + 1` in `latch`,
+    // with no reads of `kSlot` after that store in `latch`.
+    let kStoreCount = 0;
+    let kPlus1Id = -1;
+    let kStoreValid = true;
+    for (const bid of loop.body) {
+      const b = blockOf(bid);
+      if (b === undefined) {
+        kStoreValid = false;
+        break;
+      }
+      const bt = b.terminator;
+      if (
+        (bt.kind === "record" ||
+          bt.kind === "cell" ||
+          bt.kind === "record-cell") &&
+        bt.operation === "read" &&
+        bt.slot === kSlot
+      ) {
+        kStoreValid = false;
+        break;
+      }
+      const bDefs = new Map<number, Instruction>();
+      let sawStoreInBlock = false;
+      for (const op of b.instructions) {
+        if (op === undefined) continue;
+        const id = instructionResult(op);
+        if (id !== undefined) bDefs.set(id, op);
+        if (op.kind === "load" && op.slot === kSlot && sawStoreInBlock) {
+          kStoreValid = false;
+          break;
+        }
+        if (op.kind === "store" && op.slot === kSlot) {
+          kStoreCount++;
+          sawStoreInBlock = true;
+          if (bid !== latchId || kStoreCount > 1) {
+            kStoreValid = false;
+            break;
+          }
+          const src = bDefs.get(op.value);
+          if (
+            src === undefined ||
+            src.kind !== "binary" ||
+            src.operator !== "+"
+          ) {
+            kStoreValid = false;
+            break;
+          }
+          const l = bDefs.get(src.left);
+          const r = bDefs.get(src.right);
+          const okAdd =
+            (l !== undefined &&
+              l.kind === "load" &&
+              l.slot === kSlot &&
+              r !== undefined &&
+              r.kind === "constant" &&
+              r.value === 1) ||
+            (r !== undefined &&
+              r.kind === "load" &&
+              r.slot === kSlot &&
+              l !== undefined &&
+              l.kind === "constant" &&
+              l.value === 1);
+          if (!okAdd) {
+            kStoreValid = false;
+            break;
+          }
+          kPlus1Id = op.value;
+        }
+      }
+      if (!kStoreValid) break;
+    }
+    if (!kStoreValid || kStoreCount !== 1 || kPlus1Id < 0) continue;
+    // Rewrite: header bypasses guard directly to body; latch branches on kPlus1 < constBound.
+    // If preheader did not statically prove k0 < constBound, guard the preheader jump once.
+    let outBlocks: Block[];
+    if (blocks === undefined) {
+      const copied: Block[] = [];
+      for (const b of fn.blocks) if (b !== undefined) copied.push(b);
+      blocks = copied;
+      outBlocks = copied;
+    } else {
+      outBlocks = blocks;
+    }
+    if (!preKnownValid) {
+      const preLoadId = nextValue++;
+      const preBoundId = nextValue++;
+      const preCmpId = nextValue++;
+      const preStart = preheaderTerm.start;
+      const preEnd = preheaderTerm.end;
+      const preInsns: Instruction[] = [];
+      for (const op of preheader.instructions)
+        if (op !== undefined) preInsns.push(op);
+      preInsns.push({
+        kind: "load",
+        id: preLoadId,
+        slot: kSlot,
+        start: preStart,
+        end: preEnd,
+      });
+      preInsns.push({
+        kind: "constant",
+        id: preBoundId,
+        value: constBound,
+        start: preStart,
+        end: preEnd,
+      });
+      preInsns.push({
+        kind: "binary",
+        id: preCmpId,
+        operator: "<",
+        left: preLoadId,
+        right: preBoundId,
+        start: preStart,
+        end: preEnd,
+      });
+      outBlocks[preheaderId] = {
+        ...preheader,
+        instructions: preInsns,
+        terminator: {
+          kind: "branch",
+          condition: preCmpId,
+          consequent: headerId,
+          alternate: guardExitId,
+          start: preStart,
+          end: preEnd,
+        },
+      };
+    }
+    const newHeaderTerm: Terminator = guardIsConsequent
+      ? { ...hTerm, consequent: bodyId }
+      : { ...hTerm, alternate: bodyId };
+    outBlocks[headerId] = { ...header, terminator: newHeaderTerm };
+    const boundId = nextValue++;
+    const cmpId = nextValue++;
+    const latchStart = latchTerm.start;
+    const latchEnd = latchTerm.end;
+    const latchInsns: Instruction[] = [];
+    for (const op of latch.instructions)
+      if (op !== undefined) latchInsns.push(op);
+    latchInsns.push({
+      kind: "constant",
+      id: boundId,
+      value: constBound,
+      start: latchStart,
+      end: latchEnd,
+    });
+    latchInsns.push({
+      kind: "binary",
+      id: cmpId,
+      operator: "<",
+      left: kPlus1Id,
+      right: boundId,
+      start: latchStart,
+      end: latchEnd,
+    });
+    outBlocks[latchId] = {
+      ...latch,
+      instructions: latchInsns,
+      terminator: {
+        kind: "branch",
+        condition: cmpId,
+        consequent: headerId,
+        alternate: guardExitId,
+        start: latchStart,
+        end: latchEnd,
+      },
+    };
+    rotated++;
+  }
+  if (blocks === undefined || rotated === 0) return { fn, visited, rotated: 0 };
+  const compacted = compactReachableBlocks(
+    fn,
+    blocks,
+    Math.max(1, budget - visited),
+  );
+  if (compacted === undefined) return undefined;
+  return {
+    fn: compacted.fn,
+    visited: visited + compacted.visited,
+    rotated,
+  };
+}
