@@ -10288,6 +10288,7 @@ function lowerScriptEntry(
     if (name === "add" && (argCount === 1 || argCount === 3)) return true;
     if (name === "load" && argCount === 2) return true;
     if (name === "store" && argCount === 3) return true;
+    if (name === "emit" && (argCount === 2 || argCount === 3)) return true;
     return false;
   }
 
@@ -11277,6 +11278,8 @@ function lowerScriptEntry(
       | "atomics-add"
       | "atomics-load"
       | "atomics-store"
+      | "emit1"
+      | "emit3"
       | undefined = undefined;
     let arity = 1;
     if (target.kind === "identifier") {
@@ -11350,6 +11353,14 @@ function lowerScriptEntry(
     } else if (name === "store" && count === 3) {
       field = "atomicsStore";
       shape = "atomics-store";
+      arity = 3;
+    } else if (name === "emit" && count === 2) {
+      field = "eventEmitterEmit";
+      shape = "emit1";
+      arity = 2;
+    } else if (name === "emit" && count === 3) {
+      field = "eventEmitterEmit";
+      shape = "emit3";
       arity = 3;
     }
     if (
@@ -11759,6 +11770,98 @@ function lowerScriptEntry(
           arguments: [copyIdentifier(operand(0), span)],
         };
       }
+    } else if (shape === "emit1" || shape === "emit3") {
+      const cacheField = shape === "emit1" ? "emit1Cache" : "emit3Cache";
+      const cache = temporary(
+        scalarBranch(
+          is("eventEmitterEmit"),
+          member(intrinsics, cacheField, span),
+          id("undefined", span),
+          span,
+        ),
+      );
+      test = and(
+        scalarBinary("!==", cache, id("undefined", span), span),
+        and(
+          scalarBinary(
+            "===",
+            copyIdentifier(base, span),
+            member(copyIdentifier(cache, span), "receiver", span),
+            span,
+          ),
+          and(
+            scalarBinary(
+              "===",
+              copyIdentifier(operand(0), span),
+              member(copyIdentifier(cache, span), "name", span),
+              span,
+            ),
+            scalarBinary(
+              "===",
+              member(
+                member(id("$errors"), "agent", span),
+                "activeContext",
+                span,
+              ),
+              member(copyIdentifier(cache, span), "context", span),
+              span,
+            ),
+          ),
+        ),
+      );
+      consequentFn = (resultName) => {
+        if (shape === "emit1") {
+          statements.push({
+            ...at(span),
+            kind: "expression",
+            expression: {
+              ...at(span),
+              kind: "call",
+              scriptCall: true,
+              callee: member(copyIdentifier(cache, span), "scriptInvoke", span),
+              arguments: [
+                member(copyIdentifier(cache, span), "slot", span),
+                copyIdentifier(base, span),
+                id("undefined", span),
+                id("undefined", span),
+                copyIdentifier(operand(1), span),
+              ],
+            },
+          });
+        } else {
+          for (let li = 0; li < 3; li++) {
+            statements.push({
+              ...at(span),
+              kind: "expression",
+              expression: {
+                ...at(span),
+                kind: "call",
+                scriptCall: true,
+                callee: member(
+                  copyIdentifier(cache, span),
+                  "script" + String(li),
+                  span,
+                ),
+                arguments: [
+                  member(copyIdentifier(cache, span), "fn" + String(li), span),
+                  copyIdentifier(base, span),
+                  id("undefined", span),
+                  id("undefined", span),
+                  copyIdentifier(operand(1), span),
+                  copyIdentifier(operand(2), span),
+                ],
+              },
+            });
+          }
+        }
+        statements.push(
+          assignTo(
+            resultName,
+            { ...at(span), kind: "boolean", value: true },
+            span,
+          ),
+        );
+      };
     } else {
       // A collection method: the receiver's storage when the callee is the
       // builtin and the receiver has that storage. When the enclosing loop
