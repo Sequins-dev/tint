@@ -1,6 +1,8 @@
 import {
   createFulfilledPromiseRecord,
   createPromiseRecord,
+  rejectOwnedPromise,
+  resolveOwnedPromise,
   runPromiseReactionJob,
   type PromiseReaction,
   type PromiseRecord,
@@ -17,6 +19,7 @@ import {
   setPromiseData,
   type OrdinaryObject,
   type ObjectHooks,
+  type ObjectScriptCall,
 } from "./operations.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 import {
@@ -344,8 +347,205 @@ export function createScriptPromiseHooks(
       }
     },
   };
-  function runReaction(reaction: PromiseReaction<unknown>): void {
-    runPromiseReactionJob<unknown>(reaction, protocol);
+  function runReaction(initial: PromiseReaction<unknown>): void {
+    const agent = realm.agent;
+    const runScript1 = agent.invokeScriptEntry1;
+    if (runScript1 === undefined) {
+      runPromiseReactionJob<unknown>(initial, protocol);
+      return;
+    }
+    const queue = agent.jobs;
+    let reaction: PromiseReaction<unknown> | undefined = initial;
+    let fastSource: PromiseRecord<unknown> = initial.source;
+    let fastHandler: unknown = undefined;
+    let fastDerivedTarget: PromiseRecord<unknown> | undefined = undefined;
+    let cachedHandler: unknown = undefined;
+    let cachedScriptInvoke: ObjectScriptCall<unknown> | undefined = undefined;
+    let cachedContext = agent.activeContext;
+    let cachedRealm: ErrorRealm | undefined = undefined;
+    for (;;) {
+      let promise: PromiseRecord<unknown>;
+      let handler: unknown;
+      let derived: PromiseRecord<unknown> | undefined;
+      if (reaction !== undefined) {
+        promise = reaction.source;
+        if (
+          promise.asyncId !== 0 ||
+          reaction.cold !== undefined ||
+          promise.state !== "fulfilled" ||
+          reaction.onFulfilled === undefined
+        ) {
+          runPromiseReactionJob<unknown>(reaction, protocol);
+          return;
+        }
+        handler = reaction.onFulfilled;
+        derived = reaction.derived;
+      } else {
+        promise = fastSource;
+        handler = fastHandler;
+        derived = fastDerivedTarget;
+        if (handler === undefined) {
+          if (derived !== undefined)
+            resolveOwnedPromise<unknown>(derived, promise.result, protocol);
+          return;
+        }
+      }
+      const active = agent.activeContext;
+      if (active === undefined) {
+        runPromiseReactionJob<unknown>(
+          reaction ?? {
+            source: promise,
+            onFulfilled: handler,
+            derived,
+            cold: undefined,
+            next: undefined,
+          },
+          protocol,
+        );
+        return;
+      }
+      let scriptInvoke: ObjectScriptCall<unknown> | undefined =
+        cachedScriptInvoke;
+      if (
+        handler !== cachedHandler ||
+        scriptInvoke === undefined ||
+        active !== cachedContext
+      ) {
+        const obj = viewObjectValue(handler, realm.objectPrototype);
+        const entry = obj?.internalRegisterCall;
+        scriptInvoke = entry?.scriptInvoke;
+        if (
+          entry === undefined ||
+          scriptInvoke === undefined ||
+          active.realm !== entry.context.realm ||
+          active.scriptOrModule !== entry.context.scriptOrModule
+        ) {
+          runPromiseReactionJob<unknown>(
+            reaction ?? {
+              source: promise,
+              onFulfilled: handler,
+              derived,
+              cold: undefined,
+              next: undefined,
+            },
+            protocol,
+          );
+          return;
+        }
+        cachedHandler = handler;
+        cachedScriptInvoke = scriptInvoke;
+        cachedContext = active;
+        cachedRealm = obj === undefined ? undefined : jobRealm(obj);
+      }
+      let result: unknown;
+      try {
+        result = runScript1(scriptInvoke, handler, undefined, promise.result);
+      } catch (reason) {
+        const checked = rejectEngineAbort(currentRealm(), reason);
+        if (derived !== undefined)
+          rejectOwnedPromise<unknown>(derived, checked, protocol);
+        else if (reaction !== undefined) {
+          const cap = reaction.cold?.capability;
+          if (cap !== undefined) cap.reject(checked);
+        }
+        return;
+      }
+      if (
+        derived !== undefined &&
+        !derived.resolved &&
+        derived.asyncId === 0 &&
+        derived.state === "pending" &&
+        (result === undefined ||
+          result === null ||
+          typeof result === "number" ||
+          typeof result === "string" ||
+          typeof result === "boolean")
+      ) {
+        derived.resolved = true;
+        derived.result = result;
+        derived.state = "fulfilled";
+        const nextFastDerived = derived.fastDerived;
+        const nextFastFulfilled = derived.fastFulfilled;
+        let nextReaction: PromiseReaction<unknown> | undefined =
+          derived.firstReaction;
+        if (nextFastDerived !== undefined) {
+          derived.fastDerived = undefined;
+          derived.fastFulfilled = undefined;
+          if (
+            nextReaction === undefined &&
+            queue.fastActive &&
+            !queue.fastHasJob &&
+            queue.head === undefined &&
+            agent.keptAlive.length === 0 &&
+            agent.activeContext === queue.fastContext &&
+            agent.asyncContext === queue.fastAsyncContext
+          ) {
+            let targetRealm: ErrorRealm | undefined;
+            if (nextFastFulfilled === cachedHandler) {
+              targetRealm = cachedRealm;
+            } else {
+              const nextObj = viewObjectValue(
+                nextFastFulfilled,
+                realm.objectPrototype,
+              );
+              targetRealm =
+                nextObj === undefined ? undefined : jobRealm(nextObj);
+            }
+            if (targetRealm !== undefined && targetRealm === queue.fastRealm) {
+              reaction = undefined;
+              fastSource = derived;
+              fastHandler = nextFastFulfilled;
+              fastDerivedTarget = nextFastDerived;
+              continue;
+            }
+          }
+          const nextObj = viewObjectValue(
+            nextFastFulfilled,
+            realm.objectPrototype,
+          );
+          enqueueScriptReaction(
+            agent,
+            runReaction,
+            {
+              source: derived,
+              onFulfilled: nextFastFulfilled,
+              derived: nextFastDerived,
+              cold: undefined,
+              next: undefined,
+            },
+            nextObj === undefined ? undefined : jobRealm(nextObj),
+            agent.asyncContext,
+          );
+        }
+        if (nextReaction !== undefined) {
+          derived.firstReaction = undefined;
+          derived.lastReaction = undefined;
+          while (nextReaction !== undefined) {
+            const after: PromiseReaction<unknown> | undefined =
+              nextReaction.next;
+            nextReaction.next = undefined;
+            const nextCb = nextReaction.onFulfilled;
+            const nextObj = viewObjectValue(nextCb, realm.objectPrototype);
+            enqueueScriptReaction(
+              agent,
+              runReaction,
+              nextReaction,
+              nextObj === undefined ? undefined : jobRealm(nextObj),
+              nextReaction.cold?.asyncContext ?? agent.asyncContext,
+            );
+            nextReaction = after;
+          }
+        }
+        return;
+      }
+      if (derived !== undefined)
+        resolveOwnedPromise<unknown>(derived, result, protocol);
+      else if (reaction !== undefined) {
+        const cap = reaction.cold?.capability;
+        if (cap !== undefined) cap.resolve(result);
+      }
+      return;
+    }
   }
   return protocol;
 }
