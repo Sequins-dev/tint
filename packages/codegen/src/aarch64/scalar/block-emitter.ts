@@ -311,6 +311,13 @@ export interface BlockEmitContext {
       >
     | undefined;
   readonly joinEntryGeneralSlot: ReadonlyMap<number, number> | undefined;
+  readonly fusedSlotLoadGuard:
+    | ReadonlyMap<
+        number,
+        { readonly skipBlock: number; readonly missBlock: number }
+      >
+    | undefined;
+  readonly skipGuardBlocks: ReadonlySet<number> | undefined;
   readonly missExitShape:
     | Map<
         number,
@@ -661,6 +668,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     edgeWords,
     joinEntryShape,
     joinEntryGeneralSlot,
+    fusedSlotLoadGuard,
+    skipGuardBlocks,
     missExitShape,
     elementToDouble,
     elidedStoreSource,
@@ -937,7 +946,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     deferredIntegers.clear();
     // Fused dispatch/select continuations are unreachable; their head
     // already executed them.
-    if (dispatch?.fused[b.id] === 1 || selects.fused[b.id] === 1) {
+    if (
+      dispatch?.fused[b.id] === 1 ||
+      selects.fused[b.id] === 1 ||
+      skipGuardBlocks?.has(b.id) === true
+    ) {
       clearWordCaches();
       offsets[b.id * 2] = instructions.length * 4;
       joinLabelRun(b.id, true);
@@ -5446,6 +5459,13 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               hoistedRefVectorValues.has(op.refs)
                 ? { hoistedRefsReg: hoistedRefVectorValues.get(op.refs) }
                 : {}),
+              ...(op.kind === "general-slot-load" &&
+              fusedSlotLoadGuard !== undefined &&
+              fusedSlotLoadGuard.has(op.id)
+                ? { fusedGuard: fusedSlotLoadGuard.get(op.id) }
+                : {}),
+              branchUncond: (targetBlock: number): void =>
+                branch({ op: "b" }, owner, targetBlock),
               tagKnown: isElement && knownObjectTag?.has(op.id) === true,
               recordKnown: isElement && knownObjectRecord?.has(op.id) === true,
               instructionCount: (): number => instructions.length,

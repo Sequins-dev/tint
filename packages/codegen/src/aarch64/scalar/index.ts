@@ -17377,6 +17377,15 @@ function emitModuleForms(
             >
           | undefined = undefined;
         let joinEntryGeneralSlot: Map<number, number> | undefined = undefined;
+        let skipPropertyLoadStore: Set<number> | undefined = undefined;
+        let fusedSlotLoadGuard:
+          | Map<
+              number,
+              { readonly skipBlock: number; readonly missBlock: number }
+            >
+          | undefined = undefined;
+        let skipGuardBlocks: Set<number> | undefined = undefined;
+        let effectiveKnownObjectTag = knownObjectTag;
         let missExitShape:
           | Map<
               number,
@@ -17855,6 +17864,14 @@ function emitModuleForms(
             // trailing clobbers, every hit path arrives at J with x9/x10
             // holding [sp, #slotOff] and [sp, #slotOff + 8].
             const gMap = new Map<number, number>();
+            const skipPropStores = new Set<number>();
+            const isSlotLiveIn = (blockId: number, slot: number): boolean => {
+              const live = safepointLiveness?.slots[blockId];
+              if (live === undefined) return true;
+              for (let i = 0; i < live.length; i++)
+                if (live[i] === slot) return true;
+              return false;
+            };
             for (const jBlk of fn.blocks) {
               if (
                 jBlk === undefined ||
@@ -17866,6 +17883,8 @@ function emitModuleForms(
               const jPreds = predLists[jBlk.id];
               if (jPreds === undefined || jPreds.length < 2) continue;
               let commonOff = -1;
+              let commonSlot = -1;
+              const predAccessIds: number[] = [];
               let genOk = true;
               for (const pId of jPreds) {
                 if (pId === undefined || mMap.has(pId)) {
@@ -17958,15 +17977,240 @@ function emitModuleForms(
                   genOk = false;
                   break;
                 }
-                if (commonOff < 0) commonOff = sOff;
-                else if (commonOff !== sOff) {
+                if (commonOff < 0) {
+                  commonOff = sOff;
+                  commonSlot = storedSlot;
+                } else if (commonOff !== sOff || commonSlot !== storedSlot) {
                   genOk = false;
                   break;
                 }
+                predAccessIds.push(accessId);
               }
-              if (genOk && commonOff >= 0) gMap.set(jBlk.id, commonOff);
+              if (genOk && commonOff >= 0 && commonSlot >= 0) {
+                gMap.set(jBlk.id, commonOff);
+                // If jBlk consumes commonSlot solely via general-is + unchecked
+                // general-value (number) from x9/x10 and neither branch ever
+                // reads [sp, #commonOff] from memory, skip storing to the stack.
+                if (
+                  safepointLiveness !== undefined &&
+                  jBlk.exception === undefined &&
+                  jBlk.terminator.kind === "branch"
+                ) {
+                  let loadId = -1,
+                    isId = -1,
+                    numId = -1,
+                    jOk = true;
+                  for (const jOp of jBlk.instructions) {
+                    if (jOp === undefined || mayCollect(jOp)) {
+                      jOk = false;
+                      break;
+                    }
+                    if (jOp.kind === "load" && jOp.slot === commonSlot) {
+                      if (loadId >= 0) {
+                        jOk = false;
+                        break;
+                      }
+                      loadId = jOp.id;
+                    } else if (
+                      jOp.kind === "general-is" &&
+                      jOp.value === loadId &&
+                      jOp.type === "number"
+                    ) {
+                      isId = jOp.id;
+                    } else if (
+                      jOp.kind === "general-value" &&
+                      jOp.value === loadId &&
+                      jOp.type === "number" &&
+                      jOp.unchecked === true
+                    ) {
+                      numId = jOp.id;
+                    } else if (
+                      jOp.kind === "store" &&
+                      jOp.value === numId &&
+                      fn.slots[jOp.slot] === "number"
+                    ) {
+                      // FP store does not touch x9/x10 or commonSlot.
+                    } else {
+                      jOk = false;
+                      break;
+                    }
+                  }
+                  const jTerm = jBlk.terminator;
+                  if (
+                    jOk &&
+                    jTerm.kind === "branch" &&
+                    loadId >= 0 &&
+                    isId >= 0 &&
+                    jTerm.condition === isId &&
+                    !isSlotLiveIn(jTerm.consequent, commonSlot)
+                  ) {
+                    let coldOk = !isSlotLiveIn(jTerm.alternate, commonSlot);
+                    if (!coldOk) {
+                      const cBlk = fn.blocks[jTerm.alternate];
+                      const cPreds = predLists[jTerm.alternate];
+                      const cTerm = cBlk?.terminator;
+                      if (
+                        cBlk !== undefined &&
+                        cTerm !== undefined &&
+                        cBlk.exception === undefined &&
+                        !excTargets.has(cBlk.id) &&
+                        cPreds !== undefined &&
+                        cPreds.length === 1 &&
+                        forwardable.has(cBlk.id) &&
+                        cTerm.kind === "jump" &&
+                        !isSlotLiveIn(cTerm.target, commonSlot) &&
+                        cBlk.instructions.length === 2
+                      ) {
+                        const c0 = cBlk.instructions[0];
+                        const c1 = cBlk.instructions[1];
+                        if (
+                          c0?.kind === "load" &&
+                          c0.slot === commonSlot &&
+                          c1?.kind === "store" &&
+                          c1.value === c0.id &&
+                          c1.slot !== commonSlot &&
+                          fn.slots[c1.slot] === "general"
+                        )
+                          coldOk = true;
+                      }
+                    }
+                    if (coldOk)
+                      for (const aid of predAccessIds) skipPropStores.add(aid);
+                  }
+                }
+              }
             }
             if (gMap.size > 0) joinEntryGeneralSlot = gMap;
+            if (skipPropStores.size > 0) skipPropertyLoadStore = skipPropStores;
+            // Fuse `general-slot-load` -> `if (S === undefined) skip` ->
+            // `property-load object=S` (!inherited): the hot tag===5 path falls
+            // straight into the property-load's shape check while the cold stub
+            // dispatches tag===0 to skipBlock and tags 1..4 to missBlock.
+            const fGuard = new Map<
+              number,
+              { readonly skipBlock: number; readonly missBlock: number }
+            >();
+            const sGuards = new Set<number>();
+            let extraKnownTag: Set<number> | undefined = undefined;
+            for (const slotBlk of fn.blocks) {
+              if (
+                slotBlk === undefined ||
+                slotBlk.exception !== undefined ||
+                excTargets.has(slotBlk.id) ||
+                loopPreheaderHoists.has(slotBlk.id)
+              )
+                continue;
+              const slotTerm = slotBlk.terminator;
+              if (slotTerm.kind !== "jump") continue;
+              const nOps = slotBlk.instructions.length;
+              if (nOps < 2) continue;
+              const lastOp = slotBlk.instructions[nOps - 1];
+              const loadOp = slotBlk.instructions[nOps - 2];
+              if (
+                loadOp === undefined ||
+                loadOp.kind !== "general-slot-load" ||
+                lastOp === undefined ||
+                lastOp.kind !== "store" ||
+                lastOp.value !== loadOp.id ||
+                fn.slots[lastOp.slot] !== "general" ||
+                (valueUses[valueIds.intern(loadOp.id)] ?? 0) !== 1
+              )
+                continue;
+              const targetSlot = lastOp.slot;
+              const guardId = slotTerm.target;
+              const guardBlk = fn.blocks[guardId];
+              const guardPreds = predLists[guardId];
+              if (
+                guardBlk === undefined ||
+                guardId === fn.entry ||
+                guardBlk.exception !== undefined ||
+                excTargets.has(guardId) ||
+                guardPreds === undefined ||
+                guardPreds.length !== 1 ||
+                (layoutPos[guardId] ?? -1) !==
+                  (layoutPos[slotBlk.id] ?? -2) + 1 ||
+                loopPreheaderHoists.has(guardId) ||
+                selects.diamonds.has(guardId) ||
+                dispatch?.switches.has(guardId) === true ||
+                guardBlk.instructions.length !== 2
+              )
+                continue;
+              const guardTerm = guardBlk.terminator;
+              if (guardTerm.kind !== "branch") continue;
+              const g0 = guardBlk.instructions[0];
+              const g1 = guardBlk.instructions[1];
+              if (
+                g0 === undefined ||
+                g0.kind !== "load" ||
+                g0.slot !== targetSlot ||
+                g1 === undefined ||
+                g1.kind !== "general-is" ||
+                g1.value !== g0.id ||
+                g1.type !== "undefined" ||
+                guardTerm.condition !== g1.id ||
+                (valueUses[valueIds.intern(g1.id)] ?? 0) !== 1
+              )
+                continue;
+              const skipId = guardTerm.consequent;
+              const propId = guardTerm.alternate;
+              const propBlk = fn.blocks[propId];
+              const propPreds = predLists[propId];
+              const propPf = fusedAccesses.get(propId);
+              if (
+                propBlk === undefined ||
+                propBlk.exception !== undefined ||
+                excTargets.has(propId) ||
+                propPreds === undefined ||
+                propPreds.length !== 1 ||
+                (layoutPos[propId] ?? -1) !== (layoutPos[guardId] ?? -2) + 1 ||
+                propPf === undefined ||
+                propPf.access === undefined ||
+                propPf.test === undefined
+              )
+                continue;
+              let matchedPropId = -1;
+              let objLoadId = -1;
+              for (const pOp of propBlk.instructions) {
+                if (pOp === undefined) continue;
+                if (pOp.kind === "store" && pOp.slot === targetSlot) {
+                  objLoadId = -1;
+                  continue;
+                }
+                if (pOp.kind === "load" && pOp.slot === targetSlot) {
+                  objLoadId = pOp.id;
+                  continue;
+                }
+                if (
+                  pOp.kind === "property-load" &&
+                  pOp.id === propPf.access &&
+                  !pOp.inherited &&
+                  pOp.object === objLoadId
+                ) {
+                  matchedPropId = pOp.id;
+                  break;
+                }
+              }
+              if (matchedPropId < 0) continue;
+              fGuard.set(loadOp.id, {
+                skipBlock: skipId,
+                missBlock: propPf.miss,
+              });
+              sGuards.add(guardId);
+              forwardable.delete(skipId);
+              forwardable.delete(propPf.miss);
+              if (extraKnownTag === undefined) {
+                extraKnownTag = new Set<number>();
+                if (knownObjectTag !== undefined)
+                  for (const id of knownObjectTag) extraKnownTag.add(id);
+              }
+              extraKnownTag.add(matchedPropId);
+            }
+            if (fGuard.size > 0) {
+              fusedSlotLoadGuard = fGuard;
+              skipGuardBlocks = sGuards;
+              if (extraKnownTag !== undefined)
+                effectiveKnownObjectTag = extraKnownTag;
+            }
           }
           if (prodIds.size > 0) shapeProducerIds = prodIds;
         }
@@ -17992,10 +18236,11 @@ function emitModuleForms(
             foldedConstants,
             integerSlots,
             knownObjectRecord,
-            knownObjectTag,
+            knownObjectTag: effectiveKnownObjectTag,
             generalEqualTags,
             barrierElision,
             hoistedSiteEntries,
+            skipPropertyLoadStore,
             skippedCasts,
             undefinedValues,
             valueUses,
@@ -18174,6 +18419,8 @@ function emitModuleForms(
           edgeWords,
           joinEntryShape,
           joinEntryGeneralSlot,
+          fusedSlotLoadGuard,
+          skipGuardBlocks,
           missExitShape,
           elementToDouble,
           elidedStoreSource,
@@ -18319,7 +18566,7 @@ function emitModuleForms(
           scriptArgumentsOffset,
           scriptCountOffset,
           deadRecordReadBlocks,
-          knownObjectTag,
+          knownObjectTag: effectiveKnownObjectTag,
           knownObjectRecord,
           scriptEntryCallees,
           x6x7ReceiverOps,
