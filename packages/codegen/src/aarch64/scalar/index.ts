@@ -16711,8 +16711,9 @@ function emitModuleForms(
               const bid = layout[li];
               if (bid !== undefined) hoistLayoutPos[bid] = li;
             }
-            // Collect every GP/FP home assigned anywhere in the function
-            // (including pointer transients in x4..x8 live across loops).
+            // Collect function-wide slot homes (`scalarRegisters`). Block-local
+            // `transientRegisters` (x4..x8) cannot live across block boundaries,
+            // so `usedGP` per loop body is sufficient to avoid conflicts.
             const funcUsedGP = new Set<number>();
             const funcUsedFP = new Set<number>();
             const sRegs = scalarRegisters;
@@ -16727,8 +16728,7 @@ function emitModuleForms(
             if (tRegs !== undefined) {
               for (let ri = 0; ri < tRegs.length; ri++) {
                 const reg = tRegs[ri] ?? 0;
-                if (reg >= 32) funcUsedGP.add(reg - 32);
-                else if (reg > 0) funcUsedFP.add(reg);
+                if (reg > 0 && reg < 32) funcUsedFP.add(reg);
               }
             }
             // Build predecessor map for unique-preheader detection.
