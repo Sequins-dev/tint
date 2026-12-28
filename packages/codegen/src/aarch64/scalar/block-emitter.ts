@@ -356,6 +356,7 @@ export interface BlockEmitContext {
   readonly emittedDirectStore: Uint8Array;
   readonly endOperation: () => void;
   readonly entryImports: Map<number, number>;
+  readonly entryScriptArgPairs: number;
   readonly environmentOffset: number;
   readonly epilogue: () => void;
   readonly errorDescriptorCount: 4 | 3 | 2;
@@ -701,6 +702,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     emittedDirectStore,
     endOperation,
     entryImports,
+    entryScriptArgPairs,
     environmentOffset,
     epilogue,
     errorDescriptorCount,
@@ -1062,6 +1064,12 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     if (joinGeneral !== undefined && entry === undefined) {
       stackWords.set(joinGeneral, 9);
       stackWords.set(joinGeneral + 8, 10);
+    }
+    if (b.id === fn.entry && entryScriptArgPairs > 0) {
+      for (let i = 0; i < entryScriptArgPairs; i++) {
+        stackWords.set(scriptArgumentsOffset + i * 16, 10 + i * 2);
+        stackWords.set(scriptArgumentsOffset + i * 16 + 8, 11 + i * 2);
+      }
     }
     offsets[b.id * 2] = instructions.length * 4;
     joinLabelRun(b.id, false);
@@ -3651,6 +3659,51 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             wordKinds[fact] === 3 ? wordConstants[fact] : undefined;
           if (position !== undefined && position < scriptActualRegisterPairs) {
             const offset = scriptArgumentsOffset + position * 16;
+            const cachedTag = stackWords.get(offset);
+            const cachedPay = stackWords.get(offset + 8);
+            if (cachedTag !== undefined && cachedPay !== undefined) {
+              const directOffset = directGeneralTarget?.get(op.id);
+              const dstOff = directOffset ?? value(op.id).offset;
+              const dstTagHome = scalarRegisters?.[dstOff / 8] ?? 0;
+              const dstPayHome = scalarRegisters?.[dstOff / 8 + 1] ?? 0;
+              if (dstTagHome >= 32 && dstPayHome >= 32) {
+                if (directOffset !== undefined)
+                  emittedDirectStore[valueIds.intern(op.id)] = 1;
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: dstTagHome - 32,
+                  rn: "zr",
+                  rm: cachedTag,
+                });
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: dstPayHome - 32,
+                  rn: "zr",
+                  rm: cachedPay,
+                });
+                break;
+              }
+              if (cachedTag !== 9)
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: 9,
+                  rn: "zr",
+                  rm: cachedTag,
+                });
+              if (cachedPay !== 10)
+                emit({
+                  op: "orr-reg",
+                  width: 64,
+                  rd: 10,
+                  rn: "zr",
+                  rm: cachedPay,
+                });
+              storeScriptArgument();
+              break;
+            }
             generalPair(9, offset, true);
             storeScriptArgument();
             break;
