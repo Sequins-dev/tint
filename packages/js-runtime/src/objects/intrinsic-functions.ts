@@ -1,7 +1,28 @@
-import type { OrdinaryObject } from "./operations.ts";
+import type { ScriptExecutionContext } from "./jobs.ts";
+import type { ObjectScriptCall, OrdinaryObject } from "./operations.ts";
 import type { ScriptPropertyKey } from "./symbols.ts";
 
 type IntrinsicFunction = OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+
+export interface Emit1Cache {
+  readonly receiver: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly name: string;
+  readonly slot: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly scriptInvoke: ObjectScriptCall<unknown>;
+  readonly context: ScriptExecutionContext;
+}
+
+export interface EmitArr3Cache {
+  readonly receiver: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly name: string;
+  readonly context: ScriptExecutionContext;
+  readonly fn0: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly script0: ObjectScriptCall<unknown>;
+  readonly fn1: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly script1: ObjectScriptCall<unknown>;
+  readonly fn2: OrdinaryObject<ScriptPropertyKey, unknown>;
+  readonly script2: ObjectScriptCall<unknown>;
+}
 
 /** Builtin functions whose calls generated code performs inline when the
  * callee is exactly the realm's function (an identity compare) and the
@@ -41,6 +62,9 @@ export interface IntrinsicFunctions {
   atomicsAdd: IntrinsicFunction;
   atomicsLoad: IntrinsicFunction;
   atomicsStore: IntrinsicFunction;
+  eventEmitterEmit: IntrinsicFunction;
+  emit1Cache: Emit1Cache | undefined;
+  emit3Cache: EmitArr3Cache | undefined;
 }
 
 export function createIntrinsicFunctions(): IntrinsicFunctions {
@@ -71,5 +95,8 @@ export function createIntrinsicFunctions(): IntrinsicFunctions {
     atomicsAdd: undefined,
     atomicsLoad: undefined,
     atomicsStore: undefined,
+    eventEmitterEmit: undefined,
+    emit1Cache: undefined,
+    emit3Cache: undefined,
   };
 }

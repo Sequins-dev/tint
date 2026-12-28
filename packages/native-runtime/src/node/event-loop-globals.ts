@@ -44,7 +44,10 @@ import {
   viewSymbolValue,
   wellKnownSymbol,
   type AsyncHookDispatcher,
+  type Emit1Cache,
+  type EmitArr3Cache,
   type ErrorRealm,
+  type IntrinsicFunctions,
   type ObjectHooks,
   type ObjectRegisterCall,
   type ObjectScriptCall,
@@ -2004,9 +2007,7 @@ export function installNodeEventLoopGlobals(
         return undefined;
       }
       if (mode === 4) {
-        emit1Cache = undefined;
-        emitArr3Cache = undefined;
-        emitArrCache = undefined;
+        clearEmitCaches();
         return undefined;
       }
       return createFastEventEmitterEmit(global, realm, hooks, factoryArgs[0]);
@@ -2467,26 +2468,6 @@ function invokeEmitListenerFast(
   callRegisterObjectValue(realm, payloadCount, fnObj, receiver, a0, a1);
 }
 
-interface Emit1Cache {
-  readonly receiver: ScriptObject;
-  readonly name: string;
-  readonly slot: ScriptObject;
-  readonly scriptInvoke: ObjectScriptCall<unknown>;
-  readonly context: ScriptExecutionContext;
-}
-
-interface EmitArr3Cache {
-  readonly receiver: ScriptObject;
-  readonly name: string;
-  readonly context: ScriptExecutionContext;
-  readonly fn0: ScriptObject;
-  readonly script0: ObjectScriptCall<unknown>;
-  readonly fn1: ScriptObject;
-  readonly script1: ObjectScriptCall<unknown>;
-  readonly fn2: ScriptObject;
-  readonly script2: ObjectScriptCall<unknown>;
-}
-
 interface EmitArrCache {
   readonly receiver: ScriptObject;
   readonly state: ScriptObject;
@@ -2497,6 +2478,18 @@ interface EmitArrCache {
 let emit1Cache: Emit1Cache | undefined = undefined;
 let emitArr3Cache: EmitArr3Cache | undefined = undefined;
 let emitArrCache: EmitArrCache | undefined = undefined;
+let activeEmitIntrinsics: IntrinsicFunctions | undefined = undefined;
+
+function clearEmitCaches(): void {
+  emit1Cache = undefined;
+  emitArr3Cache = undefined;
+  emitArrCache = undefined;
+  const intr = activeEmitIntrinsics;
+  if (intr !== undefined) {
+    intr.emit1Cache = undefined;
+    intr.emit3Cache = undefined;
+  }
+}
 let onOffCacheReceiver: ScriptObject | undefined = undefined;
 let onOffCacheState: ScriptObject | undefined = undefined;
 let onOffCacheListeners: ScriptObject | undefined = undefined;
@@ -2588,6 +2581,7 @@ function tryDispatchEmit(
           scriptInvoke,
           context: active,
         };
+        realm.intrinsicFunctions.emit1Cache = emit1Cache;
       }
       runScript(scriptInvoke, slotObj, receiver, payloadCount, a0, a1);
       return 1;
@@ -2610,6 +2604,7 @@ function tryDispatchEmit(
         slot: slotObj,
       };
       emitArr3Cache = undefined;
+      realm.intrinsicFunctions.emit3Cache = undefined;
     }
     const len = elements.generalCount;
     const tags = elements.generalTags;
@@ -2683,6 +2678,7 @@ function tryDispatchEmit(
         fn2: cFn2,
         script2: cSc2,
       };
+      realm.intrinsicFunctions.emit3Cache = emitArr3Cache;
     }
     return 1;
   }
@@ -2761,9 +2757,7 @@ function tryFastAddListener(
   }
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
-  emit1Cache = undefined;
-  emitArr3Cache = undefined;
-  emitArrCache = undefined;
+  clearEmitCaches();
   return true;
 }
 
@@ -2833,9 +2827,7 @@ function tryFastRemoveListener(
     if (isHot) {
       stateObj.internalValue2 = undefined;
       stateObj.internalValue3 = undefined;
-      emit1Cache = undefined;
-      emitArr3Cache = undefined;
-      emitArrCache = undefined;
+      clearEmitCaches();
     } else {
       deleteScriptMapString(mapData, name);
     }
@@ -2895,9 +2887,12 @@ function createFastEventEmitterAddListener(
             ) {
               cachedState.internalValue2 = cachedName;
               cachedState.internalValue3 = second;
-              if (emit1Cache !== undefined) emit1Cache = undefined;
-              if (emitArr3Cache !== undefined) emitArr3Cache = undefined;
-              if (emitArrCache !== undefined) emitArrCache = undefined;
+              if (
+                emit1Cache !== undefined ||
+                emitArr3Cache !== undefined ||
+                emitArrCache !== undefined
+              )
+                clearEmitCaches();
               return receiver;
             }
           }
@@ -2961,9 +2956,12 @@ function createFastEventEmitterRemoveListener(
           ) {
             cachedState.internalValue2 = undefined;
             cachedState.internalValue3 = undefined;
-            if (emit1Cache !== undefined) emit1Cache = undefined;
-            if (emitArr3Cache !== undefined) emitArr3Cache = undefined;
-            if (emitArrCache !== undefined) emitArrCache = undefined;
+            if (
+              emit1Cache !== undefined ||
+              emitArr3Cache !== undefined ||
+              emitArrCache !== undefined
+            )
+              clearEmitCaches();
             return receiver;
           }
         }
@@ -3117,7 +3115,7 @@ function createFastEventEmitterEmit(
   fallback: unknown,
 ): ScriptObject {
   const agent = realm.agent;
-  return builtinRegisterFunction(
+  const emitFn = builtinRegisterFunction(
     realm.functionPrototype,
     realm,
     "emit",
@@ -3224,4 +3222,7 @@ function createFastEventEmitterEmit(
       );
     },
   );
+  realm.intrinsicFunctions.eventEmitterEmit = emitFn;
+  activeEmitIntrinsics = realm.intrinsicFunctions;
+  return emitFn;
 }

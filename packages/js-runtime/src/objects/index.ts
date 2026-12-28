@@ -50,6 +50,8 @@ export {
 } from "./array-elements.ts";
 export {
   createIntrinsicFunctions,
+  type Emit1Cache,
+  type EmitArr3Cache,
   type IntrinsicFunctions,
 } from "./intrinsic-functions.ts";
 export {
