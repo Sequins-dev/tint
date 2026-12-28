@@ -27,10 +27,7 @@ export function runGeneratorSteps<Value>(
   while (current.kind === "transfer") {
     current = current.next(current.inputKind, current.value);
   }
-  if (current.kind === "yield")
-    return { kind: "yield", result: current.result };
-  if (current.kind === "return")
-    return { kind: "return", value: current.value };
+  if (current.kind === "yield" || current.kind === "return") return current;
   throw "GENERATOR_TRANSFER_INVARIANT";
 }
 export interface GeneratorRecord<Value> {
