@@ -239,6 +239,9 @@ export interface GeneralElementEmitContext {
     targetBlock: number,
   ) => void;
   readonly branchCbz: (rt: number, targetBlock: number) => void;
+  readonly branchUncond?: ((targetBlock: number) => void) | undefined;
+  readonly fusedGuard?:
+    { readonly skipBlock: number; readonly missBlock: number } | undefined;
   readonly imm: (register: number, value: number) => void;
   readonly generalPair: (
     register: number,
@@ -1184,7 +1187,130 @@ export function emitGeneralElementAccess(
       });
     const offset = directTargetOffset ?? valueOffset(op.id);
     generalPair(9, offset, false);
+    const fusedGuard = ctx.fusedGuard;
+    const branchUncond = ctx.branchUncond;
     const emitColdTags = (): void => {
+      if (fusedGuard !== undefined && branchUncond !== undefined) {
+        // Tag 3 (string): load refs[index], store, branch to property-load miss.
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: 3,
+          shift: 0,
+          setFlags: true,
+        });
+        const notStr = instructionCount();
+        emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        if (hoistedRefs !== undefined) {
+          emit({
+            op: "ldr-indexed",
+            size: 3,
+            fp: false,
+            rt: 10,
+            rn: hoistedRefs,
+            rm: index,
+            scaled: true,
+          });
+        } else {
+          loadFieldOrVal(11, refsOffset, slotRefs);
+          emit({
+            op: "add-imm",
+            width: 64,
+            rd: 11,
+            rn: 11,
+            immediate: nativeArrayInlineOffset,
+            shift: 0,
+            setFlags: false,
+          });
+          emit({
+            op: "ldr-indexed",
+            size: 3,
+            fp: false,
+            rt: 10,
+            rn: 11,
+            rm: index,
+            scaled: true,
+          });
+        }
+        generalPair(9, offset, false);
+        branchUncond(fusedGuard.missBlock);
+        patchInstruction(notStr, {
+          op: "b.cond",
+          condition: "ne",
+          displacement: (instructionCount() - notStr) * 4,
+        });
+        // Tag 1 (number): read from numbers[index], store, branch to miss.
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: 1,
+          shift: 0,
+          setFlags: true,
+        });
+        const notNum = instructionCount();
+        emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        loadFieldOrVal(11, numbersOffset, slotNumbers);
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 11,
+          rn: 11,
+          offset: nativeArrayDataOffset,
+        });
+        emit({
+          op: "ldr-indexed",
+          size: 3,
+          fp: false,
+          rt: 10,
+          rn: 11,
+          rm: index,
+          scaled: true,
+        });
+        generalPair(9, offset, false);
+        branchUncond(fusedGuard.missBlock);
+        patchInstruction(notNum, {
+          op: "b.cond",
+          condition: "ne",
+          displacement: (instructionCount() - notNum) * 4,
+        });
+        // Tag 6 (boolean true) -> tag 2, payload 1, store, branch to miss.
+        emit({
+          op: "sub-imm",
+          width: 64,
+          rd: "zr",
+          rn: 9,
+          immediate: 6,
+          shift: 0,
+          setFlags: true,
+        });
+        const notTrue = instructionCount();
+        emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        imm(9, 2);
+        imm(10, 1);
+        generalPair(9, offset, false);
+        branchUncond(fusedGuard.missBlock);
+        patchInstruction(notTrue, {
+          op: "b.cond",
+          condition: "ne",
+          displacement: (instructionCount() - notTrue) * 4,
+        });
+        // Tag 0 (undefined) -> skipBlock; Tag 2 (false) / 4 (null) -> missBlock.
+        emit({
+          op: "orr-reg",
+          width: 64,
+          rd: 10,
+          rn: "zr",
+          rm: "zr",
+        });
+        generalPair(9, offset, false);
+        branchCbz(9, fusedGuard.skipBlock);
+        branchUncond(fusedGuard.missBlock);
+        return;
+      }
       // Tag 3 (string) shares refLoad.
       emit({
         op: "sub-imm",
