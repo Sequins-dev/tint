@@ -19,6 +19,7 @@ import {
   createDataProperty,
   createObject,
   createRuntimeError,
+  deleteScriptMap,
   enqueueScriptJob,
   ensureColdSlots,
   ensureRareSlots,
@@ -35,6 +36,7 @@ import {
   registeredSymbol,
   rejectUnsupportedExecution,
   scriptMapGet,
+  scriptMapSet,
   symbolDescriptiveString,
   viewBigIntValue,
   viewObjectValue,
@@ -1976,9 +1978,29 @@ export function installNodeEventLoopGlobals(
     }),
   );
   installNodeEventEmitterEmitFactory(
-    callable((_receiver, factoryArgs): unknown =>
-      createFastEventEmitterEmit(global, realm, hooks, factoryArgs[0]),
-    ),
+    callable((_receiver, factoryArgs): unknown => {
+      const mode = factoryArgs[1];
+      if (mode === 1)
+        return createFastEventEmitterAddListener(
+          global,
+          realm,
+          hooks,
+          factoryArgs[0],
+        );
+      if (mode === 2)
+        return createFastEventEmitterRemoveListener(
+          global,
+          realm,
+          hooks,
+          factoryArgs[0],
+        );
+      if (mode === 3) {
+        const limit = factoryArgs[0];
+        if (typeof limit === "number") eventEmitterDefaultLimit = limit;
+        return undefined;
+      }
+      return createFastEventEmitterEmit(global, realm, hooks, factoryArgs[0]);
+    }),
   );
   let timeOriginWall = -1;
   if (reactor !== undefined) {
@@ -2203,9 +2225,11 @@ export function installNodeEventLoopGlobals(
 }
 
 const emitFallbackSentinel: unknown = {};
+let eventEmitterDefaultLimit: number = 10;
 let lastEmitterShape: unknown = undefined;
 let lastEmitterSlot = -1;
 let lastStateShape: unknown = undefined;
+let lastStateDirect = false;
 let lastOwnerSlot = -1;
 let lastCaptureSlot = -1;
 let lastListenersFieldSlot = -1;
@@ -2223,6 +2247,71 @@ function findEmitInlineDataSlot(obj: ScriptObject, key: string): number {
   return -1;
 }
 
+function cacheEmitterStateLayout(stateObj: ScriptObject): void {
+  const sShape = stateObj.internalShape;
+  if (sShape === undefined) return;
+  const oIdx = findEmitInlineDataSlot(stateObj, "owner");
+  const cIdx = findEmitInlineDataSlot(stateObj, "capture");
+  const lIdx = findEmitInlineDataSlot(stateObj, "listeners");
+  const hnIdx = findEmitInlineDataSlot(stateObj, "hotName");
+  const hsIdx = findEmitInlineDataSlot(stateObj, "hotSlot");
+  if (oIdx >= 0 && cIdx >= 0 && lIdx >= 0 && hnIdx >= 0 && hsIdx >= 0) {
+    const hnlIdx = findEmitInlineDataSlot(stateObj, "hasNewListener");
+    const hrlIdx = findEmitInlineDataSlot(stateObj, "hasRemoveListener");
+    const limIdx = findEmitInlineDataSlot(stateObj, "limit");
+    lastStateShape = sShape;
+    lastOwnerSlot = oIdx;
+    lastCaptureSlot = cIdx;
+    lastListenersFieldSlot = lIdx;
+    lastHotNameSlot = hnIdx;
+    lastHotSlotField = hsIdx;
+    lastStateDirect =
+      oIdx === 0 &&
+      lIdx === 1 &&
+      hnIdx === 2 &&
+      hsIdx === 3 &&
+      hnlIdx === 4 &&
+      hrlIdx === 5 &&
+      limIdx === 6 &&
+      cIdx === 7;
+  }
+}
+
+function lookupDirectEmitterState(
+  global: ScriptObject,
+  receiverObj: ScriptObject,
+): ScriptObject | undefined {
+  let stateVal: unknown;
+  const rShape = receiverObj.internalShape;
+  if (rShape !== undefined && rShape === lastEmitterShape) {
+    stateVal =
+      lastEmitterSlot === 0 && ((receiverObj.internalFlags >>> 9) & 15) < 8
+        ? receiverObj.internalValue0
+        : readPropertyValueSlot(receiverObj, lastEmitterSlot);
+  } else {
+    const idx = findEmitInlineDataSlot(receiverObj, "_tintEvents");
+    if (idx < 0 || rShape === undefined) return undefined;
+    lastEmitterShape = rShape;
+    lastEmitterSlot = idx;
+    stateVal =
+      idx === 0 && ((receiverObj.internalFlags >>> 9) & 15) < 8
+        ? receiverObj.internalValue0
+        : readPropertyValueSlot(receiverObj, idx);
+  }
+  const stateObj = viewObjectValue(stateVal, global);
+  if (stateObj === undefined) return undefined;
+  const sShape = stateObj.internalShape;
+  if (sShape === undefined) return undefined;
+  if (sShape !== lastStateShape) cacheEmitterStateLayout(stateObj);
+  if (
+    sShape !== lastStateShape ||
+    !lastStateDirect ||
+    ((stateObj.internalFlags >>> 9) & 15) !== 0
+  )
+    return undefined;
+  return stateObj;
+}
+
 function lookupEmitSlot(
   global: ScriptObject,
   hooks: ObjectHooks<unknown>,
@@ -2232,13 +2321,19 @@ function lookupEmitSlot(
   let stateVal: unknown;
   const rShape = receiverObj.internalShape;
   if (rShape !== undefined && rShape === lastEmitterShape) {
-    stateVal = readPropertyValueSlot(receiverObj, lastEmitterSlot);
+    stateVal =
+      lastEmitterSlot === 0 && ((receiverObj.internalFlags >>> 9) & 15) < 8
+        ? receiverObj.internalValue0
+        : readPropertyValueSlot(receiverObj, lastEmitterSlot);
   } else {
     const idx = findEmitInlineDataSlot(receiverObj, "_tintEvents");
     if (idx >= 0 && rShape !== undefined) {
       lastEmitterShape = rShape;
       lastEmitterSlot = idx;
-      stateVal = readPropertyValueSlot(receiverObj, idx);
+      stateVal =
+        idx === 0 && ((receiverObj.internalFlags >>> 9) & 15) < 8
+          ? receiverObj.internalValue0
+          : readPropertyValueSlot(receiverObj, idx);
     } else {
       stateVal = getProperty<ScriptPropertyKey, unknown>(
         receiverObj,
@@ -2250,72 +2345,54 @@ function lookupEmitSlot(
   }
   const stateObj = viewObjectValue(stateVal, global);
   if (stateObj === undefined) return emitFallbackSentinel;
+  const sShape = stateObj.internalShape;
+  if (sShape !== undefined && sShape !== lastStateShape)
+    cacheEmitterStateLayout(stateObj);
   let ownerVal: unknown;
   let captureVal: unknown;
   let listenersVal: unknown;
-  let hotNameVal: unknown;
-  let hotSlotVal: unknown;
-  const sShape = stateObj.internalShape;
   if (sShape !== undefined && sShape === lastStateShape) {
-    ownerVal = readPropertyValueSlot(stateObj, lastOwnerSlot);
-    captureVal = readPropertyValueSlot(stateObj, lastCaptureSlot);
-    hotNameVal = readPropertyValueSlot(stateObj, lastHotNameSlot);
-    if (hotNameVal === name) {
-      if (ownerVal !== receiverObj || captureVal === true)
-        return emitFallbackSentinel;
-      return readPropertyValueSlot(stateObj, lastHotSlotField);
-    }
-    listenersVal = readPropertyValueSlot(stateObj, lastListenersFieldSlot);
-  } else {
-    const oIdx = findEmitInlineDataSlot(stateObj, "owner");
-    const cIdx = findEmitInlineDataSlot(stateObj, "capture");
-    const lIdx = findEmitInlineDataSlot(stateObj, "listeners");
-    const hnIdx = findEmitInlineDataSlot(stateObj, "hotName");
-    const hsIdx = findEmitInlineDataSlot(stateObj, "hotSlot");
-    if (
-      oIdx >= 0 &&
-      cIdx >= 0 &&
-      lIdx >= 0 &&
-      hnIdx >= 0 &&
-      hsIdx >= 0 &&
-      sShape !== undefined
-    ) {
-      lastStateShape = sShape;
-      lastOwnerSlot = oIdx;
-      lastCaptureSlot = cIdx;
-      lastListenersFieldSlot = lIdx;
-      lastHotNameSlot = hnIdx;
-      lastHotSlotField = hsIdx;
-      ownerVal = readPropertyValueSlot(stateObj, oIdx);
-      captureVal = readPropertyValueSlot(stateObj, cIdx);
-      hotNameVal = readPropertyValueSlot(stateObj, hnIdx);
-      hotSlotVal = readPropertyValueSlot(stateObj, hsIdx);
-      if (hotNameVal === name) {
+    if (lastStateDirect && ((stateObj.internalFlags >>> 9) & 15) === 0) {
+      if (stateObj.internalValue2 === name) {
+        if (
+          stateObj.internalValue0 !== receiverObj ||
+          stateObj.internalValue7 === true
+        )
+          return emitFallbackSentinel;
+        return stateObj.internalValue3;
+      }
+      ownerVal = stateObj.internalValue0;
+      captureVal = stateObj.internalValue7;
+      listenersVal = stateObj.internalValue1;
+    } else {
+      ownerVal = readPropertyValueSlot(stateObj, lastOwnerSlot);
+      captureVal = readPropertyValueSlot(stateObj, lastCaptureSlot);
+      if (readPropertyValueSlot(stateObj, lastHotNameSlot) === name) {
         if (ownerVal !== receiverObj || captureVal === true)
           return emitFallbackSentinel;
-        return hotSlotVal;
+        return readPropertyValueSlot(stateObj, lastHotSlotField);
       }
-      listenersVal = readPropertyValueSlot(stateObj, lIdx);
-    } else {
-      ownerVal = getProperty<ScriptPropertyKey, unknown>(
-        stateObj,
-        "owner",
-        stateObj,
-        hooks,
-      );
-      captureVal = getProperty<ScriptPropertyKey, unknown>(
-        stateObj,
-        "capture",
-        stateObj,
-        hooks,
-      );
-      listenersVal = getProperty<ScriptPropertyKey, unknown>(
-        stateObj,
-        "listeners",
-        stateObj,
-        hooks,
-      );
+      listenersVal = readPropertyValueSlot(stateObj, lastListenersFieldSlot);
     }
+  } else {
+    ownerVal = getProperty<ScriptPropertyKey, unknown>(
+      stateObj,
+      "owner",
+      stateObj,
+      hooks,
+    );
+    captureVal = getProperty<ScriptPropertyKey, unknown>(
+      stateObj,
+      "capture",
+      stateObj,
+      hooks,
+    );
+    listenersVal = getProperty<ScriptPropertyKey, unknown>(
+      stateObj,
+      "listeners",
+      stateObj,
+      hooks,
+    );
   }
   if (ownerVal !== receiverObj || captureVal === true)
     return emitFallbackSentinel;
@@ -2327,6 +2404,37 @@ function lookupEmitSlot(
     return scriptMapGet(mapData, name);
   }
   return emitFallbackSentinel;
+}
+
+function invokeEmitListenerFast(
+  realm: ErrorRealm,
+  payloadCount: number,
+  fnObj: ScriptObject,
+  receiver: unknown,
+  a0: unknown,
+  a1: unknown,
+): void {
+  const reg = fnObj.internalRegisterCall;
+  if (reg !== undefined) {
+    const invoke = reg.invoke;
+    if (invoke !== undefined) {
+      if (fnObj.internalRareSlots?.internalExecutionContext === undefined) {
+        invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
+        return;
+      }
+      const active = realm.agent.activeContext;
+      if (
+        active !== undefined &&
+        active.realm === reg.context.realm &&
+        (reg.keepsCallerScript ||
+          active.scriptOrModule === reg.context.scriptOrModule)
+      ) {
+        invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
+        return;
+      }
+    }
+  }
+  callRegisterObjectValue(realm, payloadCount, fnObj, receiver, a0, a1);
 }
 
 /** Fast register-call dispatch for EventEmitter.prototype.emit (0..2 payload args).
@@ -2350,7 +2458,7 @@ function tryDispatchEmit(
   const slotObj = viewObjectValue(slot, global);
   if (slotObj === undefined) return -1;
   if (isCallableObject<ScriptPropertyKey, unknown>(slotObj)) {
-    callRegisterObjectValue(realm, payloadCount, slotObj, receiver, a0, a1);
+    invokeEmitListenerFast(realm, payloadCount, slotObj, receiver, a0, a1);
     return 1;
   }
   const elements = slotObj.internalArrayElements;
@@ -2367,11 +2475,172 @@ function tryDispatchEmit(
     for (let i = 0; i < len; i++) {
       const entry = readGeneralSlot(tags, refs, numbers, i);
       if (entry === undefined) continue;
-      callRegisterObjectValue(realm, payloadCount, entry, receiver, a0, a1);
+      const entryObj = viewObjectValue(entry, global);
+      if (entryObj !== undefined)
+        invokeEmitListenerFast(realm, payloadCount, entryObj, receiver, a0, a1);
+      else
+        callRegisterObjectValue(realm, payloadCount, entry, receiver, a0, a1);
     }
     return 1;
   }
   return -1;
+}
+
+function tryFastAddListener(
+  global: ScriptObject,
+  receiver: unknown,
+  name: unknown,
+  listener: unknown,
+): boolean {
+  if (
+    typeof name !== "string" ||
+    name === "newListener" ||
+    name === "removeListener" ||
+    (eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1)
+  )
+    return false;
+  const listenerObj = viewObjectValue(listener, global);
+  if (
+    listenerObj === undefined ||
+    !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
+  )
+    return false;
+  const receiverObj = viewObjectValue(receiver, global);
+  if (receiverObj === undefined) return false;
+  const stateObj = lookupDirectEmitterState(global, receiverObj);
+  if (stateObj === undefined) return false;
+  if (
+    stateObj.internalValue0 !== receiverObj ||
+    stateObj.internalValue4 === true ||
+    stateObj.internalValue6 !== undefined
+  )
+    return false;
+  if (stateObj.internalValue2 === name) return false;
+  const listenersObj = viewObjectValue(stateObj.internalValue1, global);
+  if (listenersObj === undefined) return false;
+  const mapData = exoticSlots(listenersObj).internalMapData;
+  if (mapData === undefined) return false;
+  if (mapData.size > 0 && scriptMapGet(mapData, name) !== undefined)
+    return false;
+  scriptMapSet(mapData, name, listener);
+  stateObj.internalValue2 = name;
+  stateObj.internalValue3 = listener;
+  return true;
+}
+
+function tryFastRemoveListener(
+  global: ScriptObject,
+  receiver: unknown,
+  name: unknown,
+  listener: unknown,
+): boolean {
+  if (
+    typeof name !== "string" ||
+    name === "newListener" ||
+    name === "removeListener"
+  )
+    return false;
+  const listenerObj = viewObjectValue(listener, global);
+  if (
+    listenerObj === undefined ||
+    !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
+  )
+    return false;
+  const receiverObj = viewObjectValue(receiver, global);
+  if (receiverObj === undefined) return false;
+  const stateObj = lookupDirectEmitterState(global, receiverObj);
+  if (stateObj === undefined) return false;
+  if (
+    stateObj.internalValue0 !== receiverObj ||
+    stateObj.internalValue5 === true
+  )
+    return false;
+  const listenersObj = viewObjectValue(stateObj.internalValue1, global);
+  if (listenersObj === undefined) return false;
+  const mapData = exoticSlots(listenersObj).internalMapData;
+  if (mapData === undefined) return false;
+  const isHot = stateObj.internalValue2 === name;
+  const slot = isHot ? stateObj.internalValue3 : scriptMapGet(mapData, name);
+  if (slot === undefined) return true;
+  if (slot === listener) {
+    deleteScriptMap(mapData, name);
+    if (isHot) {
+      stateObj.internalValue2 = undefined;
+      stateObj.internalValue3 = undefined;
+    }
+    return true;
+  }
+  return false;
+}
+
+function createFastEventEmitterAddListener(
+  global: ScriptObject,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  fallback: unknown,
+): ScriptObject {
+  return builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "addListener",
+    2,
+    (receiver, args): unknown => {
+      if (
+        args.length >= 2 &&
+        tryFastAddListener(global, receiver, args[0], args[1])
+      )
+        return receiver;
+      return callObjectValueOrThrow(fallback, receiver, args, global, realm);
+    },
+    (_callee, receiver, _newTarget, count, first, second): unknown => {
+      if (count >= 2 && tryFastAddListener(global, receiver, first, second))
+        return receiver;
+      return callRegisterObjectValue(
+        realm,
+        count,
+        fallback,
+        receiver,
+        first,
+        second,
+      );
+    },
+    hooks,
+  );
+}
+
+function createFastEventEmitterRemoveListener(
+  global: ScriptObject,
+  realm: ErrorRealm,
+  hooks: ObjectHooks<unknown>,
+  fallback: unknown,
+): ScriptObject {
+  return builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
+    "removeListener",
+    2,
+    (receiver, args): unknown => {
+      if (
+        args.length >= 2 &&
+        tryFastRemoveListener(global, receiver, args[0], args[1])
+      )
+        return receiver;
+      return callObjectValueOrThrow(fallback, receiver, args, global, realm);
+    },
+    (_callee, receiver, _newTarget, count, first, second): unknown => {
+      if (count >= 2 && tryFastRemoveListener(global, receiver, first, second))
+        return receiver;
+      return callRegisterObjectValue(
+        realm,
+        count,
+        fallback,
+        receiver,
+        first,
+        second,
+      );
+    },
+    hooks,
+  );
 }
 
 function createFastEventEmitterEmit(
