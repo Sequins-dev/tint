@@ -344,7 +344,12 @@ function driveAsyncContinuation(
   // One pair serves every await of this call.
   const onFulfilled: (value: unknown) => void = (value: unknown): void => {
     const previous = agent.activeContext;
-    if (previous === context) {
+    if (
+      previous === context ||
+      (previous !== undefined &&
+        previous.realm === realm &&
+        previous.scriptOrModule === scriptOrModule)
+    ) {
       step("next", value);
       return;
     }
@@ -360,7 +365,12 @@ function driveAsyncContinuation(
   };
   const onRejected: (reason: unknown) => void = (reason: unknown): void => {
     const previous = agent.activeContext;
-    if (previous === context) {
+    if (
+      previous === context ||
+      (previous !== undefined &&
+        previous.realm === realm &&
+        previous.scriptOrModule === scriptOrModule)
+    ) {
       step("throw", reason);
       return;
     }

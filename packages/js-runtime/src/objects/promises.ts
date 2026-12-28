@@ -153,6 +153,8 @@ export function createScriptPromiseHooks(
   function jobRealm(
     callback: OrdinaryObject<ScriptPropertyKey, unknown>,
   ): ErrorRealm {
+    const reg = callback.internalRegisterCall;
+    if (reg !== undefined) return reg.context.realm;
     try {
       return getFunctionRealm(callback, realm);
     } catch {
@@ -223,6 +225,15 @@ export function createScriptPromiseHooks(
     },
     callHandler: (handler, value): PromiseCompletion<unknown> =>
       invokeRegister(handler, undefined, 1, value, undefined),
+    callHandlerRaw: (handler, value): unknown =>
+      callRegisterObjectValue(
+        currentRealm(),
+        1,
+        handler,
+        undefined,
+        value,
+        undefined,
+      ),
     typeError,
     captureAsyncContext: () => realm.agent.asyncContext,
     enqueue: (job, callback, asyncContext): void => {
