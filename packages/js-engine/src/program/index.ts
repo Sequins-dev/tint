@@ -3628,6 +3628,12 @@ ${
  if(count===1)return __tintScriptCall(entry,callee,receiver,a0);
  return __tintScriptCall(entry,callee,receiver,a0,a1);
 }
+function $invokeScriptEntry1(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,a0:unknown):unknown{
+ return __tintScriptCall(entry,callee,receiver,a0);
+}
+function $invokeScriptEntry2(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,a0:unknown,a1:unknown):unknown{
+ return __tintScriptCall(entry,callee,receiver,a0,a1);
+}
 function $invokeWideScriptEntry(entry:ObjectScriptCall<unknown>,callee:unknown,receiver:unknown,count:number,a0:unknown,a1:unknown,a2:unknown,a3:unknown,a4:unknown,a5:unknown):unknown{
  if(count<=2){
   if(count===0)return __tintScriptCall(entry,callee,receiver);
@@ -3655,7 +3661,7 @@ let current:ProgramRealm|undefined=undefined;
 export function programRealm():ProgramRealm{
  if(current!==undefined)return current;
  const core=programRealmCore(${workers === undefined ? "" : "true"}),object=core.object,hooks=core.hooks,realm=core.realm;
- realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;${nativeScriptCalls ? "\n realm.agent.invokeScriptEntry=$invokeScriptEntry;\n realm.agent.invokeWideScriptEntry=$invokeWideScriptEntry;\n realm.agent.invokeListScriptEntry=$invokeListScriptEntry;" : ""}
+ realm.bufferMaxBytes=Number.MAX_SAFE_INTEGER;${nativeScriptCalls ? "\n realm.agent.invokeScriptEntry=$invokeScriptEntry;\n realm.agent.invokeScriptEntry1=$invokeScriptEntry1;\n realm.agent.invokeScriptEntry2=$invokeScriptEntry2;\n realm.agent.invokeWideScriptEntry=$invokeWideScriptEntry;\n realm.agent.invokeListScriptEntry=$invokeListScriptEntry;" : ""}
  const global=createGlobalEnvironment<ScriptPropertyKey,unknown>(object,object,object,(name:string):ScriptPropertyKey=>name,hooks);
  installGlobalProperties(object,object,hooks);
 ${installs}${evalSetup} const consoleProto=createObject<ScriptPropertyKey,unknown>(realm.objectPrototype);

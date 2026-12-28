@@ -219,6 +219,23 @@ export interface ScriptAgent {
         second: unknown,
       ) => unknown)
     | undefined;
+  invokeScriptEntry1:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        first: unknown,
+      ) => unknown)
+    | undefined;
+  invokeScriptEntry2:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        first: unknown,
+        second: unknown,
+      ) => unknown)
+    | undefined;
   invokeWideScriptEntry:
     | ((
         entry: ObjectScriptCall<unknown>,
@@ -327,6 +344,8 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     nextObjectIdentity: 1,
     scriptOrigins: new Map<unknown, ScriptOrigin>(),
     invokeScriptEntry: undefined,
+    invokeScriptEntry1: undefined,
+    invokeScriptEntry2: undefined,
     invokeWideScriptEntry: undefined,
     invokeListScriptEntry: undefined,
     jobs: {
