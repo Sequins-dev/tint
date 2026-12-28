@@ -317,6 +317,28 @@ export interface BlockEmitContext {
         { readonly skipBlock: number; readonly missBlock: number }
       >
     | undefined;
+  readonly fusedNullGuard:
+    | ReadonlyMap<
+        number,
+        {
+          readonly exitBlock: number;
+          readonly bodyBlock: number;
+          readonly missBlock: number;
+        }
+      >
+    | undefined;
+  readonly fusedNumIntCheck:
+    | ReadonlyMap<
+        number,
+        {
+          readonly fltReg: number;
+          readonly intReg: number;
+          readonly hotIntBlk: number;
+          readonly coldNonIntBlk: number;
+          readonly slowNotNumId: number;
+        }
+      >
+    | undefined;
   readonly skipGuardBlocks: ReadonlySet<number> | undefined;
   readonly missExitShape:
     | Map<
@@ -669,6 +691,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     joinEntryShape,
     joinEntryGeneralSlot,
     fusedSlotLoadGuard,
+    fusedNullGuard,
+    fusedNumIntCheck,
     skipGuardBlocks,
     missExitShape,
     elementToDouble,
@@ -961,7 +985,9 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       const candidate = layout[nextPosition];
       if (
         candidate === undefined ||
-        (dispatch?.fused[candidate] !== 1 && selects.fused[candidate] !== 1)
+        (dispatch?.fused[candidate] !== 1 &&
+          selects.fused[candidate] !== 1 &&
+          skipGuardBlocks?.has(candidate) !== true)
       )
         break;
       nextPosition++;
@@ -1204,6 +1230,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       }
     }
     let comparisonBranch: Condition | "emitted" | undefined = undefined;
+    let pendingNumIntTagReg = -1;
     const fusion = fusedAccesses?.get(b.id);
     if (
       fusion !== undefined &&
@@ -2837,6 +2864,62 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           if (tagCached < 0) {
             if (directTagOff !== undefined) rawLoad(9, directTagOff);
             else rawValue(9, op.value);
+          }
+          if (op.id === comparisonValue && op.type === "null") {
+            const nullGuard = fusedNullGuard?.get(b.id);
+            if (
+              nullGuard !== undefined &&
+              objectOpsCtx().coldStubsAvailable()
+            ) {
+              const binObj = objectOpsCtx();
+              forwardable.delete(nullGuard.exitBlock);
+              forwardable.delete(nullGuard.missBlock);
+              emit({
+                op: "sub-imm",
+                width: 64,
+                rd: "zr",
+                rn: tagReg,
+                immediate: 5,
+                shift: 0,
+                setFlags: true,
+              });
+              const coldBr = instructions.length;
+              emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              if (nullGuard.bodyBlock !== nextBlock)
+                branch({ op: "b" }, fn.id, nullGuard.bodyBlock);
+              binObj.pushColdStub((): void => {
+                binObj.farBranch(coldBr, {
+                  op: "b.cond",
+                  condition: "ne",
+                  displacement: (instructions.length - coldBr) * 4,
+                });
+                emit({
+                  op: "sub-imm",
+                  width: 64,
+                  rd: "zr",
+                  rn: tagReg,
+                  immediate: 4,
+                  shift: 0,
+                  setFlags: true,
+                });
+                branch(
+                  { op: "b.cond", condition: "eq" },
+                  fn.id,
+                  nullGuard.exitBlock,
+                );
+                branch({ op: "b" }, fn.id, nullGuard.missBlock);
+              });
+              comparisonBranch = "emitted";
+              break;
+            }
+          }
+          if (op.id === comparisonValue && op.type === "number") {
+            const numInt = fusedNumIntCheck?.get(b.id);
+            if (numInt !== undefined && objectOpsCtx().coldStubsAvailable()) {
+              pendingNumIntTagReg = tagReg;
+              comparisonBranch = "emitted";
+              break;
+            }
           }
           emit({
             op: "sub-imm",
@@ -6878,7 +6961,14 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         }
         setCachedShapePayloadOffset(exitReload.payloadOffset);
       }
-      if (t.target !== nextBlock) branch({ op: "b" }, fn.id, t.target);
+      if (
+        t.target !== nextBlock &&
+        !(
+          skipGuardBlocks?.has(t.target) === true &&
+          layout[position + 1] === t.target
+        )
+      )
+        branch({ op: "b" }, fn.id, t.target);
     } else if (
       t.kind === "branch" &&
       fusion !== undefined &&
@@ -6890,7 +6980,74 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       const diamond = selects.diamonds.get(b.id);
       const blockSwitch =
         diamond === undefined ? dispatch?.switches.get(b.id) : undefined;
-      if (comparisonBranch === "emitted") {
+      if (pendingNumIntTagReg >= 0) {
+        const numInt = fusedNumIntCheck?.get(b.id);
+        if (numInt === undefined) throw "fused num int check invariant";
+        const binObj = objectOpsCtx();
+        const tagReg = pendingNumIntTagReg;
+        const tmpReg = tagReg === 9 ? 11 : 9;
+        forwardable.delete(numInt.hotIntBlk);
+        forwardable.delete(numInt.coldNonIntBlk);
+        forwardable.delete(numInt.slowNotNumId);
+        emit({ op: "fjcvtzs", rd: tmpReg, rn: numInt.fltReg });
+        emit({
+          op: "ccmp-imm",
+          width: 64,
+          rn: tagReg,
+          immediate: 1,
+          nzcv: 0,
+          condition: "eq",
+        });
+        const coldBr = instructions.length;
+        emit({ op: "b.cond", condition: "ne", displacement: 0 });
+        const afterCheck = instructions.length;
+        if (numInt.intReg >= 0) {
+          emit({
+            op: "sbfm",
+            width: 64,
+            rd: numInt.intReg,
+            rn: tmpReg,
+            immr: 0,
+            imms: 31,
+          });
+        }
+        if (numInt.hotIntBlk !== nextBlock)
+          branch({ op: "b" }, fn.id, numInt.hotIntBlk);
+        binObj.pushColdStub((): void => {
+          binObj.farBranch(coldBr, {
+            op: "b.cond",
+            condition: "ne",
+            displacement: (instructions.length - coldBr) * 4,
+          });
+          emit({
+            op: "sub-imm",
+            width: 64,
+            rd: "zr",
+            rn: tagReg,
+            immediate: 1,
+            shift: 0,
+            setFlags: true,
+          });
+          branch({ op: "b.cond", condition: "ne" }, fn.id, numInt.slowNotNumId);
+          emit({ op: "fmov-x-d", rd: 10, rn: numInt.fltReg });
+          emit({
+            op: "add-reg",
+            width: 64,
+            rd: "zr",
+            rn: 10,
+            rm: 10,
+            shift: "lsl",
+            amount: 0,
+            setFlags: true,
+          });
+          emit({
+            op: "b.cond",
+            condition: "eq",
+            displacement: (afterCheck - instructions.length) * 4,
+          });
+          branch({ op: "b" }, fn.id, numInt.coldNonIntBlk);
+        });
+      } else if (comparisonBranch === "emitted") {
         // The final comparison already branched to consequent/alternate.
       } else if (blockSwitch !== undefined) {
         const lastOp = b.instructions[b.instructions.length - 1];
