@@ -7,7 +7,10 @@ import {
   type Instruction,
 } from "@tint/ir/scalar";
 import { selectArrayAccesses } from "@tint/ir/optimization";
-import { boundCountedLoops } from "../src/optimization/counted-loops.ts";
+import {
+  boundCountedLoops,
+  rotateCountedLatchGuards,
+} from "../src/optimization/counted-loops.ts";
 
 const span = { start: 0, end: 0 };
 /** `sum(n)`: a = new Float64Array(length); for (i = 0; i <op> bound; i++)
@@ -2212,4 +2215,78 @@ test("boundCountedLoops caches undefined induction proof when proof exhausts wor
   }
   // Bounded exhaustion on the pass budget still returns undefined cleanly.
   assert.equal(boundCountedLoops(fn, 1), undefined);
+});
+
+test("rotateCountedLatchGuards moves secondary counted guard to latch and preserves induction word", () => {
+  const fn: FunctionIR = {
+    id: 0,
+    name: "mandelLike",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: 0, ...span },
+          { kind: "store", slot: 1, value: 0, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 0, ...span },
+          { kind: "constant", id: 2, value: 4, ...span },
+          { kind: "binary", id: 3, operator: "<=", left: 1, right: 2, ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 1, ...span },
+          { kind: "constant", id: 5, value: 100, ...span },
+          { kind: "binary", id: 6, operator: "<", left: 4, right: 5, ...span },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 6,
+          consequent: 3,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 7, slot: 1, ...span },
+          { kind: "constant", id: 8, value: 1, ...span },
+          { kind: "binary", id: 9, operator: "+", left: 7, right: 8, ...span },
+          { kind: "store", slot: 1, value: 9, ...span },
+        ],
+        terminator: { kind: "jump", target: 1, ...span },
+      },
+      {
+        id: 4,
+        instructions: [{ kind: "load", id: 10, slot: 1, ...span }],
+        terminator: { kind: "return", value: 10, ...span },
+      },
+    ],
+  };
+  assert.deepEqual(verify({ functions: [fn] }), { ok: true });
+  const res = rotateCountedLatchGuards(fn, 100000);
+  assert.ok(res !== undefined && res.rotated === 1);
+  assert.deepEqual(verify({ functions: [res.fn] }), { ok: true });
+  // Guard block removed (5 -> 4 blocks), latch ends with branch, counter stays induction word.
+  assert.equal(res.fn.blocks.length, 4);
+  assert.equal(provenInductionWords(res.fn)?.[1], 1);
 });
