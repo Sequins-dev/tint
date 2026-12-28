@@ -211,7 +211,7 @@ export const isModuleNamespaceObject: unknown = predicate(
   (object): boolean => {
     if (
       object.prototype !== undefined ||
-      object.internalMethods === undefined ||
+      object.internalRareSlots?.internalMethods === undefined ||
       object.internalArrayElements !== undefined ||
       (object.internalFlags & objectFlagExtensible) !== 0
     )

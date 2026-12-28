@@ -284,7 +284,7 @@ function fixedFfiSource(
   }
   let body =
     "const obj=viewTypeofObject(callee);if(obj===undefined)return undefined;\n" +
-    "const methods=obj.internalMethods;if(methods===undefined)return undefined;\n" +
+    "const methods=obj.internalRareSlots?.internalMethods;if(methods===undefined)return undefined;\n" +
     "const typedView=methods.typedView;if(typedView===undefined)return undefined;\n" +
     "const plan=viewTypedFfiCall(typedView.value);if(plan===undefined)return undefined;\n";
   let direct = mixed && arity === 1;

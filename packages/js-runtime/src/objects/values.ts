@@ -275,7 +275,6 @@ export function createPrototypeInstance(
           0,
           undefined,
           undefined,
-          undefined,
         );
       if (settled < 8) return createSizedObject(proto, settled);
     } else if (proto !== realm.objectPrototype) {
@@ -313,7 +312,6 @@ export function createPrototypeInstance(
             0,
             undefined,
             undefined,
-            undefined,
           );
         if (cap < 8) return createSizedObject(proto, cap);
       }
@@ -331,7 +329,6 @@ export function createPrototypeInstance(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0: undefined,
@@ -370,7 +367,7 @@ function readOrdinaryDataAndMark(
 ): { readonly ok: boolean; readonly value: unknown } {
   let cursor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = start;
   while (cursor !== undefined) {
-    if (cursor.internalMethods !== undefined)
+    if (cursor.internalRareSlots?.internalMethods !== undefined)
       return { ok: false, value: undefined };
     if ((cursor.internalFlags & objectFlagUsedAsPrototype) === 0)
       markPrototype<ScriptPropertyKey, unknown>(cursor);
@@ -428,7 +425,10 @@ export function warmConstructSite(
 ): boolean {
   if (expectedInit === undefined) return false;
   const target = viewObjectValue(targetValue, realm.objectPrototype);
-  if (target === undefined || target.internalMethods !== undefined)
+  if (
+    target === undefined ||
+    target.internalRareSlots?.internalMethods !== undefined
+  )
     return false;
   if (isForwarding) {
     const reg = target.internalRegisterCall;
@@ -451,7 +451,7 @@ export function warmConstructSite(
   const keys = site.constructKeys;
   if (keys.length > 8) return false;
   if (keys.length === 0) {
-    if (proto.internalMethods !== undefined) return false;
+    if (proto.internalRareSlots?.internalMethods !== undefined) return false;
     if ((proto.internalFlags & objectFlagUsedAsPrototype) === 0)
       markPrototype<ScriptPropertyKey, unknown>(proto);
     const rootShape = ensurePrototypeChildShape<ScriptPropertyKey, unknown>(
@@ -467,7 +467,7 @@ export function warmConstructSite(
   }
   let cursor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined = proto;
   while (cursor !== undefined) {
-    if (cursor.internalMethods !== undefined) return false;
+    if (cursor.internalRareSlots?.internalMethods !== undefined) return false;
     if ((cursor.internalFlags & objectFlagUsedAsPrototype) === 0)
       markPrototype<ScriptPropertyKey, unknown>(cursor);
     for (let index = 0; index < keys.length; index++) {
@@ -599,7 +599,7 @@ export function warmGlobalChain(
     let nextValue: unknown = undefined;
     while (cursor !== undefined) {
       if (
-        cursor.internalMethods !== undefined ||
+        cursor.internalRareSlots?.internalMethods !== undefined ||
         cursor.internalArrayElements !== undefined ||
         cursor.internalRareSlots?.internalColdSlots?.internalDataAliases !==
           undefined
@@ -686,7 +686,6 @@ export function createConstructedObject0(
       internalValues: undefined,
       internalRegisterCall: undefined,
       internalArrayElements: undefined,
-      internalMethods: undefined,
       internalRareSlots: undefined,
       internalPromiseData: undefined,
       internalValue0: undefined,
@@ -924,7 +923,6 @@ export function createConstructedObject8(
       internalValues: undefined,
       internalRegisterCall: undefined,
       internalArrayElements: undefined,
-      internalMethods: undefined,
       internalRareSlots: undefined,
       internalPromiseData: undefined,
       internalValue0: v0,
@@ -2461,7 +2459,7 @@ export function readDynamicObjectProperty(
       object.internalRareSlots?.internalColdSlots?.internalContractedElements;
     if (elements !== undefined && key === "length") return elements.length;
     if (
-      object.internalMethods === undefined &&
+      object.internalRareSlots?.internalMethods === undefined &&
       elements === undefined &&
       object.internalRareSlots?.internalColdSlots?.internalDataAliases ===
         undefined

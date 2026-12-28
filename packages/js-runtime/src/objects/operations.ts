@@ -199,7 +199,6 @@ export interface OrdinaryObject<Key, Value> {
   /** Packed own elements; present only on array exotic objects until a
    * property operation requires ordinary descriptors for their indices. */
   internalArrayElements: ArrayElements<Key, Value> | undefined;
-  readonly internalMethods: ObjectInternalMethods<Key, Value> | undefined;
   /** Lazily allocated side record for rarely-present ordinary-object,
    * dictionary, prototype, callable, and exotic internal slots. Undefined on
    * plain fast-mode instances and packed arrays. */
@@ -288,6 +287,7 @@ export interface OrdinaryRareSlots<Key, Value> {
       ) => ObjectCallDispatch<Key, Value>)
     | undefined;
   readonly internalConstruct: ObjectConstruct<Value> | undefined;
+  readonly internalMethods: ObjectInternalMethods<Key, Value> | undefined;
   /** Lazily allocated side record for rarely-present builtin and exotic
    * internal slots. Undefined on ordinary objects; read via exoticSlots and
    * initialized via ensureExoticSlots. */
@@ -1031,6 +1031,7 @@ export function ensureRareSlots<Key, Value>(
       internalCall: existing.internalCall,
       internalTailInvoke: existing.internalTailInvoke,
       internalConstruct: existing.internalConstruct,
+      internalMethods: existing.internalMethods,
       internalExoticSlots: existing.internalExoticSlots,
       internalInitialName: existing.internalInitialName,
       internalIndexedProperties: existing.internalIndexedProperties,
@@ -1047,6 +1048,7 @@ export function ensureRareSlots<Key, Value>(
     internalCall: undefined,
     internalTailInvoke: undefined,
     internalConstruct: undefined,
+    internalMethods: undefined,
     internalExoticSlots: undefined,
     internalInitialName: undefined,
     internalIndexedProperties: undefined,
@@ -1056,6 +1058,24 @@ export function ensureRareSlots<Key, Value>(
   };
   object.internalRareSlots = created;
   return created;
+}
+export function sharedRareSlotsForMethods<Key, Value>(
+  internalMethods: ObjectInternalMethods<Key, Value>,
+): OrdinaryRareSlots<Key, Value> {
+  return {
+    properties: undefined,
+    internalChildShape: undefined,
+    internalCall: undefined,
+    internalTailInvoke: undefined,
+    internalConstruct: undefined,
+    internalMethods,
+    internalExoticSlots: undefined,
+    internalInitialName: undefined,
+    internalIndexedProperties: undefined,
+    internalExecutionContext: undefined,
+    internalColdSlots: undefined,
+    internalShared: true,
+  };
 }
 export function coldSlots<Key, Value>(
   object: OrdinaryObject<Key, Value>,
@@ -1114,7 +1134,6 @@ export function createObject<Key, Value>(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0: undefined,
@@ -1151,8 +1170,7 @@ export function createPackedArrayObject<Key, Value>(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: elements,
-    internalMethods: methods,
-    internalRareSlots: undefined,
+    internalRareSlots: sharedRareSlotsForMethods<Key, Value>(methods),
     internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
@@ -1170,10 +1188,11 @@ export function acceptsPropertyContract<Key, Value>(
   allowCallable: boolean = false,
 ): boolean {
   const rare = object.internalRareSlots;
+  const methods = rare === undefined ? undefined : rare.internalMethods;
   return (
-    (object.internalMethods === undefined ||
+    (methods === undefined ||
       (object.internalFlags & objectFlagArrayData) !== 0 ||
-      object.internalMethods.typedView !== undefined) &&
+      methods.typedView !== undefined) &&
     (rare === undefined ||
       (rare.internalColdSlots?.internalDataAliases === undefined &&
         !(rare.internalColdSlots?.internalArgumentsData ?? false) &&
@@ -1247,7 +1266,7 @@ export function observeObjectForContractCache(
     object.internalFlags = nextFlags;
     if (
       (nextFlags & objectFlagContracted) === 0 &&
-      (object.internalMethods === undefined ||
+      (object.internalRareSlots?.internalMethods === undefined ||
         (nextFlags & objectFlagArrayData) !== 0)
     ) {
       object.internalFlags = nextFlags | objectFlagContracted;
@@ -1430,6 +1449,7 @@ function attachCallableSlots(
     internalCall,
     internalTailInvoke: undefined,
     internalConstruct: undefined,
+    internalMethods: undefined,
     internalExoticSlots: undefined,
     internalInitialName,
     internalIndexedProperties: undefined,
@@ -1471,7 +1491,6 @@ export function createShapedPromiseObject(
     prototype,
     promiseObjectFlags,
     0,
-    undefined,
     undefined,
     undefined,
   );
@@ -1551,6 +1570,7 @@ export function createSharedCallableRareSlots(
     internalCall,
     internalTailInvoke,
     internalConstruct: undefined,
+    internalMethods: undefined,
     internalExoticSlots: undefined,
     internalInitialName,
     internalIndexedProperties: undefined,
@@ -1609,13 +1629,13 @@ export function createContractViewObject<Key, Value>(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: methods,
     internalRareSlots: {
       properties: undefined,
       internalChildShape: undefined,
       internalCall,
       internalTailInvoke: undefined,
       internalConstruct,
+      internalMethods: methods,
       internalExoticSlots: undefined,
       internalInitialName: undefined,
       internalIndexedProperties: undefined,
@@ -1702,6 +1722,7 @@ function allocateObject<Key, Value>(
           internalCall,
           internalTailInvoke: undefined,
           internalConstruct,
+          internalMethods,
           internalExoticSlots: undefined,
           internalInitialName: undefined,
           internalIndexedProperties: undefined,
@@ -1748,7 +1769,6 @@ function allocateObject<Key, Value>(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods,
     internalRareSlots,
     internalPromiseData: undefined,
     internalValue0: undefined,
@@ -1765,7 +1785,7 @@ export function getOwnProperty<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   key: Key,
 ): Descriptor<Value> | undefined {
-  const method = object.internalMethods?.getOwnProperty;
+  const method = object.internalRareSlots?.internalMethods?.getOwnProperty;
   if (method !== undefined) return method(object, key);
   return ordinaryGetOwnProperty<Key, Value>(object, key);
 }
@@ -1819,7 +1839,7 @@ export function defineOwnProperty<Key, Value>(
   update: DescriptorUpdate<Value>,
   hooks: ObjectHooks<Value>,
 ): "accepted" | "rejected" | "invalid" {
-  const define = object.internalMethods?.defineOwnProperty;
+  const define = object.internalRareSlots?.internalMethods?.defineOwnProperty;
   return define === undefined
     ? ordinaryDefineOwnProperty<Key, Value>(object, key, update, hooks)
     : define(object, key, update, hooks);
@@ -2329,7 +2349,7 @@ export function defineHiddenProperty<Key, Value>(
   hooks: ObjectHooks<Value>,
 ): "accepted" | "rejected" | "invalid" {
   if (
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) ===
       0 &&
     appendFastProperty<Key, Value>(
@@ -2380,7 +2400,7 @@ export function createDataProperty<Key, Value>(
     )
       return true;
   } else if (
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     (object.internalFlags & objectFlagExtensible) !== 0
   ) {
@@ -2468,8 +2488,6 @@ export function allocOrdinaryObject0(
   internalFlags: number,
   internalPropertyEpoch: number,
   internalArrayElements: ArrayElements<ScriptPropertyKey, unknown> | undefined,
-  internalMethods:
-    ObjectInternalMethods<ScriptPropertyKey, unknown> | undefined,
   internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined,
 ): ScriptObject {
   return {
@@ -2480,7 +2498,6 @@ export function allocOrdinaryObject0(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements,
-    internalMethods,
     internalRareSlots,
     internalPromiseData: undefined,
     internalValue0: undefined,
@@ -2508,7 +2525,6 @@ export function allocOrdinaryObject1(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2537,7 +2553,6 @@ export function allocOrdinaryObject2(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2567,7 +2582,6 @@ export function allocOrdinaryObject3(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2584,7 +2598,7 @@ export function createFastPackedArray3(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalArrayElements: ArrayElements<ScriptPropertyKey, unknown>,
-  internalMethods: ObjectInternalMethods<ScriptPropertyKey, unknown>,
+  internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown>,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2597,8 +2611,7 @@ export function createFastPackedArray3(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements,
-    internalMethods,
-    internalRareSlots: undefined,
+    internalRareSlots,
     internalPromiseData: undefined,
     internalValue0,
     internalValue1,
@@ -2628,7 +2641,6 @@ export function allocOrdinaryObject4(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2660,7 +2672,6 @@ export function allocOrdinaryObject5(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2693,7 +2704,6 @@ export function allocOrdinaryObject6(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2727,7 +2737,6 @@ export function allocOrdinaryObject7(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0,
@@ -2792,7 +2801,6 @@ export function createSizedObjectWithRoot(
         prototype,
         flags,
         0,
-        undefined,
         undefined,
         undefined,
       );
@@ -2876,7 +2884,6 @@ export function createSizedObjectWithRoot(
         internalValues: undefined,
         internalRegisterCall: undefined,
         internalArrayElements: undefined,
-        internalMethods: undefined,
         internalRareSlots: undefined,
         internalPromiseData: undefined,
         internalValue0: undefined,
@@ -2961,7 +2968,6 @@ export function createLiteralObject0(
         prototype,
         objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
         0,
-        undefined,
         undefined,
         undefined,
       );
@@ -3368,7 +3374,7 @@ export function deleteProperty<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   key: Key,
 ): boolean {
-  const method = object.internalMethods?.deleteProperty;
+  const method = object.internalRareSlots?.internalMethods?.deleteProperty;
   if (method !== undefined) return method(object, key);
   return ordinaryDeleteProperty<Key, Value>(object, key);
 }
@@ -3469,7 +3475,7 @@ export function ordinaryDeleteProperty<Key, Value>(
 export function preventExtensions<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): boolean {
-  const method = object.internalMethods?.preventExtensions;
+  const method = object.internalRareSlots?.internalMethods?.preventExtensions;
   if (method !== undefined) return method(object);
   // Cached transitions rely on fast-mode objects being extensible.
   if (
@@ -3485,7 +3491,7 @@ export function preventExtensions<Key, Value>(
 export function isExtensible<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): boolean {
-  const method = object.internalMethods?.isExtensible;
+  const method = object.internalRareSlots?.internalMethods?.isExtensible;
   return method === undefined
     ? (object.internalFlags & objectFlagExtensible) !== 0
     : method(object);
@@ -3493,14 +3499,14 @@ export function isExtensible<Key, Value>(
 export function getPrototype<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): OrdinaryObject<Key, Value> | undefined {
-  const method = object.internalMethods?.getPrototype;
+  const method = object.internalRareSlots?.internalMethods?.getPrototype;
   return method === undefined ? object.prototype : method(object);
 }
 export function setPrototype<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   prototype: OrdinaryObject<Key, Value> | undefined,
 ): boolean {
-  const method = object.internalMethods?.setPrototype;
+  const method = object.internalRareSlots?.internalMethods?.setPrototype;
   if (method !== undefined) return method(object, prototype);
   if (object.prototype === prototype) return true;
   const rare = object.internalRareSlots;
@@ -3514,7 +3520,8 @@ export function setPrototype<Key, Value>(
   while (cursor !== undefined) {
     if (cursor === object) return false;
     // OrdinarySetPrototypeOf stops at a non-ordinary [[GetPrototypeOf]].
-    if (cursor.internalMethods?.getPrototype !== undefined) break;
+    if (cursor.internalRareSlots?.internalMethods?.getPrototype !== undefined)
+      break;
     cursor = cursor.prototype;
   }
   object.prototype = prototype;
@@ -3589,7 +3596,7 @@ export function hasProperty<Key, Value>(
 ): boolean {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
   while (cursor !== undefined) {
-    const method = cursor.internalMethods?.hasProperty;
+    const method = cursor.internalRareSlots?.internalMethods?.hasProperty;
     if (method !== undefined) return method(cursor, key);
     if (
       (cursor.internalFlags & (objectFlagDictionary | objectFlagArrayData)) ===
@@ -3602,7 +3609,7 @@ export function hasProperty<Key, Value>(
       continue;
     }
     if (
-      cursor.internalMethods?.getOwnProperty === undefined
+      cursor.internalRareSlots?.internalMethods?.getOwnProperty === undefined
         ? ordinaryHasOwnProperty<Key, Value>(cursor, key)
         : getOwnProperty<Key, Value>(cursor, key) !== undefined
     )
@@ -3644,7 +3651,7 @@ export function refreshPropertyCell<Key, Value>(
   const rare = object.internalRareSlots;
   if (
     (object.internalFlags & objectFlagDictionary) === 0 ||
-    object.internalMethods !== undefined ||
+    object.internalRareSlots?.internalMethods !== undefined ||
     (rare !== undefined &&
       (rare.internalColdSlots?.internalDataAliases !== undefined ||
         rare.internalColdSlots?.internalPropertyContract !== undefined))
@@ -4414,7 +4421,7 @@ export function indexedPropertyCell<Key, Value>(
 function hasCustomPropertyGet<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): boolean {
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   return (
     methods !== undefined &&
     (methods.getOwnProperty !== undefined ||
@@ -5188,7 +5195,7 @@ export function cachedScriptPropertyValue(
 function chainAddsOwnProperty(object: ScriptObject, key: string): boolean {
   let cursor = object.prototype;
   while (cursor !== undefined) {
-    if (cursor.internalMethods !== undefined) return false;
+    if (cursor.internalRareSlots?.internalMethods !== undefined) return false;
     if ((cursor.internalFlags & objectFlagDictionary) === 0) {
       const shape = cursor.internalShape;
       const index =
@@ -5343,7 +5350,7 @@ export function isOrdinaryPrototypeChain<Key, Value>(
 ): boolean {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
   while (cursor !== undefined) {
-    if (cursor.internalMethods !== undefined) return false;
+    if (cursor.internalRareSlots?.internalMethods !== undefined) return false;
     cursor = cursor.prototype;
   }
   return true;
@@ -5383,7 +5390,7 @@ export function getProperty<Key, Value>(
     if (cv !== undefined && cv.schema.hasResultCheckedFields !== true) {
       const target = cv.target;
       if (
-        target.internalMethods === undefined &&
+        target.internalRareSlots?.internalMethods === undefined &&
         (target.internalFlags & objectFlagDictionary) === 0
       ) {
         const shape = target.internalShape;
@@ -5399,7 +5406,7 @@ export function getProperty<Key, Value>(
     }
   }
   while (cursor !== undefined) {
-    const method = cursor.internalMethods?.get;
+    const method = cursor.internalRareSlots?.internalMethods?.get;
     if (method !== undefined) return method(cursor, key, receiver, hooks);
     if ((cursor.internalFlags & objectFlagDictionary) === 0) {
       const shape = cursor.internalShape;
@@ -5421,7 +5428,7 @@ export function getProperty<Key, Value>(
     const elements = readableArrayElements<Key, Value>(cursor);
     if (
       elements !== undefined &&
-      cursor.internalMethods?.getOwnProperty === undefined
+      cursor.internalRareSlots?.internalMethods?.getOwnProperty === undefined
     ) {
       if (key === elements.keys.lengthKey)
         return elements.keys.fromNumber(elements.length);
@@ -5453,7 +5460,7 @@ export function setProperty<Key, Value>(
 ): boolean {
   let cursor: OrdinaryObject<Key, Value> | undefined = object;
   while (cursor !== undefined) {
-    const method = cursor.internalMethods?.set;
+    const method = cursor.internalRareSlots?.internalMethods?.set;
     if (method !== undefined)
       return method(cursor, key, value, receiver, hooks);
     if ((cursor.internalFlags & objectFlagDictionary) === 0) {
@@ -5511,7 +5518,7 @@ export function setProperty<Key, Value>(
     const elements = cursor.internalArrayElements;
     if (
       elements !== undefined &&
-      cursor.internalMethods?.getOwnProperty === undefined
+      cursor.internalRareSlots?.internalMethods?.getOwnProperty === undefined
     ) {
       if (key === elements.keys.lengthKey) {
         if (!elements.lengthWritable) return failPropertyOperation(1, key);
@@ -5553,7 +5560,7 @@ export function setProperty<Key, Value>(
       if (
         cursor === object &&
         receiver.object === object &&
-        object.internalMethods === undefined &&
+        object.internalRareSlots?.internalMethods === undefined &&
         (rare === undefined ||
           rare.internalColdSlots?.internalPropertyContract === undefined) &&
         (aliases === undefined || !aliases.has(key))
@@ -5635,7 +5642,7 @@ export function ownKeys<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   keyOrder: (key: Key) => number,
 ): Key[] {
-  const method = object.internalMethods?.ownKeys;
+  const method = object.internalRareSlots?.internalMethods?.ownKeys;
   if (method !== undefined) return method(object);
   return ordinaryOwnKeys<Key, Value>(object, keyOrder);
 }
@@ -5780,7 +5787,7 @@ export function computeShapeGroupSlots(
   if (
     (object.internalFlags & (objectFlagDictionary | objectFlagContracted)) !==
       0 ||
-    object.internalMethods !== undefined ||
+    object.internalRareSlots?.internalMethods !== undefined ||
     object.internalRareSlots?.internalColdSlots?.internalPropertyContract !==
       undefined
   )

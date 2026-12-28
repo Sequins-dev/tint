@@ -41,6 +41,7 @@ import {
 } from "./iteration.ts";
 import {
   allocOrdinaryObject0,
+  sharedRareSlotsForMethods,
   createObjectLiteralSite,
   ensureExoticSlots,
   exoticSlots,
@@ -136,8 +137,7 @@ function createMarkedPackedArrayObject(
     objectFlagsPackedArray0,
     0,
     elements,
-    methods,
-    undefined,
+    sharedRareSlotsForMethods<ScriptPropertyKey, unknown>(methods),
   );
 }
 
@@ -155,7 +155,6 @@ function createMarkedOrdinaryObject(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0: undefined,
@@ -730,7 +729,8 @@ function serializeWorkerGraph(
       // [[Get]] of an own data property is its value unless the object
       // overrides [[Get]]; accessors still run their getter.
       encode(
-        !property.accessor && object.internalMethods?.get === undefined
+        !property.accessor &&
+          object.internalRareSlots?.internalMethods?.get === undefined
           ? property.value
           : getProperty<ScriptPropertyKey, unknown>(
               object,
@@ -846,7 +846,7 @@ function serializeWorkerGraph(
     const arrayShape = object.internalShape;
     const hasExpando =
       (object.internalFlags & objectFlagDictionary) !== 0 ||
-      object.internalMethods !== undefined ||
+      object.internalRareSlots?.internalMethods !== undefined ||
       object.internalRareSlots?.properties !== undefined ||
       (arrayShape !== undefined && arrayShape.keys.length > 0);
     const rest = hasExpando
@@ -902,7 +902,7 @@ function serializeWorkerGraph(
     const shape = object.internalShape;
     if (
       (object.internalFlags & objectFlagDictionary) === 0 &&
-      object.internalMethods === undefined &&
+      object.internalRareSlots?.internalMethods === undefined &&
       object.internalRareSlots?.properties === undefined &&
       shape !== undefined
     ) {
@@ -1429,7 +1429,8 @@ function serializeWorkerGraph(
             let propVal: unknown;
             try {
               propVal =
-                !desc.accessor && object.internalMethods?.get === undefined
+                !desc.accessor &&
+                object.internalRareSlots?.internalMethods?.get === undefined
                   ? desc.value
                   : getProperty<ScriptPropertyKey, unknown>(
                       object,
@@ -2451,7 +2452,7 @@ function clonePlainTypedArrayBuffer(
   const bufShape = sourceBuffer.internalShape;
   if (
     sourceBuffer.prototype !== realm.arrayBufferPrototype ||
-    sourceBuffer.internalMethods !== undefined ||
+    sourceBuffer.internalRareSlots?.internalMethods !== undefined ||
     (bufShape !== undefined && bufShape.keys.length > 0)
   )
     return undefined;
@@ -2579,7 +2580,7 @@ function directCloneValue(
   }
   if (
     object.prototype === realm.objectPrototype &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     rare === undefined &&
     packed === undefined &&
     (object.internalFlags & objectFlagDictionary) === 0
@@ -2631,7 +2632,7 @@ function directCloneValue(
   if (
     exotic.internalDateValue !== undefined &&
     object.prototype === realm.datePrototype &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     !hasOwnShapeKeys &&
     !hasOwnProps
   ) {
@@ -2643,7 +2644,7 @@ function directCloneValue(
   if (
     (exotic.internalMapData !== undefined ||
       exotic.internalSetData !== undefined) &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     !hasOwnShapeKeys &&
     !hasOwnProps
   ) {

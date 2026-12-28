@@ -106,7 +106,7 @@ function readDescriptorUpdate(
 ): DescriptorUpdate<unknown> {
   const source = viewObjectValue(value, realm.objectPrototype);
   if (source === undefined) throw createRuntimeError(realm, "type");
-  const methods = source.internalMethods;
+  const methods = source.internalRareSlots?.internalMethods;
   const recordAccess = methods?.recordViewAccess;
   const rare = source.internalRareSlots;
   const rareProps = rare?.properties;
@@ -314,7 +314,7 @@ export function objectHasOwnDirect(
   }
   const rare = object.internalRareSlots;
   if (
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     (rare === undefined ||
       (rare.internalColdSlots?.internalContractedElements === undefined &&
@@ -372,7 +372,7 @@ export function objectOwnPropertyList(
     !enumerableOnly &&
     kind === "key" &&
     (object.internalFlags & objectFlagContractView) === 0 &&
-    (object.internalMethods === undefined ||
+    (object.internalRareSlots?.internalMethods === undefined ||
       object.internalArrayElements !== undefined ||
       exotic.internalTypedArrayData !== undefined) &&
     exotic.internalProxyData === undefined &&
@@ -400,7 +400,7 @@ export function objectOwnPropertyList(
   }
   if (
     !symbols &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     (rare === undefined ||
       (rare.internalColdSlots?.internalDataAliases === undefined &&
@@ -767,7 +767,7 @@ export function installObjectIntrinsics(
     const object = toObject(args[0]),
       key = propertyKey(args[1]);
     if (
-      object.internalMethods === undefined &&
+      object.internalRareSlots?.internalMethods === undefined &&
       object.internalArrayElements === undefined &&
       object.internalRareSlots?.internalColdSlots
         ?.internalContractedElements === undefined &&
