@@ -368,6 +368,7 @@ export interface BlockEmitContext {
   readonly hasFunctions: boolean;
   readonly hasScriptOps: boolean;
   readonly hoistedArrayDataValues: Map<number, number>;
+  readonly hoistedRefVectorValues: Map<number, number>;
   readonly hoistedFloatConst: Map<number, number>;
   readonly hoistedImulConst: Map<number, number>;
   readonly hostCallCtx: () => HostCallEmitContext;
@@ -697,6 +698,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     hasFunctions,
     hasScriptOps,
     hoistedArrayDataValues,
+    hoistedRefVectorValues,
     hoistedFloatConst,
     hoistedImulConst,
     hostCallCtx,
@@ -5436,6 +5438,14 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               ...(directOffset === undefined
                 ? {}
                 : { directTargetOffset: directOffset }),
+              ...(op.kind === "general-slot-load" &&
+              hoistedArrayDataValues.has(op.tags)
+                ? { hoistedTagsReg: hoistedArrayDataValues.get(op.tags) }
+                : {}),
+              ...(op.kind === "general-slot-load" &&
+              hoistedRefVectorValues.has(op.refs)
+                ? { hoistedRefsReg: hoistedRefVectorValues.get(op.refs) }
+                : {}),
               tagKnown: isElement && knownObjectTag?.has(op.id) === true,
               recordKnown: isElement && knownObjectRecord?.has(op.id) === true,
               instructionCount: (): number => instructions.length,
@@ -6692,6 +6702,98 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     if (tracker !== undefined)
       tracker.operation(b.id, -1, t.inline ?? -1, instructions.length * 4);
     setSpan({ start: t.start, end: t.end }, t.inline ?? -1);
+    function emitPreheaderHoists(preheaderHoists: PreheaderHoistPlan): void {
+      for (let hi = 0; hi < preheaderHoists.arraySlots.length; hi++) {
+        const item = preheaderHoists.arraySlots[hi];
+        if (item === undefined) continue;
+        const offset = slotOffset(item.slot);
+        const home = scalarRegisters?.[offset / 8] ?? 0;
+        if (home >= 32)
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: item.reg,
+            rn: home - 32,
+            offset: nativeArrayDataOffset,
+          });
+        else {
+          rawLoad(item.reg, offset);
+          emit({
+            op: "ldr",
+            width: 64,
+            rt: item.reg,
+            rn: item.reg,
+            offset: nativeArrayDataOffset,
+          });
+        }
+      }
+      for (let hi = 0; hi < preheaderHoists.refSlots.length; hi++) {
+        const item = preheaderHoists.refSlots[hi];
+        if (item === undefined) continue;
+        const offset = slotOffset(item.slot);
+        const home = scalarRegisters?.[offset / 8] ?? 0;
+        if (home >= 32)
+          emit({
+            op: "add-imm",
+            width: 64,
+            rd: item.reg,
+            rn: home - 32,
+            immediate: nativeArrayInlineOffset,
+            shift: 0,
+            setFlags: false,
+          });
+        else {
+          rawLoad(item.reg, offset);
+          emit({
+            op: "add-imm",
+            width: 64,
+            rd: item.reg,
+            rn: item.reg,
+            immediate: nativeArrayInlineOffset,
+            shift: 0,
+            setFlags: false,
+          });
+        }
+      }
+      for (let hi = 0; hi < preheaderHoists.siteSlots.length; hi++) {
+        const item = preheaderHoists.siteSlots[hi];
+        if (item === undefined) continue;
+        const offset = slotOffset(item.slot);
+        const home = scalarRegisters?.[offset / 8] ?? 0;
+        const siteRn = home >= 32 ? home - 32 : item.shapeReg;
+        if (home < 32) rawLoad(item.shapeReg, offset);
+        emit({
+          op: "ldp",
+          width: 64,
+          rt: item.shapeReg,
+          rt2: item.slotReg,
+          rn: siteRn,
+          offset: item.siteOffset,
+          mode: "offset",
+        });
+      }
+      for (let hi = 0; hi < preheaderHoists.imulConsts.length; hi++) {
+        const item = preheaderHoists.imulConsts[hi];
+        if (item === undefined) continue;
+        imm(item.reg, item.u32);
+      }
+      for (let hi = 0; hi < preheaderHoists.floatConsts.length; hi++) {
+        const item = preheaderHoists.floatConsts[hi];
+        if (item === undefined) continue;
+        const immediate = float64Immediate(item.value);
+        if (immediate !== undefined)
+          emit({
+            op: "fmov-d-imm",
+            rd: item.reg,
+            imm8: immediate,
+          });
+        else {
+          const bits = encodeFloat64(item.value);
+          imm64(17, bits.lo, bits.hi);
+          emit({ op: "fmov-d-x", rd: item.reg, rn: 17 });
+        }
+      }
+    }
     if (tailExitBlock === b.id) {
       // The tail call already left this frame.
     } else if (t.kind === "trap") emit({ op: "brk", immediate: 0 });
@@ -6717,53 +6819,7 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       exceptionalBranch({ op: "b" });
     } else if (t.kind === "jump") {
       const preheaderHoists = loopPreheaderHoists.get(b.id);
-      if (preheaderHoists !== undefined) {
-        for (let hi = 0; hi < preheaderHoists.arraySlots.length; hi++) {
-          const item = preheaderHoists.arraySlots[hi];
-          if (item === undefined) continue;
-          const offset = slotOffset(item.slot);
-          const home = scalarRegisters?.[offset / 8] ?? 0;
-          if (home >= 32)
-            emit({
-              op: "ldr",
-              width: 64,
-              rt: item.reg,
-              rn: home - 32,
-              offset: nativeArrayDataOffset,
-            });
-          else {
-            rawLoad(item.reg, offset);
-            emit({
-              op: "ldr",
-              width: 64,
-              rt: item.reg,
-              rn: item.reg,
-              offset: nativeArrayDataOffset,
-            });
-          }
-        }
-        for (let hi = 0; hi < preheaderHoists.imulConsts.length; hi++) {
-          const item = preheaderHoists.imulConsts[hi];
-          if (item === undefined) continue;
-          imm(item.reg, item.u32);
-        }
-        for (let hi = 0; hi < preheaderHoists.floatConsts.length; hi++) {
-          const item = preheaderHoists.floatConsts[hi];
-          if (item === undefined) continue;
-          const immediate = float64Immediate(item.value);
-          if (immediate !== undefined)
-            emit({
-              op: "fmov-d-imm",
-              rd: item.reg,
-              imm8: immediate,
-            });
-          else {
-            const bits = encodeFloat64(item.value);
-            imm64(17, bits.lo, bits.hi);
-            emit({ op: "fmov-d-x", rd: item.reg, rn: 17 });
-          }
-        }
-      }
+      if (preheaderHoists !== undefined) emitPreheaderHoists(preheaderHoists);
       const exitReload = missExitShape?.get(b.id);
       if (exitReload !== undefined) {
         if (exitReload.tagKnown) {
@@ -6939,6 +6995,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           if (t.alternate !== nextBlock)
             branch({ op: "b" }, fn.id, t.alternate);
         }
+        const preheaderHoists = loopPreheaderHoists.get(b.id);
+        if (preheaderHoists !== undefined) emitPreheaderHoists(preheaderHoists);
       } else {
         const condition = rawRegister(
           foldedPresentSource !== undefined && t.condition === foldedPresent
@@ -6953,6 +7011,8 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           if (t.alternate !== nextBlock)
             branch({ op: "b" }, fn.id, t.alternate);
         }
+        const preheaderHoists = loopPreheaderHoists.get(b.id);
+        if (preheaderHoists !== undefined) emitPreheaderHoists(preheaderHoists);
       }
     } else if (t.kind === "record") {
       const layout = module.records?.[t.record],

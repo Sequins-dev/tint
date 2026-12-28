@@ -256,6 +256,8 @@ export interface GeneralElementEmitContext {
   readonly saveRaw: (register: number, id: number) => void;
   readonly rememberDeferred: () => void;
   readonly useColdStubs?: boolean;
+  readonly hoistedTagsReg?: number | undefined;
+  readonly hoistedRefsReg?: number | undefined;
   readonly pushColdStub?: (stub: () => void) => void;
   readonly farBranch?: (index: number, instruction: MachineInstruction) => void;
 }
@@ -1099,23 +1101,36 @@ export function emitGeneralElementAccess(
   }
   if (op.kind === "general-element-load" || op.kind === "general-slot-load") {
     // Load tag byte from generalTags[index].
-    loadFieldOrVal(13, tagsOffset, slotTags);
-    emit({
-      op: "ldr",
-      width: 64,
-      rt: 13,
-      rn: 13,
-      offset: nativeArrayDataOffset,
-    });
-    emit({
-      op: "ldr-indexed",
-      size: 0,
-      fp: false,
-      rt: 9,
-      rn: 13,
-      rm: index,
-      scaled: false,
-    });
+    const hoistedTags = ctx.hoistedTagsReg;
+    if (hoistedTags !== undefined) {
+      emit({
+        op: "ldr-indexed",
+        size: 0,
+        fp: false,
+        rt: 9,
+        rn: hoistedTags,
+        rm: index,
+        scaled: false,
+      });
+    } else {
+      loadFieldOrVal(13, tagsOffset, slotTags);
+      emit({
+        op: "ldr",
+        width: 64,
+        rt: 13,
+        rn: 13,
+        offset: nativeArrayDataOffset,
+      });
+      emit({
+        op: "ldr-indexed",
+        size: 0,
+        fp: false,
+        rt: 9,
+        rn: 13,
+        rm: index,
+        scaled: false,
+      });
+    }
     // Fast straight-line path for tag 5 (object reference).
     emit({
       op: "sub-imm",
@@ -1129,25 +1144,38 @@ export function emitGeneralElementAccess(
     const notRef5 = instructionCount();
     emit({ op: "b.cond", condition: "ne", displacement: 0 });
     const refLoad = instructionCount();
-    loadFieldOrVal(11, refsOffset, slotRefs);
-    emit({
-      op: "add-imm",
-      width: 64,
-      rd: 11,
-      rn: 11,
-      immediate: nativeArrayInlineOffset,
-      shift: 0,
-      setFlags: false,
-    });
-    emit({
-      op: "ldr-indexed",
-      size: 3,
-      fp: false,
-      rt: 10,
-      rn: 11,
-      rm: index,
-      scaled: true,
-    });
+    const hoistedRefs = ctx.hoistedRefsReg;
+    if (hoistedRefs !== undefined) {
+      emit({
+        op: "ldr-indexed",
+        size: 3,
+        fp: false,
+        rt: 10,
+        rn: hoistedRefs,
+        rm: index,
+        scaled: true,
+      });
+    } else {
+      loadFieldOrVal(11, refsOffset, slotRefs);
+      emit({
+        op: "add-imm",
+        width: 64,
+        rd: 11,
+        rn: 11,
+        immediate: nativeArrayInlineOffset,
+        shift: 0,
+        setFlags: false,
+      });
+      emit({
+        op: "ldr-indexed",
+        size: 3,
+        fp: false,
+        rt: 10,
+        rn: 11,
+        rm: index,
+        scaled: true,
+      });
+    }
     const storeResult = instructionCount();
     if (numHitJump >= 0)
       patchInstruction(numHitJump, {
