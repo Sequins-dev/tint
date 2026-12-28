@@ -46,6 +46,12 @@ export interface ObjectOpsEmitContext {
   readonly knownObjectRecord: ReadonlySet<number> | undefined;
   readonly generalEqualTags: ReadonlyMap<number, number> | undefined;
   readonly barrierElision: BarrierElisionPlan | undefined;
+  readonly hoistedSiteEntries?:
+    | ReadonlyMap<
+        number,
+        { readonly shapeReg: number; readonly slotReg: number }
+      >
+    | undefined;
   readonly skippedCasts: Uint8Array;
   readonly undefinedValues: Uint8Array;
   readonly valueUses: Uint32Array;
@@ -556,6 +562,7 @@ export function emitPropertyAccess(
     knownObjectTag,
     generalEqualTags,
     barrierElision,
+    hoistedSiteEntries,
     skippedCasts,
     deferRememberSlow,
     value,
@@ -871,6 +878,20 @@ export function emitPropertyAccess(
           useColdStubs &&
           siteShape.offset + (op.entries - 1) * stride + 16 <= 496;
         const directOwnCold = !op.inherited && cold && spillField !== undefined;
+        const hoistedSite = !op.inherited
+          ? hoistedSiteEntries?.get(op.id)
+          : undefined;
+        const useHoistedSite =
+          hoistedSite !== undefined &&
+          (directOwnCold || (op.entries === 1 && spillField === undefined));
+        const hoistedShapeReg =
+          useHoistedSite && hoistedSite !== undefined
+            ? hoistedSite.shapeReg
+            : 12;
+        const hoistedSlotReg =
+          useHoistedSite && hoistedSite !== undefined
+            ? hoistedSite.slotReg
+            : 13;
         const directOffset = directGeneralTarget?.get(op.id);
         if (directOffset !== undefined)
           emittedDirectStore[valueIds.intern(op.id)] = 1;
@@ -993,12 +1014,29 @@ export function emitPropertyAccess(
           hitDoneAt = instructions.length;
         } else {
           if (cold || op.entries === 1) {
-            entryPair(siteShape.offset);
-            if (cold) {
-              compareShape();
-              further = instructions.length;
-              emit({ op: "b.cond", condition: "ne", displacement: 0 });
-            } else compare(shapeReg, 12);
+            if (useHoistedSite) {
+              if (cold) {
+                emit({
+                  op: "sub-reg",
+                  width: 64,
+                  rd: "zr",
+                  rn: shapeReg,
+                  rm: hoistedShapeReg,
+                  shift: "lsl",
+                  amount: 0,
+                  setFlags: true,
+                });
+                further = instructions.length;
+                emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              } else compare(shapeReg, hoistedShapeReg);
+            } else {
+              entryPair(siteShape.offset);
+              if (cold) {
+                compareShape();
+                further = instructions.length;
+                emit({ op: "b.cond", condition: "ne", displacement: 0 });
+              } else compare(shapeReg, 12);
+            }
             if (op.inherited) valueAddressOf(siteShape.offset);
           } else
             for (let entry = 0; entry < op.entries; entry++) {
@@ -1073,7 +1111,7 @@ export function emitPropertyAccess(
             width: 64,
             rd: 9,
             rn: objReg,
-            rm: 13,
+            rm: hoistedSlotReg,
             shift: "lsl",
             amount: 3,
             setFlags: false,
@@ -1314,11 +1352,30 @@ export function emitPropertyAccess(
                 displacement: (instructions.length - notSpill) * 4,
               });
               const inlineBack = instructions.length;
-              emit({ op: "b", displacement: 0 });
-              farBranch(inlineBack, {
-                op: "b",
-                displacement: (hitAt - inlineBack) * 4,
-              });
+              if (useHoistedSite) {
+                emit({
+                  op: "add-reg",
+                  width: 64,
+                  rd: 9,
+                  rn: objReg,
+                  rm: 13,
+                  shift: "lsl",
+                  amount: 3,
+                  setFlags: false,
+                });
+                const backAt = instructions.length;
+                emit({ op: "b", displacement: 0 });
+                farBranch(backAt, {
+                  op: "b",
+                  displacement: (loadValueAt - backAt) * 4,
+                });
+              } else {
+                emit({ op: "b", displacement: 0 });
+                farBranch(inlineBack, {
+                  op: "b",
+                  displacement: (hitAt - inlineBack) * 4,
+                });
+              }
             }
           });
         }
