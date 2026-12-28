@@ -5068,3 +5068,77 @@ test("devirtualizeClosures tracks optional-reference record fields initialized t
     }
   }
 });
+
+test("devirtualizeClosures devirtualizes discardResult calls to non-void targets", () => {
+  const targetFn: FunctionIR = {
+    id: 0,
+    name: "nonVoidTarget",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+        terminator: { kind: "return", value: 0, ...span },
+      },
+    ],
+  };
+  const voidWitness: FunctionIR = {
+    id: 1,
+    name: "voidWitness",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const callerFn: FunctionIR = {
+    id: 2,
+    name: "caller",
+    exported: true,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "void",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "function-new", id: 0, target: 0, ...span },
+          { kind: "load", id: 1, slot: 0, ...span },
+          {
+            kind: "call-indirect",
+            id: undefined,
+            callee: 0,
+            target: 1,
+            arguments: [1],
+            discardResult: true,
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: undefined, ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { functions: [targetFn, voidWitness, callerFn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const res = devirtualizeClosureCalls(mod, 100000, true);
+  assert.ok(res !== undefined && res.rewritten === 1);
+  assert.ok(verify(res.module).ok, JSON.stringify(verify(res.module)));
+  const optCaller = res.module.functions[2]!;
+  assert.ok(
+    optCaller.blocks.every((b) =>
+      b.instructions.every((op) => op.kind !== "call-indirect"),
+    ),
+  );
+});
