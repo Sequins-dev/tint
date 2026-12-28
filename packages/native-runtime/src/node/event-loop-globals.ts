@@ -3001,6 +3001,21 @@ function createFastEventEmitterEmit(
         const cachedName = emitCacheName;
         const cachedScript = emitCacheScriptInvoke;
         const cachedSlot = emitCacheSlot;
+        const runScript1 = agent.invokeScriptEntry1;
+        if (
+          count === 2 &&
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedName !== undefined &&
+          first === cachedName &&
+          cachedScript !== undefined &&
+          cachedSlot !== undefined &&
+          runScript1 !== undefined &&
+          agent.activeContext === emitCacheContext
+        ) {
+          runScript1(cachedScript, cachedSlot, receiver, second);
+          return true;
+        }
         const runScript = agent.invokeScriptEntry;
         if (
           cachedRecv !== undefined &&
@@ -3059,7 +3074,7 @@ function createFastEventEmitterEmit(
       if (count === 3) {
         const cachedRecv = emitArrCacheReceiver;
         const cachedName = emitArrCacheName;
-        const runScript = agent.invokeScriptEntry;
+        const runScript2 = agent.invokeScriptEntry2;
         const cFn0 = emitArrCacheFn0;
         const cSc0 = emitArrCacheScript0;
         const cFn1 = emitArrCacheFn1;
@@ -3071,7 +3086,7 @@ function createFastEventEmitterEmit(
           receiver === cachedRecv &&
           cachedName !== undefined &&
           first === cachedName &&
-          runScript !== undefined &&
+          runScript2 !== undefined &&
           agent.activeContext === emitArrCacheContext &&
           cFn0 !== undefined &&
           cSc0 !== undefined &&
@@ -3080,11 +3095,12 @@ function createFastEventEmitterEmit(
           cFn2 !== undefined &&
           cSc2 !== undefined
         ) {
-          runScript(cSc0, cFn0, receiver, 2, second, third);
-          runScript(cSc1, cFn1, receiver, 2, second, third);
-          runScript(cSc2, cFn2, receiver, 2, second, third);
+          runScript2(cSc0, cFn0, receiver, second, third);
+          runScript2(cSc1, cFn1, receiver, second, third);
+          runScript2(cSc2, cFn2, receiver, second, third);
           return true;
         }
+        const runScript = agent.invokeScriptEntry;
         const cachedState = emitArrCacheState;
         const cachedSlot = emitArrCacheSlot;
         const elements =
