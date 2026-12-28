@@ -17380,6 +17380,28 @@ function emitModuleForms(
               { readonly skipBlock: number; readonly missBlock: number }
             >
           | undefined = undefined;
+        let fusedNullGuard:
+          | Map<
+              number,
+              {
+                readonly exitBlock: number;
+                readonly bodyBlock: number;
+                readonly missBlock: number;
+              }
+            >
+          | undefined = undefined;
+        let fusedNumIntCheck:
+          | Map<
+              number,
+              {
+                readonly fltReg: number;
+                readonly intReg: number;
+                readonly hotIntBlk: number;
+                readonly coldNonIntBlk: number;
+                readonly slowNotNumId: number;
+              }
+            >
+          | undefined = undefined;
         let skipGuardBlocks: Set<number> | undefined = undefined;
         let effectiveKnownObjectTag = knownObjectTag;
         let missExitShape:
@@ -17771,16 +17793,61 @@ function emitModuleForms(
                 }
               }
               if (!allColdValid) continue;
-              // Walk forward from J through non-clobbering single-entry bridge
-              // blocks (e.g. `record:read` loading the next IC site, `jump`,
-              // or `branch`) to verify a same-receiver access consumes x17.
+              // Walk forward from J through non-clobbering bridge blocks
+              // (including safe diamonds whose predecessors all come from
+              // fwdSafe) to verify a same-receiver access consumes x17.
+              const isX17SafeOp = (
+                inst: IRInstruction,
+                protectedOffset: number,
+              ): boolean => {
+                if (inst.kind === "constant") {
+                  return (
+                    typeof inst.value !== "number" ||
+                    inst.value === 0 ||
+                    float64Immediate(inst.value) !== undefined
+                  );
+                }
+                if (isShapeSafeOp(inst, protectedOffset)) return true;
+                if (inst.kind === "unary") {
+                  return (
+                    inst.operator !== "typeof" &&
+                    inst.operator !== "delete" &&
+                    inst.operator !== "void"
+                  );
+                }
+                if (inst.kind === "binary") {
+                  const op = inst.operator;
+                  return (
+                    op === "+" ||
+                    op === "-" ||
+                    op === "*" ||
+                    op === "&" ||
+                    op === "|" ||
+                    op === "^" ||
+                    op === "<<" ||
+                    op === ">>" ||
+                    op === ">>>" ||
+                    op === "===" ||
+                    op === "!==" ||
+                    op === "==" ||
+                    op === "!=" ||
+                    op === "<" ||
+                    op === "<=" ||
+                    op === ">" ||
+                    op === ">="
+                  );
+                }
+                return false;
+              };
               let foundConsumer = false;
+              const consumerBlocks: number[] = [];
               const fwdVisited = new Set<number>();
+              const fwdSafe = new Set<number>();
               fwdVisited.add(jBlk.id);
               const fwdQueue: number[] = [jBlk.id];
               for (
                 let fi = 0;
-                fi < fwdQueue.length && fwdVisited.size <= 8 && !foundConsumer;
+                fi < fwdQueue.length && fwdVisited.size <= 16;
                 fi++
               ) {
                 const curId = fwdQueue[fi];
@@ -17788,6 +17855,7 @@ function emitModuleForms(
                 const curBlk = fn.blocks[curId];
                 if (curBlk === undefined) continue;
                 let blockSafe = true;
+                let isConsumer = false;
                 for (const inst of curBlk.instructions) {
                   if (inst === undefined) continue;
                   if (
@@ -17802,26 +17870,37 @@ function emitModuleForms(
                       (slotS >= 0 ? sl === slotS : inst.object === objValId)
                     ) {
                       foundConsumer = true;
+                      isConsumer = true;
+                      consumerBlocks.push(curId);
                     }
                     blockSafe = false;
                     break;
                   }
-                  if (!isForwardShapeSafeOp(inst, baseOff)) {
+                  if (!isX17SafeOp(inst, baseOff)) {
                     blockSafe = false;
                     break;
                   }
                 }
-                if (foundConsumer || !blockSafe) continue;
+                if (isConsumer || !blockSafe) continue;
+                fwdSafe.add(curId);
                 const curTerm = curBlk.terminator;
-                const enqueueIfSingle = (target: number): void => {
-                  if (fwdVisited.has(target) || excTargets.has(target)) return;
+                const enqueueIfAllSafe = (target: number): void => {
+                  if (
+                    fwdVisited.has(target) ||
+                    excTargets.has(target) ||
+                    target === fn.entry
+                  )
+                    return;
                   const tp = predLists[target];
-                  if (tp === undefined || tp.length !== 1) return;
+                  if (tp === undefined || tp.length === 0) return;
+                  for (const pp of tp) {
+                    if (pp === undefined || !fwdSafe.has(pp)) return;
+                  }
                   fwdVisited.add(target);
                   fwdQueue.push(target);
                 };
                 if (curTerm.kind === "jump") {
-                  enqueueIfSingle(curTerm.target);
+                  enqueueIfAllSafe(curTerm.target);
                 } else if (
                   curTerm.kind === "record" &&
                   curTerm.operation === "read"
@@ -17832,14 +17911,18 @@ function emitModuleForms(
                     ro + 8 !== baseOff &&
                     ro !== baseOff + 8
                   )
-                    enqueueIfSingle(curTerm.consequent);
+                    enqueueIfAllSafe(curTerm.consequent);
                 } else if (curTerm.kind === "branch") {
-                  enqueueIfSingle(curTerm.consequent);
-                  enqueueIfSingle(curTerm.alternate);
+                  enqueueIfAllSafe(curTerm.consequent);
+                  enqueueIfAllSafe(curTerm.alternate);
                 }
               }
               if (!foundConsumer) continue;
               jMap.set(jBlk.id, { payloadOffset, shapeOffset });
+              for (const cbId of consumerBlocks) {
+                if (cbId !== jBlk.id && !jMap.has(cbId))
+                  jMap.set(cbId, { payloadOffset, shapeOffset });
+              }
               const missInfo = {
                 payloadOffset,
                 shapeOffset,
@@ -18194,10 +18277,333 @@ function emitModuleForms(
             }
             if (fGuard.size > 0) {
               fusedSlotLoadGuard = fGuard;
-              skipGuardBlocks = sGuards;
-              if (extraKnownTag !== undefined)
-                effectiveKnownObjectTag = extraKnownTag;
             }
+            // Fuse `if (p === null) exit` -> `property-load object=p`
+            // (!inherited): check `tag === 5` once on the hot path and handle
+            // `tag === 4` (exit) vs `tags 0..3` (miss) in a cold stub.
+            const fNull = new Map<
+              number,
+              {
+                readonly exitBlock: number;
+                readonly bodyBlock: number;
+                readonly missBlock: number;
+              }
+            >();
+            for (const gBlk of fn.blocks) {
+              if (
+                gBlk === undefined ||
+                gBlk.exception !== undefined ||
+                sGuards.has(gBlk.id) ||
+                loopPreheaderHoists.has(gBlk.id) ||
+                selects.diamonds.has(gBlk.id) ||
+                dispatch?.switches.has(gBlk.id) === true ||
+                gBlk.terminator.kind !== "branch" ||
+                gBlk.instructions.length !== 2
+              )
+                continue;
+              const g0 = gBlk.instructions[0];
+              const g1 = gBlk.instructions[1];
+              if (
+                g0?.kind !== "load" ||
+                fn.slots[g0.slot] !== "general" ||
+                g1?.kind !== "general-is" ||
+                g1.value !== g0.id ||
+                g1.type !== "null" ||
+                gBlk.terminator.condition !== g1.id ||
+                (valueUses[valueIds.intern(g1.id)] ?? 0) !== 1
+              )
+                continue;
+              const slotP = g0.slot;
+              const offP = slotOffset(slotP);
+              if (
+                (scalarRegisters?.[offP / 8] ?? 0) < 32 ||
+                (scalarRegisters?.[offP / 8 + 1] ?? 0) < 32
+              )
+                continue;
+              const exitId = gBlk.terminator.consequent;
+              const bodyId = gBlk.terminator.alternate;
+              const bodyBlk = fn.blocks[bodyId];
+              const bodyPreds = predLists[bodyId];
+              if (
+                bodyBlk === undefined ||
+                bodyId === fn.entry ||
+                bodyBlk.exception !== undefined ||
+                excTargets.has(bodyId) ||
+                sGuards.has(bodyId) ||
+                bodyPreds === undefined ||
+                bodyPreds.length !== 1 ||
+                bodyPreds[0] !== gBlk.id ||
+                loopPreheaderHoists.has(bodyId) ||
+                selects.diamonds.has(bodyId) ||
+                dispatch?.switches.has(bodyId) === true ||
+                (deadClears?.[bodyId]?.length ?? 0) !== 0 ||
+                (deadSlots?.[bodyId]?.length ?? 0) !== 0
+              )
+                continue;
+              const bodyFusion = fusedAccesses.get(bodyId);
+              if (bodyFusion === undefined) continue;
+              let matchedNullPropId = -1;
+              let bodyOk = true;
+              for (const bOp of bodyBlk.instructions) {
+                if (bOp === undefined) {
+                  bodyOk = false;
+                  break;
+                }
+                if (
+                  bOp.kind === "property-load" &&
+                  bOp.id === bodyFusion.access
+                ) {
+                  if (
+                    !bOp.inherited &&
+                    generalLoadSlot.get(bOp.object) === slotP &&
+                    knownObjectTag?.has(bOp.id) !== true &&
+                    extraKnownTag?.has(bOp.id) !== true
+                  ) {
+                    matchedNullPropId = bOp.id;
+                  } else {
+                    bodyOk = false;
+                  }
+                  break;
+                }
+                if (
+                  bOp.kind === "load" &&
+                  (valueUses[valueIds.intern(bOp.id)] ?? 0) === 1
+                ) {
+                  continue;
+                }
+                bodyOk = false;
+                break;
+              }
+              if (!bodyOk || matchedNullPropId < 0) continue;
+              fNull.set(gBlk.id, {
+                exitBlock: exitId,
+                bodyBlock: bodyId,
+                missBlock: bodyFusion.miss,
+              });
+              if (extraKnownTag === undefined) {
+                extraKnownTag = new Set<number>();
+                if (knownObjectTag !== undefined)
+                  for (const id of knownObjectTag) extraKnownTag.add(id);
+              }
+              extraKnownTag.add(matchedNullPropId);
+            }
+            if (fNull.size > 0) fusedNullGuard = fNull;
+            // Fuse `general-is(number) + general-value(number, unchecked)` ->
+            // `fjcvtzs` int32 check using a single `ccmp-imm` + `b.ne` cold stub.
+            const fNumInt = new Map<
+              number,
+              {
+                readonly fltReg: number;
+                readonly intReg: number;
+                readonly hotIntBlk: number;
+                readonly coldNonIntBlk: number;
+                readonly slowNotNumId: number;
+              }
+            >();
+            for (const jBlk of fn.blocks) {
+              if (
+                jBlk === undefined ||
+                jBlk.exception !== undefined ||
+                sGuards.has(jBlk.id) ||
+                loopPreheaderHoists.has(jBlk.id) ||
+                selects.diamonds.has(jBlk.id) ||
+                dispatch?.switches.has(jBlk.id) === true ||
+                jBlk.terminator.kind !== "branch"
+              )
+                continue;
+              let genLoadId = -1,
+                genOff = -1,
+                isOpId = -1,
+                valOpId = -1,
+                numSlot = -1,
+                jValid = true;
+              for (const jOp of jBlk.instructions) {
+                if (jOp === undefined || mayCollect(jOp)) {
+                  jValid = false;
+                  break;
+                }
+                if (
+                  jOp.kind === "load" &&
+                  fn.slots[jOp.slot] === "general" &&
+                  genLoadId < 0 &&
+                  isOpId < 0
+                ) {
+                  genLoadId = jOp.id;
+                  genOff = slotOffset(jOp.slot);
+                } else if (
+                  jOp.kind === "general-is" &&
+                  jOp.type === "number" &&
+                  isOpId < 0 &&
+                  (genLoadId < 0 || jOp.value === genLoadId)
+                ) {
+                  if (genLoadId < 0) {
+                    genLoadId = jOp.value;
+                    genOff = value(jOp.value).offset;
+                  }
+                  isOpId = jOp.id;
+                } else if (
+                  jOp.kind === "general-value" &&
+                  jOp.type === "number" &&
+                  jOp.unchecked === true &&
+                  jOp.value === genLoadId &&
+                  isOpId >= 0 &&
+                  valOpId < 0
+                ) {
+                  valOpId = jOp.id;
+                } else if (
+                  jOp.kind === "store" &&
+                  valOpId >= 0 &&
+                  jOp.value === valOpId &&
+                  fn.slots[jOp.slot] === "number" &&
+                  numSlot < 0
+                ) {
+                  numSlot = jOp.slot;
+                } else {
+                  jValid = false;
+                  break;
+                }
+              }
+              if (
+                !jValid ||
+                isOpId < 0 ||
+                valOpId < 0 ||
+                genOff < 0 ||
+                jBlk.terminator.condition !== isOpId ||
+                (valueUses[valueIds.intern(isOpId)] ?? 0) !== 1
+              )
+                continue;
+              // Require tagReg to be preserved across general-value: either
+              // both words are homed, or joinEntryGeneralSlot holds x9/x10.
+              const genTagHome = scalarRegisters?.[genOff / 8] ?? 0;
+              const genPayHome = scalarRegisters?.[genOff / 8 + 1] ?? 0;
+              const tagPreserved =
+                (genTagHome >= 32 && genPayHome >= 32) ||
+                gMap.get(jBlk.id) === genOff;
+              if (!tagPreserved) continue;
+              const fltOff =
+                numSlot >= 0 ? slotOffset(numSlot) : value(valOpId).offset;
+              const fltHome = scalarRegisters?.[fltOff / 8] ?? 0;
+              if (fltHome <= 0 || fltHome >= 32) continue;
+              const intBlkId = jBlk.terminator.consequent;
+              const slowNotNumId = jBlk.terminator.alternate;
+              const intBlk = fn.blocks[intBlkId];
+              const intPreds = predLists[intBlkId];
+              if (
+                intBlk === undefined ||
+                intBlkId === fn.entry ||
+                intBlk.exception !== undefined ||
+                excTargets.has(intBlkId) ||
+                sGuards.has(intBlkId) ||
+                intPreds === undefined ||
+                intPreds.length !== 1 ||
+                intPreds[0] !== jBlk.id ||
+                loopPreheaderHoists.has(intBlkId) ||
+                selects.diamonds.has(intBlkId) ||
+                dispatch?.switches.has(intBlkId) === true ||
+                (deadClears?.[intBlkId]?.length ?? 0) !== 0 ||
+                (deadSlots?.[intBlkId]?.length ?? 0) !== 0 ||
+                intBlk.terminator.kind !== "branch"
+              )
+                continue;
+              let srcNumId = numSlot >= 0 ? -1 : valOpId;
+              let zeroConstId = -1;
+              let truncId = -1;
+              let intReg = -1;
+              let eqOpId = -1;
+              let eqNegated = false;
+              let intValid = true;
+              for (const iOp of intBlk.instructions) {
+                if (iOp === undefined) {
+                  intValid = false;
+                  break;
+                }
+                if (
+                  iOp.kind === "load" &&
+                  numSlot >= 0 &&
+                  iOp.slot === numSlot &&
+                  srcNumId < 0
+                ) {
+                  srcNumId = iOp.id;
+                } else if (
+                  iOp.kind === "constant" &&
+                  iOp.value === 0 &&
+                  zeroConstId < 0
+                ) {
+                  zeroConstId = iOp.id;
+                } else if (
+                  iOp.kind === "binary" &&
+                  (iOp.operator === "|" || iOp.operator === "^") &&
+                  truncId < 0 &&
+                  srcNumId >= 0 &&
+                  zeroConstId >= 0 &&
+                  ((iOp.left === srcNumId && iOp.right === zeroConstId) ||
+                    (iOp.right === srcNumId && iOp.left === zeroConstId))
+                ) {
+                  truncId = iOp.id;
+                } else if (
+                  iOp.kind === "store" &&
+                  truncId >= 0 &&
+                  iOp.value === truncId &&
+                  integerSlots[iOp.slot] === 1 &&
+                  intReg < 0
+                ) {
+                  const ih = scalarRegisters?.[slotOffset(iOp.slot) / 8] ?? 0;
+                  if (ih < 32) {
+                    intValid = false;
+                    break;
+                  }
+                  intReg = ih - 32;
+                } else if (
+                  iOp.kind === "binary" &&
+                  (iOp.operator === "===" ||
+                    iOp.operator === "==" ||
+                    iOp.operator === "!==" ||
+                    iOp.operator === "!=") &&
+                  truncId >= 0 &&
+                  srcNumId >= 0 &&
+                  eqOpId < 0 &&
+                  ((iOp.left === truncId && iOp.right === srcNumId) ||
+                    (iOp.right === truncId && iOp.left === srcNumId))
+                ) {
+                  eqOpId = iOp.id;
+                  eqNegated = iOp.operator === "!==" || iOp.operator === "!=";
+                } else {
+                  intValid = false;
+                  break;
+                }
+              }
+              if (
+                !intValid ||
+                truncId < 0 ||
+                eqOpId < 0 ||
+                intBlk.terminator.condition !== eqOpId ||
+                (valueUses[valueIds.intern(eqOpId)] ?? 0) !== 1
+              )
+                continue;
+              const expectedTruncUses = intReg >= 0 ? 2 : 1;
+              if (
+                (valueUses[valueIds.intern(truncId)] ?? 0) !== expectedTruncUses
+              )
+                continue;
+              const hotIntBlk = eqNegated
+                ? intBlk.terminator.alternate
+                : intBlk.terminator.consequent;
+              const coldNonIntBlk = eqNegated
+                ? intBlk.terminator.consequent
+                : intBlk.terminator.alternate;
+              fNumInt.set(jBlk.id, {
+                fltReg: fltHome,
+                intReg,
+                hotIntBlk,
+                coldNonIntBlk,
+                slowNotNumId,
+              });
+              sGuards.add(intBlkId);
+            }
+            if (fNumInt.size > 0) fusedNumIntCheck = fNumInt;
+            if (sGuards.size > 0) skipGuardBlocks = sGuards;
+            if (extraKnownTag !== undefined)
+              effectiveKnownObjectTag = extraKnownTag;
           }
           if (prodIds.size > 0) shapeProducerIds = prodIds;
         }
@@ -18407,6 +18813,8 @@ function emitModuleForms(
           joinEntryShape,
           joinEntryGeneralSlot,
           fusedSlotLoadGuard,
+          fusedNullGuard,
+          fusedNumIntCheck,
           skipGuardBlocks,
           missExitShape,
           elementToDouble,
