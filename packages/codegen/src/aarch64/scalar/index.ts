@@ -827,8 +827,20 @@ interface HoistedFloatConst {
   readonly value: number;
   readonly reg: number;
 }
+export interface HoistedRefSlot {
+  readonly slot: number;
+  readonly reg: number;
+}
+export interface HoistedSiteSlot {
+  readonly slot: number;
+  readonly siteOffset: number;
+  readonly shapeReg: number;
+  readonly slotReg: number;
+}
 export interface PreheaderHoistPlan {
   readonly arraySlots: readonly HoistedArraySlot[];
+  readonly refSlots: readonly HoistedRefSlot[];
+  readonly siteSlots: readonly HoistedSiteSlot[];
   readonly imulConsts: readonly HoistedImulConst[];
   readonly floatConsts: readonly HoistedFloatConst[];
 }
@@ -16683,11 +16695,22 @@ function emitModuleForms(
         /** Multi-instruction `imul` constants hoisted into x4..x8 across a
          * pure safepoint-free innermost loop. */
         const hoistedImulConst = new Map<number, number>();
+        const hoistedRefVectorValues = new Map<number, number>();
+        const hoistedSiteEntries = new Map<
+          number,
+          { readonly shapeReg: number; readonly slotReg: number }
+        >();
         const loopPreheaderHoists = new Map<number, PreheaderHoistPlan>();
-        if (!hasScriptOps && fn.scriptEntry !== true) {
+        if (!forms.farBranches.has(fn.id) && frameBytes <= 32760) {
           const loopForest = naturalLoops(fn, work(100000));
           if (loopForest !== undefined && loopForest.loops.length > 0) {
             const loops = loopForest.loops;
+            const hoistLayoutPos = new Int32Array(fn.blocks.length);
+            hoistLayoutPos.fill(-1);
+            for (let li = 0; li < layout.length; li++) {
+              const bid = layout[li];
+              if (bid !== undefined) hoistLayoutPos[bid] = li;
+            }
             // Collect every GP/FP home assigned anywhere in the function
             // (including pointer transients in x4..x8 live across loops).
             const funcUsedGP = new Set<number>();
@@ -16774,16 +16797,41 @@ function emitModuleForms(
               )
                 continue;
               const preTerm = preBlock.terminator;
-              if (preTerm.kind !== "jump" || preTerm.target !== loop.header)
-                continue;
+              const isJumpPre =
+                preTerm.kind === "jump" && preTerm.target === loop.header;
+              const isFallthroughBranchPre =
+                preTerm.kind === "branch" &&
+                (preTerm.consequent === loop.header) !==
+                  (preTerm.alternate === loop.header) &&
+                (hoistLayoutPos[loop.header] ?? -1) ===
+                  (hoistLayoutPos[preId] ?? -2) + 1 &&
+                fusedAccesses?.get(preId) === undefined &&
+                selects.diamonds.get(preId) === undefined &&
+                dispatch?.switches.get(preId) === undefined;
+              if (!isJumpPre && !isFallthroughBranchPre) continue;
               // Verify the loop body is strictly safepoint-free and helper-free
               // (preserving x4..x8 and d3..d7 across every instruction).
               let pureLoop = true;
               const writtenSlots = new Set<number>();
               const usedGP = new Set<number>();
               const loopLoadSlot = new Map<number, number>();
+              const loopRefLoadSlot = new Map<number, number>();
               const intSlotLoads = new Set<number>();
               const arraySlotUses = new Map<number, number>();
+              const refSlotUses = new Map<number, number>();
+              const siteSlotUses = new Map<
+                string,
+                {
+                  readonly slot: number;
+                  readonly siteOffset: number;
+                  count: number;
+                }
+              >();
+              const loopSiteOps: {
+                readonly opId: number;
+                readonly key: string;
+                readonly slot: number;
+              }[] = [];
               const imulOps: { readonly opId: number; readonly u32: number }[] =
                 [];
               const floatCandOps: {
@@ -16791,6 +16839,7 @@ function emitModuleForms(
                 readonly value: number;
                 readonly blockId: number;
               }[] = [];
+              const loopHasScriptOps = hasScriptOps || fn.scriptEntry === true;
               for (const bid of loop.body) {
                 const blk = fn.blocks[bid];
                 if (
@@ -16826,6 +16875,48 @@ function emitModuleForms(
                       !hoistedArrayDataValues.has(op.id)
                     )
                       loopLoadSlot.set(op.id, op.slot);
+                    else if (
+                      slotType === "reference" &&
+                      !hoistedRefVectorValues.has(op.id)
+                    )
+                      loopRefLoadSlot.set(op.id, op.slot);
+                  } else if (op.kind === "general-slot-load") {
+                    const ts = loopLoadSlot.get(op.tags);
+                    if (ts !== undefined)
+                      arraySlotUses.set(ts, (arraySlotUses.get(ts) ?? 0) + 1);
+                    const rs = loopRefLoadSlot.get(op.refs);
+                    if (rs !== undefined)
+                      refSlotUses.set(rs, (refSlotUses.get(rs) ?? 0) + 1);
+                  } else if (op.kind === "property-load") {
+                    if (!op.inherited) {
+                      const siteShape =
+                        module.records?.[op.siteRecord]?.fields[op.siteField];
+                      const canHoistSite =
+                        siteShape !== undefined &&
+                        siteShape.offset <= 496 &&
+                        ((op.entries > 1 &&
+                          allowColdStubs &&
+                          op.spillField !== undefined) ||
+                          (op.entries === 1 && op.spillField === undefined));
+                      const ss = loopRefLoadSlot.get(op.site);
+                      if (canHoistSite && ss !== undefined) {
+                        const key = String(ss) + ":" + String(siteShape.offset);
+                        const existing = siteSlotUses.get(key);
+                        if (existing !== undefined) existing.count++;
+                        else
+                          siteSlotUses.set(key, {
+                            slot: ss,
+                            siteOffset: siteShape.offset,
+                            count: 1,
+                          });
+                        loopSiteOps.push({ opId: op.id, key, slot: ss });
+                      }
+                    }
+                  } else if (
+                    op.kind === "general-is" ||
+                    op.kind === "general-value"
+                  ) {
+                    // Pure inline general tag/payload checks; preserve x4..x8 and d3..d7.
                   } else if (op.kind === "constant") {
                     const cVal = op.value;
                     if (
@@ -16988,21 +17079,25 @@ function emitModuleForms(
                   freeGP.push(r);
               }
               const arraySlots: HoistedArraySlot[] = [];
+              const refSlots: HoistedRefSlot[] = [];
+              const siteSlots: HoistedSiteSlot[] = [];
               const imulConsts: HoistedImulConst[] = [];
               const floatConsts: HoistedFloatConst[] = [];
-              // Exclude any loop-defined array load used outside the loop body
+              // Exclude any loop-defined array/ref load used outside the loop body
               // (so a later loop cannot clobber its hoisted data pointer).
-              if (loopLoadSlot.size > 0) {
+              if (loopLoadSlot.size > 0 || loopRefLoadSlot.size > 0) {
                 for (let bi = 0; bi < fn.blocks.length; bi++) {
                   const blk = fn.blocks[bi];
                   if (blk === undefined || loop.body.has(blk.id)) continue;
                   visitTerminatorOperands(blk.terminator, (id) => {
                     loopLoadSlot.delete(id);
+                    loopRefLoadSlot.delete(id);
                   });
                   for (const op of blk.instructions) {
                     if (op === undefined) continue;
                     visitInstructionOperands(op, (id) => {
                       loopLoadSlot.delete(id);
+                      loopRefLoadSlot.delete(id);
                     });
                   }
                 }
@@ -17037,6 +17132,78 @@ function emitModuleForms(
                     hoistedArrayDataValues.set(loadId, reg);
                 }
               }
+              // Hoist loop-invariant ReferenceVector base pointers (`refs + 0x18`).
+              const assignedRefSlots = new Map<number, number>();
+              while (gpCursor < freeGP.length) {
+                let bestSlot = -1,
+                  bestCount = 0;
+                for (const [slot, count] of refSlotUses) {
+                  if (
+                    !writtenSlots.has(slot) &&
+                    !assignedRefSlots.has(slot) &&
+                    count > bestCount
+                  ) {
+                    bestSlot = slot;
+                    bestCount = count;
+                  }
+                }
+                if (bestSlot < 0) break;
+                const reg = freeGP[gpCursor++];
+                if (reg === undefined) break;
+                refSlots.push({ slot: bestSlot, reg });
+                assignedRefSlots.set(bestSlot, reg);
+              }
+              if (assignedRefSlots.size > 0) {
+                for (const [loadId, slot] of loopRefLoadSlot) {
+                  const reg = assignedRefSlots.get(slot);
+                  if (reg !== undefined)
+                    hoistedRefVectorValues.set(loadId, reg);
+                }
+              }
+              // Hoist loop-invariant monomorphic property-load IC entry 0
+              // `(shape, slotOffset)` into pairs of remaining free GP regs.
+              const assignedSiteKeys = new Map<
+                string,
+                { readonly shapeReg: number; readonly slotReg: number }
+              >();
+              while (gpCursor + 2 <= freeGP.length) {
+                let bestKey = "",
+                  bestEntry:
+                    | {
+                        readonly slot: number;
+                        readonly siteOffset: number;
+                        count: number;
+                      }
+                    | undefined = undefined;
+                for (const [key, entry] of siteSlotUses) {
+                  if (
+                    !writtenSlots.has(entry.slot) &&
+                    !assignedSiteKeys.has(key) &&
+                    (bestEntry === undefined || entry.count > bestEntry.count)
+                  ) {
+                    bestKey = key;
+                    bestEntry = entry;
+                  }
+                }
+                if (bestEntry === undefined) break;
+                const shapeReg = freeGP[gpCursor++];
+                const slotReg = freeGP[gpCursor++];
+                if (shapeReg === undefined || slotReg === undefined) break;
+                siteSlots.push({
+                  slot: bestEntry.slot,
+                  siteOffset: bestEntry.siteOffset,
+                  shapeReg,
+                  slotReg,
+                });
+                assignedSiteKeys.set(bestKey, { shapeReg, slotReg });
+              }
+              if (assignedSiteKeys.size > 0) {
+                for (const item of loopSiteOps) {
+                  const regs = assignedSiteKeys.get(item.key);
+                  if (regs !== undefined && !writtenSlots.has(item.slot))
+                    hoistedSiteEntries.set(item.opId, regs);
+                }
+              }
               // Hoist distinct multi-instruction `imul` constants into remaining GP regs.
               if (imulOps.length > 0 && gpCursor < freeGP.length) {
                 const imulRegByConst = new Map<number, number>();
@@ -17056,7 +17223,7 @@ function emitModuleForms(
                 }
               }
               // Hoist pure FP constants into d3..d7 (never touched by pure ops).
-              if (floatCandOps.length > 0) {
+              if (!loopHasScriptOps && floatCandOps.length > 0) {
                 const candIds = new Set<number>();
                 for (let ci = 0; ci < floatCandOps.length; ci++) {
                   const c = floatCandOps[ci];
@@ -17163,11 +17330,15 @@ function emitModuleForms(
               }
               if (
                 arraySlots.length > 0 ||
+                refSlots.length > 0 ||
+                siteSlots.length > 0 ||
                 imulConsts.length > 0 ||
                 floatConsts.length > 0
               )
                 loopPreheaderHoists.set(preId, {
                   arraySlots,
+                  refSlots,
+                  siteSlots,
                   imulConsts,
                   floatConsts,
                 });
@@ -17820,6 +17991,7 @@ function emitModuleForms(
             knownObjectTag,
             generalEqualTags,
             barrierElision,
+            hoistedSiteEntries,
             skippedCasts,
             undefinedValues,
             valueUses,
@@ -18036,6 +18208,7 @@ function emitModuleForms(
           hasFunctions,
           hasScriptOps,
           hoistedArrayDataValues,
+          hoistedRefVectorValues,
           hoistedFloatConst,
           hoistedImulConst,
           hostCallCtx,
