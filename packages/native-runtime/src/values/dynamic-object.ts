@@ -477,7 +477,7 @@ export function objectConstructor(): unknown {
   if (
     ctorObj !== undefined &&
     shape !== undefined &&
-    ctorObj.internalMethods === undefined &&
+    ctorObj.internalRareSlots?.internalMethods === undefined &&
     (ctorObj.internalFlags & objectFlagDictionary) === 0
   ) {
     cachedObjectCtorObj = ctorObj;

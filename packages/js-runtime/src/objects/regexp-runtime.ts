@@ -274,7 +274,7 @@ function matchArrayFromScratch(
         cachedShape,
         realm.arrayPrototype,
         elements,
-        realm.arrayMethods,
+        realm.arrayRareSlots,
         matchStart,
         input,
         groups,
@@ -284,7 +284,7 @@ function matchArrayFromScratch(
       undefined,
       realm.arrayPrototype,
       elements,
-      realm.arrayMethods,
+      realm.arrayRareSlots,
       undefined,
       undefined,
       undefined,
@@ -321,8 +321,7 @@ function matchArrayFromScratch(
     objectFlagsPackedArray0,
     0,
     elements,
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
   const properties = new Map<ScriptPropertyKey, Descriptor<unknown>>();
   properties.set("index", dataDesc(matchStart));
@@ -628,7 +627,7 @@ export function setRegExpLastIndex(
   hooks: ObjectHooks<unknown>,
 ): void {
   if (
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     (object.internalFlags &
       (objectFlagDictionary |
         objectFlagUsedAsPrototype |
@@ -736,7 +735,7 @@ export function unmodifiedBuiltInRegExp(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
 ): RegExpData | undefined {
-  if (object.internalMethods !== undefined) return undefined;
+  if (object.internalRareSlots?.internalMethods !== undefined) return undefined;
   if (object.prototype !== realm.regexpPrototype) return undefined;
   const data = exoticSlots(object).internalRegExpData;
   if (data === undefined || data.program === undefined) return undefined;

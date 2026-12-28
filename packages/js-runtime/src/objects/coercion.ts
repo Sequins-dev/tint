@@ -160,7 +160,7 @@ export function readObjectValuePropertyKey(
             : cursorExotic.internalTypedArrayData;
         if (typed !== undefined)
           return typedArrayElementAt(typed, key === 0 ? 0 : key);
-        const methods = object.internalMethods;
+        const methods = object.internalRareSlots?.internalMethods;
         const rare = object.internalRareSlots;
         if (
           methods?.get !== undefined ||
@@ -318,7 +318,7 @@ export function writeObjectValuePropertyKey(
           rare.internalColdSlots?.internalPropertyContract === undefined)
       ) {
         if (
-          object.internalMethods === undefined &&
+          object.internalRareSlots?.internalMethods === undefined &&
           (rare === undefined ||
             rare.internalColdSlots?.internalDataAliases === undefined)
         ) {
