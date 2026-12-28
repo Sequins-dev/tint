@@ -4269,6 +4269,7 @@ function lowerScriptEntry(
   let functionDepth = 0;
   let suppressingNumericLoopSpec = false;
   let loopIntrinsics: Expression | undefined = undefined;
+  let loopAgent: Expression | undefined = undefined;
   let loopIntrinsicFields = new Map<string, Expression>();
   let loopCollections = new Map<
     string,
@@ -11799,7 +11800,9 @@ function lowerScriptEntry(
             scalarBinary(
               "===",
               member(
-                member(id("$errors"), "agent", span),
+                loopAgent !== undefined
+                  ? copyIdentifier(loopAgent, span)
+                  : member(id("$errors"), "agent", span),
                 "activeContext",
                 span,
               ),
@@ -14827,11 +14830,13 @@ function lowerScriptEntry(
     strict = codeStrict;
     functionDepth++;
     const outerLoopIntrinsics = loopIntrinsics;
+    const outerLoopAgent = loopAgent;
     const outerLoopIntrinsicFields = loopIntrinsicFields;
     const outerLoopCollections = loopCollections;
     const outerLoopAtomicsViews = loopAtomicsViews;
     const outerLoopTypedArrayViews = loopTypedArrayViews;
     loopIntrinsics = undefined;
+    loopAgent = undefined;
     loopIntrinsicFields = new Map<string, Expression>();
     loopCollections = new Map<
       string,
@@ -16721,6 +16726,7 @@ function lowerScriptEntry(
     nativeListName = outerNativeListName;
     argumentsForwarding = outerArgumentsForwarding;
     loopIntrinsics = outerLoopIntrinsics;
+    loopAgent = outerLoopAgent;
     loopIntrinsicFields = outerLoopIntrinsicFields;
     loopCollections = outerLoopCollections;
     loopAtomicsViews = outerLoopAtomicsViews;
@@ -22776,6 +22782,7 @@ function lowerScriptEntry(
         (node.kind === "while" ||
           (node.kind === "for" && !hasContinueTargetingLoop(node.body, false)));
       const outerLoopIntrinsics = loopIntrinsics;
+      const outerLoopAgent = loopAgent;
       const outerLoopIntrinsicFields = loopIntrinsicFields;
       const outerLoopCollections = loopCollections;
       const outerLoopAtomicsViews = loopAtomicsViews;
@@ -22890,6 +22897,11 @@ function lowerScriptEntry(
                     )
                       atomicsUses.add(binding);
                   }
+                } else if (
+                  prop === "emit" &&
+                  (expr.arguments.length === 2 || expr.arguments.length === 3)
+                ) {
+                  neededIntrinsicFields.add("eventEmitterEmit");
                 }
                 const calleeObject = callee.object;
                 if (
@@ -23144,6 +23156,12 @@ function lowerScriptEntry(
             addedFields++;
           }
           if (nextFields !== undefined) loopIntrinsicFields = nextFields;
+          if (
+            neededIntrinsicFields.has("eventEmitterEmit") &&
+            loopAgent === undefined
+          ) {
+            loopAgent = temporary(member(id("$errors"), "agent", node));
+          }
         }
         if (!bailCollections && collectionUses.size > 0) {
           let nextCollections:
@@ -23418,6 +23436,7 @@ function lowerScriptEntry(
       }
       suppressingNumericLoopSpec = prevSuppressGeneralBody;
       loopIntrinsics = outerLoopIntrinsics;
+      loopAgent = outerLoopAgent;
       loopIntrinsicFields = outerLoopIntrinsicFields;
       loopCollections = outerLoopCollections;
       loopAtomicsViews = outerLoopAtomicsViews;
