@@ -32,7 +32,8 @@ export function provenInductionWords(
     predecessors: number[][] = [],
     valid = new Uint8Array(fn.slots.length),
     initialized = new Uint8Array(fn.slots.length),
-    updated = new Uint8Array(fn.slots.length);
+    updated = new Uint8Array(fn.slots.length),
+    maxWordInit = new Uint8Array(fn.slots.length);
   for (let slot = 0; slot < fn.slots.length; slot++)
     valid[slot] = fn.slots[slot] === "number" ? 1 : 0;
   for (const parameter of fn.parameters) {
@@ -265,23 +266,130 @@ export function provenInductionWords(
     }
     return true;
   }
-  function guarded(block: Block, position: number, slot: number): boolean {
+  /** Latch guard: `block` itself ends with `updatedVal < bound ? H : Exit`
+   * (or `load(slot) < bound` after the store), with no write to `slot` on any
+   * path `H -> block` before `position` and no cycle reaching `block` avoiding
+   * `block -> H`. Combined with `maxWordInit[slot] === 0` (every constant init
+   * is `< 2^32 - 1`), every executed `slot + 1` stays within uint32. */
+  function guardedByLatch(
+    block: Block,
+    position: number,
+    slot: number,
+    storePos: number,
+    storeValue: number,
+  ): boolean {
+    const term = block.terminator;
+    if (term.kind !== "branch" || term.consequent === term.alternate)
+      return false;
+    const condition = definitions[term.condition];
+    if (
+      condition === undefined ||
+      condition.kind !== "binary" ||
+      condition.operator !== "<"
+    )
+      return false;
+    const left = definitions[condition.left],
+      right = definitions[condition.right];
+    if (!wordBound(right)) return false;
+    let checkStart = storePos;
+    if (condition.left === storeValue) {
+      checkStart = storePos;
+    } else if (
+      left !== undefined &&
+      left.kind === "load" &&
+      left.slot === slot
+    ) {
+      const loadPos = positions[condition.left] ?? 0;
+      if (loadPos <= storePos || block.instructions[loadPos] !== left)
+        return false;
+      checkStart = loadPos;
+    } else {
+      return false;
+    }
+    for (let i = checkStart + 1; i < block.instructions.length; i++) {
+      if (++work > maxWork) return false;
+      const op = block.instructions[i];
+      if (op === undefined) throw "induction scan invariant";
+      if (op.kind === "store" && op.slot === slot) return false;
+    }
+    const consequent = term.consequent;
+    // Alternate/exception exits must not reach `block` again avoiding the latch.
+    const fromAlt = reach(term.alternate, -1, false, block.id, consequent);
+    if (fromAlt === undefined || fromAlt[block.id] === 1) return false;
+    if (block.exception !== undefined) {
+      const fromExc = reach(
+        block.exception.target,
+        -1,
+        false,
+        block.id,
+        consequent,
+      );
+      if (fromExc === undefined || fromExc[block.id] === 1) return false;
+    }
+    const forward = reach(consequent, block.id, false),
+      backward = reach(block.id, block.id, true);
+    if (forward === undefined || backward === undefined) return false;
+    // No store or slot-reading terminator on any path consequent -> block before position.
+    for (const candidate of fn.blocks) {
+      if (candidate === undefined) throw "induction region invariant";
+      if (forward[candidate.id] !== 1 || backward[candidate.id] !== 1) continue;
+      const own = candidate.id === block.id,
+        end = own ? position : candidate.instructions.length;
+      const ct = candidate.terminator;
+      if (
+        !own &&
+        (ct.kind === "cell" ||
+          ct.kind === "record" ||
+          ct.kind === "record-cell") &&
+        ct.operation === "read" &&
+        ct.slot === slot
+      )
+        return false;
+      for (let i = 0; i < end; i++) {
+        if (++work > maxWork) return false;
+        const op = candidate.instructions[i];
+        if (op === undefined) throw "induction scan invariant";
+        if (op.kind === "store" && op.slot === slot) return false;
+      }
+    }
+    return true;
+  }
+  const usedLatchGuard = new Uint8Array(fn.slots.length);
+  function guarded(
+    block: Block,
+    position: number,
+    slot: number,
+    storePos: number,
+    storeValue: number,
+  ): boolean {
     for (const guard of fn.blocks) {
       if (guard === undefined) throw "induction guard block invariant";
       if (++work > maxWork) return false;
       if (guardedBy(guard, block, position, slot)) return true;
     }
+    if (guardedByLatch(block, position, slot, storePos, storeValue)) {
+      usedLatchGuard[slot] = 1;
+      return true;
+    }
     return false;
   }
   for (const block of fn.blocks) {
     if (block === undefined) throw "induction block invariant";
-    for (const op of block.instructions) {
+    for (let storePos = 0; storePos < block.instructions.length; storePos++) {
+      const op = block.instructions[storePos];
       if (op === undefined) throw "induction instruction invariant";
       if (++work > maxWork) return undefined;
       if (op.kind !== "store" || valid[op.slot] !== 1) continue;
       const source = definitions[op.value];
       if (wordConstant(source)) {
         initialized[op.slot] = 1;
+        if (
+          source !== undefined &&
+          source.kind === "constant" &&
+          typeof source.value === "number" &&
+          source.value >= 4294967295
+        )
+          maxWordInit[op.slot] = 1;
         continue;
       }
       if (
@@ -300,7 +408,8 @@ export function provenInductionWords(
           const position = positions[loaded.id];
           if (position === undefined) throw "induction update invariant";
           updated[op.slot] = 1;
-          if (!guarded(block, position, op.slot)) valid[op.slot] = 0;
+          if (!guarded(block, position, op.slot, storePos, op.value))
+            valid[op.slot] = 0;
           if (work > maxWork) return undefined;
           continue;
         }
@@ -309,6 +418,11 @@ export function provenInductionWords(
     }
   }
   for (let slot = 0; slot < valid.length; slot++)
-    if (initialized[slot] !== 1 || updated[slot] !== 1) valid[slot] = 0;
+    if (
+      initialized[slot] !== 1 ||
+      updated[slot] !== 1 ||
+      (usedLatchGuard[slot] === 1 && maxWordInit[slot] === 1)
+    )
+      valid[slot] = 0;
   return valid;
 }

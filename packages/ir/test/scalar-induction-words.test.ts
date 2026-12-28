@@ -418,3 +418,65 @@ test("a uint32 conversion bounds an induction word", () => {
     assert.equal(provenInductionWords(fn)?.[0], 1, conversion);
   }
 });
+
+test("provenInductionWords accepts latch-guarded counters and rejects max-uint32 init", () => {
+  const make = (initVal: number): FunctionIR => ({
+    id: 0,
+    name: "latchGuarded",
+    exported: true,
+    parameters: [1],
+    slots: ["number", "number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "constant", id: 0, value: initVal, ...s },
+          { kind: "store", slot: 0, value: 0, ...s },
+        ],
+        terminator: { kind: "jump", target: 1, ...s },
+      },
+      {
+        id: 1,
+        instructions: [
+          { kind: "load", id: 1, slot: 1, ...s },
+          { kind: "constant", id: 2, value: 4, ...s },
+          { kind: "binary", id: 3, operator: "<=", left: 1, right: 2, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 3,
+          consequent: 2,
+          alternate: 3,
+          ...s,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 0, ...s },
+          { kind: "constant", id: 5, value: 1, ...s },
+          { kind: "binary", id: 6, operator: "+", left: 4, right: 5, ...s },
+          { kind: "store", slot: 0, value: 6, ...s },
+          { kind: "constant", id: 7, value: 100, ...s },
+          { kind: "binary", id: 8, operator: "<", left: 6, right: 7, ...s },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 8,
+          consequent: 1,
+          alternate: 3,
+          ...s,
+        },
+      },
+      {
+        id: 3,
+        instructions: [{ kind: "load", id: 9, slot: 0, ...s }],
+        terminator: { kind: "return", value: 9, ...s },
+      },
+    ],
+  });
+  assert.equal(provenInductionWords(make(0))?.[0], 1);
+  assert.equal(provenInductionWords(make(4294967295))?.[0], 0);
+});

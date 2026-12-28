@@ -108,7 +108,11 @@ import { selectArrayAccesses } from "./bounds.ts";
 import { scalarizeStencilLoops } from "./stencil-loops.ts";
 import { hoistLoopInvariants } from "./licm.ts";
 import { buildLoopStrings } from "./string-builders.ts";
-import { boundCountedLoops, versionNonzeroDivisors } from "./counted-loops.ts";
+import {
+  boundCountedLoops,
+  rotateCountedLatchGuards,
+  versionNonzeroDivisors,
+} from "./counted-loops.ts";
 import { versionStringLoops } from "./string-loops.ts";
 import { layoutBlocks } from "./block-layout.ts";
 export { hoistLoopInvariants } from "./licm.ts";
@@ -1033,11 +1037,16 @@ export function runFinalLocalBatch(
     Math.max(1, budget - spent - r1.visited),
   );
   if (r1Cse === undefined) return undefined;
-  const v1 = r1.visited + r1Cse.visited,
-    w1 = r1.bounded + r1Cse.forwarded;
+  const r1Rot = rotateCountedLatchGuards(
+    r1Cse.fn,
+    Math.max(1, budget - spent - r1.visited - r1Cse.visited),
+  );
+  if (r1Rot === undefined) return undefined;
+  const v1 = r1.visited + r1Cse.visited + r1Rot.visited,
+    w1 = r1.bounded + r1Cse.forwarded + r1Rot.rotated;
   spent += v1;
-  if (w1 > 0 && r1Cse.fn !== current) {
-    current = r1Cse.fn;
+  if (w1 > 0 && r1Rot.fn !== current) {
+    current = r1Rot.fn;
     changed = true;
     boundChanged = true;
   }
@@ -3967,10 +3976,15 @@ export function optimizeModuleVersion(
         Math.max(1, budget - result.visited),
       );
       if (cse === undefined) return undefined;
+      const rot = rotateCountedLatchGuards(
+        cse.fn,
+        Math.max(1, budget - result.visited - cse.visited),
+      );
+      if (rot === undefined) return undefined;
       return {
-        fn: cse.fn,
-        visited: result.visited + cse.visited,
-        rewritten: result.bounded + cse.forwarded,
+        fn: rot.fn,
+        visited: result.visited + cse.visited + rot.visited,
+        rewritten: result.bounded + cse.forwarded + rot.rotated,
         refused: false,
       };
     },
