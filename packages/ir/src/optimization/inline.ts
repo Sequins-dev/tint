@@ -275,9 +275,9 @@ function supported(
     case "function-new":
       return references;
     // An indirect call stays a call in the caller, as a direct one does.
-    // Script calls (a JavaScript call header) stay out.
+    // Tail script calls are only valid as a scriptEntry's returned last call.
     case "call-indirect":
-      return references && op.scriptArguments === undefined;
+      return references && op.tail !== true;
     // A direct call stays a call in the caller: an exception it throws
     // reaches the caller's handler, as it did through the callee.
     case "call":
@@ -2039,6 +2039,11 @@ export function inlineSmallFunctions(
                     ? {}
                     : { receiver: value(instruction.receiver) }),
                   arguments: instruction.arguments.map(value),
+                  ...(instruction.scriptArguments === undefined
+                    ? {}
+                    : {
+                        scriptArguments: instruction.scriptArguments.map(value),
+                      }),
                   start: at.start,
                   end: at.end,
                   inline: at.inline,

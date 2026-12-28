@@ -3321,12 +3321,9 @@ export function devirtualizeClosureCalls(
         }
         const target = module.functions[closure.target];
         const witness = module.functions[op.target];
-        // A void witness can discard a value, but a direct call still has
-        // to model the target's actual result in IR.
-        if (op.discardResult === true && target?.returnType !== "void")
-          continue;
         // The direct call defines the call's result as the target returns
-        // it: the result shapes must agree exactly.
+        // it: the result shapes must agree exactly unless the caller discards
+        // the result (in which case we bind a fresh unused id for non-void).
         const expected = module.functions[op.target]?.returnType;
         if (
           target !== undefined &&
@@ -3462,7 +3459,10 @@ export function devirtualizeClosureCalls(
         }
         instructions.push({
           kind: "call",
-          id: op.id,
+          id:
+            op.discardResult === true && target.returnType !== "void"
+              ? nextValue++
+              : op.id,
           target: callee,
           arguments: args,
           start: op.start,
