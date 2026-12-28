@@ -38,6 +38,10 @@ export interface PromiseRecord<Value> {
   /** Reactions of a pending promise, in registration order. */
   firstReaction: PromiseReaction<Value> | undefined;
   lastReaction: PromiseReaction<Value> | undefined;
+  /** Inline fast-path first reaction for `pending.then(onFulfilled)` with no
+   * rejection handler or async context, avoiding a PromiseReaction allocation. */
+  fastFulfilled: Value | undefined;
+  fastDerived: PromiseRecord<Value> | undefined;
   handled: boolean;
   /** [[AlreadyResolved]] of a promise resolved through its record
    * (resolveOwnedPromise, rejectOwnedPromise). */
@@ -82,7 +86,7 @@ export interface PromiseHooks<Value> {
    * empty-queue same-context drain turn instead of round-tripping through
    * the job queue. */
   readonly canContinueReaction?: (
-    reaction: PromiseReaction<Value>,
+    reaction: PromiseReaction<Value> | undefined,
     callback: Value | undefined,
   ) => boolean;
   readonly rejectionTracker: (
@@ -109,6 +113,8 @@ export function createPromiseRecord<Value>(
     result: undefinedValue,
     firstReaction: undefined,
     lastReaction: undefined,
+    fastFulfilled: undefined,
+    fastDerived: undefined,
     handled: false,
     resolved: false,
     asyncId: 0,
@@ -125,6 +131,8 @@ export function createFulfilledPromiseRecord<Value>(
     result: value,
     firstReaction: undefined,
     lastReaction: undefined,
+    fastFulfilled: undefined,
+    fastDerived: undefined,
     handled: false,
     resolved: false,
     asyncId: 0,
@@ -388,8 +396,12 @@ function settle<Value>(
     state === "rejected" && checkRejection !== undefined
       ? checkRejection(settled)
       : settled;
+  const fastDerived = promise.fastDerived;
+  const fastFulfilled = promise.fastFulfilled;
   let reaction = promise.firstReaction;
   promise.result = value;
+  promise.fastDerived = undefined;
+  promise.fastFulfilled = undefined;
   promise.firstReaction = undefined;
   promise.lastReaction = undefined;
   promise.state = state;
@@ -399,6 +411,18 @@ function settle<Value>(
   }
   if (state === "rejected" && !promise.handled)
     hooks.rejectionTracker(promise, "reject");
+  if (fastDerived !== undefined) {
+    enqueueReaction<Value>(
+      {
+        source: promise,
+        onFulfilled: fastFulfilled,
+        derived: fastDerived,
+        cold: undefined,
+        next: undefined,
+      },
+      hooks,
+    );
+  }
   while (reaction !== undefined) {
     // Unlinked, so a queued reaction does not retain the ones after it.
     const next: PromiseReaction<Value> | undefined = reaction.next;
@@ -450,35 +474,56 @@ function runReaction<Value>(
   const callHandlerRaw = hooks.callHandlerRaw;
   const checkRejection = hooks.checkRejection;
   const canContinue = hooks.canContinueReaction;
-  let reaction: PromiseReaction<Value> = initial;
+  let reaction: PromiseReaction<Value> | undefined = initial;
+  let fastSource: PromiseRecord<Value> = initial.source;
+  let fastHandler: Value | undefined = undefined;
+  let fastDerivedTarget: PromiseRecord<Value> | undefined = undefined;
   for (;;) {
-    const promise = reaction.source;
-    const value = promise.result;
-    const fulfilled = promise.state === "fulfilled";
-    const cold = reaction.cold;
-    if (cold !== undefined) {
-      const internalHandler = fulfilled
-        ? cold.internalFulfilled
-        : cold.internalRejected;
-      if (internalHandler !== undefined) {
-        internalHandler(value);
+    let promise: PromiseRecord<Value>;
+    let handler: Value | undefined;
+    let derived: PromiseRecord<Value> | undefined;
+    if (reaction !== undefined) {
+      promise = reaction.source;
+      const fulfilled = promise.state === "fulfilled";
+      const cold = reaction.cold;
+      if (cold !== undefined) {
+        const internalHandler = fulfilled
+          ? cold.internalFulfilled
+          : cold.internalRejected;
+        if (internalHandler !== undefined) {
+          internalHandler(promise.result);
+          return;
+        }
+      }
+      handler = fulfilled ? reaction.onFulfilled : cold?.onRejected;
+      if (handler === undefined) {
+        completeReaction<Value>(reaction, fulfilled, promise.result, hooks);
+        return;
+      }
+      derived = reaction.derived;
+    } else {
+      promise = fastSource;
+      handler = fastHandler;
+      derived = fastDerivedTarget;
+      if (handler === undefined) {
+        if (derived !== undefined)
+          resolveOwnedPromise<Value>(derived, promise.result, hooks);
         return;
       }
     }
-    const handler = fulfilled ? reaction.onFulfilled : cold?.onRejected;
-    if (handler === undefined) {
-      completeReaction<Value>(reaction, fulfilled, value, hooks);
-      return;
-    }
+    const value = promise.result;
     if (callHandlerRaw !== undefined && checkRejection !== undefined) {
       let result: Value;
       try {
         result = callHandlerRaw(handler, value);
       } catch (reason) {
-        completeReaction<Value>(reaction, false, checkRejection(reason), hooks);
+        const checked = checkRejection(reason);
+        if (reaction !== undefined)
+          completeReaction<Value>(reaction, false, checked, hooks);
+        else if (derived !== undefined)
+          rejectOwnedPromise<Value>(derived, checked, hooks);
         return;
       }
-      const derived = reaction.derived;
       if (
         derived !== undefined &&
         !derived.resolved &&
@@ -493,11 +538,40 @@ function runReaction<Value>(
         derived.resolved = true;
         derived.result = result;
         derived.state = "fulfilled";
-        let nextReaction = derived.firstReaction;
+        const nextFastDerived = derived.fastDerived;
+        const nextFastFulfilled = derived.fastFulfilled;
+        let nextReaction: PromiseReaction<Value> | undefined =
+          derived.firstReaction;
+        if (nextFastDerived !== undefined) {
+          derived.fastDerived = undefined;
+          derived.fastFulfilled = undefined;
+          if (
+            nextReaction === undefined &&
+            canContinue !== undefined &&
+            canContinue(undefined, nextFastFulfilled)
+          ) {
+            reaction = undefined;
+            fastSource = derived;
+            fastHandler = nextFastFulfilled;
+            fastDerivedTarget = nextFastDerived;
+            continue;
+          }
+          enqueueReaction<Value>(
+            {
+              source: derived,
+              onFulfilled: nextFastFulfilled,
+              derived: nextFastDerived,
+              cold: undefined,
+              next: undefined,
+            },
+            hooks,
+          );
+        }
         if (nextReaction !== undefined) {
           derived.firstReaction = undefined;
           derived.lastReaction = undefined;
           if (
+            nextFastDerived === undefined &&
             nextReaction.next === undefined &&
             canContinue !== undefined &&
             canContinue(nextReaction, nextReaction.onFulfilled)
@@ -514,16 +588,25 @@ function runReaction<Value>(
         }
         return;
       }
-      completeReaction<Value>(reaction, true, result, hooks);
+      if (reaction !== undefined)
+        completeReaction<Value>(reaction, true, result, hooks);
+      else if (derived !== undefined)
+        resolveOwnedPromise<Value>(derived, result, hooks);
       return;
     }
     const completion = hooks.callHandler(handler, value);
-    completeReaction<Value>(
-      reaction,
-      completion.kind === "normal",
-      completion.value,
-      hooks,
-    );
+    if (reaction !== undefined) {
+      completeReaction<Value>(
+        reaction,
+        completion.kind === "normal",
+        completion.value,
+        hooks,
+      );
+    } else if (derived !== undefined) {
+      if (completion.kind === "normal")
+        resolveOwnedPromise<Value>(derived, completion.value, hooks);
+      else rejectOwnedPromise<Value>(derived, completion.value, hooks);
+    }
     return;
   }
 }
@@ -549,7 +632,24 @@ function completeReaction<Value>(
         derived.resolved = true;
         derived.result = value;
         derived.state = "fulfilled";
-        let nextReaction = derived.firstReaction;
+        const nextFastDerived = derived.fastDerived;
+        const nextFastFulfilled = derived.fastFulfilled;
+        if (nextFastDerived !== undefined) {
+          derived.fastDerived = undefined;
+          derived.fastFulfilled = undefined;
+          enqueueReaction<Value>(
+            {
+              source: derived,
+              onFulfilled: nextFastFulfilled,
+              derived: nextFastDerived,
+              cold: undefined,
+              next: undefined,
+            },
+            hooks,
+          );
+        }
+        let nextReaction: PromiseReaction<Value> | undefined =
+          derived.firstReaction;
         if (nextReaction !== undefined) {
           derived.firstReaction = undefined;
           derived.lastReaction = undefined;
