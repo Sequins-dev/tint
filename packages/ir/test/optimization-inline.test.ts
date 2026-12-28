@@ -2893,3 +2893,88 @@ test("inlines single-fallback packed array append helpers into hot scriptEntry b
     [1],
   );
 });
+
+test("inlines non-tail call-indirect with scriptArguments and remaps scriptArguments value IDs", () => {
+  const module: ModuleIR = {
+    functions: [
+      {
+        id: 0,
+        name: "caller",
+        exported: true,
+        parameters: [0, 1, 2],
+        slots: ["reference", "general", "general"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              { kind: "load", id: 2, slot: 2, ...span },
+              { kind: "call", id: 3, target: 1, arguments: [0, 1, 2], ...span },
+            ],
+            terminator: { kind: "return", value: 3, ...span },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "invokeScript1",
+        exported: false,
+        parameters: [0, 1, 2],
+        slots: ["reference", "general", "general"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "load", id: 0, slot: 0, ...span },
+              { kind: "load", id: 1, slot: 1, ...span },
+              { kind: "load", id: 2, slot: 2, ...span },
+              { kind: "reference-none", id: 3, ...span },
+              {
+                kind: "call-indirect",
+                id: 4,
+                callee: 0,
+                target: 2,
+                arguments: [1, 1, 1, 3],
+                scriptArguments: [2],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: 4, ...span },
+          },
+        ],
+      },
+      {
+        id: 2,
+        name: "scriptWitness",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: ["general", "general", "general", "optional-reference"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "load", id: 0, slot: 0, ...span }],
+            terminator: { kind: "return", value: 0, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  assert.deepEqual(verify(module), { ok: true });
+  const result = inlineSmallFunctions(module, 100000)!;
+  assert.equal(result.inlined, 1);
+  assert.deepEqual(verify(result.module), { ok: true });
+  const caller = result.module.functions[0]!;
+  const callInd = caller.blocks
+    .flatMap((b) => b.instructions)
+    .find((op) => op.kind === "call-indirect");
+  assert.ok(callInd !== undefined && callInd.kind === "call-indirect");
+  assert.equal(callInd.scriptArguments?.length, 1);
+});
