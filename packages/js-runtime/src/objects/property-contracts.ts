@@ -658,7 +658,7 @@ function unwrapProxyTarget(object: ObjectRecord): ObjectRecord | undefined {
       cursor = unwrapContractView<ScriptPropertyKey, unknown>(cursor);
       continue;
     }
-    if (cursor.internalMethods === undefined) return cursor;
+    if (cursor.internalRareSlots?.internalMethods === undefined) return cursor;
     const proxy: ProxyState<ScriptPropertyKey, unknown> | undefined =
       exoticSlots(cursor).internalProxyData;
     if (proxy === undefined) return cursor;
@@ -840,7 +840,7 @@ function readOwnDiscriminant(object: ObjectRecord, fieldName: string): unknown {
   const target = unwrapProxyTarget(object);
   if (target === undefined) return discriminantAccessor;
   if (
-    target.internalMethods === undefined &&
+    target.internalRareSlots?.internalMethods === undefined &&
     (target.internalFlags & objectFlagDictionary) === 0
   ) {
     const shape = target.internalShape;
@@ -2023,7 +2023,7 @@ function validateObjectStep(
 ): boolean {
   const object = unwrapProxyTarget(rawObject);
   if (object === undefined) return false;
-  if (object.internalMethods?.typedView !== undefined)
+  if (object.internalRareSlots?.internalMethods?.typedView !== undefined)
     pending.uncacheable = true;
   const rule = schema.types[schema.root];
   if (rule?.kind !== "object") {
@@ -2057,7 +2057,7 @@ function validateObjectStep(
     if (
       canEnroll &&
       !hasNumberIndex &&
-      object.internalMethods === undefined &&
+      object.internalRareSlots?.internalMethods === undefined &&
       object.internalArrayElements === undefined &&
       object.internalRareSlots?.internalColdSlots
         ?.internalContractedElements === undefined
@@ -3871,7 +3871,10 @@ export function findClassMethodContract(
   realm: ErrorRealm,
 ): ClassMethodContract | undefined {
   let cursor = viewObjectValue(base, realm.objectPrototype);
-  while (cursor !== undefined && cursor.internalMethods === undefined) {
+  while (
+    cursor !== undefined &&
+    cursor.internalRareSlots?.internalMethods === undefined
+  ) {
     if (ordinaryHasOwnProperty<ScriptPropertyKey, unknown>(cursor, key)) {
       const rare = cursor.internalRareSlots;
       const contract =

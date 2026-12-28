@@ -592,7 +592,6 @@ function readRowWithShape(
     internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
-    internalMethods: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
     internalValue0: v0,
@@ -924,7 +923,7 @@ function bindStatementValues(
     const bareParams = state.bareParams;
     const fastPlain =
       (firstObj.internalFlags & 2) === 0 &&
-      firstObj.internalMethods === undefined &&
+      firstObj.internalRareSlots?.internalMethods === undefined &&
       firstObj.internalArrayElements === undefined;
     if (fastPlain) {
       const shape = firstObj.internalShape;

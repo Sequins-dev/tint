@@ -118,7 +118,7 @@ function recordViewGetOwnProperty(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
   key: ScriptPropertyKey,
 ): Descriptor<unknown> | undefined {
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   const access = methods === undefined ? undefined : methods.recordViewAccess;
   if (methods === undefined || access === undefined)
     return ordinaryGetOwnProperty<ScriptPropertyKey, unknown>(object, key);
@@ -143,7 +143,7 @@ function recordViewDefineOwnProperty(
   update: DescriptorUpdate<unknown>,
   hooks: ObjectHooks<unknown>,
 ): PropertyDefinitionResult {
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   const access = methods === undefined ? undefined : methods.recordViewAccess;
   if (methods === undefined || access === undefined)
     return ordinaryDefineOwnProperty<ScriptPropertyKey, unknown>(
@@ -178,7 +178,7 @@ function recordViewDeleteProperty(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
   key: ScriptPropertyKey,
 ): boolean {
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   if (methods !== undefined && recordViewFieldFor(methods, key) >= 0)
     return false;
   return ordinaryDeleteProperty<ScriptPropertyKey, unknown>(object, key);
@@ -187,7 +187,7 @@ function recordViewDeleteProperty(
 function recordViewOwnKeys(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): ScriptPropertyKey[] {
-  const access = object.internalMethods?.recordViewAccess;
+  const access = object.internalRareSlots?.internalMethods?.recordViewAccess;
   if (access === undefined)
     return ordinaryOwnKeys<ScriptPropertyKey, unknown>(
       object,
@@ -390,7 +390,7 @@ function defineField(
 export function typedRecordOf(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): unknown {
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   if (methods === undefined) return undefined;
   const view = methods.typedView;
   if (view !== undefined) return view.value;

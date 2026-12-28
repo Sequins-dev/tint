@@ -299,7 +299,7 @@ function objectSkipsToJSON(
     const props = rare?.properties;
     return props === undefined || !props.has("toJSON");
   }
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   if (methods !== undefined) {
     if (methods.recordViewNoToJSON === true) {
       if (!objectProtoClean || object.prototype !== realm.objectPrototype)
@@ -727,7 +727,7 @@ function skipsToJSONFast(s: StringifyState, object: ScriptObject): boolean {
   if (
     s.objectProtoClean &&
     propertyEpoch.propertyEpochTick === s.initialEpoch &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     object.internalRareSlots === undefined &&
     object.prototype === s.realm.objectPrototype &&
@@ -923,7 +923,8 @@ function serializeArray(
     emitByte(s, 93);
     return;
   }
-  const nativeList = object.internalMethods?.nativeListAccess;
+  const nativeList =
+    object.internalRareSlots?.internalMethods?.nativeListAccess;
   if (
     !s.hasReplacer &&
     nativeList !== undefined &&
@@ -1094,7 +1095,7 @@ function serializeObject(
   emitByte(s, 123);
   let written = false;
   const rare = object.internalRareSlots;
-  const methods = object.internalMethods;
+  const methods = object.internalRareSlots?.internalMethods;
   if (!s.hasReplacer && methods !== undefined) {
     const access = methods.recordViewAccess;
     if (access !== undefined) {
@@ -1340,7 +1341,7 @@ function serializeObject(
   if (
     !s.hasReplacer &&
     list !== undefined &&
-    object.internalMethods === undefined &&
+    object.internalRareSlots?.internalMethods === undefined &&
     (rare === undefined ||
       rare.internalColdSlots?.internalDataAliases === undefined) &&
     (object.internalFlags & objectFlagDictionary) === 0
@@ -1441,7 +1442,7 @@ export function stringifyJSON(
         : undefined;
     const nativeListReplacer =
       packedReplacer === undefined && array.prototype === realm.arrayPrototype
-        ? array.internalMethods?.nativeListAccess
+        ? array.internalRareSlots?.internalMethods?.nativeListAccess
         : undefined;
     const length =
       packedReplacer !== undefined

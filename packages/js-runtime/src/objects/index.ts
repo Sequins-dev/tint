@@ -299,6 +299,7 @@ export {
   exoticSlots,
   promiseData,
   ensureRareSlots,
+  sharedRareSlotsForMethods,
   coldSlots,
   ensureColdSlots,
   initialName,

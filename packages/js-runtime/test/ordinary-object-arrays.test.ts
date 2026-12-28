@@ -314,7 +314,10 @@ test("packed elements keep array indices and length out of the property map", ()
   const b = array();
   assert.notEqual(a.internalArrayElements, undefined);
   assert.equal(a.internalRareSlots?.properties, undefined);
-  assert.equal(a.internalMethods, b.internalMethods);
+  assert.equal(
+    a.internalRareSlots?.internalMethods,
+    b.internalRareSlots?.internalMethods,
+  );
   assert.equal(length(a), 100);
   assert.deepEqual(data(a, "42"), [false, 42, true, true, true]);
   assert.equal(get(a, "99"), 99);

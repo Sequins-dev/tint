@@ -1206,7 +1206,6 @@ export function installNodeEventLoopGlobals(
             0,
             undefined,
             undefined,
-            undefined,
           )
         : createObject<ScriptPropertyKey, unknown>(proto);
     if (slot < timerTagMin || slot > timerTagMax) setTimerTag(handle, slot);

@@ -172,7 +172,7 @@ function recordGlobalCell<Key, Value>(
   const rare = object.internalRareSlots;
   if (
     (object.internalFlags & objectFlagDictionary) === 0 ||
-    object.internalMethods !== undefined ||
+    object.internalRareSlots?.internalMethods !== undefined ||
     (rare !== undefined &&
       (rare.internalColdSlots?.internalDataAliases !== undefined ||
         rare.internalColdSlots?.internalPropertyContract !== undefined))
@@ -434,7 +434,7 @@ export function resolveGlobalChain(
     const globalObj = global.object;
     if (
       findBinding<unknown>(global.lexical, rootName) === undefined &&
-      globalObj.internalMethods === undefined &&
+      globalObj.internalRareSlots?.internalMethods === undefined &&
       globalObj.internalRareSlots?.internalColdSlots?.internalDataAliases ===
         undefined
     ) {
@@ -471,7 +471,7 @@ export function watchGlobalConstant(
   const globalObj = global.object;
   if (
     findBinding<unknown>(global.lexical, name) !== undefined ||
-    globalObj.internalMethods !== undefined ||
+    globalObj.internalRareSlots?.internalMethods !== undefined ||
     globalObj.internalRareSlots?.internalColdSlots?.internalDataAliases !==
       undefined
   ) {
@@ -505,7 +505,7 @@ export function watchGlobalConstant(
     const nsObj = viewObjectValue(cell.value);
     if (
       nsObj === undefined ||
-      nsObj.internalMethods !== undefined ||
+      nsObj.internalRareSlots?.internalMethods !== undefined ||
       nsObj.internalArrayElements !== undefined ||
       nsObj.internalRareSlots?.internalColdSlots?.internalDataAliases !==
         undefined ||

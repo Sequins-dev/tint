@@ -49,8 +49,7 @@ export function createArray0(
       queueCount: 0,
       queueMode: 0,
     },
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 
@@ -84,8 +83,7 @@ function createGeneralArray1(
       queueCount: 0,
       queueMode: 0,
     },
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 
@@ -124,8 +122,7 @@ function createGeneralArray2(
       queueCount: 0,
       queueMode: 0,
     },
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 
@@ -169,8 +166,7 @@ function createGeneralArray3(
       queueCount: 0,
       queueMode: 0,
     },
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 
@@ -219,8 +215,7 @@ function createGeneralArray4(
       queueCount: 0,
       queueMode: 0,
     },
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 
@@ -250,8 +245,7 @@ export function createArray1(
         queueCount: 0,
         queueMode: 0,
       },
-      realm.arrayMethods,
-      undefined,
+      realm.arrayRareSlots,
     );
   }
   return createGeneralArray1(v0, realm);
@@ -285,8 +279,7 @@ export function createArray2(
         queueCount: 0,
         queueMode: 0,
       },
-      realm.arrayMethods,
-      undefined,
+      realm.arrayRareSlots,
     );
   }
   return createGeneralArray2(v0, v1, realm);
@@ -326,8 +319,7 @@ export function createArray3(
         queueCount: 0,
         queueMode: 0,
       },
-      realm.arrayMethods,
-      undefined,
+      realm.arrayRareSlots,
     );
   }
   return createGeneralArray3(v0, v1, v2, realm);
@@ -370,8 +362,7 @@ export function createArray4(
         queueCount: 0,
         queueMode: 0,
       },
-      realm.arrayMethods,
-      undefined,
+      realm.arrayRareSlots,
     );
   }
   return createGeneralArray4(v0, v1, v2, v3, realm);

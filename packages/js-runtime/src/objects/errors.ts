@@ -45,6 +45,7 @@ import {
   ensureArrayChildShape,
   ensureExoticSlots,
   ensureRareSlots,
+  sharedRareSlotsForMethods,
   exoticSlots,
   initialName,
   createObject,
@@ -331,6 +332,8 @@ export interface ErrorRealm {
   readonly arrayChildShape: OrdinaryPropertyShape<ScriptPropertyKey, unknown>;
   /** Pre-initialized exotic methods shared by arrays in this realm. */
   readonly arrayMethods: ObjectInternalMethods<ScriptPropertyKey, unknown>;
+  /** Pre-initialized shared read-only rare slots carrying `arrayMethods`. */
+  readonly arrayRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown>;
   /** Last propertyEpoch at which arrayPrototype/objectPrototype satisfied the
    * fast packed-append prototype-chain invariant (-1 when unverified). */
   cleanArrayPushEpoch: number;
@@ -608,6 +611,9 @@ export function createErrorRealm(
   const arrayChildShape = ensureArrayChildShape(arrayPrototype);
   const arrayMethods = arrayHooks.internalMethods;
   if (arrayMethods === undefined) throw "ARRAY_METHODS_INVARIANT";
+  const arrayRareSlots = sharedRareSlotsForMethods<ScriptPropertyKey, unknown>(
+    arrayMethods,
+  );
   const iteratorPrototype = createObject<ScriptPropertyKey, unknown>(
     objectPrototype,
   );
@@ -838,6 +844,7 @@ export function createErrorRealm(
     arrayHooks,
     arrayChildShape,
     arrayMethods,
+    arrayRareSlots,
     cleanArrayPushEpoch: -1,
     cleanArraySpeciesEpoch: -1,
     cleanArraySpeciesCtorEpoch: -1,

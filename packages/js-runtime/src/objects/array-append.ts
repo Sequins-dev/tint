@@ -113,8 +113,7 @@ function createPackedArrayObject(
     objectFlagsPackedArray0,
     0,
     elements,
-    realm.arrayMethods,
-    undefined,
+    realm.arrayRareSlots,
   );
 }
 

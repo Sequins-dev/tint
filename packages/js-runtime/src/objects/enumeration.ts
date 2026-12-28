@@ -44,7 +44,7 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
   let cursor: OrdinaryObject<Key, Value> | undefined = proto;
   while (cursor !== undefined) {
     if (
-      cursor.internalMethods !== undefined ||
+      cursor.internalRareSlots?.internalMethods !== undefined ||
       cursor.internalArrayElements !== undefined ||
       cursor.internalRareSlots?.internalColdSlots
         ?.internalContractedElements !== undefined
@@ -158,7 +158,7 @@ export function nextEnumerableProperty<Key, Value>(
     if (!iterator.started) {
       if (
         iterator.visited === undefined &&
-        object.internalMethods === undefined &&
+        object.internalRareSlots?.internalMethods === undefined &&
         object.internalArrayElements === undefined &&
         object.internalRareSlots?.internalColdSlots
           ?.internalContractedElements === undefined &&
