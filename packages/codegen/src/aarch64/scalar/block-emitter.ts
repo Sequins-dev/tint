@@ -1372,19 +1372,18 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       }
       for (let sIdx = 0; sIdx < b.instructions.length; sIdx++) {
         const sOp = b.instructions[sIdx];
-        if (
-          sOp === undefined ||
-          sOp.kind !== "store" ||
-          fn.slots[sOp.slot] !== "number"
-        )
-          continue;
+        if (sOp === undefined || sOp.kind !== "store") continue;
+        const sSlotType = fn.slots[sOp.slot];
+        if (sSlotType !== "number" && sSlotType !== "boolean") continue;
         if ((reciprocalStoreOffsets[sOp.slot] ?? 0) > 0) continue;
-        const isIntSlot = integerSlots[sOp.slot] === 1;
+        const isBoolSlot = sSlotType === "boolean";
+        const isIntSlot = isBoolSlot || integerSlots[sOp.slot] === 1;
         const destReg = regs[slotOffset(sOp.slot) / 8] ?? 0;
         if (isIntSlot ? destReg < 32 : destReg === 0 || destReg >= 32) continue;
         const valIdx = valueIds.intern(sOp.value),
           useTotal = valueUses[valIdx] ?? 0;
         if (useTotal < 1) continue;
+        if (isBoolSlot && useTotal > 1) continue;
         if (isIntSlot && directIntTarget[valIdx] !== 0) continue;
         if (!isIntSlot && directFloatTarget[valIdx] !== 0) continue;
         if (isIntSlot && useTotal > 1 && wordOnlySlots[sOp.slot] === 1)
@@ -1398,14 +1397,20 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             break;
           }
           if (
-            (mid.kind === "binary" ||
-              (!isIntSlot &&
-                mid.kind === "general-value" &&
-                mid.type === "number") ||
-              (isIntSlot &&
-                mid.kind === "unary" &&
-                mid.operator === "uint32")) &&
-            mid.id === sOp.value
+            (isBoolSlot &&
+              mid.kind === "general-is" &&
+              mid.type !== "absent" &&
+              typedArrayMarker(mid.type) === 0 &&
+              mid.id === sOp.value) ||
+            (!isBoolSlot &&
+              (mid.kind === "binary" ||
+                (!isIntSlot &&
+                  mid.kind === "general-value" &&
+                  mid.type === "number") ||
+                (isIntSlot &&
+                  mid.kind === "unary" &&
+                  mid.operator === "uint32")) &&
+              mid.id === sOp.value)
           ) {
             defIdx = k;
             break;
@@ -1501,6 +1506,23 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               targetValIdx = innerIdx;
             }
           }
+        }
+        if (
+          ins !== undefined &&
+          isBoolSlot &&
+          ins.kind === "general-is" &&
+          ins.type !== "absent" &&
+          typedArrayMarker(ins.type) === 0 &&
+          useTotal === 1
+        ) {
+          if (defIdx > (claimedUntil.get(destReg) ?? -1)) {
+            directIntTarget[targetValIdx] = destReg - 32 + 1;
+            claimedUntil.set(
+              destReg,
+              Math.max(claimedUntil.get(destReg) ?? -1, sIdx),
+            );
+          }
+          continue;
         }
         if (
           ins !== undefined &&
@@ -2787,8 +2809,10 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           const directTagOff = directGeneralTarget?.get(op.value);
           const tagOff = directTagOff ?? value(op.value).offset;
           const tagHome = scalarRegisters?.[tagOff / 8] ?? 0;
-          const tagReg = tagHome >= 32 ? tagHome - 32 : 9;
-          if (tagHome < 32) {
+          const tagCached =
+            tagHome >= 32 ? tagHome - 32 : (stackWords.get(tagOff) ?? -1);
+          const tagReg = tagCached >= 0 ? tagCached : 9;
+          if (tagCached < 0) {
             if (directTagOff !== undefined) rawLoad(9, directTagOff);
             else rawValue(9, op.value);
           }
@@ -2821,9 +2845,16 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             )
               comparisonBranch = "eq";
             else {
-              const target = rawTarget(op.id, 12);
-              emit({ op: "cset", rd: target, condition: "eq" });
-              saveRaw(target, op.id);
+              const giIdx = valueIds.intern(op.id),
+                direct = directIntTarget[giIdx] ?? 0;
+              if (direct !== 0) {
+                emit({ op: "cset", rd: direct - 1, condition: "eq" });
+                emittedDirectStore[giIdx] = 1;
+              } else {
+                const target = rawTarget(op.id, 12);
+                emit({ op: "cset", rd: target, condition: "eq" });
+                saveRaw(target, op.id);
+              }
             }
             break;
           }
@@ -3726,9 +3757,15 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           }
           const payloadOff = (directValOff ?? value(op.value).offset) + 8;
           const payloadHome = scalarRegisters?.[payloadOff / 8] ?? 0;
-          const payloadReg = payloadHome >= 32 ? payloadHome - 32 : 9;
-          if (payloadHome < 32) rawLoad(9, payloadOff);
           const marker = typedArrayMarker(op.type);
+          const rawCached =
+            payloadHome >= 32
+              ? payloadHome - 32
+              : (stackWords.get(payloadOff) ?? -1);
+          const payloadCached =
+            marker !== 0 && rawCached === 10 ? -1 : rawCached;
+          const payloadReg = payloadCached >= 0 ? payloadCached : 9;
+          if (payloadCached < 0) rawLoad(9, payloadOff);
           if (marker !== 0) {
             // The object's header marker (bits 0-47) must be 2:
             // a typed array of 1-byte elements (any storage kind).
