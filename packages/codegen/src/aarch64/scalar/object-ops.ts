@@ -52,6 +52,7 @@ export interface ObjectOpsEmitContext {
         { readonly shapeReg: number; readonly slotReg: number }
       >
     | undefined;
+  readonly skipPropertyLoadStore?: ReadonlySet<number> | undefined;
   readonly skippedCasts: Uint8Array;
   readonly undefinedValues: Uint8Array;
   readonly valueUses: Uint32Array;
@@ -563,6 +564,7 @@ export function emitPropertyAccess(
     generalEqualTags,
     barrierElision,
     hoistedSiteEntries,
+    skipPropertyLoadStore,
     skippedCasts,
     deferRememberSlow,
     value,
@@ -885,14 +887,15 @@ export function emitPropertyAccess(
           hoistedSite !== undefined &&
           (directOwnCold || (op.entries === 1 && spillField === undefined));
         const directOffset = directGeneralTarget?.get(op.id);
-        if (directOffset !== undefined)
-          emittedDirectStore[valueIds.intern(op.id)] = 1;
         const offset = directOffset ?? value(op.id).offset,
           tagHome = scalarRegisters?.[offset / 8] ?? 0,
           payloadHome = scalarRegisters?.[offset / 8 + 1] ?? 0,
           bothHomed = tagHome >= 32 && payloadHome >= 32,
+          skipStore = !bothHomed && skipPropertyLoadStore?.has(op.id) === true,
           dst0 = bothHomed ? tagHome - 32 : 9,
           dst1 = bothHomed ? payloadHome - 32 : 10;
+        if (directOffset !== undefined || skipStore)
+          emittedDirectStore[valueIds.intern(op.id)] = 1;
         let further = -1;
         let hitAt = -1;
         let storeResultAt = -1;
@@ -997,7 +1000,7 @@ export function emitPropertyAccess(
             mode: "offset",
           });
           storeResultAt = instructions.length;
-          if (!bothHomed) {
+          if (!bothHomed && !skipStore) {
             stackWords.clear();
             generalPair(9, offset, false);
           } else {
@@ -1159,7 +1162,7 @@ export function emitPropertyAccess(
               offset: 0,
               mode: "offset",
             });
-            generalPair(9, offset, false);
+            if (!skipStore) generalPair(9, offset, false);
           }
         }
         // The absent value (unfused) follows the hit's jump.
@@ -1372,7 +1375,7 @@ export function emitPropertyAccess(
           });
         }
         if (directInheritedCold) {
-          const returnAt = bothHomed ? hitDoneAt : storeResultAt;
+          const returnAt = bothHomed || skipStore ? hitDoneAt : storeResultAt;
           pushColdStub((): void => {
             const ownOrSpillAt = instructions.length;
             for (const branchIndex of ownOrSpillBranches)
