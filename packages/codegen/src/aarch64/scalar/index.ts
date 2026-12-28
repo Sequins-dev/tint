@@ -10768,6 +10768,7 @@ function emitModuleForms(
           rawStore(0, contextOffset);
           rawStore(3, resultPointerOffset);
         }
+        let entryScriptArgPairs = 0;
         if (fn.scriptEntry === true) {
           const listSlot = fn.parameters[3];
           if (listSlot === undefined) throw "script entry header invariant";
@@ -10823,6 +10824,23 @@ function emitModuleForms(
             }
           }
           if (scriptActualSlotsInFrame > 0) {
+            let entryHasPred = false;
+            for (const blk of fn.blocks) {
+              if (blk === undefined) continue;
+              const bt = blk.terminator;
+              if (
+                (bt.kind === "jump" && bt.target === fn.entry) ||
+                ((bt.kind === "branch" ||
+                  bt.kind === "record" ||
+                  bt.kind === "cell" ||
+                  bt.kind === "record-cell") &&
+                  (bt.consequent === fn.entry || bt.alternate === fn.entry)) ||
+                blk.exception?.target === fn.entry
+              ) {
+                entryHasPred = true;
+                break;
+              }
+            }
             const spillScriptActual = (i: number): void => {
               const off = scriptArgumentsOffset + i * 16;
               if (off + 8 <= 32760) {
@@ -10966,6 +10984,17 @@ function emitModuleForms(
               }
               const branchIndex = useCbz ? coldBranch : coldBranch + 1;
               emitFastActualSpills(scriptActualSlotsInFrame);
+              const keepArgs =
+                !entryHasPred &&
+                scriptActualSlotsInFrame >= 1 &&
+                scriptActualSlotsInFrame <= scriptGpActualRegisterPairs &&
+                scriptArgumentsOffset +
+                  (scriptActualSlotsInFrame - 1) * 16 +
+                  8 <=
+                  504
+                  ? scriptActualSlotsInFrame
+                  : 0;
+              entryScriptArgPairs = keepArgs;
               const resumeAt = instructions.length;
               stackWords.clear();
               pushColdStub((): void => {
@@ -10986,6 +11015,13 @@ function emitModuleForms(
                 );
                 stackWords.clear();
                 emitFullSpillCascade();
+                for (let i = 0; i < keepArgs; i++) {
+                  generalPair(
+                    scriptFirstActualRegister + i * 2,
+                    scriptArgumentsOffset + i * 16,
+                    true,
+                  );
+                }
                 const back = instructions.length;
                 emit({ op: "b", displacement: 0 });
                 farBranch(back, {
@@ -11027,6 +11063,14 @@ function emitModuleForms(
               for (let i = expected; i < zeroUpper; i++) {
                 zeroScriptActualSlot(i);
               }
+              const keepArgs =
+                !entryHasPred &&
+                expected >= 1 &&
+                expected <= scriptGpActualRegisterPairs &&
+                scriptArgumentsOffset + (expected - 1) * 16 + 8 <= 504
+                  ? expected
+                  : 0;
+              entryScriptArgPairs = keepArgs;
               const resumeAt = instructions.length;
               stackWords.clear();
               pushColdStub((): void => {
@@ -11047,6 +11091,13 @@ function emitModuleForms(
                 );
                 stackWords.clear();
                 emitFullSpillCascade();
+                for (let i = 0; i < keepArgs; i++) {
+                  generalPair(
+                    scriptFirstActualRegister + i * 2,
+                    scriptArgumentsOffset + i * 16,
+                    true,
+                  );
+                }
                 const back = instructions.length;
                 emit({ op: "b", displacement: 0 });
                 farBranch(back, {
@@ -18823,6 +18874,7 @@ function emitModuleForms(
           emittedDirectStore,
           endOperation,
           entryImports,
+          entryScriptArgPairs,
           environmentOffset,
           epilogue,
           errorDescriptorCount,
