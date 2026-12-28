@@ -2027,9 +2027,10 @@ export function callRegisterObjectValue(
   if (entry !== undefined && cold !== undefined && invoke !== undefined) {
     if (
       (active !== undefined &&
-        active.realm === entry.context.realm &&
-        (cold.keepsCallerScript ||
-          active.scriptOrModule === entry.context.scriptOrModule)) ||
+        (entry.context === active ||
+          (active.realm === entry.context.realm &&
+            (cold.keepsCallerScript ||
+              active.scriptOrModule === entry.context.scriptOrModule)))) ||
       object.internalRareSlots?.internalExecutionContext === undefined
     )
       return invoke(value, receiver, undefined, count, first, second);
@@ -2049,15 +2050,27 @@ export function callRegisterObjectValue(
   }
   const scriptInvoke = entry?.scriptInvoke;
   if (entry !== undefined && scriptInvoke !== undefined) {
-    const runScript = realm.agent.invokeScriptEntry;
+    const callerAgent = realm.agent;
+    const runScript = callerAgent.invokeScriptEntry;
     if (runScript !== undefined) {
       if (
         (active !== undefined &&
-          active.realm === entry.context.realm &&
-          active.scriptOrModule === entry.context.scriptOrModule) ||
+          (entry.context === active ||
+            (active.realm === entry.context.realm &&
+              active.scriptOrModule === entry.context.scriptOrModule))) ||
         object.internalRareSlots?.internalExecutionContext === undefined
-      )
+      ) {
+        if (count === 1) {
+          const run1 = callerAgent.invokeScriptEntry1;
+          if (run1 !== undefined)
+            return run1(scriptInvoke, value, receiver, first);
+        } else if (count === 2) {
+          const run2 = callerAgent.invokeScriptEntry2;
+          if (run2 !== undefined)
+            return run2(scriptInvoke, value, receiver, first, second);
+        }
         return runScript(scriptInvoke, value, receiver, count, first, second);
+      }
       const agent = entry.context.realm.agent;
       const previous = agent.activeContext;
       const depth = agent.executionContextDepth;
