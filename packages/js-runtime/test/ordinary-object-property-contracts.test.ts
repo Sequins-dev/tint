@@ -197,14 +197,19 @@ test("typed shapes conjoin fixed and index rules and reject an accessor at admis
     isRealmTypeError,
   );
   assert.equal(
-    existingAccessor.internalRareSlots?.internalPropertyContract,
+    existingAccessor.internalRareSlots?.internalColdSlots
+      ?.internalPropertyContract,
     undefined,
   );
   operations.createDataProperty(object, "mode", "ready", hooks);
   enrollObjectPropertyContract(object, schema, realm);
-  const contract = object.internalRareSlots?.internalPropertyContract;
+  const contract =
+    object.internalRareSlots?.internalColdSlots?.internalPropertyContract;
   enrollObjectPropertyContract(object, schema, realm);
-  assert.equal(contract, object.internalRareSlots?.internalPropertyContract);
+  assert.equal(
+    contract,
+    object.internalRareSlots?.internalColdSlots?.internalPropertyContract,
+  );
   assert.throws(
     () =>
       operations.setProperty(
@@ -252,7 +257,10 @@ test("array contracts validate existing packed elements and guard later writes",
     () => enrollObjectPropertyContract(array, schema, realm),
     isRealmTypeError,
   );
-  assert.equal(array.internalRareSlots?.internalPropertyContract, undefined);
+  assert.equal(
+    array.internalRareSlots?.internalColdSlots?.internalPropertyContract,
+    undefined,
+  );
   assert.ok(array.internalArrayElements);
   operations.createDataProperty(array, "1", 8, hooks);
   enrollObjectPropertyContract(array, schema, realm);
@@ -348,9 +356,13 @@ test("contracted shapes and packed arrays defer dictionary unpacking until mutat
     false,
   );
   // Structurally equivalent schema hits attached() O(1) without re-enrolling.
-  const beforeContract = obj.internalRareSlots?.internalPropertyContract;
+  const beforeContract =
+    obj.internalRareSlots?.internalColdSlots?.internalPropertyContract;
   enrollObjectPropertyContract(obj, schemaB, realm);
-  assert.equal(obj.internalRareSlots?.internalPropertyContract, beforeContract);
+  assert.equal(
+    obj.internalRareSlots?.internalColdSlots?.internalPropertyContract,
+    beforeContract,
+  );
   // Invalid write transitions lazily to dictionary mode and throws TypeError.
   assert.throws(
     () =>
@@ -389,7 +401,9 @@ test("contracted shapes and packed arrays defer dictionary unpacking until mutat
   };
   enrollObjectPropertyContract(arr, arrSchema, realm);
   assert.equal(arr.internalArrayElements, undefined);
-  assert.ok(arr.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    arr.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   assert.equal(arr.internalRareSlots?.properties, undefined);
   assert.equal(operations.getOwnProperty(arr, "1")?.value, 20);
   assert.equal(operations.getOwnProperty(arr, "length")?.value, 2);
@@ -405,10 +419,14 @@ test("contracted shapes and packed arrays defer dictionary unpacking until mutat
     isRealmTypeError,
   );
   // Valid and rejected packed-element writes keep contracted arrays packed.
-  assert.ok(arr.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    arr.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   assert.equal(operations.getOwnProperty(arr, "0")?.value, 10);
   operations.setProperty(arr, "2", 30, { object: arr, value: arr }, hooks);
-  assert.ok(arr.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    arr.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   assert.equal(operations.getOwnProperty(arr, "2")?.value, 30);
   assert.equal(operations.getOwnProperty(arr, "length")?.value, 3);
 });
@@ -734,12 +752,12 @@ test("contracted packed arrays remain readable via readableArrayElements and get
   enrollObjectPropertyContract(strings, readonlyStrings, realm);
   assert.equal(strings.internalArrayElements, undefined);
   assert.notEqual(
-    strings.internalRareSlots?.internalContractedElements,
+    strings.internalRareSlots?.internalColdSlots?.internalContractedElements,
     undefined,
   );
   assert.equal(
     operations.readableArrayElements(strings),
-    strings.internalRareSlots?.internalContractedElements,
+    strings.internalRareSlots?.internalColdSlots?.internalContractedElements,
   );
   assert.equal(operations.getProperty(strings, "0", strings, hooks), "--flag");
   assert.equal(operations.getProperty(strings, "1", strings, hooks), "value");
@@ -890,10 +908,14 @@ test("contracted packed arrays stay packed across writes/pop/shrink, optional fi
   );
   operations.createDataProperty(list, "0", 1, hooks);
   enrollObjectPropertyContract(list, arraySchema, realm);
-  assert.ok(list.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    list.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   operations.setProperty(list, "1", 2, { object: list, value: list }, hooks);
   operations.setProperty(list, "2", 3, { object: list, value: list }, hooks);
-  assert.ok(list.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    list.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   assert.equal(operations.getOwnProperty(list, "2")?.value, 3);
   assert.throws(
     () =>
@@ -914,7 +936,9 @@ test("contracted packed arrays stay packed across writes/pop/shrink, optional fi
     { object: list, value: list },
     hooks,
   );
-  assert.ok(list.internalRareSlots?.internalContractedElements);
+  assert.ok(
+    list.internalRareSlots?.internalColdSlots?.internalContractedElements,
+  );
   assert.equal(operations.getOwnProperty(list, "length")?.value, 2);
 
   // 2. Optional object field accepts explicit undefined.
@@ -1527,8 +1551,10 @@ test("cached class-field contract bundles share transitions across instances and
   freezeReadonlyClassFields(b, fields, realm);
 
   // Transition cache shares the exact same bundled PropertyWriteContract across instances.
-  const contractA = a.internalRareSlots?.internalPropertyContract;
-  const contractB = b.internalRareSlots?.internalPropertyContract;
+  const contractA =
+    a.internalRareSlots?.internalColdSlots?.internalPropertyContract;
+  const contractB =
+    b.internalRareSlots?.internalColdSlots?.internalPropertyContract;
   assert.ok(contractA !== undefined);
   assert.equal(contractA, contractB);
   assert.equal(typeof contractA.beforeSetValue, "function");

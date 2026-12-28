@@ -18,6 +18,7 @@ import {
   getProperty,
   defineOwnProperty,
   type ObjectHooks,
+  type ObjectRegisterEntry,
   type OrdinaryObject,
 } from "./operations.ts";
 import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
@@ -29,10 +30,12 @@ import {
 } from "./errors.ts";
 import type { ProgramRealmCore } from "./program-realm-core.ts";
 import {
+  builtinExecutionContext,
   builtinFunctionMetadata,
   builtinFunction,
   builtinRegisterFunction,
   builtinProperty,
+  createBuiltinWithRegisterEntry,
 } from "./intrinsics.ts";
 import { callObject, isCallableObject } from "./call.ts";
 import {
@@ -85,6 +88,53 @@ export function installPromiseIntrinsics(
     if (result.error !== "none") return typeError();
     return result.value;
   }
+  const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
+    context: builtinExecutionContext(realm),
+    traceName: "",
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: true,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
+      if (target !== undefined && !target.resolved) {
+        target.resolved = true;
+        resolvePromiseDirect<unknown>(
+          target,
+          count > 0 ? first : undefined,
+          protocol,
+          undefined,
+        );
+      }
+      return undefined;
+    },
+  };
+  const rejectRegisterEntry: ObjectRegisterEntry<unknown> = {
+    context: builtinExecutionContext(realm),
+    traceName: "",
+    callerPolicy: "opaque",
+    constructible: false,
+    forwardingTag: 0,
+    keepsCallerScript: true,
+    invokeWide: undefined,
+    scriptInvoke: undefined,
+    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
+      if (target !== undefined && !target.resolved) {
+        target.resolved = true;
+        rejectPromiseDirect<unknown>(
+          target,
+          count > 0 ? first : undefined,
+          protocol,
+        );
+      }
+      return undefined;
+    },
+  };
   const constructor: OrdinaryObject<ScriptPropertyKey, unknown> =
     createConstructorObject<ScriptPropertyKey, unknown>(
       realm.functionPrototype,
@@ -105,15 +155,13 @@ export function installPromiseIntrinsics(
         const record = promiseData(promise);
         if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
         initializePromise<unknown>(record, protocol);
-        let alreadyResolved = false;
-        const resolve = builtinRegisterFunction(
-          realm.functionPrototype,
+        const resolve = createBuiltinWithRegisterEntry(
           realm,
           "",
           1,
           (_receiver, args): unknown => {
-            if (!alreadyResolved) {
-              alreadyResolved = true;
+            if (!record.resolved) {
+              record.resolved = true;
               resolvePromiseDirect<unknown>(
                 record,
                 args[0],
@@ -123,45 +171,28 @@ export function installPromiseIntrinsics(
             }
             return undefined;
           },
-          (_callee, _receiver, _newTarget, count, first): unknown => {
-            if (!alreadyResolved) {
-              alreadyResolved = true;
-              resolvePromiseDirect<unknown>(
-                record,
-                count > 0 ? first : undefined,
-                protocol,
-                undefined,
-              );
-            }
-            return undefined;
-          },
+          resolveRegisterEntry,
           hooks,
         );
-        const reject = builtinRegisterFunction(
-          realm.functionPrototype,
+        const resolveRare = resolve.internalRareSlots;
+        if (resolveRare !== undefined)
+          resolveRare.internalResolveTarget = record;
+        const reject = createBuiltinWithRegisterEntry(
           realm,
           "",
           1,
           (_receiver, args): unknown => {
-            if (!alreadyResolved) {
-              alreadyResolved = true;
+            if (!record.resolved) {
+              record.resolved = true;
               rejectPromiseDirect<unknown>(record, args[0], protocol);
             }
             return undefined;
           },
-          (_callee, _receiver, _newTarget, count, first): unknown => {
-            if (!alreadyResolved) {
-              alreadyResolved = true;
-              rejectPromiseDirect<unknown>(
-                record,
-                count > 0 ? first : undefined,
-                protocol,
-              );
-            }
-            return undefined;
-          },
+          rejectRegisterEntry,
           hooks,
         );
+        const rejectRare = reject.internalRareSlots;
+        if (rejectRare !== undefined) rejectRare.internalResolveTarget = record;
         try {
           callRegisterObjectValue(
             realm,
@@ -172,8 +203,8 @@ export function installPromiseIntrinsics(
             reject,
           );
         } catch (error) {
-          if (!alreadyResolved) {
-            alreadyResolved = true;
+          if (!record.resolved) {
+            record.resolved = true;
             rejectPromiseDirect<unknown>(
               record,
               rejectEngineAbort(realm, error),

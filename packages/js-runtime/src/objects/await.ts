@@ -1,8 +1,12 @@
 import {
   performInternalPromiseThen,
   type PromiseHooks,
+  type PromiseRecord,
 } from "../promises/index.ts";
-import { promiseResolve } from "./promise-capability.ts";
+import {
+  hasDefaultPromiseSpecies,
+  promiseResolve,
+} from "./promise-capability.ts";
 import { viewObjectValue } from "./values.ts";
 import {
   createObject,
@@ -52,11 +56,20 @@ export function awaitScriptValue(
     );
     return;
   }
-  const awaited = viewObjectValue(
-    promiseResolve(constructor, value, realm, hooks),
-    realm.objectPrototype,
-  );
-  const record = awaited === undefined ? undefined : promiseData(awaited);
+  let record: PromiseRecord<unknown> | undefined;
+  if (
+    object !== undefined &&
+    (record = promiseData(object)) !== undefined &&
+    hasDefaultPromiseSpecies(object, realm)
+  ) {
+    // Native Promise with default species — skip promiseResolve & redundant lookups.
+  } else {
+    const awaited = viewObjectValue(
+      promiseResolve(constructor, value, realm, hooks),
+      realm.objectPrototype,
+    );
+    record = awaited === undefined ? undefined : promiseData(awaited);
+  }
   if (record === undefined) throw "AWAIT_PROMISE_RECORD_INVARIANT";
   if (record.asyncId === 0 && record.state !== "pending") {
     const active = agent.activeContext;

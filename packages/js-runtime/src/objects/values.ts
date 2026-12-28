@@ -598,7 +598,8 @@ export function warmGlobalChain(
       if (
         cursor.internalMethods !== undefined ||
         cursor.internalArrayElements !== undefined ||
-        cursor.internalRareSlots?.internalDataAliases !== undefined
+        cursor.internalRareSlots?.internalColdSlots?.internalDataAliases !==
+          undefined
       )
         return false;
       visited.push(cursor);
@@ -2307,7 +2308,8 @@ export function readDynamicObjectProperty(
       object === undefined
         ? undefined
         : (object.internalArrayElements ??
-          object.internalRareSlots?.internalContractedElements);
+          object.internalRareSlots?.internalColdSlots
+            ?.internalContractedElements);
     if (
       elements !== undefined &&
       key >= 0 &&
@@ -2321,12 +2323,13 @@ export function readDynamicObjectProperty(
   if (object !== undefined) {
     const elements =
       object.internalArrayElements ??
-      object.internalRareSlots?.internalContractedElements;
+      object.internalRareSlots?.internalColdSlots?.internalContractedElements;
     if (elements !== undefined && key === "length") return elements.length;
     if (
       object.internalMethods === undefined &&
       elements === undefined &&
-      object.internalRareSlots?.internalDataAliases === undefined
+      object.internalRareSlots?.internalColdSlots?.internalDataAliases ===
+        undefined
     ) {
       if ((object.internalFlags & objectFlagDictionary) === 0) {
         const shape = object.internalShape;

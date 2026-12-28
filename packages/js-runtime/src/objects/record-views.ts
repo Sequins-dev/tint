@@ -357,7 +357,9 @@ function defineField(
       if (write === undefined) return "rejected";
       const rare = object.internalRareSlots;
       const contract =
-        rare === undefined ? undefined : rare.internalPropertyContract;
+        rare === undefined
+          ? undefined
+          : rare.internalColdSlots?.internalPropertyContract;
       if (contract !== undefined) {
         const beforeSetValue = contract.beforeSetValue;
         if (beforeSetValue !== undefined) {
