@@ -219,6 +219,7 @@ export function shadowGeneralNumbers(
     knownNonNumber = new Set<number>(),
     numbers = new Set<number>(),
     nonNumbers = new Set<number>(),
+    propertyLoads = new Set<number>(),
     slotWrapped = new Map<number, boolean>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "general number block invariant";
@@ -228,6 +229,7 @@ export function shadowGeneralNumbers(
     if (knownNonNumber.size > 0) knownNonNumber.clear();
     if (numbers.size > 0) numbers.clear();
     if (nonNumbers.size > 0) nonNumbers.clear();
+    if (propertyLoads.size > 0) propertyLoads.clear();
     if (slotWrapped.size > 0) slotWrapped.clear();
     for (const op of block.instructions) {
       if (op === undefined) throw "general number instruction invariant";
@@ -236,7 +238,9 @@ export function shadowGeneralNumbers(
       if (scalar !== undefined) numbers.add(scalar);
       const other = nonNumberResult(op, fn.slots);
       if (other !== undefined) nonNumbers.add(other);
-      if (op.kind === "load") {
+      if (op.kind === "property-load") {
+        propertyLoads.add(op.id);
+      } else if (op.kind === "load") {
         if (candidates[op.slot] === 1) loads.set(op.id, op.slot);
         if (slotWrapped.get(op.slot) === true) wrapped.set(op.id, true);
       } else if (op.kind === "general-wrap") {
@@ -259,11 +263,13 @@ export function shadowGeneralNumbers(
       } else if (op.kind === "store") {
         const number = wrapped.get(op.value) === true;
         const cheapNonNumber = knownNonNumber.has(op.value);
+        const fromProperty = propertyLoads.has(op.value);
         slotWrapped.set(op.slot, number);
         if (candidates[op.slot] === 1) {
           if (number) wrappedStores[op.slot] = 1;
           costs[op.slot] =
-            (costs[op.slot] ?? 0) + (number || cheapNonNumber ? 1 : 3) * weight;
+            (costs[op.slot] ?? 0) +
+            (number || cheapNonNumber ? 1 : fromProperty ? 5 : 3) * weight;
           const sourceSlot = loads.get(op.value);
           if (sourceSlot !== undefined && sourceSlot !== op.slot)
             copyEdges.push({ from: sourceSlot, to: op.slot, weight });
