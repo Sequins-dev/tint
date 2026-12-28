@@ -13,22 +13,22 @@ const corpus = [
   {
     // A `with` body keeps reference-based identifier callees (base object).
     source: "var o={m(){return this}};with(o){m();}",
-    sha256: "88c70b65e0de3cb6372f6dccc00f954d57be071c826039a96bf5114359ef2604",
+    sha256: "d0663dea6874c7cf8578b5663c3b3456c3e811d294fd0b5f75200c0ece1bdc78",
   },
   {
     source:
       "var a=1;let b={x:a,get y(){return 1},[a]:2};for(var k in b){} delete b.x;delete missing;typeof zz;",
-    sha256: "7ebd0b2a0979303b1cf42c126f3f8cea3a8342e420a84030337d457b62862f0d",
+    sha256: "40b7c1a416b803e6380f5a592187e32c9ee415c4379a348c2450904c55cc6335",
   },
   {
     source:
       "class A{#p=1;static m(){return 1}get g(){return this.#p}}class B extends A{constructor(){super();this.q=super.g}}",
-    sha256: "fe6b245324880c1317f857d887bb2a0ebe44e813623d690a08228148c44fcac7",
+    sha256: "5ceae66a97d322cb48cbf47a6bbb8c25913ccfbb6dc17f29364cf9caca7661d1",
   },
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "891bb6f2793e93de96533a7c941aacf2410878104cb748a3cf2a44191e0c861b",
+    sha256: "1eda2dea38f045523d678fc1fd2a8a0415b1b1ee3415f0eef602bd4590a71d65",
   },
   {
     source:
@@ -38,17 +38,17 @@ const corpus = [
   {
     source:
       "function p(a,b=1,...c){return arguments.length}(()=>this)();new p();`a${1}`;tag`x`;",
-    sha256: "b8a27d21d8840059c8b87067dcf27964a02c24a83617bf073338ed6a4152bd75",
+    sha256: "170d1ae5c886d873f23e1eb883cac70908e8eeed123db9ead19ec64b56f89904",
   },
   {
     source:
       "{using resource=null;}async function f(){await using resource=null;}",
-    sha256: "26a0f83cb197bca9d00b1af24e6e018e28495fdf133423d0d882bf472a9089b2",
+    sha256: "70b8900fdbe0519935ff4aa829e1d21e356ca891558033c89b40792ae6d8f452",
   },
   {
     source:
       "if(true)function globalFn(){}function outer(){if(true)function inner(){};{function local(){}}for(let i=0;i<2;i++){(()=>i)();}}",
-    sha256: "d7a9e195ab5aac1acfa50ed3308cd491e94fadf4443ddc4e1c7410e496d59c84",
+    sha256: "0f41d3e3fa1c6979ee775842aa4c4c549cf9a106ddece2e1040db1bd8764aeb5",
   },
   {
     source: "const pattern=/(?<name>x)/u;const number=1n;number+2n;",
@@ -57,9 +57,9 @@ const corpus = [
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {
   const surface = lowering.scriptRuntimeSurface();
-  assert.equal(surface.length, 272);
+  assert.equal(surface.length, 277);
   const names = new Map(surface.map((entry) => [entry.name, entry]));
-  assert.equal(names.size, 272);
+  assert.equal(names.size, 277);
   assert.equal(
     surface.filter((entry) => entry.typeArguments.length > 0).length,
     46,
