@@ -122,6 +122,7 @@ export function installPromiseIntrinsics(
           const val = count > 0 ? first : undefined;
           if (
             target.firstReaction === undefined &&
+            target.fastDerived === undefined &&
             target.asyncId === 0 &&
             (val === undefined ||
               val === null ||
@@ -414,15 +415,27 @@ export function installPromiseIntrinsics(
           )
             ? onRejected
             : undefined;
+        const fulfilled =
+          onFulfilled !== undefined &&
+          isCallableObject<ScriptPropertyKey, unknown>(
+            viewObjectValue(onFulfilled, realm.objectPrototype),
+          )
+            ? onFulfilled
+            : undefined;
+        if (
+          asyncContext === undefined &&
+          rejected === undefined &&
+          record.fastDerived === undefined &&
+          record.firstReaction === undefined
+        ) {
+          record.fastFulfilled = fulfilled;
+          record.fastDerived = derivedRecord;
+          record.handled = true;
+          return derived;
+        }
         const reaction: PromiseReaction<unknown> = {
           source: record,
-          onFulfilled:
-            onFulfilled !== undefined &&
-            isCallableObject<ScriptPropertyKey, unknown>(
-              viewObjectValue(onFulfilled, realm.objectPrototype),
-            )
-              ? onFulfilled
-              : undefined,
+          onFulfilled: fulfilled,
           derived: derivedRecord,
           cold:
             asyncContext === undefined && rejected === undefined

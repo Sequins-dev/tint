@@ -281,6 +281,16 @@ export function performIntrinsicPromiseThen1(
         derivedRecord,
       );
       const asyncContext = realm.agent.asyncContext;
+      if (
+        asyncContext === undefined &&
+        record.fastDerived === undefined &&
+        record.firstReaction === undefined
+      ) {
+        record.fastFulfilled = onFulfilled;
+        record.fastDerived = derivedRecord;
+        record.handled = true;
+        return derived;
+      }
       const reaction: PromiseReaction<unknown> = {
         source: record,
         onFulfilled,
