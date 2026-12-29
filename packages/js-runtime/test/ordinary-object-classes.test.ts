@@ -21,8 +21,9 @@ test("written field types guard ordinary, static and private storage", () => {
   const cls = objects.createBaseClass("Fields", 0, undefined, [], realm, hooks);
   const contract = objects.primitiveContractBit("number");
   const reject = (error: unknown) =>
-    (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
-    realm.prototypes.get("type");
+    objects.objectPrototype(
+      error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+    ) === realm.prototypes.get("type");
   for (const target of [record, cls]) {
     objects.initializeClassFields(
       target,
@@ -67,7 +68,7 @@ test("base classes have construct-only behavior and standard constructor/prototy
     hooks,
   );
   const c = objects.createBaseClass("C", 2, undefined, [], realm, hooks);
-  assert.equal(c.prototype, realm.functionPrototype);
+  assert.equal(objects.objectPrototype(c), realm.functionPrototype);
   assert.equal(objects.getOwnProperty(c, "name")?.value, "C");
   assert.equal(objects.getOwnProperty(c, "length")?.value, 2);
   const descriptor = objects.getOwnProperty(c, "prototype")!;
@@ -78,13 +79,14 @@ test("base classes have construct-only behavior and standard constructor/prototy
     ScriptPropertyKey,
     unknown
   >;
-  assert.equal(prototype.prototype, realm.objectPrototype);
+  assert.equal(objects.objectPrototype(prototype), realm.objectPrototype);
   assert.equal(objects.getOwnProperty(prototype, "constructor")?.value, c);
   assert.throws(
     () => objects.callObject(c, undefined, [], undefined),
     (error: unknown) =>
-      (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>)
-        .prototype === realm.prototypes.get("type"),
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+      ) === realm.prototypes.get("type"),
   );
 });
 test("class methods are non-enumerable, replaceable and non-constructible", () => {
@@ -139,8 +141,9 @@ test("computed class methods cannot redefine a non-configurable constructor prot
         hooks,
       ),
     (error: unknown) =>
-      (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>)
-        .prototype === realm.prototypes.get("type"),
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+      ) === realm.prototypes.get("type"),
   );
 });
 
@@ -357,13 +360,13 @@ test("derived class identities retain separate constructor and instance prototyp
     parent,
     prototype,
   );
-  assert.equal(derived.prototype, parent);
+  assert.equal(objects.objectPrototype(derived), parent);
   assert.equal(
     derived.internalRareSlots?.internalColdSlots?.internalHomeObject,
     prototype,
   );
   assert.equal(objects.getOwnProperty(derived, "prototype")?.value, prototype);
-  assert.equal(prototype.prototype, parentPrototype);
+  assert.equal(objects.objectPrototype(prototype), parentPrototype);
   assert.equal(
     objects.getOwnProperty(prototype, "constructor")?.value,
     derived,
@@ -373,8 +376,9 @@ test("derived class identities retain separate constructor and instance prototyp
   assert.throws(
     () => objects.callObject(derived, undefined, [], undefined),
     (error: unknown) =>
-      (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>)
-        .prototype === realm.prototypes.get("type"),
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+      ) === realm.prototypes.get("type"),
   );
 });
 
@@ -433,8 +437,9 @@ test("InitializeInstanceElements checks extensibility once before any private me
     hooks,
   );
   const isTypeError = (error: unknown): boolean =>
-    (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
-    realm.prototypes.get("type");
+    objects.objectPrototype(
+      error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+    ) === realm.prototypes.get("type");
   const log: string[] = [];
   let mode: "extensible" | "sealed" | "throw" = "sealed";
   const receiver = objects.createExoticObject<ScriptPropertyKey, unknown>(
@@ -513,8 +518,9 @@ test("private field definition evaluates its initializer before rejecting a non-
         hooks,
       ),
     (error: unknown) =>
-      (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>)
-        .prototype === realm.prototypes.get("type"),
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+      ) === realm.prototypes.get("type"),
   );
   assert.deepEqual(log, ["initializer"]);
   assert.equal(objects.hasPrivateElement(receiver, name), false);
@@ -526,8 +532,9 @@ test("super() binds a non-extensible return-override object before private eleme
     hooks,
   );
   const isTypeError = (error: unknown): boolean =>
-    (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
-    realm.prototypes.get("type");
+    objects.objectPrototype(
+      error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+    ) === realm.prototypes.get("type");
   const field = objects.createPrivateName("#value");
   const method = objects.createPrivateName("#method");
   for (const name of [field, method]) {
@@ -627,11 +634,12 @@ test("createBaseClass publishes constructible script entry when scriptInvoke is 
     undefined,
     scriptInvoke,
   );
-  assert.ok(cls.internalRegisterCall !== undefined);
-  assert.equal(cls.internalRegisterCall.constructible, true);
-  assert.equal(cls.internalRegisterCall.cold.callerPolicy, "opaque");
-  assert.equal(cls.internalRegisterCall.cold.traceName, "FastBase");
-  assert.equal(cls.internalRegisterCall.scriptInvoke, scriptInvoke);
+  const reg = cls.internalRareSlots?.internalRegisterCall;
+  assert.ok(reg !== undefined);
+  assert.equal(reg.constructible, true);
+  assert.equal(reg.cold.callerPolicy, "opaque");
+  assert.equal(reg.cold.traceName, "FastBase");
+  assert.equal(reg.scriptInvoke, scriptInvoke);
 });
 
 test("private field slotHint fast path handles monomorphic and shifted layouts", () => {
@@ -640,8 +648,9 @@ test("private field slotHint fast path handles monomorphic and shifted layouts",
     hooks,
   );
   const isTypeError = (error: unknown) =>
-    (error as objects.OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
-    realm.prototypes.get("type");
+    objects.objectPrototype(
+      error as objects.OrdinaryObject<ScriptPropertyKey, unknown>,
+    ) === realm.prototypes.get("type");
   const a = objects.createPrivateName("#a");
   const b = objects.createPrivateName("#b");
   const c = objects.createPrivateName("#c");

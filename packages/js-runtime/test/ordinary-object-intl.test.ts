@@ -21,7 +21,7 @@ test("Intl owns a tagged namespace and a non-constructor supportedValuesOf metho
     objects.ScriptPropertyKey,
     unknown
   >;
-  assert.equal(namespace.prototype, realm.objectPrototype);
+  assert.equal(objects.objectPrototype(namespace), realm.objectPrototype);
   assert.equal(namespace.internalRareSlots?.internalCall, undefined);
   assert.equal(namespace.internalRareSlots?.internalConstruct, undefined);
   const method = objects.getOwnProperty(namespace, "supportedValuesOf")!

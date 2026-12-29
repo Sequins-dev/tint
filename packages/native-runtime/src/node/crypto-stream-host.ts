@@ -50,6 +50,7 @@ import {
   isCallableObject,
   programRealmCore,
   projectArrayBufferViewRange,
+  objectPrototype,
   typedArrayElementWidth,
   viewObjectValue,
   type OrdinaryObject,
@@ -559,7 +560,8 @@ function describeReceivedValue(core: ProgramRealmCore, value: unknown): string {
       if (typeof ctorName === "string" && ctorName.length > 0)
         return "an instance of " + ctorName;
     }
-    if (view.prototype === null) return "[Object: null prototype]";
+    if (objectPrototype<ScriptPropertyKey, unknown>(view) === undefined)
+      return "[Object: null prototype]";
     return "{}";
   }
   return "an instance of Object";

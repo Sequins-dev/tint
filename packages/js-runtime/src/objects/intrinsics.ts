@@ -183,7 +183,8 @@ export function builtinRegisterFunction(
     return fn;
   }
   const fn = builtinFunction(prototype, name, length, implementation, hooks);
-  fn.internalRegisterCall = registerCall;
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall =
+    registerCall;
   return fn;
 }
 

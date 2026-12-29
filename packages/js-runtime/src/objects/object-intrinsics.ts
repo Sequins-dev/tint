@@ -23,6 +23,7 @@ import {
   storedValue,
   objectFlagContractView,
   objectFlagDictionary,
+  objectPrototype,
   propertyAccessor,
   propertyEnumerable,
   type OrdinaryObject,
@@ -92,7 +93,7 @@ function isDescriptorProtoClean(realm: ErrorRealm): boolean {
       getOwnProperty<ScriptPropertyKey, unknown>(cursor, "set") !== undefined
     )
       return false;
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   cachedDescriptorRealm = realm;
   cachedDescriptorProtoEpoch = epoch;
@@ -112,7 +113,8 @@ function readDescriptorUpdate(
   const rareProps = rare?.properties;
   if (
     recordAccess !== undefined &&
-    source.prototype === realm.objectPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(source) ===
+      realm.objectPrototype &&
     source.internalShape === undefined &&
     (rareProps === undefined || rareProps.size === 0) &&
     isDescriptorProtoClean(realm)
@@ -181,7 +183,8 @@ function readDescriptorUpdate(
     methods === undefined &&
     source.internalArrayElements === undefined &&
     (source.internalFlags & objectFlagDictionary) === 0 &&
-    source.prototype === realm.objectPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(source) ===
+      realm.objectPrototype &&
     source.internalRareSlots?.internalColdSlots?.internalDataAliases ===
       undefined &&
     isDescriptorProtoClean(realm)

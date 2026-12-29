@@ -505,7 +505,9 @@ function activationEntry(
   witness: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): ObjectRegisterEntry<unknown> | undefined {
   const callee = viewObjectValue(activationCallee(record), witness);
-  return callee === undefined ? undefined : callee.internalRegisterCall;
+  return callee === undefined
+    ? undefined
+    : callee.internalRareSlots?.internalRegisterCall;
 }
 /** The identity the current entry exposes to caller reflection: a visible
  * callee, or undefined for strict callees and barriers. */

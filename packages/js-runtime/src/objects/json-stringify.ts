@@ -28,6 +28,7 @@ import {
   propertyEnumerable,
   propertyAccessor,
   objectFlagDictionary,
+  objectPrototype,
   type OrdinaryObject,
   type OrdinaryPropertyShape,
   type ObjectHooks,
@@ -255,7 +256,7 @@ function prototypeChainHasToJSON(start: ScriptObject | undefined): boolean {
       getOwnProperty<ScriptPropertyKey, unknown>(cursor, "toJSON") !== undefined
     )
       return true;
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   return false;
 }
@@ -294,7 +295,11 @@ function objectSkipsToJSON(
     object.internalArrayElements !== undefined ||
     rare?.internalColdSlots?.internalContractedElements !== undefined
   ) {
-    if (!arrayProtoClean || object.prototype !== realm.arrayPrototype)
+    if (
+      !arrayProtoClean ||
+      objectPrototype<ScriptPropertyKey, unknown>(object) !==
+        realm.arrayPrototype
+    )
       return false;
     const props = rare?.properties;
     return props === undefined || !props.has("toJSON");
@@ -302,7 +307,11 @@ function objectSkipsToJSON(
   const methods = object.internalRareSlots?.internalMethods;
   if (methods !== undefined) {
     if (methods.recordViewNoToJSON === true) {
-      if (!objectProtoClean || object.prototype !== realm.objectPrototype)
+      if (
+        !objectProtoClean ||
+        objectPrototype<ScriptPropertyKey, unknown>(object) !==
+          realm.objectPrototype
+      )
         return false;
       const shape = object.internalShape;
       if (shape !== undefined && shapeHasToJSON(shape)) return false;
@@ -310,7 +319,11 @@ function objectSkipsToJSON(
       return props === undefined || !props.has("toJSON");
     }
     if (methods.nativeListAccess !== undefined) {
-      if (!arrayProtoClean || object.prototype !== realm.arrayPrototype)
+      if (
+        !arrayProtoClean ||
+        objectPrototype<ScriptPropertyKey, unknown>(object) !==
+          realm.arrayPrototype
+      )
         return false;
       const shape = object.internalShape;
       if (shape !== undefined && shapeHasToJSON(shape)) return false;
@@ -319,7 +332,11 @@ function objectSkipsToJSON(
     }
     return false;
   }
-  if (!objectProtoClean || object.prototype !== realm.objectPrototype)
+  if (
+    !objectProtoClean ||
+    objectPrototype<ScriptPropertyKey, unknown>(object) !==
+      realm.objectPrototype
+  )
     return false;
   if ((object.internalFlags & objectFlagDictionary) === 0) {
     const shape = object.internalShape;
@@ -730,7 +747,8 @@ function skipsToJSONFast(s: StringifyState, object: ScriptObject): boolean {
     object.internalRareSlots?.internalMethods === undefined &&
     object.internalArrayElements === undefined &&
     object.internalRareSlots === undefined &&
-    object.prototype === s.realm.objectPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      s.realm.objectPrototype &&
     (object.internalFlags & objectFlagDictionary) === 0
   ) {
     const shape = object.internalShape;
@@ -869,7 +887,8 @@ function serializeArray(
   if (
     !s.hasReplacer &&
     packed !== undefined &&
-    object.prototype === realm.arrayPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.arrayPrototype &&
     s.arrayProtoClean &&
     propertyEpoch.propertyEpochTick === s.initialEpoch &&
     arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
@@ -928,7 +947,8 @@ function serializeArray(
   if (
     !s.hasReplacer &&
     nativeList !== undefined &&
-    object.prototype === realm.arrayPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.arrayPrototype &&
     s.arrayProtoClean &&
     propertyEpoch.propertyEpochTick === s.initialEpoch
   ) {
@@ -971,7 +991,8 @@ function serializeArray(
     !s.hasReplacer &&
     packed === undefined &&
     props !== undefined &&
-    object.prototype === realm.arrayPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.arrayPrototype &&
     s.arrayProtoClean &&
     propertyEpoch.propertyEpochTick === s.initialEpoch
   ) {
@@ -1441,13 +1462,16 @@ export function stringifyJSON(
       array.internalRareSlots?.internalColdSlots?.internalContractedElements;
     const packedReplacer =
       rawPacked !== undefined &&
-      array.prototype === realm.arrayPrototype &&
+      objectPrototype<ScriptPropertyKey, unknown>(array) ===
+        realm.arrayPrototype &&
       arrayElementCount<ScriptPropertyKey, unknown>(rawPacked) ===
         rawPacked.length
         ? rawPacked
         : undefined;
     const nativeListReplacer =
-      packedReplacer === undefined && array.prototype === realm.arrayPrototype
+      packedReplacer === undefined &&
+      objectPrototype<ScriptPropertyKey, unknown>(array) ===
+        realm.arrayPrototype
         ? array.internalRareSlots?.internalMethods?.nativeListAccess
         : undefined;
     const length =

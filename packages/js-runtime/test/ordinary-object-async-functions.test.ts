@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const object = await import("../src/objects/index.ts");
 test("source async functions are non-constructible and retain intrinsic prototype", () => {
   const hooks: ObjectHooks<unknown> = {
@@ -28,7 +29,7 @@ test("source async functions are non-constructible and retain intrinsic prototyp
     2,
   );
   assert.equal(calls, 0);
-  assert.equal(fn.prototype, realm.asyncFunctionPrototype);
+  assert.equal(objectPrototype(fn), realm.asyncFunctionPrototype);
   assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
   assert.equal(object.getOwnProperty(fn, "prototype"), undefined);
   assert.equal(object.getOwnProperty(fn, "name")?.value, "f");
@@ -60,7 +61,7 @@ test("suspending async functions keep initialization lazy and non-constructible"
     1,
   );
   assert.equal(initialized, false);
-  assert.ok(fn.prototype === realm.asyncFunctionPrototype);
+  assert.ok(objectPrototype(fn) === realm.asyncFunctionPrototype);
   assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
   assert.deepEqual(
     object.ownKeys(fn, () => -1),
@@ -103,7 +104,7 @@ test("async dispatch returns a delegated promise without adopting it", () => {
   assert.equal(callee, fn);
   assert.equal(calls, 1);
   assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
-  assert.equal(fn.prototype, realm.asyncFunctionPrototype);
+  assert.equal(objectPrototype(fn), realm.asyncFunctionPrototype);
 });
 test("async dispatch rejects delegate throws and settles profile results", () => {
   assert.equal(typeof object.createSourceAsyncDispatchFunction, "function");

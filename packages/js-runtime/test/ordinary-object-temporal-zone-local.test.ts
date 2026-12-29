@@ -37,8 +37,10 @@ function range(run: () => unknown) {
     (error) =>
       typeof error === "object" &&
       error !== null &&
-      "prototype" in error &&
-      error.prototype === realm.prototypes.get("range"),
+      "internalFlags" in error &&
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>,
+      ) === realm.prototypes.get("range"),
   );
 }
 

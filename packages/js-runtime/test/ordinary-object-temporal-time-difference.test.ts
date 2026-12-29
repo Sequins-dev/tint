@@ -5,7 +5,12 @@ import {
   balanceTemporalTimeDifference,
 } from "../src/objects/temporal-time-difference.ts";
 import { bigIntInteger, createBigIntLiteral } from "../src/objects/bigints.ts";
-import { createObject, type ObjectHooks } from "../src/objects/operations.ts";
+import {
+  createObject,
+  objectPrototype,
+  type ObjectHooks,
+  type OrdinaryObject,
+} from "../src/objects/operations.ts";
 import { createErrorRealm } from "../src/objects/errors.ts";
 import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
 const hooks: ObjectHooks<unknown> = {
@@ -38,8 +43,9 @@ test("difference settings distinguish clock-only and calendar-capable consumers"
     (error: unknown): boolean =>
       error !== null &&
       typeof error === "object" &&
-      "prototype" in error &&
-      error.prototype === realm.prototypes.get("range"),
+      "internalFlags" in error &&
+      objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+        realm.prototypes.get("range"),
   );
 });
 test("validated clock settings balance exact fields and signed rounding independently", () => {

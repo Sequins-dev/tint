@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import { emptyUpdate } from "@tint/js-runtime/descriptors";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 function setup() {
@@ -111,7 +112,7 @@ test("Collator constructor, prototype, accessor and bound function descriptors",
   assert.equal(f.get(ctor, "length"), 0);
   assert.equal(f.get(ctor, "name"), "Collator");
   assert.equal(o.getOwnProperty(ctor, "prototype")?.writable, false);
-  assert.equal(instance.prototype, prototype);
+  assert.equal(objectPrototype(instance), prototype);
   assert.equal((instance.internalFlags & 1) !== 0, true);
   assert.equal(
     f.get(prototype, o.wellKnownSymbol(f.realm.symbolRegistry, "toStringTag")),
@@ -133,8 +134,9 @@ test("Collator constructor, prototype, accessor and bound function descriptors",
   assert.throws(
     () => f.call(descriptor?.get, prototype),
     (error) =>
-      o.viewObjectValue(error, f.global)?.prototype ===
-      f.realm.prototypes.get("type"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        o.viewObjectValue(error, f.global),
+      ) === f.realm.prototypes.get("type"),
   );
   const inherited = o.createObject(instance);
   assert.throws(() => f.get(inherited, "compare"));

@@ -23,6 +23,7 @@ import {
   getOwnProperty,
   noteObservedObjectMutation,
   objectFlagContractObserved,
+  objectPrototype,
   objectFlagDictionary,
   objectFlagExtensible,
   objectFlagsPackedArray0,
@@ -58,11 +59,11 @@ function hasCleanArrayPushPrototypes(realm: ErrorRealm): boolean {
     inherited.queueCount !== 0
   )
     return false;
-  const objectPrototype = arrayPrototype.prototype;
+  const objProto = objectPrototype<ScriptPropertyKey, unknown>(arrayPrototype);
   if (
-    objectPrototype === undefined ||
-    objectPrototype !== realm.objectPrototype ||
-    (objectPrototype.internalFlags & objectFlagDictionary) !== 0
+    objProto === undefined ||
+    objProto !== realm.objectPrototype ||
+    (objProto.internalFlags & objectFlagDictionary) !== 0
   )
     return false;
   realm.cleanArrayPushEpoch = epoch;
@@ -110,7 +111,6 @@ function createPackedArrayObject(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     elements,
     realm.arrayRareSlots,
@@ -305,7 +305,7 @@ export function appendPackedElement(
   } else if (!allowPreallocated || count >= elements.length) {
     return false;
   }
-  const arrayPrototype = object.prototype;
+  const arrayPrototype = objectPrototype<ScriptPropertyKey, unknown>(object);
   if (arrayPrototype === undefined || arrayPrototype !== realm.arrayPrototype)
     return false;
   if (!hasCleanArrayPushPrototypes(realm)) return false;
@@ -528,7 +528,8 @@ export function unshiftPackedElements(
   const newLength = count + add;
   if (newLength > maximumCapacity) return -1;
   if (
-    object.prototype !== realm.arrayPrototype ||
+    objectPrototype<ScriptPropertyKey, unknown>(object) !==
+      realm.arrayPrototype ||
     !hasCleanArrayPushPrototypes(realm)
   )
     return -1;
@@ -849,7 +850,7 @@ export function scriptArrayPush(
     !elements.lengthWritable
   )
     return -1;
-  const arrayPrototype = object.prototype;
+  const arrayPrototype = objectPrototype<ScriptPropertyKey, unknown>(object);
   if (arrayPrototype === undefined || arrayPrototype !== realm.arrayPrototype)
     return -1;
   if (
@@ -1030,7 +1031,8 @@ export function fillPackedArray(
   const elements = object.internalArrayElements;
   if (
     elements === undefined ||
-    object.prototype !== realm.arrayPrototype ||
+    objectPrototype<ScriptPropertyKey, unknown>(object) !==
+      realm.arrayPrototype ||
     end > maximumCapacity ||
     end > elements.length ||
     !hasCleanArrayPushPrototypes(realm)

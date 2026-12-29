@@ -1,3 +1,4 @@
+import { objectPrototype } from "../src/objects/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -84,8 +85,9 @@ for (const name of names) {
         () =>
           method.internalRareSlots!.internalCall!(receiver, [poison, poison]),
         (error: unknown) =>
-          objects.viewObjectValue(error, f.root)?.prototype ===
-          f.realm.prototypes.get("type"),
+          ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+            objects.viewObjectValue(error, f.root),
+          ) === f.realm.prototypes.get("type"),
       );
   });
 

@@ -166,12 +166,12 @@ test("missing and ambiguous imports return SyntaxErrors before committing any bi
     assert.equal(result.ok, false);
     if (result.ok) assert.fail("link should reject");
     assert.equal(
-      (
+      objects.objectPrototype(
         result.error as objects.OrdinaryObject<
           objects.ScriptPropertyKey,
           unknown
-        >
-      ).prototype,
+        >,
+      ),
       realm.prototypes.get("syntax"),
     );
     const errorObj = result.error as objects.OrdinaryObject<
@@ -304,8 +304,12 @@ test("link SyntaxErrors use the active caller realm rather than the imported mod
   assert.equal(result.ok, false);
   if (result.ok) assert.fail("link should reject");
   assert.equal(
-    (result.error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>)
-      .prototype,
+    objects.objectPrototype(
+      result.error as objects.OrdinaryObject<
+        objects.ScriptPropertyKey,
+        unknown
+      >,
+    ),
     other.prototypes.get("syntax"),
   );
 });

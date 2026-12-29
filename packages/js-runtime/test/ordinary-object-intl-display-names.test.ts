@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -55,7 +56,7 @@ function setup() {
       [],
     ) as Obj;
   const isError = (kind: string) => (e: unknown) =>
-    (e as Obj).prototype === realm.prototypes.get(kind);
+    objectPrototype(e as Obj) === realm.prototypes.get(kind);
   return {
     realm,
     hooks,

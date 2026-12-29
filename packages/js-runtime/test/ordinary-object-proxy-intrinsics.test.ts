@@ -53,8 +53,9 @@ test("Proxy revocation errors use the active realm, not the creation realm", asy
         ),
       ),
     (error: unknown) =>
-      (error as object.OrdinaryObject<object.ScriptPropertyKey, unknown>)
-        .prototype === second.prototypes.get("type"),
+      object.objectPrototype(
+        error as object.OrdinaryObject<object.ScriptPropertyKey, unknown>,
+      ) === second.prototypes.get("type"),
   );
   assert.equal(first.agent.activeContext, undefined);
 });

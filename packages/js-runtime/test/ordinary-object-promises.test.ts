@@ -136,10 +136,16 @@ test("AggregateError has its own prototype and binary constructor", () => {
     constructor,
   );
   assert.equal(object.getOwnProperty(constructor, "length")?.value, 2);
-  assert.equal(constructor.prototype, realm.constructors.get("error"));
+  assert.equal(
+    object.objectPrototype(constructor),
+    realm.constructors.get("error"),
+  );
   const prototype = realm.prototypes.get("aggregate");
   assert.ok(prototype);
-  assert.equal(prototype.prototype, realm.prototypes.get("error"));
+  assert.equal(
+    object.objectPrototype(prototype),
+    realm.prototypes.get("error"),
+  );
   assert.equal(
     object.getOwnProperty(prototype, "name")?.value,
     "AggregateError",

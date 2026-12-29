@@ -179,12 +179,16 @@ function pruneTracedModule(
           const realmRecord = recordId(op.realmRecord),
             agentRecord = recordId(op.agentRecord),
             objectRecord = recordId(op.objectRecord),
+            originalRare = op.rareRecord,
+            rareRecord =
+              originalRare === undefined ? undefined : recordId(originalRare),
             entryRecord = recordId(op.entryRecord),
             contextRecord = recordId(op.contextRecord);
           if (
             realmRecord !== op.realmRecord ||
             agentRecord !== op.agentRecord ||
             objectRecord !== op.objectRecord ||
+            rareRecord !== originalRare ||
             entryRecord !== op.entryRecord ||
             contextRecord !== op.contextRecord
           )
@@ -193,6 +197,7 @@ function pruneTracedModule(
               realmRecord,
               agentRecord,
               objectRecord,
+              ...(rareRecord !== undefined ? { rareRecord } : {}),
               entryRecord,
               contextRecord,
             };

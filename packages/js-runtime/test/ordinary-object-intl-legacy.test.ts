@@ -6,7 +6,11 @@ import type {
 } from "../src/objects/index.ts";
 import assert from "node:assert/strict";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
-import { ensureExoticSlots, exoticSlots } from "../src/objects/operations.ts";
+import {
+  objectPrototype,
+  ensureExoticSlots,
+  exoticSlots,
+} from "../src/objects/operations.ts";
 
 const hostViews = bindHostRecordViews();
 
@@ -68,8 +72,9 @@ function typeError(
   assert.throws(
     f,
     (error) =>
-      objects.viewObjectValue(error, context.realm.objectPrototype)
-        ?.prototype === context.realm.prototypes.get("type"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, context.realm.objectPrototype),
+      ) === context.realm.prototypes.get("type"),
   );
 }
 

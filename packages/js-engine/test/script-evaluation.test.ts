@@ -16,6 +16,7 @@ import type {
   ScriptEvaluationHost,
 } from "../src/script-evaluation.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 const runtime = await import("@tint/js-runtime/objects");
 const { createGlobalEnvironment } =
   await import("@tint/js-runtime/environments/global");
@@ -155,7 +156,9 @@ for (const source of ["var", "let a;let a;", "return 1;", "\ud800"])
       const f = fixture();
       const error = caught(() => f.evaluate(source));
       assert.equal(
-        runtime.viewObjectValue(error, f.object)?.prototype,
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          runtime.viewObjectValue(error, f.object),
+        ),
         f.realm.prototypes.get("syntax"),
       );
       assert.equal(f.realm.unsupported, false);
@@ -304,7 +307,9 @@ test("separate evaluators use their own realms and source strictness", () => {
   assert.equal(b.frames[0]?.$argument1.realm, b.realm);
   const error = caught(() => b.evaluate('"use strict";with({}){}'));
   assert.equal(
-    runtime.viewObjectValue(error, b.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(error, b.object),
+    ),
     b.realm.prototypes.get("syntax"),
   );
   assert.equal(a.realm.unsupported, false);
@@ -456,7 +461,9 @@ test("indirect eval grammar errors belong to its realm without compilation", () 
       ),
     );
     assert.equal(
-      runtime.viewObjectValue(error, b.object)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(error, b.object),
+      ),
       b.realm.prototypes.get("syntax"),
     );
     assert.equal(a.realm.unsupported, false);
@@ -744,7 +751,9 @@ test("direct eval flags control strict declarations and new.target parsing", () 
   const f = directFixture();
   const error = caught(() => f.direct("new.target", 0, {}));
   assert.equal(
-    runtime.viewObjectValue(error, f.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(error, f.object),
+    ),
     f.realm.prototypes.get("syntax"),
   );
   assert.equal(f.modules.length, 0);
@@ -774,7 +783,9 @@ test("direct eval syntax and binding errors belong to its owning realm", () => {
     const f = directFixture(),
       error = caught(() => f.direct(source, flags, {}));
     assert.equal(
-      runtime.viewObjectValue(error, f.object)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(error, f.object),
+      ),
       f.realm.prototypes.get("syntax"),
       source,
     );
@@ -896,11 +907,15 @@ test("direct eval services isolate realms and sticky state", () => {
     b = directFixture();
   const error = caught(() => b.direct("return 1", 2, {}));
   assert.equal(
-    runtime.viewObjectValue(error, b.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(error, b.object),
+    ),
     b.realm.prototypes.get("syntax"),
   );
   assert.notEqual(
-    runtime.viewObjectValue(error, b.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(error, b.object),
+    ),
     a.realm.prototypes.get("syntax"),
   );
   assertUnsupported(() => b.direct("0 + 1", 16, {}));
@@ -933,7 +948,9 @@ test("direct eval applies method and field early errors in its own realm", () =>
     const f = directFixture();
     const error = caught(() => f.direct(source, flags, {}));
     assert.equal(
-      runtime.viewObjectValue(error, f.object)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(error, f.object),
+      ),
       f.realm.prototypes.get("syntax"),
     );
     assert.equal(f.realm.unsupported, false);
@@ -1054,7 +1071,9 @@ for (const [label, source, kind, prepare] of [
       prepare(f);
       const error = caught(() => f.evaluate(source));
       assert.equal(
-        runtime.viewObjectValue(error, f.object)?.prototype,
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          runtime.viewObjectValue(error, f.object),
+        ),
         f.realm.prototypes.get(kind),
       );
       assert.equal(f.realm.unsupported, false);
@@ -1077,7 +1096,9 @@ test("Script early errors take precedence over declaration admission", () => {
   runtime.preventExtensions(f.object);
   const error = caught(() => f.evaluate("var fresh; let a; let a;"));
   assert.equal(
-    runtime.viewObjectValue(error, f.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(error, f.object),
+    ),
     f.realm.prototypes.get("syntax"),
   );
   assert.equal(f.modules.length, 0);
@@ -1096,7 +1117,7 @@ function regExpFixture(kind: "script" | "indirect-eval" = "script") {
 function regExpParts(f: ReturnType<typeof fixture>, value: unknown) {
   const object = runtime.viewObjectValue(value, f.object);
   assert.ok(object);
-  assert.equal(object.prototype, f.realm.regexpPrototype);
+  assert.equal(objectPrototype(object), f.realm.regexpPrototype);
   const read = (key: string): unknown =>
     runtime.getProperty(object, key, value, f.hooks);
   return { object, source: read("source"), flags: read("flags") };
@@ -1137,7 +1158,9 @@ test("invalid RegExp literals remain early SyntaxErrors without compilation", ()
   for (const source of ["/(/", "/a/gg", "/\\u{110000}/u"]) {
     const error = caught(() => f.direct(source, 2, {}));
     assert.equal(
-      runtime.viewObjectValue(error, f.object)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(error, f.object),
+      ),
       f.realm.prototypes.get("syntax"),
     );
   }
@@ -1223,10 +1246,12 @@ test("identical eval source with the same entry shape reuses its compiled entry 
   assert.equal(f.modules.length, 3);
   for (let attempt = 0; attempt < 2; attempt++)
     assert.equal(
-      runtime.viewObjectValue(
-        caught(() => direct("new.target", 0, first)),
-        f.object,
-      )?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(
+          caught(() => direct("new.target", 0, first)),
+          f.object,
+        ),
+      ),
       f.realm.prototypes.get("syntax"),
     );
   assert.equal(f.modules.length, 3);
@@ -1528,7 +1553,9 @@ test("createPreparedScriptRunner compiles once and reuses across contexts while 
     runner.run(second.value, { realm: a.realm, global: a.global }, policyA),
   );
   assert.equal(
-    runtime.viewObjectValue(dup, a.object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      runtime.viewObjectValue(dup, a.object),
+    ),
     a.realm.prototypes.get("syntax"),
   );
   assert.equal(a.frames.length, 2);
@@ -1826,7 +1853,9 @@ test("createScriptDynamicFunctionCompiler compiles lazily, validates eagerly, an
   ] as const) {
     const err = caught(() => compiler("normal", params, body, fnTarget));
     assert.equal(
-      runtime.viewObjectValue(err, f.object)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        runtime.viewObjectValue(err, f.object),
+      ),
       f.realm.prototypes.get("syntax"),
     );
   }
@@ -1869,7 +1898,7 @@ test("createScriptDynamicFunctionCompiler compiles lazily, validates eagerly, an
   ] as const) {
     const ctor = runtime.getOwnProperty(expectedProto, "constructor")!.value;
     const created = compiler(kind, ["x"], "return x", ctor);
-    assert.equal(created.prototype, expectedProto);
+    assert.equal(objectPrototype(created), expectedProto);
   }
   assert.equal(f.realm.unsupported, false);
 });
@@ -1947,7 +1976,7 @@ test("createNodeVm installs dynamicFunctionCompiler on main realm and honors cod
   });
   const thrownObj = runtime.viewObjectValue(thrown, f.object);
   assert.ok(thrownObj !== undefined);
-  assert.equal(thrownObj.prototype, ctxEvalErrorProto);
+  assert.equal(objectPrototype(thrownObj), ctxEvalErrorProto);
   assert.equal(
     runtime.getProperty(thrownObj, "message", thrownObj, f.hooks),
     "Code generation from strings disallowed for this context",

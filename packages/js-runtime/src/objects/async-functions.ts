@@ -23,6 +23,7 @@ import {
 import {
   createCallableObject,
   createShapedPromiseObject,
+  ensureRareSlots,
   promiseData,
   type OrdinaryObject,
   type ObjectHooks,
@@ -123,7 +124,7 @@ export function createSourceAsyncFunction(
     createSourceExecutionContext(realm),
   );
   const entryContext = functionExecutionContext(realm);
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: entryContext,
     scriptInvoke: undefined,
     constructible: false,
@@ -264,7 +265,7 @@ export function createRegisterSourceAsyncFunction(
         invokeScript(self, receiver, undefined, args),
       createSourceExecutionContext(realm),
     );
-    fn.internalRegisterCall = {
+    ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
       context: entryContext,
       scriptInvoke: invokeScript,
       constructible: false,
@@ -373,7 +374,7 @@ export function createRegisterSourceAsyncFunction(
       invokeReg(receiver, args.length, args[0], args[1]),
     createSourceExecutionContext(realm),
   );
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: entryContext,
     scriptInvoke,
     constructible: false,
@@ -987,7 +988,7 @@ function createAsyncFunction(
   );
   const entryContext = functionExecutionContext(realm);
   const agent = realm.agent;
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: entryContext,
     scriptInvoke: undefined,
     constructible: false,

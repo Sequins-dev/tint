@@ -39,13 +39,7 @@ export function createIteratorResult(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   const shape = realm.iteratorResultShape;
   if (shape !== undefined) {
-    return allocOrdinaryObject2(
-      shape,
-      realm.objectPrototype,
-      realm.iteratorResultFlags,
-      value,
-      done,
-    );
+    return allocOrdinaryObject2(shape, realm.iteratorResultFlags, value, done);
   }
   const result = createSizedObject(realm.objectPrototype, 2);
   if (

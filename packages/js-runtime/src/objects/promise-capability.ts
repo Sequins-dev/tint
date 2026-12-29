@@ -12,6 +12,7 @@ import {
   setPromiseData,
   getOwnProperty,
   objectFlagDictionary,
+  objectPrototype,
   type OrdinaryObject,
   type ObjectHooks,
   getProperty,
@@ -120,7 +121,8 @@ export function hasDefaultPromiseSpecies(
   )
     return true;
   if (
-    promise.prototype !== realm.promisePrototype ||
+    objectPrototype<ScriptPropertyKey, unknown>(promise) !==
+      realm.promisePrototype ||
     (promise.internalFlags & objectFlagDictionary) !== 0
   )
     return false;

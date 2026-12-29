@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -52,7 +53,7 @@ function setup() {
   const type = (run: () => unknown, kind: string) =>
     assert.throws(
       run,
-      (e) => (e as Obj).prototype === realm.prototypes.get(kind),
+      (e) => objectPrototype(e as Obj) === realm.prototypes.get(kind),
     );
   return {
     root,

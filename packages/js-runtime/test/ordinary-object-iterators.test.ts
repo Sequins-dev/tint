@@ -14,9 +14,12 @@ test("iterator intrinsic prototypes share identity behavior and array values ide
   );
   const realm = objects.createErrorRealm(root, hooks);
   assert.ok(realm.iteratorPrototype);
-  assert.equal(realm.arrayIteratorPrototype.prototype, realm.iteratorPrototype);
   assert.equal(
-    realm.stringIteratorPrototype.prototype,
+    objects.objectPrototype(realm.arrayIteratorPrototype),
+    realm.iteratorPrototype,
+  );
+  assert.equal(
+    objects.objectPrototype(realm.stringIteratorPrototype),
     realm.iteratorPrototype,
   );
   const key = objects.wellKnownSymbol(realm.symbolRegistry, "iterator");

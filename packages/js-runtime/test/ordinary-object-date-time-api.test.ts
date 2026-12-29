@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -51,7 +52,7 @@ function setup() {
   const type = (run: () => unknown, kind: string) =>
     assert.throws(
       run,
-      (e) => (e as Obj).prototype === realm.prototypes.get(kind),
+      (e) => objectPrototype(e as Obj) === realm.prototypes.get(kind),
     );
   return {
     root,
@@ -124,8 +125,11 @@ test("parts and resolved options are fresh records from the method realm", () =>
       }),
     );
   const parts = r.call("formatToParts", f, [Date.UTC(2019, 0, 3)]) as Obj;
-  assert.equal(parts.prototype, r.realm.arrayPrototype);
-  assert.equal((r.get(parts, "0") as Obj).prototype, r.realm.objectPrototype);
+  assert.equal(objectPrototype(parts), r.realm.arrayPrototype);
+  assert.equal(
+    objectPrototype(r.get(parts, "0") as Obj),
+    r.realm.objectPrototype,
+  );
   assert.equal(
     records(r, parts)
       .map((x) => x.value)
@@ -134,7 +138,7 @@ test("parts and resolved options are fresh records from the method realm", () =>
   );
   assert.notEqual(parts, r.call("formatToParts", f, [Date.UTC(2019, 0, 3)]));
   const options = r.call("resolvedOptions", f) as Obj;
-  assert.equal(options.prototype, r.realm.objectPrototype);
+  assert.equal(objectPrototype(options), r.realm.objectPrototype);
   assert.equal(r.get(options, "timeZone"), "UTC");
   assert.equal(r.get(options, "calendar"), "gregory");
   assert.equal(r.get(options, "hourCycle"), undefined);
@@ -456,7 +460,7 @@ test("newTarget prototype is selected before locale list access", () => {
     [locales],
     target,
   ) as Obj;
-  assert.equal(result.prototype, prototype);
+  assert.equal(objectPrototype(result), prototype);
   assert.deepEqual(seen, ["prototype", "locales"]);
 });
 test("part records create own data properties without invoking inherited setters", () => {

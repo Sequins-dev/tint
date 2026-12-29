@@ -37,6 +37,7 @@ import {
   createShapedSourceFunction,
   createShapedSharedSourceFunction,
   createSharedCallableRareSlots,
+  setRegisterCall,
   createSizedSourceFunction,
   ensureColdSlots,
   ensureExoticSlots,
@@ -293,7 +294,7 @@ const sharedNativeTailInvoke = (
   receiver: unknown,
   args: readonly unknown[],
 ): ObjectCallDispatch<ScriptPropertyKey, unknown> => {
-  const reg = target.internalRegisterCall;
+  const reg = target.internalRareSlots?.internalRegisterCall;
   const cold = reg?.cold;
   const listInvoke = cold?.listInvoke;
   const listScript = cold?.listScript;
@@ -432,10 +433,15 @@ export function createNativeSourceFunction(
       let sharedRare: OrdinaryRareSlots<ScriptPropertyKey, unknown>;
       if (tailCalls) {
         let cached = realm.cachedTailRareSlots;
-        if (cached === undefined || realm.cachedTailRareSlotsKey !== context) {
+        if (
+          cached === undefined ||
+          cached.internalRegisterCall !== entry ||
+          realm.cachedTailRareSlotsKey !== context
+        ) {
           cached = createSharedCallableRareSlots(
             delegatedListCall,
             context,
+            entry,
             undefined,
             sharedNativeTailInvoke,
           );
@@ -447,9 +453,14 @@ export function createNativeSourceFunction(
         let cached = realm.cachedAnonymousRareSlots;
         if (
           cached === undefined ||
+          cached.internalRegisterCall !== entry ||
           realm.cachedAnonymousRareSlotsKey !== context
         ) {
-          cached = createSharedCallableRareSlots(delegatedListCall, context);
+          cached = createSharedCallableRareSlots(
+            delegatedListCall,
+            context,
+            entry,
+          );
           realm.cachedAnonymousRareSlotsKey = context;
           realm.cachedAnonymousRareSlots = cached;
         }
@@ -457,11 +468,9 @@ export function createNativeSourceFunction(
       }
       return createShapedSharedSourceFunction(
         shape,
-        realm.functionPrototype,
         realm.builtinFunctionFlags,
         length,
         name,
-        entry,
         sharedRare,
       );
     }
@@ -474,7 +483,7 @@ export function createNativeSourceFunction(
       hooks,
     );
     if (home !== undefined) makeMethod<ScriptPropertyKey, unknown>(fn, home);
-    fn.internalRegisterCall = entry;
+    setRegisterCall<ScriptPropertyKey, unknown>(fn, entry);
     return fn;
   }
   if (implementation === undefined) throw "NATIVE_SOURCE_BRIDGE_INVARIANT";
@@ -489,7 +498,7 @@ export function createNativeSourceFunction(
     tailCalls,
     callerPolicy,
   );
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: functionExecutionContext(realm),
     scriptInvoke,
     constructible,
@@ -514,7 +523,7 @@ export function markForwardingConstructor(
   fn: OrdinaryObject<ScriptPropertyKey, unknown>,
   tag: number,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  const entry = fn.internalRegisterCall;
+  const entry = fn.internalRareSlots?.internalRegisterCall;
   if (entry !== undefined) entry.cold.forwardingTag = tag;
   return fn;
 }
@@ -607,7 +616,7 @@ export function createRegisterSourceFunction(
     );
   }
   const entryContext = functionExecutionContext(realm);
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: entryContext,
     scriptInvoke: undefined,
     constructible,
@@ -720,7 +729,7 @@ export function createWideRegisterSourceFunction(
       leaveExecutionName(agent, trace);
     }
   };
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: entryContext,
     scriptInvoke: undefined,
     constructible,
@@ -766,7 +775,7 @@ export function createTypedExportFunction(
       body(undefined, receiver, undefined, args.length, args[0], args[1]),
     realm.executionContext,
   );
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: builtinExecutionContext(realm),
     scriptInvoke: undefined,
     constructible: false,
@@ -808,7 +817,7 @@ export function createWideTypedExportFunction(
       ),
     realm.executionContext,
   );
-  fn.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(fn).internalRegisterCall = {
     context: builtinExecutionContext(realm),
     scriptInvoke: undefined,
     constructible: false,

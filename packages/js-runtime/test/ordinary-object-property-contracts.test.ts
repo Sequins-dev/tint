@@ -6,13 +6,18 @@ import {
   getField,
 } from "@tint/js-runtime/descriptors";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
-import type { ObjectHooks, ProxyState } from "../src/objects/operations.ts";
+import type {
+  ObjectHooks,
+  OrdinaryObject,
+  ProxyState,
+} from "../src/objects/operations.ts";
 import type { ObjectShapeContract } from "../src/objects/property-contracts.ts";
 import type { ClassField } from "../src/objects/classes.ts";
 import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
 
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 
 const operations = await import("../src/objects/operations.ts");
@@ -190,8 +195,9 @@ test("typed shapes conjoin fixed and index rules and reject an accessor at admis
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
   assert.throws(
     () => enrollObjectPropertyContract(existingAccessor, schema, realm),
     isRealmTypeError,
@@ -235,8 +241,9 @@ test("array contracts validate existing packed elements and guard later writes",
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   const schema: ObjectShapeContract = {
     root: 1,
@@ -296,8 +303,9 @@ test("contracted shapes and packed arrays defer dictionary unpacking until mutat
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   const obj = operations.createObject<ScriptPropertyKey, unknown>(
     realm.objectPrototype,
@@ -439,8 +447,9 @@ test("tuple, map and set contracts validate existing entries and guard writes", 
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   // Tuple contract: length, positional types, delete denial, out-of-bounds denial
   const tupleSchema: ObjectShapeContract = {
@@ -555,8 +564,9 @@ test("class-field schema contracts guard literal unions, optional deletes, reado
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   const holder = operations.createObject<ScriptPropertyKey, unknown>(prototype);
   const kindSchema: ObjectShapeContract = {
@@ -772,8 +782,9 @@ test("derived construction defers readonly freeze and re-verifies deferred overr
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   const boolOrUndef: ObjectShapeContract = {
     root: 2,
@@ -889,8 +900,9 @@ test("contracted packed arrays stay packed across writes/pop/shrink, optional fi
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   // 1. Mutable contracted packed array stays packed across push, pop, and length shrink.
   const arraySchema: ObjectShapeContract = {
@@ -1024,8 +1036,9 @@ test("Proxy targets validate without invoking traps and observed objects invalid
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   // 1. Proxy wrapper unwraps to its target without invoking traps; revoked proxy rejects.
   const numbers = createArrayObject<ScriptPropertyKey, unknown>(
@@ -1138,8 +1151,9 @@ test("typed record views accept object contracts and enforce them on JS writes w
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
   const backing: { address: unknown; hmac: boolean } = {
     address: 42,
     hmac: false,
@@ -1258,8 +1272,9 @@ test("Option 3 ContractView preserves identity while enforcing declared-type pro
   );
   const realm = createErrorRealm(prototype, hooks);
   const isRealmTypeError = (error: unknown): boolean =>
-    values.viewObjectValue(error, prototype)?.prototype ===
-    realm.prototypes.get("type");
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      values.viewObjectValue(error, prototype),
+    ) === realm.prototypes.get("type");
   const pointInterfaceSchema: ObjectShapeContract = {
     root: 1,
     types: [
@@ -1426,8 +1441,9 @@ test("ContractView union narrowing allows narrowed member admission while reject
   );
   const realm = createErrorRealm(prototype, hooks);
   const isRealmTypeError = (error: unknown): boolean =>
-    values.viewObjectValue(error, prototype)?.prototype ===
-    realm.prototypes.get("type");
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      values.viewObjectValue(error, prototype),
+    ) === realm.prototypes.get("type");
 
   // interface Point { x: number }
   const pointSchema: ObjectShapeContract = {
@@ -1518,8 +1534,9 @@ test("cached class-field contract bundles share transitions across instances and
   const isRealmTypeError = (error: unknown) =>
     typeof error === "object" &&
     error !== null &&
-    "prototype" in error &&
-    error.prototype === realm.prototypes.get("type");
+    "internalFlags" in error &&
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
+      realm.prototypes.get("type");
 
   const numBit = primitiveContractBit("number");
   const strBit = primitiveContractBit("string");

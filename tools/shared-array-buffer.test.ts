@@ -4,6 +4,7 @@ import { after, test } from "node:test";
 import type * as objects from "../packages/js-runtime/src/objects/index.ts";
 import { bindHostRecordViews } from "../packages/js-runtime/test/ordinary-object-host-record-views.ts";
 const hostViews = bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 after(() => hostViews.deregister());
 const o = await import("../packages/js-runtime/src/objects/index.ts");
 const { builtinProperty } =
@@ -60,7 +61,7 @@ async function setup() {
     assert.throws(
       run,
       (error: unknown) =>
-        (error as ObjectValue).prototype === realm.prototypes.get(kind),
+        objectPrototype(error as ObjectValue) === realm.prototypes.get(kind),
     );
   }
   return {
@@ -84,7 +85,7 @@ test("SAB intrinsics use an explicit service and preserve metadata and distinct 
     o.exoticSlots(prototype).internalSharedArrayBufferData,
     undefined,
   );
-  assert.equal(prototype.prototype, f.realm.objectPrototype);
+  assert.equal(objectPrototype(prototype), f.realm.objectPrototype);
   assert.equal(f.get(f.constructor, "name"), "SharedArrayBuffer");
   assert.equal(f.get(f.constructor, "length"), 1);
   assert.equal(o.getOwnProperty(f.constructor, "prototype")!.writable, false);

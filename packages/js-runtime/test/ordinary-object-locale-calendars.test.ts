@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const objects = await import("../src/objects/index.ts");
 type ObjectValue = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -81,7 +82,7 @@ test("calendar results use the method realm, are fresh and do not consult a rece
       locale,
       [],
     ) as ObjectValue;
-  assert.equal(first.prototype, own.realm.arrayPrototype);
+  assert.equal(objectPrototype(first), own.realm.arrayPrototype);
   assert.notEqual(first, second);
   assert.deepEqual(values(first), ["buddhist", "gregory"]);
   objects.createDataProperty(first, "0", "corrupted", own.hooks);
@@ -114,7 +115,9 @@ test("calendar methods require the actual Locale internal slot", () => {
       caught = error;
     }
     assert.equal(
-      objects.viewObjectValue(caught, r.root)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(caught, r.root),
+      ),
       r.realm.prototypes.get("type"),
     );
   }
@@ -145,7 +148,7 @@ test("Locale collation methods preserve keywords, metadata, brands and method-re
       [],
     ) as ObjectValue;
     assert.deepEqual(values(first), expected);
-    assert.equal(first.prototype, own.realm.arrayPrototype);
+    assert.equal(objectPrototype(first), own.realm.arrayPrototype);
     assert.notEqual(first, second);
     objects.createDataProperty(first, "0", "changed", own.hooks);
     assert.deepEqual(values(second), expected);
@@ -164,7 +167,9 @@ test("Locale collation methods preserve keywords, metadata, brands and method-re
       caught = error;
     }
     assert.equal(
-      objects.viewObjectValue(caught, own.root)?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(caught, own.root),
+      ),
       own.realm.prototypes.get("type"),
     );
   }

@@ -192,7 +192,7 @@ test("array list copies create fresh dense own elements from an argument suffix"
     realm,
     hooks,
   );
-  assert.equal(result.prototype, realm.arrayPrototype);
+  assert.equal(objects.objectPrototype(result), realm.arrayPrototype);
   assert.equal(length(result), 2);
   assert.ok(objects.getOwnProperty(result, "0"));
   assert.equal(objects.getOwnProperty(result, "1")?.value, 42);
@@ -707,7 +707,7 @@ test("fixed-arity small array builders produce packed number and value arrays", 
   realm.cleanArrayPushEpoch = realm.propertyEpoch.propertyEpochTick;
   const a0 = objects.createArray0(realm);
   assert.equal(length(a0), 0);
-  assert.equal(a0.prototype, realm.arrayPrototype);
+  assert.equal(objects.objectPrototype(a0), realm.arrayPrototype);
   assert.equal(a0.internalRareSlots?.properties, undefined);
   assert.equal(a0.internalArrayElements?.generalCount, 0);
 

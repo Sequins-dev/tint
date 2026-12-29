@@ -8,6 +8,7 @@ import type {
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 // Record views must be bound before the runtime modules load.
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const {
   createScriptAgent,
   enterScriptContext,
@@ -78,7 +79,9 @@ test("fused results return the value and throw the realm's error like throwIfRun
     objectPropertyKeyOrThrow(undefined, "x", hooks, errors),
   );
   assert.equal(
-    viewObjectValue(error, object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      viewObjectValue(error, object),
+    ),
     errors.prototypes.get("type"),
   );
   assert.equal(errors.unsupported, false);
@@ -94,7 +97,9 @@ test("fused results return the value and throw the realm's error like throwIfRun
     getObjectValuePropertyOrThrow(null, "x", hooks, errors),
   );
   assert.equal(
-    viewObjectValue(reading, object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      viewObjectValue(reading, object),
+    ),
     errors.prototypes.get("type"),
   );
   // Calling a non-callable is the same TypeError the unfused check throws.
@@ -102,7 +107,9 @@ test("fused results return the value and throw the realm's error like throwIfRun
     callObjectValueOrThrow(target, undefined, [], object, errors),
   );
   assert.equal(
-    viewObjectValue(calling, object)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      viewObjectValue(calling, object),
+    ),
     errors.prototypes.get("type"),
   );
 });

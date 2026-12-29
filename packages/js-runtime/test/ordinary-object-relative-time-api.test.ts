@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -49,7 +50,7 @@ function setup() {
   const type = (run: () => unknown, kind: string) =>
     assert.throws(
       run,
-      (e) => (e as Obj).prototype === realm.prototypes.get(kind),
+      (e) => objectPrototype(e as Obj) === realm.prototypes.get(kind),
     );
   return {
     root,
@@ -155,12 +156,12 @@ test("relative part arrays and objects use the method realm and omit literal uni
     f = foreign.make("en"),
     a = r.call("formatToParts", f, [-1, "days"]) as Obj,
     b = r.call("formatToParts", f, [-1, "days"]) as Obj;
-  assert.equal(a.prototype, r.realm.arrayPrototype);
+  assert.equal(objectPrototype(a), r.realm.arrayPrototype);
   assert.notEqual(a, b);
   assert.equal(r.get(a, "length"), 2);
   const number = r.get(a, "0") as Obj,
     literal = r.get(a, "1") as Obj;
-  assert.equal(number.prototype, r.realm.objectPrototype);
+  assert.equal(objectPrototype(number), r.realm.objectPrototype);
   assert.equal(r.get(number, "unit"), "day");
   assert.equal(r.get(number, "value"), "1");
   assert.equal(o.getOwnProperty(literal, "unit"), undefined);

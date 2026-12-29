@@ -4,6 +4,7 @@ import { emptyUpdate, valueField } from "@tint/js-runtime/descriptors";
 import type { ScriptPropertyKey, ObjectHooks } from "@tint/js-runtime/objects";
 import { bindHostRecordViews } from "../../js-runtime/test/ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 const runtime = await import("@tint/js-runtime/objects");
 const { createGlobalEnvironment } =
   await import("@tint/js-runtime/environments/global");
@@ -583,7 +584,7 @@ test("dynamic generator prototypes are selected after carrier parameter effects"
       f.object,
     );
     assert.ok(generator);
-    assert.equal(generator.prototype, replacement);
+    assert.equal(objectPrototype(generator), replacement);
   }
 });
 

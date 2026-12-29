@@ -25,7 +25,7 @@ test("Temporal.Now owns its tagged namespace and non-constructor instant method"
     objects.ScriptPropertyKey,
     unknown
   >;
-  assert.equal(now.prototype, realm.objectPrototype);
+  assert.equal(objects.objectPrototype(now), realm.objectPrototype);
   const method = objects.getOwnProperty(now, "instant");
   assert.ok(method);
   const fn = method.value as objects.OrdinaryObject<
@@ -70,7 +70,10 @@ test("Temporal.Now.instant floors the supplied clock before exact nanosecond con
       [],
     ) as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>;
     assert.equal(reads, 1);
-    assert.equal(value.prototype, realm.temporalInstantPrototype);
+    assert.equal(
+      objects.objectPrototype(value),
+      realm.temporalInstantPrototype,
+    );
     const instantSlot = objects.exoticSlots(value).internalTemporalInstant;
     assert.ok(instantSlot !== undefined);
     assert.equal(
@@ -146,7 +149,10 @@ test("Temporal.Now provides every ISO clock view using intrinsic prototypes and 
         unknown
       >;
       if (name === "zonedDateTimeISO") {
-        assert.equal(value.prototype, realm.temporalZonedDateTimePrototype);
+        assert.equal(
+          objects.objectPrototype(value),
+          realm.temporalZonedDateTimePrototype,
+        );
         const zoned = objects.exoticSlots(value).internalTemporalZonedDateTime;
         assert.ok(zoned !== undefined);
         assert.equal(
@@ -154,14 +160,20 @@ test("Temporal.Now provides every ISO clock view using intrinsic prototypes and 
           "-1000000",
         );
       } else if (name === "plainDateISO") {
-        assert.equal(value.prototype, realm.temporalPlainDatePrototype);
+        assert.equal(
+          objects.objectPrototype(value),
+          realm.temporalPlainDatePrototype,
+        );
         assert.deepEqual(objects.exoticSlots(value).internalTemporalPlainDate, {
           year: 1969,
           month: 12,
           day: 31,
         });
       } else if (name === "plainTimeISO") {
-        assert.equal(value.prototype, realm.temporalPlainTimePrototype);
+        assert.equal(
+          objects.objectPrototype(value),
+          realm.temporalPlainTimePrototype,
+        );
         assert.equal(
           objects.exoticSlots(value).internalTemporalPlainTime!.hour,
           23,
@@ -171,7 +183,10 @@ test("Temporal.Now provides every ISO clock view using intrinsic prototypes and 
           999000000,
         );
       } else {
-        assert.equal(value.prototype, realm.temporalPlainDateTimePrototype);
+        assert.equal(
+          objects.objectPrototype(value),
+          realm.temporalPlainDateTimePrototype,
+        );
         assert.equal(
           objects.exoticSlots(value).internalTemporalPlainDateTime!.date.year,
           1969,

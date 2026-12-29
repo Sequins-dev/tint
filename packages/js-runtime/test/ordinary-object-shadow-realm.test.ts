@@ -8,6 +8,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 function fixture() {
   const root = objects.createObject<ScriptPropertyKey, unknown>(undefined);
@@ -35,7 +36,7 @@ function fixture() {
 }
 function typeError(realm: ErrorRealm) {
   return (error: unknown) =>
-    (error as OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
+    objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
     realm.prototypes.get("type");
 }
 test("ShadowRealm wrapping preserves primitives and rejects non-callable objects", () => {
@@ -64,9 +65,9 @@ test("wrapped calls have fresh identities and wrap callable arguments, receiver 
         inner.objectPrototype,
       )!;
       assert.notEqual(argument, callback);
-      assert.equal(argument.prototype, inner.functionPrototype);
+      assert.equal(objectPrototype(argument), inner.functionPrototype);
       assert.notEqual(wrappedThis, callback);
-      assert.equal(wrappedThis.prototype, inner.functionPrototype);
+      assert.equal(objectPrototype(wrappedThis), inner.functionPrototype);
       assert.equal(hooks.call(argument, undefined, []), 42);
       return argument;
     },
@@ -79,7 +80,7 @@ test("wrapped calls have fresh identities and wrap callable arguments, receiver 
     target,
   ) as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.notEqual(objects.getShadowRealmWrappedValue(outer, target), wrapped);
-  assert.equal(wrapped.prototype, outer.functionPrototype);
+  assert.equal(objectPrototype(wrapped), outer.functionPrototype);
   assert.equal(wrapped.internalRareSlots?.internalConstruct, undefined);
   assert.equal(get(wrapped, "name"), "target");
   assert.equal(get(wrapped, "length"), 2);
@@ -88,7 +89,7 @@ test("wrapped calls have fresh identities and wrap callable arguments, receiver 
     outer.objectPrototype,
   )!;
   assert.notEqual(returned, callback);
-  assert.equal(returned.prototype, outer.functionPrototype);
+  assert.equal(objectPrototype(returned), outer.functionPrototype);
 });
 test("wrapped failures copy TypeError into the wrapper realm without touching the exception", () => {
   const { inner, outer, hooks, root } = fixture();
@@ -179,7 +180,7 @@ test("ShadowRealm construction and evaluate validate receivers before source and
   assert.equal(result.error, "none");
   assert.equal(created, 1);
   const instance = result.value as OrdinaryObject<ScriptPropertyKey, unknown>;
-  assert.equal(instance.prototype, outer.shadowRealmPrototype);
+  assert.equal(objectPrototype(instance), outer.shadowRealmPrototype);
   const evaluate = get(instance, "evaluate");
   assert.equal(hooks.call(evaluate, instance, ["42"]), "42");
   assert.throws(() => hooks.call(evaluate, root, [42]), typeError(outer));
@@ -191,7 +192,7 @@ test("ShadowRealm construction and evaluate validate receivers before source and
   assert.throws(
     () => hooks.call(evaluate, instance, ["bad"]),
     (error: unknown) =>
-      (error as OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
+      objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
       outer.prototypes.get("syntax"),
   );
   assert.equal(get(constructor, "name"), "ShadowRealm");
@@ -275,14 +276,14 @@ test("importValue uses the child module loader and returns an outer intrinsic pr
     "./entry.js",
     "value",
   ]) as OrdinaryObject<ScriptPropertyKey, unknown>;
-  assert.equal(result.prototype, outer.promisePrototype);
+  assert.equal(objectPrototype(result), outer.promisePrototype);
   objects.drainScriptJobs(outer.agent, (error) => assert.fail(String(error)));
   assert.equal(result.internalPromiseData?.state, "fulfilled");
   const wrapped = result.internalPromiseData?.result as OrdinaryObject<
     ScriptPropertyKey,
     unknown
   >;
-  assert.equal(wrapped.prototype, outer.functionPrototype);
+  assert.equal(objectPrototype(wrapped), outer.functionPrototype);
   assert.notEqual(wrapped, target);
   assert.equal(hooks.call(wrapped, undefined, []), 42);
   for (const name of ["missing", "object"]) {
