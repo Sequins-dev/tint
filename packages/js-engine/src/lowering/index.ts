@@ -4287,6 +4287,13 @@ function lowerScriptEntry(
       readonly i32: Expression;
     }
   >();
+  let loopConstFixedCells = new Map<
+    number,
+    {
+      readonly initialized: Expression;
+      readonly value: Expression;
+    }
+  >();
   function copyIdentifier(expr: Expression, span: Span): Expression {
     if (expr.kind !== "identifier") throw "SCRIPT_IDENTIFIER_INVARIANT";
     return id(expr.name, span);
@@ -4996,6 +5003,15 @@ function lowerScriptEntry(
     }
     const fixedBinding = fixedCellReferences.get(span.start);
     if (fixedBinding !== undefined) {
+      const hoisted = loopConstFixedCells.get(fixedBinding);
+      if (hoisted !== undefined) {
+        checkBindingInitialized(
+          copyIdentifier(hoisted.initialized, span),
+          span,
+          name,
+        );
+        return copyIdentifier(hoisted.value, span);
+      }
       const cell = fixedCell(fixedBinding, span);
       checkBindingInitialized(member(cell, "initialized", span), span, name);
       return temporary(member(cell, "value", span), true);
@@ -14892,6 +14908,7 @@ function lowerScriptEntry(
     const outerLoopCollections = loopCollections;
     const outerLoopAtomicsViews = loopAtomicsViews;
     const outerLoopTypedArrayViews = loopTypedArrayViews;
+    const outerLoopConstFixedCells = loopConstFixedCells;
     loopIntrinsics = undefined;
     loopAgent = undefined;
     loopIntrinsicFields = new Map<string, Expression>();
@@ -14909,6 +14926,13 @@ function lowerScriptEntry(
         readonly f64: Expression;
         readonly u8: Expression;
         readonly i32: Expression;
+      }
+    >();
+    loopConstFixedCells = new Map<
+      number,
+      {
+        readonly initialized: Expression;
+        readonly value: Expression;
       }
     >();
     const receiverName = "$receiver" + serial++,
@@ -16788,6 +16812,7 @@ function lowerScriptEntry(
     loopCollections = outerLoopCollections;
     loopAtomicsViews = outerLoopAtomicsViews;
     loopTypedArrayViews = outerLoopTypedArrayViews;
+    loopConstFixedCells = outerLoopConstFixedCells;
     functionDepth--;
     suspensionInput = outerSuspensionInput;
     asyncGeneratorBody = outerAsyncGeneratorBody;
@@ -22850,6 +22875,7 @@ function lowerScriptEntry(
       const outerLoopCollections = loopCollections;
       const outerLoopAtomicsViews = loopAtomicsViews;
       const outerLoopTypedArrayViews = loopTypedArrayViews;
+      const outerLoopConstFixedCells = loopConstFixedCells;
       if (
         functionDepth > 0 &&
         withDepth === 0 &&
@@ -22859,6 +22885,7 @@ function lowerScriptEntry(
         iterationNames.length === 0
       ) {
         const neededIntrinsicFields = new Set<string>();
+        const neededConstFixedCells = new Set<number>();
         let bailCollections = false;
         let hasLoopEffect = false;
         const writtenBindings = new Set<number>();
@@ -22875,6 +22902,23 @@ function lowerScriptEntry(
             case "arrow":
             case "class-expression":
               return;
+            case "identifier": {
+              if (suspensionInput === undefined) {
+                const fixedBinding = fixedCellReferences.get(expr.start);
+                if (fixedBinding !== undefined) {
+                  const binding = boundBindings[fixedBinding];
+                  if (
+                    binding !== undefined &&
+                    binding.kind === "const" &&
+                    !binding.mutable &&
+                    fixedCellIndices.has(fixedBinding) &&
+                    !loopConstFixedCells.has(fixedBinding)
+                  )
+                    neededConstFixedCells.add(fixedBinding);
+                }
+              }
+              return;
+            }
             case "call": {
               hasLoopEffect = true;
               const callee = expr.callee;
@@ -23226,6 +23270,38 @@ function lowerScriptEntry(
             loopAgent = temporary(member(id("$errors"), "agent", node));
           }
         }
+        if (neededConstFixedCells.size > 0) {
+          let nextCells:
+            | Map<
+                number,
+                {
+                  readonly initialized: Expression;
+                  readonly value: Expression;
+                }
+              >
+            | undefined;
+          let addedCells = 0;
+          for (const fixedBinding of neededConstFixedCells) {
+            if (addedCells >= 4) break;
+            if (loopConstFixedCells.has(fixedBinding)) continue;
+            const cell = fixedCell(fixedBinding, node);
+            const initialized = temporary(member(cell, "initialized", node));
+            const value = temporary(member(cell, "value", node), true);
+            if (nextCells === undefined) {
+              nextCells = new Map<
+                number,
+                {
+                  readonly initialized: Expression;
+                  readonly value: Expression;
+                }
+              >();
+              for (const [k, v] of loopConstFixedCells) nextCells.set(k, v);
+            }
+            nextCells.set(fixedBinding, { initialized, value });
+            addedCells++;
+          }
+          if (nextCells !== undefined) loopConstFixedCells = nextCells;
+        }
         if (!bailCollections && collectionUses.size > 0) {
           let nextCollections:
             | Map<
@@ -23504,6 +23580,7 @@ function lowerScriptEntry(
       loopCollections = outerLoopCollections;
       loopAtomicsViews = outerLoopAtomicsViews;
       loopTypedArrayViews = outerLoopTypedArrayViews;
+      loopConstFixedCells = outerLoopConstFixedCells;
       const body: BlockStatement = {
         ...at(node),
         kind: "block",
