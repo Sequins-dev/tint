@@ -75,6 +75,7 @@ import {
   fusedPropertyAccesses,
   knownGeneralEqualTags,
   knownObjectFacts,
+  provenScriptEntryFields,
   scriptEntryCalleeValues,
   type FusedPropertyAccess,
 } from "../../scalar/property-fusion.ts";
@@ -785,6 +786,7 @@ export function emitModule(
   let noSafepoints: Uint8Array | undefined;
   let stableGuards = false;
   let recordFlows: readonly Uint8Array[] | undefined;
+  let scriptEntryFields: ReadonlySet<number> | undefined;
   function signature(target: number): Memory<64> {
     const imported = signatureImports.get(target);
     if (imported !== undefined) return importedAddress(imported);
@@ -832,7 +834,11 @@ export function emitModule(
 
   function body(fn: FunctionIR): void {
     assembler.beginScope();
-    const scriptEntryCallees = scriptEntryCalleeValues(fn);
+    const scriptEntryCallees = scriptEntryCalleeValues(
+      fn,
+      scriptEntryFields,
+      module,
+    );
     const fnLabel = functionLabel(fn.id);
     const interruptible =
       workerFunctions?.has(
@@ -3099,12 +3105,16 @@ export function emitModule(
       if (callee.import === true && imported === undefined)
         fail("UNSUPPORTED", "unsupported managed import " + callee.name);
       if (op.kind === "call-indirect") {
-        if (
-          op.scriptArguments !== undefined &&
-          scriptEntryCallees?.has(op.callee) === true
-        )
+        const scriptEntryKind =
+          op.scriptArguments !== undefined && callee.scriptEntry === true
+            ? (scriptEntryCallees?.get(op.callee) ?? 0)
+            : 0;
+        if (scriptEntryKind === 2) loadGpr(r9, op.callee);
+        else if (scriptEntryKind === 1) {
           loadGpr(r9, op.callee);
-        else {
+          emit({ op: "test", dst: r9, src: r9 });
+          emit({ op: "jcc", cc: "e", target: label(trapLabel) });
+        } else {
           guardRecord(op.callee, functionRecord, trapLabel);
           emit({
             op: "mov",
@@ -11949,6 +11959,10 @@ export function emitModule(
     recordFlows =
       managed === undefined
         ? provenRecordFlows(module, 10000000, false)
+        : undefined;
+    scriptEntryFields =
+      managed === undefined
+        ? provenScriptEntryFields(module, 10000000)
         : undefined;
     // Emit the trap target and collector leaves before function bodies so each
     // function's endScope resolves and drops those high-frequency fixups

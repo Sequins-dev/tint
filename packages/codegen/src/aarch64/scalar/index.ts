@@ -163,6 +163,7 @@ import {
   fusedPropertyAccesses,
   knownGeneralEqualTags,
   knownObjectFacts,
+  provenScriptEntryFields,
   scriptEntryCalleeValues,
 } from "../../scalar/property-fusion.ts";
 import {
@@ -1115,6 +1116,8 @@ interface EmissionFacts {
   wordArgumentsKnown: boolean;
   recordFlows: RecordFlowFacts | undefined;
   recordFlowsKnown: boolean;
+  scriptEntryFields: ReadonlySet<number> | undefined;
+  scriptEntryFieldsKnown: boolean;
   noSafepoints: Uint8Array | undefined;
   noSafepointsKnown: boolean;
   directReturns: Uint8Array | undefined;
@@ -1648,6 +1651,8 @@ function emptyEmissionFacts(): EmissionFacts {
     wordArgumentsKnown: false,
     recordFlows: undefined,
     recordFlowsKnown: false,
+    scriptEntryFields: undefined,
+    scriptEntryFieldsKnown: false,
     noSafepoints: undefined,
     noSafepointsKnown: false,
     directReturns: undefined,
@@ -6156,6 +6161,19 @@ function emitModuleForms(
               );
         facts.recordFlowsKnown = true;
       }
+      if (!facts.scriptEntryFieldsKnown) {
+        facts.scriptEntryFields =
+          fastEmission || closedRoots === undefined
+            ? undefined
+            : provenScriptEntryFields(
+                module,
+                work(10000000),
+                true,
+                closedRoots,
+                bodies,
+              );
+        facts.scriptEntryFieldsKnown = true;
+      }
       if (!facts.noSafepointsKnown) {
         facts.noSafepoints = fastEmission
           ? undefined
@@ -6214,6 +6232,7 @@ function emitModuleForms(
         pureLeafNoActivation,
         signatures,
         recordValues: facts.recordFlows,
+        scriptEntryFields: facts.scriptEntryFields,
         localGroups,
         signatureGroups: localSignatures.byFunction,
       };
@@ -6257,6 +6276,7 @@ function emitModuleForms(
       localGroups,
       signatureGroups,
       recordValues,
+      scriptEntryFields,
     } = prepared;
     const errorDescriptorCount = hasReferenceErrors
       ? 4
@@ -16459,7 +16479,11 @@ function emitModuleForms(
         const knownBoolFalse = knownObjects?.boolKnownFalse;
         const knownTrueBool = new Set<number>();
         const knownFalseBool = new Set<number>();
-        const scriptEntryCallees = scriptEntryCalleeValues(fn);
+        const scriptEntryCallees = scriptEntryCalleeValues(
+          fn,
+          scriptEntryFields,
+          module,
+        );
         let deadRecordReadBlocks: Uint8Array | undefined;
         let x6x7ReceiverOps: Set<number> | undefined;
         if (fn.blocks.length > 0) {
