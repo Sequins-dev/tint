@@ -272,7 +272,6 @@ export function createPrototypeInstance(
           prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
           proto,
           objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
-          0,
           undefined,
           undefined,
         );
@@ -309,7 +308,6 @@ export function createPrototypeInstance(
             prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
             proto,
             objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
-            0,
             undefined,
             undefined,
           );
@@ -325,8 +323,6 @@ export function createPrototypeInstance(
     internalShape: proto.internalRareSlots?.internalChildShape,
     prototype: proto,
     internalFlags: objectFlagExtensible,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -682,8 +678,6 @@ export function createConstructedObject0(
       internalShape: shape,
       prototype: proto,
       internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 0,
-      internalValues: undefined,
       internalRegisterCall: undefined,
       internalArrayElements: undefined,
       internalRareSlots: undefined,
@@ -716,7 +710,6 @@ export function createConstructedObject1(
       shape,
       proto,
       objectFlagExtensible | ((8 - 1) << objectInlineCapacityShift),
-      1,
       v0,
     );
   return undefined;
@@ -739,7 +732,6 @@ export function createConstructedObject2(
       shape,
       proto,
       objectFlagExtensible | ((8 - 2) << objectInlineCapacityShift),
-      2,
       v0,
       v1,
     );
@@ -764,7 +756,6 @@ export function createConstructedObject3(
       shape,
       proto,
       objectFlagExtensible | ((8 - 3) << objectInlineCapacityShift),
-      3,
       v0,
       v1,
       v2,
@@ -791,7 +782,6 @@ export function createConstructedObject4(
       shape,
       proto,
       objectFlagExtensible | ((8 - 4) << objectInlineCapacityShift),
-      4,
       v0,
       v1,
       v2,
@@ -820,7 +810,6 @@ export function createConstructedObject5(
       shape,
       proto,
       objectFlagExtensible | ((8 - 5) << objectInlineCapacityShift),
-      5,
       v0,
       v1,
       v2,
@@ -851,7 +840,6 @@ export function createConstructedObject6(
       shape,
       proto,
       objectFlagExtensible | ((8 - 6) << objectInlineCapacityShift),
-      6,
       v0,
       v1,
       v2,
@@ -884,7 +872,6 @@ export function createConstructedObject7(
       shape,
       proto,
       objectFlagExtensible | ((8 - 7) << objectInlineCapacityShift),
-      7,
       v0,
       v1,
       v2,
@@ -919,8 +906,6 @@ export function createConstructedObject8(
       internalShape: shape,
       prototype: proto,
       internalFlags: objectFlagExtensible,
-      internalPropertyEpoch: 8,
-      internalValues: undefined,
       internalRegisterCall: undefined,
       internalArrayElements: undefined,
       internalRareSlots: undefined,
@@ -1555,7 +1540,9 @@ export function readPropertyValueSlot(
   if (index >= capacity) {
     const offset = index - capacity;
     let chunkIndex = offset >>> 4;
-    let chunk: PropertySpill<unknown> | undefined = object.internalValues;
+    const rare = object.internalRareSlots;
+    let chunk: PropertySpill<unknown> | undefined =
+      rare === undefined ? undefined : rare.internalValues;
     while (chunkIndex > 0 && chunk !== undefined) {
       chunk = chunk.next;
       chunkIndex--;

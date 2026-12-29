@@ -34,7 +34,6 @@ export function createArray0(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
@@ -68,7 +67,6 @@ function createGeneralArray1(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
@@ -107,7 +105,6 @@ function createGeneralArray2(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
@@ -151,7 +148,6 @@ function createGeneralArray3(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
@@ -200,7 +196,6 @@ function createGeneralArray4(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     {
       keys: realm.arrayHooks,
       undefinedValue: undefined,
@@ -230,7 +225,6 @@ export function createArray1(
       realm.arrayChildShape,
       realm.arrayPrototype,
       objectFlagsPackedArray0,
-      0,
       {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
@@ -264,7 +258,6 @@ export function createArray2(
       realm.arrayChildShape,
       realm.arrayPrototype,
       objectFlagsPackedArray0,
-      0,
       {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
@@ -304,7 +297,6 @@ export function createArray3(
       realm.arrayChildShape,
       realm.arrayPrototype,
       objectFlagsPackedArray0,
-      0,
       {
         keys: realm.arrayHooks,
         undefinedValue: undefined,
@@ -347,7 +339,6 @@ export function createArray4(
       realm.arrayChildShape,
       realm.arrayPrototype,
       objectFlagsPackedArray0,
-      0,
       {
         keys: realm.arrayHooks,
         undefinedValue: undefined,

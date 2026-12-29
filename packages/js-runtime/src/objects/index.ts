@@ -271,6 +271,7 @@ export {
   allocOrdinaryObject6,
   allocOrdinaryObject7,
   createSizedObject,
+  objectPropertyEpoch,
   objectInlineCapacity,
   objectInlineCapacityFlags,
   objectFlagsPackedArray0,

@@ -1,6 +1,7 @@
 import { compareModuleNames } from "@tint/foundation/modules";
 import {
   createExoticObject,
+  ensureRareSlots,
   ordinaryGetOwnProperty,
   ordinaryDefineOwnProperty,
   ordinaryDeleteProperty,
@@ -217,7 +218,8 @@ export function getModuleNamespace(
   const properties = namespace.internalRareSlots?.properties;
   if (properties === undefined) throw "NAMESPACE_PROPERTIES_INVARIANT";
   properties.set(tag, tagDescriptor);
-  namespace.internalPropertyEpoch++;
+  ensureRareSlots<ScriptPropertyKey, unknown>(namespace)
+    .internalPropertyEpoch++;
   namespace.internalFlags &= ~objectFlagExtensible;
   if (deferred) module.deferredNamespace = namespace;
   else module.namespace = namespace;
