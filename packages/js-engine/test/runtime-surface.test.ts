@@ -13,56 +13,56 @@ const corpus = [
   {
     // A `with` body keeps reference-based identifier callees (base object).
     source: "var o={m(){return this}};with(o){m();}",
-    sha256: "d0663dea6874c7cf8578b5663c3b3456c3e811d294fd0b5f75200c0ece1bdc78",
+    sha256: "90ed89b62ef328e926a779b24727534b993371e645d0f4f57e6d1059b7e9b5c8",
   },
   {
     source:
       "var a=1;let b={x:a,get y(){return 1},[a]:2};for(var k in b){} delete b.x;delete missing;typeof zz;",
-    sha256: "40b7c1a416b803e6380f5a592187e32c9ee415c4379a348c2450904c55cc6335",
+    sha256: "2343a4e9752f719263125175e46149165646d0e44f8f820a62d3b98a11c76946",
   },
   {
     source:
       "class A{#p=1;static m(){return 1}get g(){return this.#p}}class B extends A{constructor(){super();this.q=super.g}}",
-    sha256: "5ceae66a97d322cb48cbf47a6bbb8c25913ccfbb6dc17f29364cf9caca7661d1",
+    sha256: "601f3d31a9d99610d977b8cc18d4e820b10fb5efae8b409d2199a02d170d252e",
   },
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "1eda2dea38f045523d678fc1fd2a8a0415b1b1ee3415f0eef602bd4590a71d65",
+    sha256: "146161617bf9d9b96e514ccebbb2a4c7d0c5b9c508ddb77f466689784708aa7d",
   },
   {
     source:
       "with({}){x}try{throw 1}catch(e){}label:for(const x of [1]){break label}",
-    sha256: "0a9118ddaae88ab4a00ad46e32d90f9525a90ca280ec3682216ad23eac469d88",
+    sha256: "231b2d96b543e517fbb4722a8b6dbfb8a60e39171a3bff7ee0fc2baa9a436221",
   },
   {
     source:
       "function p(a,b=1,...c){return arguments.length}(()=>this)();new p();`a${1}`;tag`x`;",
-    sha256: "170d1ae5c886d873f23e1eb883cac70908e8eeed123db9ead19ec64b56f89904",
+    sha256: "b1dc38b2e8d65e9ebe575c4ec4c02c47d87046a167443bbdc0faded8929ecd44",
   },
   {
     source:
       "{using resource=null;}async function f(){await using resource=null;}",
-    sha256: "70b8900fdbe0519935ff4aa829e1d21e356ca891558033c89b40792ae6d8f452",
+    sha256: "42706bcb77fb7fb848d858aa95975e09337290e15b736fc5f101e74e704257aa",
   },
   {
     source:
       "if(true)function globalFn(){}function outer(){if(true)function inner(){};{function local(){}}for(let i=0;i<2;i++){(()=>i)();}}",
-    sha256: "0f41d3e3fa1c6979ee775842aa4c4c549cf9a106ddece2e1040db1bd8764aeb5",
+    sha256: "95ffe9ca4704e3928db97dad5f7c137f9e2cb498bfb7d972fe5444f196d98028",
   },
   {
     source: "const pattern=/(?<name>x)/u;const number=1n;number+2n;",
-    sha256: "9fa68da4a4e87c8e682b1537dab7f54b367efe5ad70b0d11f79097e8f7f2f702",
+    sha256: "5a60a44a25a51cac2006ecd110ea604ed308eabb776da0c737b550f6b2246e73",
   },
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {
   const surface = lowering.scriptRuntimeSurface();
-  assert.equal(surface.length, 277);
+  assert.equal(surface.length, 278);
   const names = new Map(surface.map((entry) => [entry.name, entry]));
-  assert.equal(names.size, 277);
+  assert.equal(names.size, 278);
   assert.equal(
     surface.filter((entry) => entry.typeArguments.length > 0).length,
-    46,
+    47,
   );
   assert.deepEqual(names.get("getIdentifierValue")?.typeArguments, [
     "ScriptPropertyKey",
@@ -124,7 +124,7 @@ test("managed Script surface declares fixed instantiations and preserves lowered
       },
     });
   }
-  assert.equal(seen.size, 27, [...seen].sort().join(","));
+  assert.equal(seen.size, 28, [...seen].sort().join(","));
 });
 
 test("Script entry receives host identity and derives its realm from that record", () => {
@@ -188,7 +188,7 @@ test("direct-eval sites keep a stable typed lowering contract", () => {
   assert.ok(result.ok, JSON.stringify(result));
   assert.equal(
     createHash("sha256").update(syntaxShapeJSON(result.value)).digest("hex"),
-    "41cc3bf71c979d765a249f32fb3343913a0cfa31545119365dee09430402f822",
+    "bc023d303233343a9b4046460b37e65f2add120b8c300cc36d453195a68f0a88",
   );
 });
 
