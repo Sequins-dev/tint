@@ -275,26 +275,26 @@ export function performIntrinsicPromiseThen1(
 ): unknown {
   const promise = viewObjectValue(receiver, realm.objectPrototype);
   if (promise !== undefined) {
-    const record = promiseData(promise);
     const fastShape = !realm.agent.asyncHooksActive
       ? realm.promiseObjectShape
       : undefined;
     const ctor = realm.promiseConstructor;
     const ctorRare = ctor === undefined ? undefined : ctor.internalRareSlots;
-    const defaultSpecies =
+    const fastMatched =
       fastShape !== undefined &&
       ctor !== undefined &&
       promise.internalShape === fastShape &&
       realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
       realm.cleanPromiseSpeciesCtorEpoch ===
-        (ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch)
-        ? true
-        : hasDefaultPromiseSpecies(promise, realm);
+        (ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch);
+    const record = fastMatched
+      ? promise.internalPromiseData
+      : promiseData(promise);
     if (
       record !== undefined &&
       fastShape !== undefined &&
       (record.flags & promiseStateMask) === promiseStatePending &&
-      defaultSpecies
+      (fastMatched || hasDefaultPromiseSpecies(promise, realm))
     ) {
       const derivedRecord = createPromiseRecord<unknown>(undefined, undefined);
       const derived = createShapedPromiseObject(
