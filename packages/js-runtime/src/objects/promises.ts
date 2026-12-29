@@ -1,6 +1,10 @@
 import {
   createFulfilledPromiseRecord,
   createPromiseRecord,
+  promiseFlagResolved,
+  promiseStateFulfilled,
+  promiseStateMask,
+  promiseStatePending,
   rejectOwnedPromise,
   resolveOwnedPromise,
   runPromiseReactionJob,
@@ -309,8 +313,7 @@ export function createScriptPromiseHooks(
       if (!agent.asyncHooksActive) return;
       const asyncId = agent.nextAsyncId++;
       const triggerAsyncId = agent.executionAsyncId;
-      promise.asyncId = asyncId;
-      promise.triggerAsyncId = triggerAsyncId;
+      promise.asyncInfo = { asyncId, triggerAsyncId };
       const dispatcher = agent.asyncHookDispatcher;
       if (dispatcher !== undefined)
         dispatcher.init(asyncId, "PROMISE", triggerAsyncId, promise.promise);
@@ -318,21 +321,29 @@ export function createScriptPromiseHooks(
     onPromiseResolve: (promise): void => {
       const agent = realm.agent;
       if (!agent.asyncHooksActive) return;
+      const asyncInfo = promise.asyncInfo;
+      if (asyncInfo === undefined) return;
       const dispatcher = agent.asyncHookDispatcher;
-      if (dispatcher !== undefined) dispatcher.promiseResolve(promise.asyncId);
+      if (dispatcher !== undefined)
+        dispatcher.promiseResolve(asyncInfo.asyncId);
     },
     runPromiseReaction: (promise, action): void => {
+      const asyncInfo = promise.asyncInfo;
+      if (asyncInfo === undefined) {
+        action();
+        return;
+      }
       const agent = realm.agent;
       const prevAsyncId = agent.executionAsyncId;
       const prevTriggerId = agent.triggerAsyncId;
       const prevResource = agent.executionAsyncResource;
-      agent.executionAsyncId = promise.asyncId;
-      agent.triggerAsyncId = promise.triggerAsyncId;
+      agent.executionAsyncId = asyncInfo.asyncId;
+      agent.triggerAsyncId = asyncInfo.triggerAsyncId;
       agent.executionAsyncResource = promise.promise;
       const dispatcher = agent.asyncHooksActive
         ? agent.asyncHookDispatcher
         : undefined;
-      if (dispatcher !== undefined) dispatcher.before(promise.asyncId);
+      if (dispatcher !== undefined) dispatcher.before(asyncInfo.asyncId);
       try {
         action();
       } finally {
@@ -340,7 +351,7 @@ export function createScriptPromiseHooks(
           ? agent.asyncHookDispatcher
           : undefined;
         if (afterDispatcher !== undefined)
-          afterDispatcher.after(promise.asyncId);
+          afterDispatcher.after(asyncInfo.asyncId);
         agent.executionAsyncId = prevAsyncId;
         agent.triggerAsyncId = prevTriggerId;
         agent.executionAsyncResource = prevResource;
@@ -370,9 +381,9 @@ export function createScriptPromiseHooks(
       if (reaction !== undefined) {
         promise = reaction.source;
         if (
-          promise.asyncId !== 0 ||
+          promise.asyncInfo !== undefined ||
           reaction.cold !== undefined ||
-          promise.state !== "fulfilled" ||
+          (promise.flags & promiseStateMask) !== promiseStateFulfilled ||
           reaction.onFulfilled === undefined
         ) {
           runPromiseReactionJob<unknown>(reaction, protocol);
@@ -452,18 +463,17 @@ export function createScriptPromiseHooks(
       }
       if (
         derived !== undefined &&
-        !derived.resolved &&
-        derived.asyncId === 0 &&
-        derived.state === "pending" &&
+        (derived.flags & (promiseFlagResolved | promiseStateMask)) ===
+          promiseStatePending &&
+        derived.asyncInfo === undefined &&
         (result === undefined ||
           result === null ||
           typeof result === "number" ||
           typeof result === "string" ||
           typeof result === "boolean")
       ) {
-        derived.resolved = true;
+        derived.flags |= promiseFlagResolved | promiseStateFulfilled;
         derived.result = result;
-        derived.state = "fulfilled";
         const nextFastDerived = derived.fastDerived;
         const nextFastFulfilled = derived.fastFulfilled;
         let nextReaction: PromiseReaction<unknown> | undefined =
@@ -488,8 +498,22 @@ export function createScriptPromiseHooks(
                 nextFastFulfilled,
                 realm.objectPrototype,
               );
+              const nextRare = nextObj?.internalRareSlots;
+              const nextEntry = nextRare?.internalRegisterCall;
+              const nextInvoke = nextEntry?.scriptInvoke;
               targetRealm =
                 nextObj === undefined ? undefined : jobRealm(nextObj);
+              if (
+                nextEntry !== undefined &&
+                nextInvoke !== undefined &&
+                active.realm === nextEntry.context.realm &&
+                active.scriptOrModule === nextEntry.context.scriptOrModule
+              ) {
+                cachedHandler = nextFastFulfilled;
+                cachedScriptInvoke = nextInvoke;
+                cachedContext = active;
+                cachedRealm = targetRealm;
+              }
             }
             if (targetRealm !== undefined && targetRealm === queue.fastRealm) {
               reaction = undefined;

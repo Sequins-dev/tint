@@ -1,6 +1,9 @@
 import {
   createFulfilledPromiseRecord,
   createPromiseRecord,
+  promiseFlagHandled,
+  promiseStateMask,
+  promiseStatePending,
   type PromiseReaction,
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
@@ -290,7 +293,7 @@ export function performIntrinsicPromiseThen1(
     if (
       record !== undefined &&
       fastShape !== undefined &&
-      record.state === "pending" &&
+      (record.flags & promiseStateMask) === promiseStatePending &&
       defaultSpecies
     ) {
       const derivedRecord = createPromiseRecord<unknown>(undefined, undefined);
@@ -307,7 +310,7 @@ export function performIntrinsicPromiseThen1(
       ) {
         record.fastFulfilled = onFulfilled;
         record.fastDerived = derivedRecord;
-        record.handled = true;
+        record.flags |= promiseFlagHandled;
         return derived;
       }
       const reaction: PromiseReaction<unknown> = {
@@ -330,7 +333,7 @@ export function performIntrinsicPromiseThen1(
       if (last === undefined) record.firstReaction = reaction;
       else last.next = reaction;
       record.lastReaction = reaction;
-      record.handled = true;
+      record.flags |= promiseFlagHandled;
       return derived;
     }
   }

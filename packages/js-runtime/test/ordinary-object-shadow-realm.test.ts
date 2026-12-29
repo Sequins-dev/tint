@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -278,7 +279,7 @@ test("importValue uses the child module loader and returns an outer intrinsic pr
   ]) as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(objectPrototype(result), outer.promisePrototype);
   objects.drainScriptJobs(outer.agent, (error) => assert.fail(String(error)));
-  assert.equal(result.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(result.internalPromiseData), "fulfilled");
   const wrapped = result.internalPromiseData?.result as OrdinaryObject<
     ScriptPropertyKey,
     unknown
@@ -292,7 +293,7 @@ test("importValue uses the child module loader and returns an outer intrinsic pr
       name,
     ]) as OrdinaryObject<ScriptPropertyKey, unknown>;
     objects.drainScriptJobs(outer.agent, (error) => assert.fail(String(error)));
-    assert.equal(rejected.internalPromiseData?.state, "rejected");
+    assert.equal(promiseRecordState(rejected.internalPromiseData), "rejected");
     assert.ok(typeError(outer)(rejected.internalPromiseData?.result));
   }
   assert.equal(loads, 3);

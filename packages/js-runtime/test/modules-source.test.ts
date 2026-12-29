@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
@@ -209,7 +210,9 @@ test("module completion maps thrown values and sticky unsupported without invent
     assert.equal(modules.linkModule(f.module).ok, true);
   }
   assert.equal(
-    modules.evaluateModule(normal.module, hooks).internalPromiseData?.state,
+    promiseRecordState(
+      modules.evaluateModule(normal.module, hooks).internalPromiseData,
+    ),
     "fulfilled",
   );
   assert.equal(
@@ -325,7 +328,7 @@ test("lowered async source modules reuse the continuation driver and module cell
   module.status = "unlinked";
   assert.equal(modules.linkModule(module).ok, true);
   const promise = modules.evaluateModule(module, hooks);
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   assert.deepEqual(log, ["start"]);
   assert.equal(
     bindings.getBindingValue(module.environment, "x").error,
@@ -335,7 +338,7 @@ test("lowered async source modules reuse the continuation driver and module cell
     throw error;
   });
   assert.deepEqual(log, ["start", "resume"]);
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   assert.equal(bindings.getBindingValue(module.environment, "x").value, 42);
   assert.equal(f.realm.agent.activeContext, undefined);
 });
@@ -371,7 +374,7 @@ test("a lowered async source error after suspension rejects with the original id
   objects.drainScriptJobs(f.realm.agent, (fault) => {
     throw fault;
   });
-  assert.equal(promise.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
   assert.equal(promise.internalPromiseData?.result, error);
   assert.equal(module.evaluationError?.error, error);
 });

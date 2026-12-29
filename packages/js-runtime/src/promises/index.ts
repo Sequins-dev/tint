@@ -31,9 +31,35 @@ export interface PromiseReaction<Value> {
   readonly cold: PromiseReactionCold<Value> | undefined;
   next: PromiseReaction<Value> | undefined;
 }
+export const promiseStatePending = 0;
+export const promiseStateFulfilled = 1;
+export const promiseStateRejected = 2;
+export const promiseStateMask = 3;
+export const promiseFlagHandled = 4;
+export const promiseFlagResolved = 8;
+
+export function promiseRecordState<Value>(
+  record: PromiseRecord<Value> | undefined,
+): "pending" | "fulfilled" | "rejected" | undefined {
+  if (record === undefined) return undefined;
+  const state = record.flags & promiseStateMask;
+  return state === promiseStatePending
+    ? "pending"
+    : state === promiseStateFulfilled
+      ? "fulfilled"
+      : "rejected";
+}
+
+export interface PromiseAsyncInfo {
+  readonly asyncId: number;
+  readonly triggerAsyncId: number;
+}
+
 export interface PromiseRecord<Value> {
   promise: Value;
-  state: "pending" | "fulfilled" | "rejected";
+  /** Bitfield: bits 0..1 = state (0 pending, 1 fulfilled, 2 rejected),
+   * bit 2 (4) = handled, bit 3 (8) = resolved. */
+  flags: number;
   result: Value;
   /** Reactions of a pending promise, in registration order. */
   firstReaction: PromiseReaction<Value> | undefined;
@@ -42,12 +68,7 @@ export interface PromiseRecord<Value> {
    * rejection handler or async context, avoiding a PromiseReaction allocation. */
   fastFulfilled: Value | undefined;
   fastDerived: PromiseRecord<Value> | undefined;
-  handled: boolean;
-  /** [[AlreadyResolved]] of a promise resolved through its record
-   * (resolveOwnedPromise, rejectOwnedPromise). */
-  resolved: boolean;
-  asyncId: number;
-  triggerAsyncId: number;
+  asyncInfo: PromiseAsyncInfo | undefined;
 }
 export interface PromiseHooks<Value> {
   readonly sameValue: (left: Value, right: Value) => boolean;
@@ -109,16 +130,13 @@ export function createPromiseRecord<Value>(
 ): PromiseRecord<Value> {
   return {
     promise,
-    state: "pending",
+    flags: promiseStatePending,
     result: undefinedValue,
     firstReaction: undefined,
     lastReaction: undefined,
     fastFulfilled: undefined,
     fastDerived: undefined,
-    handled: false,
-    resolved: false,
-    asyncId: 0,
-    triggerAsyncId: 0,
+    asyncInfo: undefined,
   };
 }
 export function createFulfilledPromiseRecord<Value>(
@@ -127,16 +145,13 @@ export function createFulfilledPromiseRecord<Value>(
 ): PromiseRecord<Value> {
   return {
     promise,
-    state: "fulfilled",
+    flags: promiseStateFulfilled,
     result: value,
     firstReaction: undefined,
     lastReaction: undefined,
     fastFulfilled: undefined,
     fastDerived: undefined,
-    handled: false,
-    resolved: false,
-    asyncId: 0,
-    triggerAsyncId: 0,
+    asyncInfo: undefined,
   };
 }
 /** Announce a new promise to the host's async hooks, once. */
@@ -144,7 +159,7 @@ export function initializePromise<Value>(
   promise: PromiseRecord<Value>,
   hooks: PromiseHooks<Value>,
 ): void {
-  if (promise.asyncId !== 0) return;
+  if (promise.asyncInfo !== undefined) return;
   const onPromiseInit = hooks.onPromiseInit;
   if (onPromiseInit !== undefined) onPromiseInit(promise);
 }
@@ -175,8 +190,8 @@ export function resolveOwnedPromise<Value>(
   hooks: PromiseHooks<Value>,
   acceptsFulfillment?: (value: Value) => boolean,
 ): void {
-  if (promise.resolved) return;
-  promise.resolved = true;
+  if ((promise.flags & promiseFlagResolved) !== 0) return;
+  promise.flags |= promiseFlagResolved;
   resolvePromise<Value>(promise, resolution, hooks, acceptsFulfillment);
 }
 /** Reject a promise under the same condition as resolveOwnedPromise. */
@@ -185,8 +200,8 @@ export function rejectOwnedPromise<Value>(
   reason: Value,
   hooks: PromiseHooks<Value>,
 ): void {
-  if (promise.resolved) return;
-  promise.resolved = true;
+  if ((promise.flags & promiseFlagResolved) !== 0) return;
+  promise.flags |= promiseFlagResolved;
   settle<Value>(promise, "rejected", reason, hooks);
 }
 /** Resolve a promise once the caller has already guarded [[AlreadyResolved]]. */
@@ -371,17 +386,21 @@ function addReaction<Value>(
   hooks: PromiseHooks<Value>,
 ): void {
   const promise = reaction.source;
-  if (promise.state === "pending") {
+  const flags = promise.flags;
+  if ((flags & promiseStateMask) === promiseStatePending) {
     const last = promise.lastReaction;
     if (last === undefined) promise.firstReaction = reaction;
     else last.next = reaction;
     promise.lastReaction = reaction;
   } else {
-    if (promise.state === "rejected" && !promise.handled)
+    if (
+      (flags & promiseStateMask) === promiseStateRejected &&
+      (flags & promiseFlagHandled) === 0
+    )
       hooks.rejectionTracker(promise, "handle");
     enqueueReaction<Value>(reaction, hooks);
   }
-  promise.handled = true;
+  promise.flags |= promiseFlagHandled;
 }
 
 function settle<Value>(
@@ -390,7 +409,8 @@ function settle<Value>(
   settled: Value,
   hooks: PromiseHooks<Value>,
 ): void {
-  if (promise.state !== "pending") throw "PROMISE_SETTLEMENT_INVARIANT";
+  if ((promise.flags & promiseStateMask) !== promiseStatePending)
+    throw "PROMISE_SETTLEMENT_INVARIANT";
   const checkRejection = hooks.checkRejection;
   const value =
     state === "rejected" && checkRejection !== undefined
@@ -404,12 +424,14 @@ function settle<Value>(
   promise.fastFulfilled = undefined;
   promise.firstReaction = undefined;
   promise.lastReaction = undefined;
-  promise.state = state;
-  if (promise.asyncId > 0) {
+  const nextState =
+    state === "fulfilled" ? promiseStateFulfilled : promiseStateRejected;
+  promise.flags = (promise.flags & ~promiseStateMask) | nextState;
+  if (promise.asyncInfo !== undefined) {
     const onPromiseResolve = hooks.onPromiseResolve;
     if (onPromiseResolve !== undefined) onPromiseResolve(promise);
   }
-  if (state === "rejected" && !promise.handled)
+  if (state === "rejected" && (promise.flags & promiseFlagHandled) === 0)
     hooks.rejectionTracker(promise, "reject");
   if (fastDerived !== undefined) {
     enqueueReaction<Value>(
@@ -438,7 +460,7 @@ function enqueueReaction<Value>(
 ): void {
   const cold = reaction.cold;
   const handler =
-    reaction.source.state === "fulfilled"
+    (reaction.source.flags & promiseStateMask) === promiseStateFulfilled
       ? reaction.onFulfilled
       : cold?.onRejected;
   const asyncContext = cold?.asyncContext;
@@ -460,7 +482,7 @@ export function runPromiseReactionJob<Value>(
 ): void {
   const promise = reaction.source;
   const runPromiseReaction =
-    promise.asyncId > 0 ? hooks.runPromiseReaction : undefined;
+    promise.asyncInfo !== undefined ? hooks.runPromiseReaction : undefined;
   if (runPromiseReaction === undefined) runReaction<Value>(reaction, hooks);
   else
     runPromiseReaction(promise, (): void =>
@@ -484,7 +506,8 @@ function runReaction<Value>(
     let derived: PromiseRecord<Value> | undefined;
     if (reaction !== undefined) {
       promise = reaction.source;
-      const fulfilled = promise.state === "fulfilled";
+      const fulfilled =
+        (promise.flags & promiseStateMask) === promiseStateFulfilled;
       const cold = reaction.cold;
       if (cold !== undefined) {
         const internalHandler = fulfilled
@@ -526,18 +549,17 @@ function runReaction<Value>(
       }
       if (
         derived !== undefined &&
-        !derived.resolved &&
-        derived.asyncId === 0 &&
-        derived.state === "pending" &&
+        (derived.flags & (promiseFlagResolved | promiseStateMask)) ===
+          promiseStatePending &&
+        derived.asyncInfo === undefined &&
         (result === undefined ||
           result === null ||
           typeof result === "number" ||
           typeof result === "string" ||
           typeof result === "boolean")
       ) {
-        derived.resolved = true;
+        derived.flags |= promiseFlagResolved | promiseStateFulfilled;
         derived.result = result;
-        derived.state = "fulfilled";
         const nextFastDerived = derived.fastDerived;
         const nextFastFulfilled = derived.fastFulfilled;
         let nextReaction: PromiseReaction<Value> | undefined =
@@ -620,18 +642,17 @@ function completeReaction<Value>(
   if (derived !== undefined) {
     if (normal) {
       if (
-        !derived.resolved &&
-        derived.asyncId === 0 &&
-        derived.state === "pending" &&
+        (derived.flags & (promiseFlagResolved | promiseStateMask)) ===
+          promiseStatePending &&
+        derived.asyncInfo === undefined &&
         (value === undefined ||
           value === null ||
           typeof value === "number" ||
           typeof value === "string" ||
           typeof value === "boolean")
       ) {
-        derived.resolved = true;
+        derived.flags |= promiseFlagResolved | promiseStateFulfilled;
         derived.result = value;
-        derived.state = "fulfilled";
         const nextFastDerived = derived.fastDerived;
         const nextFastFulfilled = derived.fastFulfilled;
         if (nextFastDerived !== undefined) {
