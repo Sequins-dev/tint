@@ -132,7 +132,7 @@ test("shaped builtin register functions report capacity 2 and spill extra proper
   assert.equal(second.internalShape, first.internalShape);
   objects.builtinProperty(second, "extra", 99, false, true, hooks);
   assert.equal(objects.getOwnProperty(second, "extra")?.value, 99);
-  assert.notEqual(second.internalValues, undefined);
+  assert.notEqual(second.internalRareSlots?.internalValues, undefined);
   assert.equal(objects.getOwnProperty(second, "length")?.value, 2);
   assert.equal(objects.getOwnProperty(second, "name")?.value, "second");
 });
@@ -169,7 +169,7 @@ test("shaped non-constructible source functions and iterator results report capa
   assert.equal(objects.initialName(fn2), undefined);
   objects.createDataProperty(fn2, "extra", 77, hooks);
   assert.equal(objects.getOwnProperty(fn2, "extra")?.value, 77);
-  assert.notEqual(fn2.internalValues, undefined);
+  assert.notEqual(fn2.internalRareSlots?.internalValues, undefined);
 
   const it1 = objects.createIteratorResult(10, false, realm, hooks);
   const it2 = objects.createIteratorResult(20, true, realm, hooks);
@@ -178,5 +178,5 @@ test("shaped non-constructible source functions and iterator results report capa
   assert.equal(it2.internalShape, it1.internalShape);
   objects.createDataProperty(it2, "extra", 88, hooks);
   assert.equal(objects.getOwnProperty(it2, "extra")?.value, 88);
-  assert.notEqual(it2.internalValues, undefined);
+  assert.notEqual(it2.internalRareSlots?.internalValues, undefined);
 });

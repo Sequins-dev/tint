@@ -23,6 +23,7 @@ import {
   isArrayValue,
   copyObjectProperties,
   enumerateObjectValue,
+  objectPropertyEpoch,
   nextEnumerableProperty,
   createDataProperty,
   createArrayObject,
@@ -451,7 +452,8 @@ export function objectConstructor(): unknown {
   installProgramObjectIntrinsics(core);
   if (
     cachedObjectCore === core &&
-    core.object.internalPropertyEpoch === cachedObjectGlobalEpoch &&
+    objectPropertyEpoch<ScriptPropertyKey, unknown>(core.object) ===
+      cachedObjectGlobalEpoch &&
     propertyEpoch.propertyEpochTick === cachedObjectPropEpoch
   )
     return cachedObjectValue;
@@ -463,7 +465,9 @@ export function objectConstructor(): unknown {
   );
   cachedObjectCore = core;
   cachedObjectValue = ctor;
-  cachedObjectGlobalEpoch = core.object.internalPropertyEpoch;
+  cachedObjectGlobalEpoch = objectPropertyEpoch<ScriptPropertyKey, unknown>(
+    core.object,
+  );
   cachedObjectPropEpoch = propertyEpoch.propertyEpochTick;
   cachedObjectCtorObj = undefined;
   cachedObjectCtorShape = undefined;

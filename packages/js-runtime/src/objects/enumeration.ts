@@ -4,9 +4,11 @@ import {
   ownKeys,
   objectFlagDictionary,
   objectFlagUsedAsPrototype,
+  objectPropertyEpoch,
   propertyEnumerable,
   propertyEpoch,
   type OrdinaryObject,
+  type OrdinaryPropertyShape,
 } from "./operations.ts";
 
 /** Internal enumeration state, not a user-visible iterator. The classifier uses
@@ -18,6 +20,7 @@ export interface PropertyEnumeration<Key, Value> {
   position: number;
   started: boolean;
   fastSnapshot: boolean;
+  snapshotShape: OrdinaryPropertyShape<Key, Value> | undefined;
   snapshotEpoch: number;
   snapshotGlobalEpoch: number;
   readonly keyOrder: (key: Key) => number;
@@ -36,7 +39,7 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
   const globalEpoch = propertyEpoch.propertyEpochTick;
   if (
     proto === cachedNoEnumProto &&
-    proto.internalPropertyEpoch === cachedNoEnumProtoEpoch &&
+    objectPropertyEpoch<Key, Value>(proto) === cachedNoEnumProtoEpoch &&
     globalEpoch === cachedNoEnumGlobalEpoch &&
     (proto.internalFlags & objectFlagUsedAsPrototype) !== 0
   )
@@ -75,7 +78,7 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
   }
   if ((proto.internalFlags & objectFlagUsedAsPrototype) !== 0) {
     cachedNoEnumProto = proto;
-    cachedNoEnumProtoEpoch = proto.internalPropertyEpoch;
+    cachedNoEnumProtoEpoch = objectPropertyEpoch<Key, Value>(proto);
     cachedNoEnumGlobalEpoch = globalEpoch;
   }
   return true;
@@ -107,6 +110,7 @@ export function createPropertyEnumeration<Key, Value>(
     position: 0,
     started: false,
     fastSnapshot: false,
+    snapshotShape: undefined,
     snapshotEpoch: -1,
     snapshotGlobalEpoch: -1,
     keyOrder,
@@ -134,7 +138,8 @@ export function nextEnumerableProperty<Key, Value>(
     if (object === undefined) return undefined;
     if (iterator.fastSnapshot) {
       if (
-        object.internalPropertyEpoch === iterator.snapshotEpoch &&
+        object.internalShape === iterator.snapshotShape &&
+        objectPropertyEpoch<Key, Value>(object) === iterator.snapshotEpoch &&
         propertyEpoch.propertyEpochTick === iterator.snapshotGlobalEpoch
       ) {
         if (iterator.position < iterator.keys.length) {
@@ -200,7 +205,8 @@ export function nextEnumerableProperty<Key, Value>(
             iterator.position = 0;
             iterator.started = true;
             iterator.fastSnapshot = true;
-            iterator.snapshotEpoch = object.internalPropertyEpoch;
+            iterator.snapshotShape = shape;
+            iterator.snapshotEpoch = objectPropertyEpoch<Key, Value>(object);
             iterator.snapshotGlobalEpoch = propertyEpoch.propertyEpochTick;
             continue;
           }
@@ -229,7 +235,8 @@ export function nextEnumerableProperty<Key, Value>(
             iterator.position = 0;
             iterator.started = true;
             iterator.fastSnapshot = true;
-            iterator.snapshotEpoch = object.internalPropertyEpoch;
+            iterator.snapshotShape = undefined;
+            iterator.snapshotEpoch = objectPropertyEpoch<Key, Value>(object);
             iterator.snapshotGlobalEpoch = propertyEpoch.propertyEpochTick;
             continue;
           }

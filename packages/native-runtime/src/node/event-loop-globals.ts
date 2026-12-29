@@ -1203,7 +1203,6 @@ export function installNodeEventLoopGlobals(
             undefined,
             proto,
             timeoutHandleFlags | (slot << timerTagShift),
-            0,
             undefined,
             undefined,
           )
