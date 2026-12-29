@@ -262,6 +262,8 @@ export interface GeneralElementEmitContext {
   readonly useColdStubs?: boolean;
   readonly hoistedTagsReg?: number | undefined;
   readonly hoistedRefsReg?: number | undefined;
+  readonly directTargetTagReg?: number | undefined;
+  readonly directTargetPayloadReg?: number | undefined;
   readonly pushColdStub?: (stub: () => void) => void;
   readonly farBranch?: (index: number, instruction: MachineInstruction) => void;
 }
@@ -1149,12 +1151,23 @@ export function emitGeneralElementAccess(
     emit({ op: "b.cond", condition: "ne", displacement: 0 });
     const refLoad = instructionCount();
     const hoistedRefs = ctx.hoistedRefsReg;
+    const directTagReg = ctx.directTargetTagReg;
+    const directPayReg = ctx.directTargetPayloadReg;
+    const directPayloadLdr =
+      numHitJump < 0 &&
+      hoistedRefs !== undefined &&
+      directTagReg !== undefined &&
+      directPayReg !== undefined &&
+      directPayReg !== index &&
+      directPayReg !== hoistedRefs;
     if (hoistedRefs !== undefined) {
+      const loadRt =
+        directPayloadLdr && directPayReg !== undefined ? directPayReg : 10;
       emit({
         op: "ldr-indexed",
         size: 3,
         fp: false,
-        rt: 10,
+        rt: loadRt,
         rn: hoistedRefs,
         rm: index,
         scaled: true,
@@ -1187,7 +1200,17 @@ export function emitGeneralElementAccess(
         displacement: (storeResult - numHitJump) * 4,
       });
     const offset = directTargetOffset ?? valueOffset(op.id);
-    generalPair(9, offset, false);
+    if (directPayloadLdr && directTagReg !== undefined) {
+      emit({
+        op: "orr-reg",
+        width: 64,
+        rd: directTagReg,
+        rn: "zr",
+        rm: 9,
+      });
+    } else {
+      generalPair(9, offset, false);
+    }
     const fusedGuard = ctx.fusedGuard;
     const branchUncond = ctx.branchUncond;
     const emitColdTags = (): void => {
