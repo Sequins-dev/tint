@@ -402,6 +402,8 @@ export {
   warmCallDispatch,
   readCallCallee,
   readCallEntry,
+  readCallInvoke,
+  readCallWideInvoke,
   type ScriptObjectRef,
   isOrdinaryObject,
   resolveScriptCallEntry,

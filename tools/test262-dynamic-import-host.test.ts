@@ -720,6 +720,8 @@ test("historical captures keep their managed vocabulary and adapter", async () =
     "warmCallDispatch",
     "readCallCallee",
     "readCallEntry",
+    "readCallInvoke",
+    "readCallWideInvoke",
   ];
   const old = {
     ...snapshot,
@@ -792,7 +794,7 @@ test("historical captures keep their managed vocabulary and adapter", async () =
   // classes add createLiteralObject0; typed-array loop-hoisted view fast paths
   // add scriptFastFloat64View, scriptFastUint8View and scriptFastInt32View;
   // scalar-replaced receivers add warmConstructedMethod.
-  assert.equal(current.values.length, 240);
+  assert.equal(current.values.length, 242);
   for (const name of fastPaths) {
     assert.ok(!previous.values.some((value) => value.name === name), name);
     assert.ok(

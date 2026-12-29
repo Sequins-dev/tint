@@ -3009,7 +3009,7 @@ export function createMethodDispatchSite(): MethodDispatchSite {
   };
 }
 /** A 4-entry epoch-guarded shape-keyed dispatch site for non-inlined script
- * method calls, caching `(shape -> callee, ObjectScriptCall entry)`. */
+ * method calls, caching `(shape -> callee, ObjectScriptCall / ObjectRegisterCall)`. */
 export interface CallDispatchSite {
   readonly dispatchEpochRef: PropertyEpoch;
   dispatchEpoch: number;
@@ -3025,6 +3025,14 @@ export interface CallDispatchSite {
   callEntry1: ObjectScriptCall<unknown> | undefined;
   callEntry2: ObjectScriptCall<unknown> | undefined;
   callEntry3: ObjectScriptCall<unknown> | undefined;
+  callInvoke0: ObjectRegisterCall<unknown> | undefined;
+  callInvoke1: ObjectRegisterCall<unknown> | undefined;
+  callInvoke2: ObjectRegisterCall<unknown> | undefined;
+  callInvoke3: ObjectRegisterCall<unknown> | undefined;
+  callWideInvoke0: ObjectWideRegisterCall<unknown> | undefined;
+  callWideInvoke1: ObjectWideRegisterCall<unknown> | undefined;
+  callWideInvoke2: ObjectWideRegisterCall<unknown> | undefined;
+  callWideInvoke3: ObjectWideRegisterCall<unknown> | undefined;
   dispatchMisses: number;
 }
 export function createCallDispatchSite(): CallDispatchSite {
@@ -3043,6 +3051,14 @@ export function createCallDispatchSite(): CallDispatchSite {
     callEntry1: undefined,
     callEntry2: undefined,
     callEntry3: undefined,
+    callInvoke0: undefined,
+    callInvoke1: undefined,
+    callInvoke2: undefined,
+    callInvoke3: undefined,
+    callWideInvoke0: undefined,
+    callWideInvoke1: undefined,
+    callWideInvoke2: undefined,
+    callWideInvoke3: undefined,
     dispatchMisses: 0,
   };
 }
