@@ -102,12 +102,21 @@ export function installPromiseIntrinsics(
       const target = fn?.internalRareSlots?.internalResolveTarget;
       if (target !== undefined && !target.resolved) {
         target.resolved = true;
-        resolvePromiseDirect<unknown>(
-          target,
-          count > 0 ? first : undefined,
-          protocol,
-          undefined,
-        );
+        const val = count > 0 ? first : undefined;
+        if (
+          target.firstReaction === undefined &&
+          target.asyncId === 0 &&
+          (val === undefined ||
+            val === null ||
+            typeof val === "number" ||
+            typeof val === "string" ||
+            typeof val === "boolean")
+        ) {
+          target.result = val;
+          target.state = "fulfilled";
+          return undefined;
+        }
+        resolvePromiseDirect<unknown>(target, val, protocol, undefined);
       }
       return undefined;
     },
