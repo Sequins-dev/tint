@@ -1,3 +1,4 @@
+import { objectPrototype } from "../src/objects/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as calendar from "../src/objects/calendar.ts";
@@ -135,8 +136,9 @@ test("Hebrew public arithmetic retains stable month codes when ordinal positions
     () =>
       f.call(d, "add", [f.bag({ years: 1 }), f.bag({ overflow: "reject" })]),
     (error) =>
-      objects.viewObjectValue(error, f.root)?.prototype ===
-      f.realm.prototypes.get("range"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, f.root),
+      ) === f.realm.prototypes.get("range"),
   );
   const nisan = f.from(
       "PlainDate",
@@ -202,8 +204,9 @@ test("Hebrew addition balances the target year's month sequence and rejects a mi
     () =>
       f.call(leap, "add", [f.bag({ years: 1 }), f.bag({ overflow: "reject" })]),
     (error) =>
-      objects.viewObjectValue(error, f.root)?.prototype ===
-      f.realm.prototypes.get("range"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, f.root),
+      ) === f.realm.prototypes.get("range"),
   );
   const origin = f.from(
     "PlainDate",

@@ -237,7 +237,7 @@ test("linking a lowered module that imports a missing export reports a descripti
       objects.ScriptPropertyKey,
       unknown
     >;
-    assert.equal(err.prototype, realm.prototypes.get("syntax"));
+    assert.equal(objects.objectPrototype(err), realm.prototypes.get("syntax"));
     assert.equal(
       objects.getProperty(err, "message", err, hooks),
       "The requested module 'node:process' does not provide an export named 'hrtime'",

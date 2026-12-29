@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 function installedRealm() {
@@ -61,9 +62,9 @@ test("typed-array constructors share an abstract base and per-kind prototypes", 
       o.getOwnProperty(prototype, "constructor")?.value,
       constructor,
     );
-    assert.equal(prototype.prototype, realm.typedArrayPrototype);
-    if (base === undefined) base = constructor.prototype;
-    else assert.equal(constructor.prototype, base);
+    assert.equal(objectPrototype(prototype), realm.typedArrayPrototype);
+    if (base === undefined) base = objectPrototype(constructor);
+    else assert.equal(objectPrototype(constructor), base);
   }
   assert.equal(o.getOwnProperty(base!, "name")?.value, "TypedArray");
   assert.equal(
@@ -79,7 +80,7 @@ test("TypedArray.from and of are inherited nonconstructible builtins", () => {
     ["from", 1],
     ["of", 0],
   ] as const) {
-    const descriptor = o.getOwnProperty(constructor.prototype!, name);
+    const descriptor = o.getOwnProperty(objectPrototype(constructor)!, name);
     assert.ok(descriptor, `${name} exists`);
     const method = descriptor.value as Objects.OrdinaryObject<
       Objects.ScriptPropertyKey,
@@ -167,7 +168,10 @@ test("hex codecs belong to the concrete Uint8Array with standard metadata", () =
     assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
     assert.equal(o.getOwnProperty(realm.typedArrayPrototype, name), undefined);
   }
-  assert.equal(o.getOwnProperty(constructor.prototype!, "fromHex"), undefined);
+  assert.equal(
+    o.getOwnProperty(objectPrototype(constructor)!, "fromHex"),
+    undefined,
+  );
 });
 
 test("base64 codecs expose concrete Uint8Array metadata without shared inheritance", () => {
@@ -207,7 +211,7 @@ test("TypedArray.from fast path copies same-kind, cross-kind, BigInt, and respec
     f64 = ctor("Float64Array"),
     bi64 = ctor("BigInt64Array"),
     bu64 = ctor("BigUint64Array");
-  const fromFn = o.getOwnProperty(u8.prototype!, "from")!
+  const fromFn = o.getOwnProperty(objectPrototype(u8)!, "from")!
     .value as Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
   const callFrom = (
     receiver: Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>,

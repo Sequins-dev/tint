@@ -2,6 +2,7 @@ import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const objects = await import("../src/objects/index.ts");
 import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
@@ -35,7 +36,8 @@ function isRangeError(
 ): boolean {
   const object = objects.viewObjectValue(value, realm.objectPrototype);
   return (
-    object !== undefined && object.prototype === realm.prototypes.get("range")
+    object !== undefined &&
+    objectPrototype(object) === realm.prototypes.get("range")
   );
 }
 

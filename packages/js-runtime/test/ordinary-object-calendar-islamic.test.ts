@@ -7,7 +7,7 @@ import {
   objects,
   type ObjectValue,
 } from "./ordinary-object-temporal-fixture.ts";
-import { exoticSlots } from "../src/objects/operations.ts";
+import { objectPrototype, exoticSlots } from "../src/objects/operations.ts";
 const families = ["islamic-civil", "islamic-tbla", "islamic-umalqura"] as const;
 test("Islamic civil and Thursday epochs differ by one day and Umm al-Qura uses its complete month data", () => {
   for (const [id, day] of [
@@ -215,8 +215,9 @@ test("Temporal rejects Intl-only Islamic fallback identifiers with RangeError be
             }),
           ),
         (error) =>
-          objects.viewObjectValue(error, f.root)?.prototype ===
-          f.realm.prototypes.get("range"),
+          ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+            objects.viewObjectValue(error, f.root),
+          ) === f.realm.prototypes.get("range"),
       );
       assert.equal(f.realm.unsupported, false);
     }

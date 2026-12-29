@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { emptyUpdate } from "@tint/js-runtime/descriptors";
 import {
+  objectPrototype,
   createObject,
   defineOwnProperty,
   deleteProperty,
@@ -166,7 +167,7 @@ test("descriptor export produces fresh ordinary data properties in standard orde
     (value) => value,
   );
   assert.ok(exported);
-  assert.equal(exported.prototype, prototype);
+  assert.equal(objectPrototype(exported), prototype);
   assert.deepEqual(
     ownKeys(exported, () => -1),
     ["value", "writable", "enumerable", "configurable"],

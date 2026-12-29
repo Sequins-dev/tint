@@ -27,6 +27,7 @@ import {
   allocOrdinaryObject0,
   createConstructorObject,
   createObject,
+  objectPrototype,
   ensureExoticSlots,
   exoticSlots,
   getOwnProperty,
@@ -409,8 +410,7 @@ export function installWebHeadersIntrinsics(
       queueMode: 0,
     };
     return allocOrdinaryObject0(
-      undefined,
-      realm.arrayPrototype,
+      realm.arrayChildShape,
       objectFlagsPackedArray0,
       elements,
       realm.arrayRareSlots,
@@ -615,7 +615,8 @@ export function installWebHeadersIntrinsics(
     const pairElements = pairObj.internalArrayElements;
     if (
       pairElements !== undefined &&
-      pairObj.prototype === realm.arrayPrototype &&
+      objectPrototype<ScriptPropertyKey, unknown>(pairObj) ===
+        realm.arrayPrototype &&
       pairElements.length ===
         arrayElementCount<ScriptPropertyKey, unknown>(pairElements)
     ) {
@@ -690,7 +691,8 @@ export function installWebHeadersIntrinsics(
     const initElements = initObj.internalArrayElements;
     if (
       initElements !== undefined &&
-      initObj.prototype === realm.arrayPrototype &&
+      objectPrototype<ScriptPropertyKey, unknown>(initObj) ===
+        realm.arrayPrototype &&
       initElements.length ===
         arrayElementCount<ScriptPropertyKey, unknown>(initElements)
     ) {

@@ -41,6 +41,8 @@ import {
 } from "./iteration.ts";
 import {
   allocOrdinaryObject0,
+  ensurePrototypeChildShape,
+  objectPrototype,
   sharedRareSlotsForMethods,
   createObjectLiteralSite,
   ensureExoticSlots,
@@ -132,8 +134,11 @@ function createMarkedPackedArrayObject(
   methods: ObjectInternalMethods<ScriptPropertyKey, unknown>,
 ): ScriptObject {
   return allocOrdinaryObject0(
-    shape,
-    prototype,
+    shape ??
+      ensurePrototypeChildShape<ScriptPropertyKey, unknown>(
+        prototype,
+        undefined,
+      ),
     objectFlagsPackedArray0,
     elements,
     sharedRareSlotsForMethods<ScriptPropertyKey, unknown>(methods),
@@ -147,10 +152,13 @@ function createMarkedOrdinaryObject(
   epoch: number,
 ): ScriptObject {
   return {
-    internalShape: shape,
-    prototype,
+    internalShape:
+      shape ??
+      ensurePrototypeChildShape<ScriptPropertyKey, unknown>(
+        prototype,
+        undefined,
+      ),
     internalFlags: objectFlagExtensible,
-    internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
@@ -358,7 +366,7 @@ function errorConstructorName(
   const evalProto = realm.prototypes.get("eval");
   const uriProto = realm.prototypes.get("uri");
   const errorProto = realm.prototypes.get("error");
-  let proto = object.prototype;
+  let proto = objectPrototype<ScriptPropertyKey, unknown>(object);
   while (proto !== undefined) {
     if (proto === typeProto) return "TypeError";
     if (proto === rangeProto) return "RangeError";
@@ -367,7 +375,7 @@ function errorConstructorName(
     if (proto === evalProto) return "EvalError";
     if (proto === uriProto) return "URIError";
     if (proto === errorProto) return "Error";
-    proto = proto.prototype;
+    proto = objectPrototype<ScriptPropertyKey, unknown>(proto);
   }
   return undefined;
 }
@@ -1527,9 +1535,11 @@ function serializeWorkerGraph(
     if (
       object.internalRareSlots?.internalColdSlots?.internalPrivateElements !==
         undefined ||
-      (object.prototype !== realm.objectPrototype &&
-        object.prototype !== realm.arrayPrototype &&
-        object.prototype !== null)
+      (objectPrototype<ScriptPropertyKey, unknown>(object) !==
+        realm.objectPrototype &&
+        objectPrototype<ScriptPropertyKey, unknown>(object) !==
+          realm.arrayPrototype &&
+        objectPrototype<ScriptPropertyKey, unknown>(object) !== null)
     ) {
       const exportSym = registeredSymbol(
         realm.symbolRegistry,
@@ -2455,7 +2465,8 @@ function clonePlainTypedArrayBuffer(
   if (existing !== undefined) return existing;
   const bufShape = sourceBuffer.internalShape;
   if (
-    sourceBuffer.prototype !== realm.arrayBufferPrototype ||
+    objectPrototype<ScriptPropertyKey, unknown>(sourceBuffer) !==
+      realm.arrayBufferPrototype ||
     sourceBuffer.internalRareSlots?.internalMethods !== undefined ||
     (bufShape !== undefined && bufShape.keys.length > 0)
   )
@@ -2511,7 +2522,8 @@ function directCloneValue(
   const packed = object.internalArrayElements;
   if (
     packed !== undefined &&
-    object.prototype === realm.arrayPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.arrayPrototype &&
     rare === undefined &&
     packed.queueMode === 0 &&
     arrayElementCount<ScriptPropertyKey, unknown>(packed) === packed.length
@@ -2583,7 +2595,8 @@ function directCloneValue(
     return target;
   }
   if (
-    object.prototype === realm.objectPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.objectPrototype &&
     object.internalRareSlots?.internalMethods === undefined &&
     rare === undefined &&
     packed === undefined &&
@@ -2635,7 +2648,8 @@ function directCloneValue(
   const hasOwnShapeKeys = objShape !== undefined && objShape.keys.length > 0;
   if (
     exotic.internalDateValue !== undefined &&
-    object.prototype === realm.datePrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.datePrototype &&
     object.internalRareSlots?.internalMethods === undefined &&
     !hasOwnShapeKeys &&
     !hasOwnProps
@@ -2654,7 +2668,8 @@ function directCloneValue(
   ) {
     const isMap = exotic.internalMapData !== undefined;
     const expectedProto = isMap ? realm.mapPrototype : realm.setPrototype;
-    if (object.prototype !== expectedProto) return fastCloneBail;
+    if (objectPrototype<ScriptPropertyKey, unknown>(object) !== expectedProto)
+      return fastCloneBail;
     const sourceData = isMap ? exotic.internalMapData : exotic.internalSetData;
     if (sourceData === undefined) return fastCloneBail;
     const target = createObject<ScriptPropertyKey, unknown>(expectedProto);
@@ -2688,7 +2703,8 @@ function directCloneValue(
   const taData = exotic.internalTypedArrayData;
   if (
     taData !== undefined &&
-    object.prototype === realm.typedArrayPrototypes.get(taData.kind) &&
+    objectPrototype<ScriptPropertyKey, unknown>(object) ===
+      realm.typedArrayPrototypes.get(taData.kind) &&
     !hasOwnShapeKeys &&
     !hasOwnProps &&
     typedArrayWindow(taData) !== undefined

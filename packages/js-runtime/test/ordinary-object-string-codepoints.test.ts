@@ -4,6 +4,7 @@ import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const objects = await import("../src/objects/index.ts");
 
@@ -51,8 +52,9 @@ test("String.fromCodePoint preserves Unicode boundaries and lone surrogates", ()
     assert.throws(
       () => fixture.call([point]),
       (error) =>
-        objects.viewObjectValue(error, fixture.root)?.prototype ===
-        fixture.realm.prototypes.get("range"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(error, fixture.root),
+        ) === fixture.realm.prototypes.get("range"),
     );
 });
 
@@ -96,8 +98,9 @@ test("String.fromCodePoint converts arguments in order and stops at abrupt compl
   assert.throws(
     () => fixture.call([argument(1, 0x110000), argument(2, 65)]),
     (error) =>
-      objects.viewObjectValue(error, fixture.root)?.prototype ===
-      fixture.realm.prototypes.get("range"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, fixture.root),
+      ) === fixture.realm.prototypes.get("range"),
   );
   assert.deepEqual(events, [1]);
 });

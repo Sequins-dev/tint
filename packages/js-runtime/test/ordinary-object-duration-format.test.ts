@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 type Obj = OrdinaryObject<ScriptPropertyKey, unknown>;
@@ -49,7 +50,7 @@ function setup() {
   const type = (run: () => unknown, kind: string) =>
     assert.throws(
       run,
-      (e) => (e as Obj).prototype === realm.prototypes.get(kind),
+      (e) => objectPrototype(e as Obj) === realm.prototypes.get(kind),
     );
   return {
     root,
@@ -175,11 +176,11 @@ test("DurationFormat part objects belong to the method realm and distinguish sep
     foreign = setup(),
     f = foreign.make("en", foreign.options({ style: "digital" })),
     a = r.call("formatToParts", f, ["PT1H2M3S"]) as Obj;
-  assert.equal(a.prototype, r.realm.arrayPrototype);
+  assert.equal(objectPrototype(a), r.realm.arrayPrototype);
   assert.equal(r.get(a, "length"), 5);
   for (let i = 0; i < 5; i++) {
     const part = r.get(a, String(i)) as Obj;
-    assert.equal(part.prototype, r.realm.objectPrototype);
+    assert.equal(objectPrototype(part), r.realm.objectPrototype);
     assert.equal(
       r.get(part, "unit"),
       i % 2 === 1

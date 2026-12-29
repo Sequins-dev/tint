@@ -5,7 +5,7 @@ import {
   objects,
   type ObjectValue,
 } from "./ordinary-object-temporal-fixture.ts";
-import { exoticSlots } from "../src/objects/operations.ts";
+import { objectPrototype, exoticSlots } from "../src/objects/operations.ts";
 
 test("Gregorian-family PlainDate conversion preserves calendar identity and era fields", () => {
   const f = fixture();
@@ -80,8 +80,9 @@ test("calendar copying, ISO comparison and equality use distinct identity rules"
   assert.throws(
     () => f.call(greg, "until", [buddhist]),
     (error) =>
-      objects.viewObjectValue(error, f.root)?.prototype ===
-      f.realm.prototypes.get("range"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, f.root),
+      ) === f.realm.prototypes.get("range"),
   );
 });
 test("Gregorian-family arithmetic and replacement retain identity across era transitions", () => {
@@ -155,8 +156,9 @@ test("Gregorian-family PlainDateTime operations preserve calendar slots and ISO 
   assert.throws(
     () => f.call(greg, "until", [bud]),
     (error) =>
-      objects.viewObjectValue(error, f.root)?.prototype ===
-      f.realm.prototypes.get("range"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, f.root),
+      ) === f.realm.prototypes.get("range"),
   );
 });
 test("Gregorian-family partial dates preserve arithmetic years and canonical reference dates", () => {
@@ -258,8 +260,9 @@ test("non-ISO month-day replacement requires a year for ordinal months and prese
     assert.throws(
       () => f.call(value, "with", [f.bag({ month: 12 })]),
       (error) =>
-        objects.viewObjectValue(error, f.root)?.prototype ===
-        f.realm.prototypes.get("type"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(error, f.root),
+        ) === f.realm.prototypes.get("type"),
     );
     const withCode = f.call(value, "with", [
       f.bag({ monthCode: "M12" }),

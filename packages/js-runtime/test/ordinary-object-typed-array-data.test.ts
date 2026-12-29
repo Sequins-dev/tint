@@ -153,7 +153,9 @@ test("typedArrayElementAt reads exactly what the canonical string key reads", as
     await import("../src/objects/typed-array-data.ts");
   const { fixed, tracking, storage } = setup();
   // An inherited numeric property never answers a typed array's numeric key.
-  assert.ok(o.createDataProperty(fixed.prototype!, "5", "inherited", hooks));
+  assert.ok(
+    o.createDataProperty(o.objectPrototype(fixed)!, "5", "inherited", hooks),
+  );
   assert.ok(
     o.setProperty(fixed, "1", 7, { object: fixed, value: fixed }, hooks),
   );

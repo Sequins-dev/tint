@@ -21,6 +21,7 @@ import type {
 } from "../src/worker-backing.ts";
 
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 after(() => views.deregister());
 const o = await import("@tint/js-runtime/objects");
 const { createNativeWorkerMessages } =
@@ -1050,9 +1051,9 @@ test("MessagePort inherits NodeEventTarget -> EventTarget, delivers MessageEvent
 
     const { port1, port2 } = newChannel();
     // Prototype chain: MessagePort -> NodeEventTarget -> EventTarget
-    const portProto = port1.prototype!;
-    const netProto = portProto.prototype!;
-    const etProto = netProto.prototype!;
+    const portProto = objectPrototype(port1)!;
+    const netProto = objectPrototype(portProto)!;
+    const etProto = objectPrototype(netProto)!;
     const netCtor = o.getProperty(
       netProto,
       "constructor",
@@ -1302,7 +1303,7 @@ test("Worker emits online once before message, skips online on init failure, and
         const err = args[0] as ObjectValue;
         events.push(
           "error:" +
-            String(err.prototype === realm.prototypes.get("type")) +
+            String(objectPrototype(err) === realm.prototypes.get("type")) +
             ":" +
             String(o.getProperty(err, "message", err, hooks)) +
             ":" +

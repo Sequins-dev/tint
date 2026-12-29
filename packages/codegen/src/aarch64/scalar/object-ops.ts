@@ -1615,11 +1615,19 @@ export function emitScriptEntry(
       const realmFields = module.records?.[op.realmRecord]?.fields,
         agentFields = module.records?.[op.agentRecord]?.fields,
         objectFields = module.records?.[op.objectRecord]?.fields,
+        rareField =
+          op.rareField === undefined ? undefined : objectFields?.[op.rareField],
+        rareFields =
+          op.rareRecord === undefined
+            ? undefined
+            : module.records?.[op.rareRecord]?.fields,
         entryFields = module.records?.[op.entryRecord]?.fields,
         contextFields = module.records?.[op.contextRecord]?.fields;
       const agent = realmFields?.[op.agentField],
         activeField = agentFields?.[op.activeField],
-        registerCall = objectFields?.[op.registerCallField],
+        registerCall = (
+          op.rareRecord === undefined ? objectFields : rareFields
+        )?.[op.registerCallField],
         invoke = entryFields?.[op.invokeField],
         context = entryFields?.[op.contextField],
         constructible = entryFields?.[op.constructibleField],
@@ -1628,6 +1636,8 @@ export function emitScriptEntry(
       if (
         agent === undefined ||
         activeField === undefined ||
+        (op.rareField !== undefined &&
+          (rareField === undefined || rareField.offset > 32760)) ||
         registerCall === undefined ||
         invoke === undefined ||
         context === undefined ||
@@ -1740,13 +1750,31 @@ export function emitScriptEntry(
           missNe();
         }
       }
-      emit({
-        op: "ldr",
-        width: 64,
-        rt: 12,
-        rn: 10,
-        offset: registerCall.offset,
-      });
+      if (rareField !== undefined) {
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 12,
+          rn: 10,
+          offset: rareField.offset,
+        });
+        missZero(12);
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 12,
+          rn: 12,
+          offset: registerCall.offset,
+        });
+      } else {
+        emit({
+          op: "ldr",
+          width: 64,
+          rt: 12,
+          rn: 10,
+          offset: registerCall.offset,
+        });
+      }
       missZero(12);
       if (op.construct) {
         emit({

@@ -10,6 +10,7 @@ import {
   exoticSlots,
   createConstructorObject,
   createObject,
+  objectPrototype,
   type OrdinaryObject,
   type ObjectHooks,
 } from "./operations.ts";
@@ -61,7 +62,10 @@ export function createModuleSourceObject(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   className: string,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  if (prototype.prototype !== realm.abstractModuleSourcePrototype)
+  if (
+    objectPrototype<ScriptPropertyKey, unknown>(prototype) !==
+    realm.abstractModuleSourcePrototype
+  )
     throw "MODULE_SOURCE_PROTOTYPE_INVARIANT";
   const source = createObject<ScriptPropertyKey, unknown>(prototype);
   ensureExoticSlots(source).internalModuleSourceClassName = className;

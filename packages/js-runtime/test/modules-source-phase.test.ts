@@ -8,6 +8,7 @@ import {
   bindingCount,
 } from "../src/environments/records/index.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const modules = await import("../src/modules/index.ts");
 const realmWitness = objects.createObject<
@@ -70,10 +71,12 @@ test("source import of JavaScript rejects with SyntaxError without linking or ev
   objects.drainScriptJobs(realm.agent, () => assert.fail("job failed"));
   assert.equal(promise.internalPromiseData?.state, "rejected");
   assert.equal(
-    objects.viewObjectValue(
-      promise.internalPromiseData?.result,
-      realm.objectPrototype,
-    )?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      objects.viewObjectValue(
+        promise.internalPromiseData?.result,
+        realm.objectPrototype,
+      ),
+    ),
     realm.prototypes.get("syntax"),
   );
   assert.deepEqual(log, []);
@@ -192,8 +195,8 @@ test("AbstractModuleSource has realm-owned constructor and prototype descriptors
   const constructor = realm.abstractModuleSourceConstructor;
   const prototype = realm.abstractModuleSourcePrototype;
   assert.ok(constructor);
-  assert.equal(constructor.prototype, realm.functionPrototype);
-  assert.equal(prototype.prototype, realm.objectPrototype);
+  assert.equal(objectPrototype(constructor), realm.functionPrototype);
+  assert.equal(objectPrototype(prototype), realm.objectPrototype);
   assert.deepEqual(objects.getOwnProperty(constructor, "prototype"), {
     accessor: false,
     value: prototype,
@@ -216,8 +219,9 @@ test("AbstractModuleSource has realm-owned constructor and prototype descriptors
     0,
   );
   const typeError = (error: unknown) =>
-    objects.viewObjectValue(error, realm.objectPrototype)?.prototype ===
-    realm.prototypes.get("type");
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      objects.viewObjectValue(error, realm.objectPrototype),
+    ) === realm.prototypes.get("type");
   assert.throws(
     () => constructor.internalRareSlots!.internalCall!(undefined, []),
     typeError,

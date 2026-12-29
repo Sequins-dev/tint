@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const functions = await import("../src/objects/functions.ts");
 const hooks: ObjectHooks<unknown> = {
@@ -86,8 +87,9 @@ test("callability is validated in the builtin's realm before forwarding", () => 
         objects.callObject(method, 7, [], undefined),
       ),
     (error) =>
-      objects.viewObjectValue(error, witness)?.prototype ===
-      callee.prototypes.get("type"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, witness),
+      ) === callee.prototypes.get("type"),
   );
   assert.equal(caller.agent.activeContext, undefined);
 });

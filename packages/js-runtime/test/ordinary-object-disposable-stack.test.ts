@@ -29,7 +29,7 @@ test("DisposableStack has realm-local metadata, a non-branded prototype and one 
     objects.exoticSlots(prototype).internalDisposableStack,
     undefined,
   );
-  assert.equal(prototype.prototype, realm.objectPrototype);
+  assert.equal(objects.objectPrototype(prototype), realm.objectPrototype);
   assert.equal(
     objects.getOwnProperty(prototype, "dispose")?.value,
     objects.getOwnProperty(

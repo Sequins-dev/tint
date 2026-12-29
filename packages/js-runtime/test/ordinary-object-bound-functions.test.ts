@@ -45,7 +45,7 @@ test("bound functions preserve arguments, receiver and construction target seman
     (object) => object,
     Object.is,
   );
-  assert.equal(bound.prototype, prototype);
+  assert.equal(objects.objectPrototype(bound), prototype);
   assert.equal(
     bound.internalRareSlots?.internalColdSlots?.internalBoundTarget,
     target,

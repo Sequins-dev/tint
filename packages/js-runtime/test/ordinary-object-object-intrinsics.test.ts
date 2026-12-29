@@ -58,7 +58,7 @@ test("Object intrinsic exposes constructor and reflection method metadata", () =
     undefined,
     [],
   ) as objects.OrdinaryObject<ScriptPropertyKey, unknown>;
-  assert.equal(fresh.prototype, root);
+  assert.equal(objects.objectPrototype(fresh), root);
   assert.notEqual(
     fresh,
     constructor.internalRareSlots!.internalCall!(undefined, [null]),

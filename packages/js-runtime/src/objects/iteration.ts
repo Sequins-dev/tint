@@ -21,6 +21,7 @@ import {
   exoticSlots,
   getOwnProperty,
   getProperty,
+  objectPrototype,
   propertyEpoch,
   type OrdinaryObject,
   type ObjectHooks,
@@ -190,9 +191,9 @@ function isCleanArrayIterator(realm: ErrorRealm): boolean {
   const iterProto = realm.iteratorPrototype;
   const objProto = realm.objectPrototype;
   if (
-    arrProto.prototype !== objProto ||
-    arrIterProto.prototype !== iterProto ||
-    iterProto.prototype !== objProto
+    objectPrototype<ScriptPropertyKey, unknown>(arrProto) !== objProto ||
+    objectPrototype<ScriptPropertyKey, unknown>(arrIterProto) !== iterProto ||
+    objectPrototype<ScriptPropertyKey, unknown>(iterProto) !== objProto
   ) {
     return false;
   }
@@ -255,7 +256,7 @@ export function getScriptIterator(
   if (
     obj !== undefined &&
     obj.internalArrayElements !== undefined &&
-    obj.prototype === realm.arrayPrototype &&
+    objectPrototype<ScriptPropertyKey, unknown>(obj) === realm.arrayPrototype &&
     obj.internalRareSlots?.properties === undefined &&
     isCleanArrayIterator(realm)
   ) {

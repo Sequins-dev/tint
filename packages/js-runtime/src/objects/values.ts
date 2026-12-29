@@ -22,6 +22,7 @@ import {
   allocOrdinaryObject7,
   createObject,
   createSizedObject,
+  objectPrototype,
   createDataProperty,
   ensureColdSlots,
   ensureRareSlots,
@@ -34,6 +35,7 @@ import {
   prototypeChildShape,
   ensureExoticSlots,
   ensurePrototypeChildShape,
+  ensurePrototypeChildShapeForCapacity,
   getProperty,
   setProperty,
   deleteProperty,
@@ -269,8 +271,11 @@ export function createPrototypeInstance(
     if (settled >= 0) {
       if (settled === 0)
         return allocOrdinaryObject0(
-          prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
-          proto,
+          ensurePrototypeChildShapeForCapacity<ScriptPropertyKey, unknown>(
+            proto,
+            0,
+            undefined,
+          ),
           objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
           undefined,
           undefined,
@@ -305,8 +310,11 @@ export function createPrototypeInstance(
         cold.internalSettledCapacity = cap;
         if (cap === 0)
           return allocOrdinaryObject0(
-            prototypeChildShape<ScriptPropertyKey, unknown>(proto, 0),
-            proto,
+            ensurePrototypeChildShapeForCapacity<ScriptPropertyKey, unknown>(
+              proto,
+              0,
+              undefined,
+            ),
             objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
             undefined,
             undefined,
@@ -320,10 +328,10 @@ export function createPrototypeInstance(
     if (minCapacity > 0) created.internalSlackMaxKeys = minCapacity;
   }
   const instance: OrdinaryObject<ScriptPropertyKey, unknown> = {
-    internalShape: proto.internalRareSlots?.internalChildShape,
-    prototype: proto,
+    internalShape:
+      proto.internalRareSlots?.internalChildShape ??
+      ensurePrototypeChildShape<ScriptPropertyKey, unknown>(proto, undefined),
     internalFlags: objectFlagExtensible,
-    internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
@@ -375,7 +383,7 @@ function readOrdinaryDataAndMark(
       if (desc.accessor) return { ok: false, value: undefined };
       return { ok: true, value: desc.value };
     }
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   return { ok: false, value: undefined };
 }
@@ -427,7 +435,7 @@ export function warmConstructSite(
   )
     return false;
   if (isForwarding) {
-    const reg = target.internalRegisterCall;
+    const reg = target.internalRareSlots?.internalRegisterCall;
     if (reg === undefined || reg.cold.forwardingTag !== 1) return false;
   } else if (target !== expectedInit) {
     return false;
@@ -475,7 +483,7 @@ export function warmConstructSite(
       );
       if (desc !== undefined && (desc.accessor || !desc.writable)) return false;
     }
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   const probe = constructProbe(proto, keys, realm);
   if (probe === undefined) return false;
@@ -582,7 +590,7 @@ export function warmGlobalChain(
     if (key === undefined) return false;
     const obj = viewObjectValue(current, realm.objectPrototype);
     if (obj === undefined) return false;
-    const objProto = obj.prototype;
+    const objProto = objectPrototype<ScriptPropertyKey, unknown>(obj);
     if (
       (obj.internalFlags & objectFlagUsedAsPrototype) === 0 &&
       objProto !== undefined &&
@@ -612,7 +620,7 @@ export function warmGlobalChain(
         nextValue = desc.value;
         break;
       }
-      cursor = cursor.prototype;
+      cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
     }
     if (!found) return false;
     current = nextValue;
@@ -676,9 +684,7 @@ export function createConstructedObject0(
   )
     return {
       internalShape: shape,
-      prototype: proto,
       internalFlags: objectFlagExtensible,
-      internalRegisterCall: undefined,
       internalArrayElements: undefined,
       internalRareSlots: undefined,
       internalPromiseData: undefined,
@@ -708,7 +714,6 @@ export function createConstructedObject1(
   )
     return allocOrdinaryObject1(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 1) << objectInlineCapacityShift),
       v0,
     );
@@ -730,7 +735,6 @@ export function createConstructedObject2(
   )
     return allocOrdinaryObject2(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 2) << objectInlineCapacityShift),
       v0,
       v1,
@@ -754,7 +758,6 @@ export function createConstructedObject3(
   )
     return allocOrdinaryObject3(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 3) << objectInlineCapacityShift),
       v0,
       v1,
@@ -780,7 +783,6 @@ export function createConstructedObject4(
   )
     return allocOrdinaryObject4(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 4) << objectInlineCapacityShift),
       v0,
       v1,
@@ -808,7 +810,6 @@ export function createConstructedObject5(
   )
     return allocOrdinaryObject5(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 5) << objectInlineCapacityShift),
       v0,
       v1,
@@ -838,7 +839,6 @@ export function createConstructedObject6(
   )
     return allocOrdinaryObject6(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 6) << objectInlineCapacityShift),
       v0,
       v1,
@@ -870,7 +870,6 @@ export function createConstructedObject7(
   )
     return allocOrdinaryObject7(
       shape,
-      proto,
       objectFlagExtensible | ((8 - 7) << objectInlineCapacityShift),
       v0,
       v1,
@@ -904,9 +903,7 @@ export function createConstructedObject8(
   )
     return {
       internalShape: shape,
-      prototype: proto,
       internalFlags: objectFlagExtensible,
-      internalRegisterCall: undefined,
       internalArrayElements: undefined,
       internalRareSlots: undefined,
       internalPromiseData: undefined,
@@ -1335,7 +1332,9 @@ export function warmCallDispatch(
     return entry;
   }
   const rawReg =
-    entry === undefined ? calleeObj.internalRegisterCall : undefined;
+    entry === undefined
+      ? calleeObj.internalRareSlots?.internalRegisterCall
+      : undefined;
   const active = realm.agent.activeContext;
   const cold =
     rawReg !== undefined &&
@@ -1456,7 +1455,10 @@ export function resolveScriptCallEntry(
   realm: ErrorRealm,
 ): ObjectScriptCall<unknown> | undefined {
   const object = viewTypeofObject(callee);
-  const slot = object === undefined ? undefined : object.internalRegisterCall;
+  const slot =
+    object === undefined
+      ? undefined
+      : object.internalRareSlots?.internalRegisterCall;
   if (slot === undefined) return undefined;
   const entry = slot.scriptInvoke;
   if (entry === undefined) return undefined;
@@ -1480,7 +1482,8 @@ export function resolveCrossContextEntry(
   callee: unknown,
   realm: ErrorRealm,
 ): ObjectScriptCall<unknown> | undefined {
-  const slot = viewTypeofObject(callee)?.internalRegisterCall;
+  const slot =
+    viewTypeofObject(callee)?.internalRareSlots?.internalRegisterCall;
   return slot !== undefined && slot.context.realm === realm
     ? slot.scriptInvoke
     : undefined;
@@ -1491,7 +1494,8 @@ export function enterScriptCallContext(
   callee: unknown,
   realm: ErrorRealm,
 ): ScriptExecutionContext | undefined {
-  const slot = viewTypeofObject(callee)?.internalRegisterCall;
+  const slot =
+    viewTypeofObject(callee)?.internalRareSlots?.internalRegisterCall;
   if (slot === undefined) throw "SCRIPT_CALL_CONTEXT_INVARIANT";
   const agent = realm.agent,
     previous = agent.activeContext;
@@ -1514,7 +1518,10 @@ export function resolveScriptConstructEntry(
   realm: ErrorRealm,
 ): ObjectScriptCall<unknown> | undefined {
   const object = viewTypeofObject(callee);
-  const slot = object === undefined ? undefined : object.internalRegisterCall;
+  const slot =
+    object === undefined
+      ? undefined
+      : object.internalRareSlots?.internalRegisterCall;
   if (slot === undefined || !slot.constructible) return undefined;
   const entry = slot.scriptInvoke;
   if (entry === undefined) return undefined;
@@ -2005,7 +2012,7 @@ export function callRegisterObjectValue(
       "type",
       describeRuntimeValue(value) + " is not a function",
     );
-  const entry = object.internalRegisterCall;
+  const entry = object.internalRareSlots?.internalRegisterCall;
   const cold = entry?.cold;
   const invoke = cold?.invoke;
   const active = realm.agent.activeContext;
@@ -2097,7 +2104,7 @@ export function constructRegisterObjectValue(
   second: unknown,
 ): unknown {
   const object = viewObjectValue(value, realm.objectPrototype);
-  const entry = object?.internalRegisterCall;
+  const entry = object?.internalRareSlots?.internalRegisterCall;
   const constructInvoke = entry?.cold.constructInvoke;
   if (
     object !== undefined &&
@@ -2143,7 +2150,7 @@ export function callWideRegisterObjectValue(
       "type",
       describeRuntimeValue(value) + " is not a function",
     );
-  const entry = object.internalRegisterCall;
+  const entry = object.internalRareSlots?.internalRegisterCall;
   const cold = entry?.cold;
   const invoke = cold?.invokeWide;
   const active = realm.agent.activeContext;

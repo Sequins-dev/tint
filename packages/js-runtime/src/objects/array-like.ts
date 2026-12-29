@@ -32,7 +32,6 @@ export function createArray0(
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     {
       keys: realm.arrayHooks,
@@ -65,7 +64,6 @@ function createGeneralArray1(
   }
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     {
       keys: realm.arrayHooks,
@@ -103,7 +101,6 @@ function createGeneralArray2(
   }
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     {
       keys: realm.arrayHooks,
@@ -146,7 +143,6 @@ function createGeneralArray3(
   }
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     {
       keys: realm.arrayHooks,
@@ -194,7 +190,6 @@ function createGeneralArray4(
   }
   return allocOrdinaryObject0(
     realm.arrayChildShape,
-    realm.arrayPrototype,
     objectFlagsPackedArray0,
     {
       keys: realm.arrayHooks,
@@ -223,7 +218,6 @@ export function createArray1(
     numbers[0] = v0;
     return allocOrdinaryObject0(
       realm.arrayChildShape,
-      realm.arrayPrototype,
       objectFlagsPackedArray0,
       {
         keys: realm.arrayHooks,
@@ -256,7 +250,6 @@ export function createArray2(
     numbers[1] = v1;
     return allocOrdinaryObject0(
       realm.arrayChildShape,
-      realm.arrayPrototype,
       objectFlagsPackedArray0,
       {
         keys: realm.arrayHooks,
@@ -295,7 +288,6 @@ export function createArray3(
     numbers[2] = v2;
     return allocOrdinaryObject0(
       realm.arrayChildShape,
-      realm.arrayPrototype,
       objectFlagsPackedArray0,
       {
         keys: realm.arrayHooks,
@@ -337,7 +329,6 @@ export function createArray4(
     numbers[3] = v3;
     return allocOrdinaryObject0(
       realm.arrayChildShape,
-      realm.arrayPrototype,
       objectFlagsPackedArray0,
       {
         keys: realm.arrayHooks,

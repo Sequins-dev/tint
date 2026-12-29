@@ -866,7 +866,6 @@ export function installWebEventIntrinsics(
     if (parent === eventPrototype && cachedShape !== undefined) {
       return allocOrdinaryObject1(
         cachedShape,
-        eventPrototype,
         eventIsTrustedFlags,
         eventIsTrustedSlot0,
       );

@@ -165,6 +165,8 @@ export interface ScriptEntryLayout {
   readonly agentRecord: number;
   readonly activeField: number;
   readonly objectRecord: number;
+  readonly rareRecord?: number;
+  readonly rareField?: number;
   readonly registerCallField: number;
   readonly entryRecord: number;
   readonly invokeField: number;
@@ -949,6 +951,9 @@ export function bindScriptEntry(
       agentRecord: layout.agentRecord,
       activeField: layout.activeField,
       objectRecord: layout.objectRecord,
+      ...(layout.rareRecord !== undefined && layout.rareField !== undefined
+        ? { rareRecord: layout.rareRecord, rareField: layout.rareField }
+        : {}),
       registerCallField: layout.registerCallField,
       entryRecord: layout.entryRecord,
       invokeField: layout.invokeField,

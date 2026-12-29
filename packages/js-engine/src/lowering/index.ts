@@ -7332,7 +7332,10 @@ function lowerScriptEntry(
           target.kind === "member"
             ? text(target.property, target)
             : temporary(value(target.index), true, readModifyWrite);
-        const base = temporary(member(methodHome, "prototype", target), true);
+        const base = temporary(
+          call("objectPrototype", [methodHome], target),
+          true,
+        );
         return {
           ...at(target),
           base,
@@ -19742,7 +19745,7 @@ function lowerScriptEntry(
             constructor = activeConstructor;
           if (context === undefined || constructor === undefined)
             fail(node, "super call requires a derived constructor context");
-          const base = temporary(member(constructor, "prototype", node));
+          const base = temporary(call("objectPrototype", [constructor], node));
           const args = argumentList(node.arguments, node);
           const result = temporary(
             call(
