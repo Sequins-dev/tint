@@ -2074,6 +2074,7 @@ export interface LatchGuardRotation {
 export function rotateCountedLatchGuards(
   fn: FunctionIR,
   budget: number,
+  rotatePrimaryHeaders: boolean = false,
 ): LatchGuardRotation | undefined {
   if (!Number.isSafeInteger(budget) || budget < 0) return undefined;
   const count = fn.blocks.length;
@@ -2103,6 +2104,7 @@ export function rotateCountedLatchGuards(
   }
   let blocks: Block[] | undefined;
   let rotated = 0;
+  const secondaryRotatedHeaders = new Set<number>();
   const blockOf = (id: number): Block | undefined => (blocks ?? fn.blocks)[id];
   for (const loop of forest.loops) {
     // Innermost single-latch loops only.
@@ -2538,7 +2540,202 @@ export function rotateCountedLatchGuards(
         end: latchEnd,
       },
     };
+    secondaryRotatedHeaders.add(headerId);
     rotated++;
+  }
+  if (rotatePrimaryHeaders) {
+    // Rotate simple primary counted-loop headers (`for (let i = 0; i < n; i++)`)
+    // to bottom-test at the latch: `header` remains the entry guard before
+    // `bodyId`, while `latch` evaluates the cloned comparison and branches
+    // directly back to `bodyId`, removing the unconditional back-edge jump.
+    const usedOutsideHeader = new Set<number>();
+    const defBlockByValue = new Map<number, number>();
+    for (const blk of fn.blocks) {
+      if (blk === undefined) continue;
+      for (const op of blk.instructions) {
+        if (op === undefined) continue;
+        const id = instructionResult(op);
+        if (id !== undefined) defBlockByValue.set(id, blk.id);
+      }
+    }
+    for (const blk of fn.blocks) {
+      if (blk === undefined) continue;
+      const mark = (id: number): void => {
+        const defBlk = defBlockByValue.get(id);
+        if (defBlk !== undefined && defBlk !== blk.id)
+          usedOutsideHeader.add(id);
+      };
+      for (const op of blk.instructions) {
+        if (op !== undefined) visitInstructionOperands(op, mark);
+      }
+      visitTerminatorOperands(blk.terminator, mark);
+    }
+    for (const loop of forest.loops) {
+      if (loop.latches.length !== 1) continue;
+      const headerId = loop.header;
+      const latchId = loop.latches[0];
+      if (
+        latchId === undefined ||
+        latchId === headerId ||
+        headerId === fn.entry ||
+        secondaryRotatedHeaders.has(headerId)
+      )
+        continue;
+      const header = blockOf(headerId);
+      const latch = blockOf(latchId);
+      if (
+        header === undefined ||
+        latch === undefined ||
+        header.exception !== undefined ||
+        latch.exception !== undefined ||
+        header.instructions.length === 0 ||
+        header.instructions.length > 6
+      )
+        continue;
+      const hTerm = header.terminator;
+      const latchTerm = latch.terminator;
+      if (
+        hTerm.kind !== "branch" ||
+        latchTerm.kind !== "jump" ||
+        latchTerm.target !== headerId
+      )
+        continue;
+      const consIn = loop.body.has(hTerm.consequent);
+      const altIn = loop.body.has(hTerm.alternate);
+      if (consIn === altIn) continue;
+      const bodyId = consIn ? hTerm.consequent : hTerm.alternate;
+      if (bodyId === headerId || bodyId === latchId) continue;
+      const bodyPreds = predecessors[bodyId];
+      if (
+        bodyPreds === undefined ||
+        bodyPreds.length !== 1 ||
+        bodyPreds[0] !== headerId
+      )
+        continue;
+      // Verify every instruction in `header` is a pure load, constant, or
+      // comparison binary whose result is never used outside `header`, and
+      // that `latch` stores to at least one slot read by `header`.
+      const headerSlots = new Set<number>();
+      const headerDefs = new Set<number>();
+      let pureHeader = true;
+      for (const op of header.instructions) {
+        if (op === undefined) {
+          pureHeader = false;
+          break;
+        }
+        const id = instructionResult(op);
+        if (id === undefined || usedOutsideHeader.has(id)) {
+          pureHeader = false;
+          break;
+        }
+        if (op.kind === "load") {
+          headerSlots.add(op.slot);
+          headerDefs.add(id);
+        } else if (op.kind === "constant") {
+          headerDefs.add(id);
+        } else if (
+          op.kind === "binary" &&
+          (op.operator === "<" ||
+            op.operator === "<=" ||
+            op.operator === ">" ||
+            op.operator === ">=" ||
+            op.operator === "===" ||
+            op.operator === "!==" ||
+            op.operator === "==" ||
+            op.operator === "!=") &&
+          headerDefs.has(op.left) &&
+          headerDefs.has(op.right)
+        ) {
+          headerDefs.add(id);
+        } else {
+          pureHeader = false;
+          break;
+        }
+      }
+      if (!pureHeader || !headerDefs.has(hTerm.condition)) continue;
+      let latchWritesHeaderSlot = false;
+      for (const lop of latch.instructions) {
+        if (
+          lop !== undefined &&
+          lop.kind === "store" &&
+          headerSlots.has(lop.slot)
+        ) {
+          latchWritesHeaderSlot = true;
+          break;
+        }
+      }
+      if (!latchWritesHeaderSlot) continue;
+      let outBlocks = blocks;
+      if (outBlocks === undefined) {
+        outBlocks = [];
+        for (const blk of fn.blocks) {
+          if (blk !== undefined) outBlocks.push(blk);
+        }
+        blocks = outBlocks;
+      }
+      const idMap = new Map<number, number>();
+      const latchInsns: Instruction[] = [];
+      for (const lop of latch.instructions) {
+        if (lop !== undefined) latchInsns.push(lop);
+      }
+      const latchStart = latchTerm.start;
+      const latchEnd = latchTerm.end;
+      for (const op of header.instructions) {
+        if (op === undefined) continue;
+        const freshId = nextValue++;
+        if (op.kind === "load") {
+          idMap.set(op.id, freshId);
+          latchInsns.push({
+            kind: "load",
+            id: freshId,
+            slot: op.slot,
+            start: latchStart,
+            end: latchEnd,
+          });
+        } else if (op.kind === "constant") {
+          idMap.set(op.id, freshId);
+          latchInsns.push({
+            kind: "constant",
+            id: freshId,
+            value: op.value,
+            start: latchStart,
+            end: latchEnd,
+          });
+        } else if (op.kind === "binary") {
+          const newLeft = idMap.get(op.left);
+          const newRight = idMap.get(op.right);
+          if (newLeft === undefined || newRight === undefined) {
+            pureHeader = false;
+            break;
+          }
+          idMap.set(op.id, freshId);
+          latchInsns.push({
+            kind: "binary",
+            id: freshId,
+            operator: op.operator,
+            left: newLeft,
+            right: newRight,
+            start: latchStart,
+            end: latchEnd,
+          });
+        }
+      }
+      const newCond = idMap.get(hTerm.condition);
+      if (!pureHeader || newCond === undefined) continue;
+      outBlocks[latchId] = {
+        ...latch,
+        instructions: latchInsns,
+        terminator: {
+          kind: "branch",
+          condition: newCond,
+          consequent: hTerm.consequent,
+          alternate: hTerm.alternate,
+          start: latchStart,
+          end: latchEnd,
+        },
+      };
+      rotated++;
+    }
   }
   if (blocks === undefined || rotated === 0) return { fn, visited, rotated: 0 };
   const compacted = compactReachableBlocks(
