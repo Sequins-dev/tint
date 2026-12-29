@@ -86,6 +86,7 @@ export function planDirectGeneralTargets(
           mid.kind === "general-element-load" ||
           mid.kind === "general-slot-load" ||
           mid.kind === "record-slot-read" ||
+          mid.kind === "record-read" ||
           mid.kind === "general-wrap" ||
           mid.kind === "general-none" ||
           mid.kind === "general-null" ||
