@@ -955,10 +955,14 @@ export function emitCallOp(
       else address(3, resultOffset);
       if (op.kind === "call-indirect") {
         rawValue(12, op.callee);
-        if (
-          actuals === undefined ||
-          scriptEntryCallees?.has(op.callee) !== true
-        ) {
+        const scriptEntryKind =
+          actuals !== undefined &&
+          module.functions[op.target]?.scriptEntry === true
+            ? (scriptEntryCallees?.get(op.callee) ?? 0)
+            : 0;
+        if (scriptEntryKind === 1) {
+          trapIf({ op: "cbz", width: 64, rt: 12 });
+        } else if (scriptEntryKind !== 2) {
           guardDescriptor(12, functionRecord);
           emit({
             op: "ldr",

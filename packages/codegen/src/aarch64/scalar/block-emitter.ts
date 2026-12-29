@@ -518,7 +518,7 @@ export interface BlockEmitContext {
   readonly deadRecordReadBlocks: Uint8Array | undefined;
   readonly knownObjectTag: ReadonlySet<number> | undefined;
   readonly knownObjectRecord: ReadonlySet<number> | undefined;
-  readonly scriptEntryCallees: ReadonlySet<number> | undefined;
+  readonly scriptEntryCallees: ReadonlyMap<number, number> | undefined;
   readonly x6x7ReceiverOps: ReadonlySet<number> | undefined;
   readonly seededEntries: Map<number, number>;
   readonly selects: SelectDiamondPlan;
