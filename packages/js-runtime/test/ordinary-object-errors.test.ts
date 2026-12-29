@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { primitiveContractBit } from "@tint/foundation/values/primitive-contract";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const errors = await import("../src/objects/errors.ts");
 const records = await import("../src/environments/records/index.ts");
@@ -33,19 +34,24 @@ test("runtime errors use realm-local prototypes and non-enumerable inherited nam
     const error = objects.createRuntimeError(realm, kind!);
     const second = objects.createRuntimeError(realm, kind!);
     assert.notEqual(error, second);
-    assert.equal(error.prototype, second.prototype);
+    assert.equal(objectPrototype(error), objectPrototype(second));
     assert.notEqual(
-      error.prototype,
-      objects.createRuntimeError(other, kind!).prototype,
+      objectPrototype(error),
+      objectPrototype(objects.createRuntimeError(other, kind!)),
     );
     assert.equal(objects.getOwnProperty(error, "name"), undefined);
     assert.equal(objects.getProperty(error, "name", error, hooks), name);
     assert.equal(objects.getProperty(error, "message", error, hooks), "");
-    const descriptor = objects.getOwnProperty(error.prototype!, "name")!;
+    const descriptor = objects.getOwnProperty(objectPrototype(error)!, "name")!;
     assert.equal(descriptor.writable, true);
     assert.equal(descriptor.configurable, true);
     assert.equal(descriptor.enumerable, false);
-    assert.equal(error.prototype?.prototype?.prototype, root);
+    const proto1 = objectPrototype(error);
+    const proto2 = proto1 === undefined ? undefined : objectPrototype(proto1);
+    assert.equal(
+      proto2 === undefined ? undefined : objectPrototype(proto2),
+      root,
+    );
   }
 });
 
@@ -91,8 +97,8 @@ test("lowered result completion continues, rejects or throws exactly like inline
     }
     const error = thrown as OrdinaryObject<ScriptPropertyKey, unknown>;
     assert.equal(
-      error.prototype,
-      objects.createRuntimeError(realm, kind!).prototype,
+      objectPrototype(error),
+      objectPrototype(objects.createRuntimeError(realm, kind!)),
     );
     assert.equal(objects.getProperty(error, "name", error, hooks), name);
     assert.equal(realm.unsupported, false);
@@ -139,7 +145,7 @@ test("Error intrinsics expose realm-local constructors and standard property att
       constructor,
     );
     assert.equal(
-      constructor.prototype,
+      objectPrototype(constructor),
       kind === "error" ? realm.functionPrototype : errorConstructor,
     );
     assert.equal(objects.getOwnProperty(constructor, "name")?.value, name);
@@ -178,7 +184,7 @@ test("each realm owns one non-extensible ThrowTypeError intrinsic", () => {
   const other = objects.createErrorRealm(root, hooks);
   assert.ok(realm.throwTypeError);
   assert.notEqual(realm.throwTypeError, other.throwTypeError);
-  assert.equal(realm.throwTypeError.prototype, realm.functionPrototype);
+  assert.equal(objectPrototype(realm.throwTypeError), realm.functionPrototype);
   assert.equal((realm.throwTypeError.internalFlags & 1) !== 0, false);
   for (const [key, value] of [
     ["name", ""],
@@ -205,7 +211,7 @@ test("each realm owns one non-extensible ThrowTypeError intrinsic", () => {
   assert.ok(first);
   assert.notEqual(first, second);
   assert.equal(
-    (first as OrdinaryObject<ScriptPropertyKey, unknown>).prototype,
+    objectPrototype(first as OrdinaryObject<ScriptPropertyKey, unknown>),
     realm.prototypes.get("type"),
   );
   assert.equal(
@@ -242,13 +248,13 @@ test("SuppressedError owns a ternary constructor and non-enumerable failure valu
     objects.getOwnProperty(constructor, "name")?.value,
     "SuppressedError",
   );
-  assert.equal(constructor.prototype, realm.constructors.get("error"));
+  assert.equal(objectPrototype(constructor), realm.constructors.get("error"));
   assert.ok(constructor.internalRareSlots?.internalCall);
   const error = constructor.internalRareSlots?.internalCall(
     undefined,
     [19, 42],
   ) as OrdinaryObject<ScriptPropertyKey, unknown>;
-  assert.equal(error.prototype, realm.prototypes.get("suppressed"));
+  assert.equal(objectPrototype(error), realm.prototypes.get("suppressed"));
   assert.equal(objects.exoticSlots(error).internalErrorData, true);
   assert.equal(objects.getOwnProperty(error, "message"), undefined);
   assert.equal(objects.getOwnProperty(error, "cause"), undefined);

@@ -7,6 +7,7 @@ import type {
   OrdinaryObject,
 } from "../src/objects/index.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const modules = await import("../src/modules/index.ts"),
   objects = await import("../src/objects/index.ts");
 const hooks: ObjectHooks<unknown> = {
@@ -58,7 +59,7 @@ test("JSON modules parse at load and export one stable default object", () => {
   assert.ok(object);
   assert.equal(objects.getProperty(object, "answer", object, hooks), 43);
   assert.equal(objects.getProperty(object, "__proto__", object, hooks), 7);
-  assert.equal(object.prototype, realm.objectPrototype);
+  assert.equal(objectPrototype(object), realm.objectPrototype);
   modules.evaluateModule(module, hooks);
   assert.equal(
     objects.getProperty(namespace, "default", namespace, hooks),
@@ -94,7 +95,9 @@ test("malformed JSON returns the loading realm's SyntaxError before a record exi
     assert.equal(result.ok, false);
     if (result.ok) assert.fail("invalid JSON accepted");
     assert.equal(
-      (result.error as OrdinaryObject<ScriptPropertyKey, unknown>).prototype,
+      objectPrototype(
+        result.error as OrdinaryObject<ScriptPropertyKey, unknown>,
+      ),
       realm.prototypes.get("syntax"),
     );
   }

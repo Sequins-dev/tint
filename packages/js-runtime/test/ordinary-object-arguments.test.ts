@@ -69,7 +69,7 @@ test("mapped arguments expose data properties and only alias the last duplicate"
     objects.getOwnProperty(object, Symbol.iterator)?.enumerable,
     false,
   );
-  assert.equal(object.prototype, prototype);
+  assert.equal(objects.objectPrototype(object), prototype);
   assert.equal(
     object.internalRareSlots?.internalColdSlots?.internalArgumentsData ?? false,
     true,

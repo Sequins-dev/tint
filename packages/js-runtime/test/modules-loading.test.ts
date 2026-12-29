@@ -4,6 +4,7 @@ import type * as moduleTypes from "../src/modules/index.ts";
 import type * as objectTypes from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const modules = await import("../src/modules/index.ts");
 import type { ModuleRecord, ModuleRequest } from "../src/modules/records.ts";
@@ -179,12 +180,12 @@ test("unsupported attributes reject in the active realm before calling the loade
   const data = promise.internalPromiseData;
   assert.equal(data?.state, "rejected");
   assert.equal(
-    (
+    objectPrototype(
       data?.result as objectTypes.OrdinaryObject<
         objectTypes.ScriptPropertyKey,
         unknown
-      >
-    ).prototype,
+      >,
+    ),
     other.prototypes.get("syntax"),
   );
 });

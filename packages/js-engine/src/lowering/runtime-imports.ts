@@ -147,6 +147,7 @@ export function scriptRuntimeImports(
         "OrdinaryObject",
         "getDerivedThis",
         "constructSuper",
+        "objectPrototype",
         "createPrivateName",
         "getPrivateObjectValueOrThrow",
         "setPrivateObjectValueOrThrow",
@@ -567,6 +568,7 @@ export function scriptRuntimeTypeArguments(name: string): readonly string[] {
   switch (name) {
     case "getDerivedThis":
     case "constructSuper":
+    case "objectPrototype":
     case "createObject":
     case "createArrayObject":
     case "createDataProperty":

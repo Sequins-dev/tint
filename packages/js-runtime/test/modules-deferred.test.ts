@@ -16,6 +16,7 @@ import {
   initializeBinding,
 } from "../src/environments/records/index.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const modules = await import("../src/modules/index.ts");
 function fixture() {
@@ -178,8 +179,9 @@ test("a pending asynchronous dependency prevents synchronous triggering before a
   assert.throws(
     () => objects.getProperty(ns, "value", ns, f.hooks),
     (error) =>
-      objects.viewObjectValue(error, f.realm.objectPrototype)?.prototype ===
-      f.realm.prototypes.get("type"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(error, f.realm.objectPrototype),
+      ) === f.realm.prototypes.get("type"),
   );
   assert.deepEqual(f.log, ["async:start"]);
 });
@@ -198,7 +200,9 @@ test("deferred namespace re-entrance throws TypeError and repeated failed access
     first = error;
   }
   assert.equal(
-    objects.viewObjectValue(first, f.realm.objectPrototype)?.prototype,
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      objects.viewObjectValue(first, f.realm.objectPrototype),
+    ),
     f.realm.prototypes.get("type"),
   );
   assert.throws(

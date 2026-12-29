@@ -38,7 +38,7 @@ test("installPrunedMethod installs a spec-shaped stub that throws a realm TypeEr
     objects.ScriptPropertyKey,
     unknown
   >;
-  assert.equal(fn.prototype, realm.functionPrototype);
+  assert.equal(objects.objectPrototype(fn), realm.functionPrototype);
   assert.equal(objects.getOwnProperty(fn, "name")?.value, "normalize");
   assert.equal(objects.getOwnProperty(fn, "length")?.value, 0);
   assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
@@ -54,7 +54,7 @@ test("installPrunedMethod installs a spec-shaped stub that throws a realm TypeEr
     objects.ScriptPropertyKey,
     unknown
   >;
-  assert.equal(errorObj.prototype, realm.prototypes.get("type"));
+  assert.equal(objects.objectPrototype(errorObj), realm.prototypes.get("type"));
   assert.equal(
     objects.getOwnProperty(errorObj, "message")?.value,
     "pruned intrinsic: String.prototype.normalize",
@@ -93,7 +93,10 @@ test("installPrunedMethods installs every listed method with its own failure mes
       objects.ScriptPropertyKey,
       unknown
     >;
-    assert.equal(errorObj.prototype, realm.prototypes.get("type"));
+    assert.equal(
+      objects.objectPrototype(errorObj),
+      realm.prototypes.get("type"),
+    );
     assert.equal(
       objects.getOwnProperty(errorObj, "message")?.value,
       `pruned intrinsic: Number.prototype.${name}`,

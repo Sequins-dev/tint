@@ -1363,11 +1363,23 @@ export function verify(
               const realmFields = module.records?.[op.realmRecord]?.fields,
                 agentFields = module.records?.[op.agentRecord]?.fields,
                 objectFields = module.records?.[op.objectRecord]?.fields,
+                hasRare =
+                  op.rareRecord !== undefined || op.rareField !== undefined,
+                rareFields =
+                  op.rareRecord === undefined
+                    ? undefined
+                    : module.records?.[op.rareRecord]?.fields,
+                rareRef =
+                  op.rareField === undefined
+                    ? undefined
+                    : objectFields?.[op.rareField],
                 entryFields = module.records?.[op.entryRecord]?.fields,
                 contextFields = module.records?.[op.contextRecord]?.fields;
               const agent = realmFields?.[op.agentField],
                 active = agentFields?.[op.activeField],
-                registerCall = objectFields?.[op.registerCallField],
+                registerCall = (hasRare ? rareFields : objectFields)?.[
+                  op.registerCallField
+                ],
                 invoke = entryFields?.[op.invokeField],
                 context = entryFields?.[op.contextField],
                 constructible = entryFields?.[op.constructibleField],
@@ -1379,6 +1391,12 @@ export function verify(
                 !natural(op.agentRecord) ||
                 !natural(op.activeField) ||
                 !natural(op.objectRecord) ||
+                (hasRare &&
+                  (op.rareRecord === undefined ||
+                    op.rareField === undefined ||
+                    !natural(op.rareRecord) ||
+                    !natural(op.rareField) ||
+                    !plainRecordField(rareRef, "optional-reference"))) ||
                 !natural(op.registerCallField) ||
                 !natural(op.entryRecord) ||
                 !natural(op.invokeField) ||

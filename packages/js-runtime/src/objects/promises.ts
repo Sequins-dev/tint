@@ -167,7 +167,7 @@ export function createScriptPromiseHooks(
   function jobRealm(
     callback: OrdinaryObject<ScriptPropertyKey, unknown>,
   ): ErrorRealm {
-    const reg = callback.internalRegisterCall;
+    const reg = callback.internalRareSlots?.internalRegisterCall;
     if (reg !== undefined) return reg.context.realm;
     try {
       return getFunctionRealm(callback, realm);
@@ -241,7 +241,7 @@ export function createScriptPromiseHooks(
       invokeRegister(handler, undefined, 1, value, undefined),
     callHandlerRaw: (handler, value): unknown => {
       const obj = viewObjectValue(handler, realm.objectPrototype);
-      const entry = obj?.internalRegisterCall;
+      const entry = obj?.internalRareSlots?.internalRegisterCall;
       const scriptInvoke = entry?.scriptInvoke;
       const runScript1 = realm.agent.invokeScriptEntry1;
       const active = realm.agent.activeContext;
@@ -412,7 +412,7 @@ export function createScriptPromiseHooks(
         active !== cachedContext
       ) {
         const obj = viewObjectValue(handler, realm.objectPrototype);
-        const entry = obj?.internalRegisterCall;
+        const entry = obj?.internalRareSlots?.internalRegisterCall;
         scriptInvoke = entry?.scriptInvoke;
         if (
           entry === undefined ||

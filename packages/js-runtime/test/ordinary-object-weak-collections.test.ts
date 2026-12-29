@@ -6,7 +6,7 @@ import type {
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
-import { exoticSlots } from "../src/objects/operations.ts";
+import { objectPrototype, exoticSlots } from "../src/objects/operations.ts";
 const views = bindHostRecordViews();
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
@@ -90,7 +90,7 @@ function setup() {
   const type = (action: () => unknown) =>
     assert.throws(
       action,
-      (e) => (e as Obj).prototype === realm.prototypes.get("type"),
+      (e) => objectPrototype(e as Obj) === realm.prototypes.get("type"),
     );
   return {
     root,

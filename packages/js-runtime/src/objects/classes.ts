@@ -27,6 +27,7 @@ import {
   createDataProperty,
   defineOwnProperty,
   ensureExoticSlots,
+  ensureRareSlots,
   isExtensible,
   type OrdinaryObject,
   type ObjectHooks,
@@ -553,7 +554,9 @@ export function createBaseClass(
     hooks,
   );
   if (scriptInvoke !== undefined) {
-    constructor.internalRegisterCall = {
+    ensureRareSlots<ScriptPropertyKey, unknown>(
+      constructor,
+    ).internalRegisterCall = {
       context: entryContext,
       scriptInvoke,
       constructible: true,

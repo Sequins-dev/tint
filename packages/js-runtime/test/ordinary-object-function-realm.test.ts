@@ -67,7 +67,8 @@ test("function realm lookup rejects revoked Proxy targets in the current realm",
     () =>
       second.executionContext.run(() => objects.getFunctionRealm(proxy, first)),
     (error: unknown) =>
-      (error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>)
-        .prototype === second.prototypes.get("type"),
+      objects.objectPrototype(
+        error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>,
+      ) === second.prototypes.get("type"),
   );
 });

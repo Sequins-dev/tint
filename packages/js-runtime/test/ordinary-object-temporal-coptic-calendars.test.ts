@@ -1,3 +1,4 @@
+import { objectPrototype } from "../src/objects/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -54,8 +55,9 @@ test("calendar month/year addition constrains only the final epagomenal day", ()
       () =>
         f.call(d, "add", [f.bag({ years: 1 }), f.bag({ overflow: "reject" })]),
       (error) =>
-        objects.viewObjectValue(error, f.root)?.prototype ===
-        f.realm.prototypes.get("range"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(error, f.root),
+        ) === f.realm.prototypes.get("range"),
     );
     const combined = f.call(d, "add", [
       f.bag({ years: 1, months: 1 }),

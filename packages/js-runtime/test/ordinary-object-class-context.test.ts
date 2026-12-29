@@ -8,6 +8,7 @@ import type {
 } from "../src/objects/index.ts";
 import { ensureExoticSlots } from "../src/objects/operations.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const hooks: ObjectHooks<unknown> = {
   undefinedValue: undefined,
@@ -46,7 +47,7 @@ function throwsIn(
   );
 }
 function errorPrototype(error: unknown) {
-  return (error as OrdinaryObject<ScriptPropertyKey, unknown>).prototype;
+  return objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>);
 }
 for (const derived of [false, true]) {
   test(`${derived ? "derived" : "base"} class rejects a direct call in its defining realm`, () => {
@@ -400,7 +401,7 @@ test("zero-field ConstructSite warms empty classes with a shared root shape and 
   );
   const inst = objects.createConstructedObject0(site, true);
   assert.ok(inst !== undefined);
-  assert.equal(inst.prototype, proto);
+  assert.equal(objectPrototype(inst), proto);
   assert.equal(inst.internalShape, proto.internalRareSlots?.internalChildShape);
   assert.equal(inst.internalShape?.keys.length, 0);
   // Mutating the prototype advances propertyEpoch and invalidates rechecked allocation.
@@ -425,5 +426,5 @@ test("zero-field ConstructSite warms empty classes with a shared root shape and 
   );
   const inst2 = objects.createConstructedObject0(site, true);
   assert.ok(inst2 !== undefined);
-  assert.equal(inst2.prototype, proto);
+  assert.equal(objectPrototype(inst2), proto);
 });

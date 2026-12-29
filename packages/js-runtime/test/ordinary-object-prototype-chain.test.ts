@@ -10,7 +10,7 @@ test("immutable prototypes reject changes without preventing own-property extens
     objects.setPrototype(root, objects.createObject(undefined)),
     false,
   );
-  assert.equal(root.prototype, undefined);
+  assert.equal(objects.objectPrototype(root), undefined);
   assert.equal((root.internalFlags & 1) !== 0, true);
   const child = objects.createObject(root);
   assert.equal(objects.setPrototype(child, undefined), true);

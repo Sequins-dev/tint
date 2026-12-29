@@ -9,6 +9,7 @@ import {
   getProperty,
   hasPrototype,
   objectFlagExtensible,
+  objectPrototype,
   programRealmCore,
   registeredSymbol,
   viewObjectValue,
@@ -210,7 +211,7 @@ export const isModuleNamespaceObject: unknown = predicate(
   "isModuleNamespaceObject",
   (object): boolean => {
     if (
-      object.prototype !== undefined ||
+      objectPrototype<ScriptPropertyKey, unknown>(object) !== undefined ||
       object.internalRareSlots?.internalMethods === undefined ||
       object.internalArrayElements !== undefined ||
       (object.internalFlags & objectFlagExtensible) !== 0

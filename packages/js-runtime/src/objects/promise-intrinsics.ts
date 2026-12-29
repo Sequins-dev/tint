@@ -20,6 +20,7 @@ import {
   createShapedPromiseObject,
   createShapedSharedSourceFunction,
   createSharedCallableRareSlots,
+  ensureRareSlots,
   promiseData,
   getProperty,
   defineOwnProperty,
@@ -98,11 +99,6 @@ export function installPromiseIntrinsics(
   const delegatedResolveCall: ObjectCall<unknown> = (): unknown => {
     throw "DELEGATED_LIST_CALL_INVARIANT";
   };
-  const sharedResolveRare = createSharedCallableRareSlots(
-    delegatedResolveCall,
-    realm.functionPrototype.internalRareSlots?.internalExecutionContext,
-    "",
-  );
   const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
     scriptInvoke: undefined,
@@ -186,6 +182,18 @@ export function installPromiseIntrinsics(
       constructInvoke: undefined,
     },
   };
+  const sharedResolveRare = createSharedCallableRareSlots(
+    delegatedResolveCall,
+    realm.functionPrototype.internalRareSlots?.internalExecutionContext,
+    resolveRegisterEntry,
+    "",
+  );
+  const sharedRejectRare = createSharedCallableRareSlots(
+    delegatedResolveCall,
+    realm.functionPrototype.internalRareSlots?.internalExecutionContext,
+    rejectRegisterEntry,
+    "",
+  );
   function constructPromise(
     executor: unknown,
     newTarget: unknown,
@@ -222,11 +230,9 @@ export function installPromiseIntrinsics(
       fnShape !== undefined
         ? createShapedSharedSourceFunction(
             fnShape,
-            realm.functionPrototype,
             realm.builtinFunctionFlags,
             1,
             "",
-            resolveRegisterEntry,
             sharedResolveRare,
           )
         : createBuiltinWithRegisterEntry(
@@ -238,7 +244,7 @@ export function installPromiseIntrinsics(
             hooks,
           );
     resolve.internalPromiseData = record;
-    const execReg = executorObj?.internalRegisterCall;
+    const execReg = executorObj?.internalRareSlots?.internalRegisterCall;
     const ignoresSecond = execReg !== undefined && execReg.ignoresSecondArg;
     let reject: unknown = undefined;
     if (!ignoresSecond) {
@@ -246,12 +252,10 @@ export function installPromiseIntrinsics(
         fnShape !== undefined
           ? createShapedSharedSourceFunction(
               fnShape,
-              realm.functionPrototype,
               realm.builtinFunctionFlags,
               1,
               "",
-              rejectRegisterEntry,
-              sharedResolveRare,
+              sharedRejectRare,
             )
           : createBuiltinWithRegisterEntry(
               realm,
@@ -312,7 +316,9 @@ export function installPromiseIntrinsics(
       (receiver, args): unknown => typeError(),
       (args, newTarget): unknown => constructPromise(args[0], newTarget),
     );
-  constructor.internalRegisterCall = {
+  ensureRareSlots<ScriptPropertyKey, unknown>(
+    constructor,
+  ).internalRegisterCall = {
     context: builtinExecutionContext(realm),
     scriptInvoke: undefined,
     constructible: true,

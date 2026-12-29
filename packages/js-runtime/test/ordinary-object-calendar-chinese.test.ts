@@ -1,3 +1,4 @@
+import { objectPrototype } from "../src/objects/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as calendar from "../src/objects/calendar.ts";
@@ -155,8 +156,9 @@ test("East Asian year differences test original leap codes before target-year co
       () =>
         f.call(a, "add", [f.bag({ years: 1 }), f.bag({ overflow: "reject" })]),
       (error) =>
-        objects.viewObjectValue(error, f.root)?.prototype ===
-        f.realm.prototypes.get("range"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(error, f.root),
+        ) === f.realm.prototypes.get("range"),
     );
   }
 });

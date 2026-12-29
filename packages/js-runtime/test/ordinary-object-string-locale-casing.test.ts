@@ -5,6 +5,7 @@ import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
 
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const objects = await import("../src/objects/index.ts");
 function setup(name: string) {
@@ -35,8 +36,9 @@ function setup(name: string) {
     },
     error(kind: string) {
       return (error: unknown) =>
-        objects.viewObjectValue(error, root)?.prototype ===
-        realm.prototypes.get(kind as "range" | "type");
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(error, root),
+        ) === realm.prototypes.get(kind as "range" | "type");
     },
   };
 }

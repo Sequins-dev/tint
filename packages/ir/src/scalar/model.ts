@@ -290,6 +290,8 @@ export type Instruction = Span &
         readonly agentRecord: number;
         readonly activeField: number;
         readonly objectRecord: number;
+        readonly rareRecord?: number;
+        readonly rareField?: number;
         readonly registerCallField: number;
         readonly entryRecord: number;
         readonly invokeField: number;

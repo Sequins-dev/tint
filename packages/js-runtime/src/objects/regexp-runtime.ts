@@ -14,7 +14,9 @@ import {
   allocOrdinaryObject0,
   createFastPackedArray3,
   ensureExoticSlots,
+  ensurePrototypeChildShape,
   ensureRareSlots,
+  objectPrototype,
   exoticSlots,
   createObject,
   createDataProperty,
@@ -272,7 +274,6 @@ function matchArrayFromScratch(
     if (cachedShape !== undefined) {
       return createFastPackedArray3(
         cachedShape,
-        realm.arrayPrototype,
         elements,
         realm.arrayRareSlots,
         matchStart,
@@ -281,8 +282,10 @@ function matchArrayFromScratch(
       );
     }
     const result = createFastPackedArray3(
-      undefined,
-      realm.arrayPrototype,
+      ensurePrototypeChildShape<ScriptPropertyKey, unknown>(
+        realm.arrayPrototype,
+        undefined,
+      ),
       elements,
       realm.arrayRareSlots,
       undefined,
@@ -316,8 +319,7 @@ function matchArrayFromScratch(
     return result;
   }
   const result = allocOrdinaryObject0(
-    undefined,
-    realm.arrayPrototype,
+    realm.arrayChildShape,
     objectFlagsPackedArray0,
     elements,
     realm.arrayRareSlots,
@@ -735,7 +737,11 @@ export function unmodifiedBuiltInRegExp(
   realm: ErrorRealm,
 ): RegExpData | undefined {
   if (object.internalRareSlots?.internalMethods !== undefined) return undefined;
-  if (object.prototype !== realm.regexpPrototype) return undefined;
+  if (
+    objectPrototype<ScriptPropertyKey, unknown>(object) !==
+    realm.regexpPrototype
+  )
+    return undefined;
   const data = exoticSlots(object).internalRegExpData;
   if (data === undefined || data.program === undefined) return undefined;
   const rare = object.internalRareSlots;

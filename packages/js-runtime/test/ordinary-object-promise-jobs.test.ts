@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type * as Objects from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const runtime = await import("../src/objects/index.ts");
 const intrinsics = await import("../src/objects/intrinsics.ts");
 
@@ -107,7 +108,7 @@ function harness() {
   function isError(value: unknown, kind: string) {
     const prototype = realm.prototypes.get(kind);
     assert.ok(prototype);
-    assert.equal((value as ScriptObject).prototype, prototype);
+    assert.equal(objectPrototype(value as ScriptObject), prototype);
   }
   const drain = () =>
     runtime.drainScriptJobs(realm.agent, (error) => {
@@ -177,7 +178,10 @@ test("Promise.try calls back synchronously with undefined this and forwarded arg
   );
   log.push("returned");
   assert.deepEqual(receivers, [undefined]);
-  assert.equal((promise as ScriptObject).prototype, h.realm.promisePrototype);
+  assert.equal(
+    objectPrototype(promise as ScriptObject),
+    h.realm.promisePrototype,
+  );
   h.then(promise, (value) => log.push(["fulfilled", value === sentinel]));
   h.drain();
   assert.deepEqual(log, [
@@ -560,7 +564,8 @@ function crossRealm() {
     );
     return { proxy: h.get(pair, "proxy"), revoke: h.get(pair, "revoke") };
   }
-  const prototypeOf = (value: unknown) => (value as ScriptObject).prototype;
+  const prototypeOf = (value: unknown) =>
+    objectPrototype(value as ScriptObject);
   return { ...h, other, otherRoot, otherFn, revocable, prototypeOf };
 }
 

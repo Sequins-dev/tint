@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import type * as Objects from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 type Key = Objects.ScriptPropertyKey;
 type ObjectValue = Objects.OrdinaryObject<Key, unknown>;
@@ -72,7 +73,7 @@ function createRealmHost(parent?: Objects.ErrorRealm) {
         ),
     );
   const typeError = (error: unknown): boolean =>
-    (error as ObjectValue).prototype === realm.prototypes.get("type");
+    objectPrototype(error as ObjectValue) === realm.prototypes.get("type");
   return {
     realm,
     hooks,
@@ -126,7 +127,7 @@ test("GetFunctionRealm follows nested cross-realm Proxy newTargets without traps
         main.method("Array", "of")(),
         proxy,
       ) as ObjectValue;
-      assert.equal(array.prototype, first!.realm.arrayPrototype);
+      assert.equal(objectPrototype(array), first!.realm.arrayPrototype);
     }
     assert.equal(traps, 0);
   });
@@ -167,7 +168,7 @@ test("Proxy call and construct argument arrays use the caller's realm", () => {
     );
     assert.equal(called.error, "none");
     assert.equal(
-      (called.value as ObjectValue).prototype,
+      objectPrototype(called.value as ObjectValue),
       main.realm.arrayPrototype,
     );
     const constructed = objects.constructObject<Key, unknown>(
@@ -178,7 +179,7 @@ test("Proxy call and construct argument arrays use the caller's realm", () => {
     );
     assert.equal(constructed.error, "none");
     assert.equal(
-      (constructed.value as ObjectValue).prototype,
+      objectPrototype(constructed.value as ObjectValue),
       main.realm.arrayPrototype,
     );
   });
@@ -199,7 +200,7 @@ test("Proxy construct without a trap selects fallback prototypes from newTarget'
       main.method("Array", "of")(),
       newTarget,
     ) as ObjectValue;
-    assert.equal(value.prototype, other!.realm.objectPrototype);
+    assert.equal(objectPrototype(value), other!.realm.objectPrototype);
     // A cross-realm Proxy newTarget with a primitive prototype follows the
     // Proxy target's realm, not the Proxy constructor's realm.
     const forwarded = other!.proxy(newTarget, other!.object());
@@ -208,7 +209,7 @@ test("Proxy construct without a trap selects fallback prototypes from newTarget'
       main.method("Array", "of")(),
       forwarded,
     ) as ObjectValue;
-    assert.equal(nested.prototype, other!.realm.objectPrototype);
+    assert.equal(objectPrototype(nested), other!.realm.objectPrototype);
   });
 });
 

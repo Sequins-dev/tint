@@ -8,6 +8,7 @@ import type {
 } from "@tint/js-runtime/objects";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const object = await import("@tint/js-runtime/objects");
 
 const hooks: ObjectHooks<unknown> = {
@@ -25,8 +26,11 @@ test("generator creation installs private state without evaluating the body", ()
     assert.fail("body must not start");
   };
   const generator = object.createGeneratorObject(continuation, realm);
-  assert.equal(generator.prototype, realm.generatorPrototype);
-  assert.equal(realm.generatorPrototype.prototype, realm.iteratorPrototype);
+  assert.equal(objectPrototype(generator), realm.generatorPrototype);
+  assert.equal(
+    objectPrototype(realm.generatorPrototype),
+    realm.iteratorPrototype,
+  );
   assert.equal(generator.internalRareSlots?.properties?.size ?? 0, 0);
   assert.equal(
     generator.internalRareSlots?.internalExoticSlots?.internalGeneratorData
@@ -47,7 +51,9 @@ test("generator creation installs private state without evaluating the body", ()
     realm.generatorPrototype,
   );
   assert.equal(
-    object.createGeneratorObject(continuation, realm, prototype).prototype,
+    objectPrototype(
+      object.createGeneratorObject(continuation, realm, prototype),
+    ),
     prototype,
   );
 });
@@ -65,7 +71,7 @@ test("generator prototype installs shared non-enumerable methods and a fixed tag
       ScriptPropertyKey,
       unknown
     >;
-    assert.equal(method.prototype, realm.functionPrototype);
+    assert.equal(objectPrototype(method), realm.functionPrototype);
     assert.equal(object.getOwnProperty(method, "name")?.value, name);
     assert.equal(object.getOwnProperty(method, "length")?.value, 1);
   }
@@ -101,9 +107,9 @@ test("source generator functions have non-constructible identities and distinct 
     "h",
     0,
   );
-  assert.equal(first.prototype, realm.generatorFunctionPrototype);
+  assert.equal(objectPrototype(first), realm.generatorFunctionPrototype);
   assert.equal(
-    realm.generatorFunctionPrototype.prototype,
+    objectPrototype(realm.generatorFunctionPrototype),
     realm.functionPrototype,
   );
   assert.equal(
@@ -123,7 +129,7 @@ test("source generator functions have non-constructible identities and distinct 
     ScriptPropertyKey,
     unknown
   >;
-  assert.equal(instancePrototype.prototype, realm.generatorPrototype);
+  assert.equal(objectPrototype(instancePrototype), realm.generatorPrototype);
   assert.equal(
     object.getOwnProperty(instancePrototype, "constructor"),
     undefined,
@@ -145,7 +151,7 @@ test("source generator functions have non-constructible identities and distinct 
     "constructor",
   )?.value as OrdinaryObject<ScriptPropertyKey, unknown>;
   assert.equal(
-    constructor.prototype,
+    objectPrototype(constructor),
     object.getOwnProperty(root, "Function")?.value,
   );
   assert.equal(

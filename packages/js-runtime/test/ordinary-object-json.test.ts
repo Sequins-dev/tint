@@ -19,7 +19,7 @@ test("JSON exposes a tagged ordinary object and a non-constructible stringify me
     objects.ScriptPropertyKey,
     unknown
   >;
-  assert.equal(json.prototype, realm.objectPrototype);
+  assert.equal(objects.objectPrototype(json), realm.objectPrototype);
   assert.equal(
     objects.getOwnProperty(
       json,

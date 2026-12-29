@@ -3,6 +3,7 @@ import test from "node:test";
 import type * as objectTypes from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts"),
   modules = await import("../src/modules/index.ts");
 const hooks: objectTypes.ObjectHooks<unknown> = {
@@ -88,7 +89,10 @@ test("invalid options and with values reject with TypeError without calling the 
       promise.internalPromiseData?.result,
       realm.objectPrototype,
     );
-    assert.equal(error?.prototype, realm.prototypes.get("type"));
+    assert.equal(
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(error),
+      realm.prototypes.get("type"),
+    );
   }
   for (const value of [null, 42, "x", true]) {
     const options = objects.createObject<
@@ -151,10 +155,12 @@ test("non-string or unsupported import attributes reject before host loading", (
     );
     assert.equal(promise.internalPromiseData?.state, "rejected");
     assert.equal(
-      objects.viewObjectValue(
-        promise.internalPromiseData?.result,
-        realm.objectPrototype,
-      )?.prototype,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        objects.viewObjectValue(
+          promise.internalPromiseData?.result,
+          realm.objectPrototype,
+        ),
+      ),
       realm.prototypes.get("type"),
     );
   }
@@ -252,12 +258,14 @@ test("dynamic promises and options TypeErrors use the active caller realm", () =
     { realm: caller, scriptOrModule: script },
     () => {
       const rejected = modules.evaluateImportCall("target", 42, hooks, realm);
-      assert.equal(rejected.prototype, caller.promisePrototype);
+      assert.equal(objectPrototype(rejected), caller.promisePrototype);
       assert.equal(
-        objects.viewObjectValue(
-          rejected.internalPromiseData?.result,
-          realm.objectPrototype,
-        )?.prototype,
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          objects.viewObjectValue(
+            rejected.internalPromiseData?.result,
+            realm.objectPrototype,
+          ),
+        ),
         caller.prototypes.get("type"),
       );
     },

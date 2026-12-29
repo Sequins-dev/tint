@@ -44,8 +44,9 @@ test("array length failures use the active realm instead of the array's realm", 
       assert.throws(
         fail,
         (error: unknown) =>
-          (error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>)
-            .prototype === caller.prototypes.get("range"),
+          objects.objectPrototype(
+            error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>,
+          ) === caller.prototypes.get("range"),
       );
     },
   );
@@ -56,8 +57,9 @@ test("array length failures use the active realm instead of the array's realm", 
       assert.throws(
         fail,
         (error: unknown) =>
-          (error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>)
-            .prototype === foreign.prototypes.get("range"),
+          objects.objectPrototype(
+            error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>,
+          ) === foreign.prototypes.get("range"),
       );
     },
   );

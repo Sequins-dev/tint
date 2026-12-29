@@ -15,7 +15,7 @@ test("Array intrinsic constructs sparse lengths and dense element lists with rea
   objects.installArrayIntrinsics(global, realm, hooks);
   const array = objects.getOwnProperty(global, "Array")!
     .value as objects.OrdinaryObject<ScriptPropertyKey, unknown>;
-  assert.equal(array.prototype, realm.functionPrototype);
+  assert.equal(objects.objectPrototype(array), realm.functionPrototype);
   assert.equal(objects.getOwnProperty(array, "name")?.value, "Array");
   assert.equal(objects.getOwnProperty(array, "length")?.value, 1);
   const prototype = objects.getOwnProperty(array, "prototype")!;
@@ -31,7 +31,7 @@ test("Array intrinsic constructs sparse lengths and dense element lists with rea
     [3],
   ) as objects.OrdinaryObject<string, unknown>;
   assert.equal((sparse.internalFlags & 8) !== 0, true);
-  assert.equal(sparse.prototype, realm.arrayPrototype);
+  assert.equal(objects.objectPrototype(sparse), realm.arrayPrototype);
   assert.equal(objects.getOwnProperty(sparse, "length")?.value, 3);
   assert.equal(objects.getOwnProperty(sparse, "0"), undefined);
   const dense = array.internalRareSlots!.internalCall!(
@@ -59,7 +59,7 @@ test("Array unscopables have null prototype, standard names and specified descri
     ScriptPropertyKey,
     unknown
   >;
-  assert.equal(value.prototype, undefined);
+  assert.equal(objects.objectPrototype(value), undefined);
   const names = [
     "at",
     "copyWithin",

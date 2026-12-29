@@ -114,6 +114,7 @@ export function traceModuleReferences(
           includeRecord(op.realmRecord);
           includeRecord(op.agentRecord);
           includeRecord(op.objectRecord);
+          if (op.rareRecord !== undefined) includeRecord(op.rareRecord);
           includeRecord(op.entryRecord);
           includeRecord(op.contextRecord);
         } else if (op.kind === "global-cell") {

@@ -5976,13 +5976,45 @@ function lowerEntries(
           objectType === undefined
             ? undefined
             : recordContracts.forType(objectType);
-        const registerCallField =
+        let rareRecord: number | undefined = undefined;
+        let rareField: number | undefined = undefined;
+        let registerCallField =
           objectRecord === undefined
             ? undefined
             : recordContracts.fieldIndex(objectRecord, "internalRegisterCall");
-        const entryType = unwrapObjectType(
+        let entryType = unwrapObjectType(
           propertyType(objectType, "internalRegisterCall"),
         );
+        if (registerCallField === undefined && objectRecord !== undefined) {
+          const candidateRareField = recordContracts.fieldIndex(
+            objectRecord,
+            "internalRareSlots",
+          );
+          const rareType = unwrapObjectType(
+            propertyType(objectType, "internalRareSlots"),
+          );
+          const candidateRareRecord =
+            rareType === undefined
+              ? undefined
+              : recordContracts.forType(rareType);
+          if (
+            candidateRareField !== undefined &&
+            candidateRareRecord !== undefined
+          ) {
+            const nestedRegisterCall = recordContracts.fieldIndex(
+              candidateRareRecord,
+              "internalRegisterCall",
+            );
+            if (nestedRegisterCall !== undefined) {
+              rareRecord = candidateRareRecord;
+              rareField = candidateRareField;
+              registerCallField = nestedRegisterCall;
+              entryType = unwrapObjectType(
+                propertyType(rareType, "internalRegisterCall"),
+              );
+            }
+          }
+        }
         const entryRecord =
           entryType === undefined
             ? undefined
@@ -6037,6 +6069,9 @@ function lowerEntries(
             agentRecord,
             activeField,
             objectRecord,
+            ...(rareRecord !== undefined && rareField !== undefined
+              ? { rareRecord, rareField }
+              : {}),
             registerCallField,
             entryRecord,
             invokeField,

@@ -4,6 +4,7 @@ import type * as Objects from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 import { builtinAccessor, builtinFunction } from "../src/objects/intrinsics.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const o = await import("../src/objects/index.ts");
 type ObjectValue = Objects.OrdinaryObject<Objects.ScriptPropertyKey, unknown>;
 function fixture(parent?: Objects.ErrorRealm) {
@@ -37,7 +38,7 @@ function fixture(parent?: Objects.ErrorRealm) {
   const set = (receiver: unknown, args: unknown[] = []) =>
     call(descriptor().set, receiver, args);
   const typeError = (error: unknown) =>
-    (error as ObjectValue).prototype === realm.prototypes.get("type");
+    objectPrototype(error as ObjectValue) === realm.prototypes.get("type");
   return { realm, hooks, prototype, descriptor, call, get, set, typeError };
 }
 
@@ -81,7 +82,7 @@ test("Error stack getter checks the receiver slot without inheritance or traps",
     const error = o.createRuntimeError(b.realm, kind);
     assert.equal(typeof a.get(error), "string");
     assert.equal(o.getOwnProperty(error, "stack"), undefined);
-    assert.equal(a.get(error.prototype), undefined);
+    assert.equal(a.get(objectPrototype(error)), undefined);
     assert.equal(a.get(o.createObject(error)), undefined);
   }
   const proxy = o.createExoticObject<Objects.ScriptPropertyKey, unknown>(

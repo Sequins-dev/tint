@@ -101,7 +101,7 @@ test("dynamic Function constructors throw catchable EvalError when compiler is a
       object.ScriptPropertyKey,
       unknown
     >;
-    assert.equal(errObj.prototype, realm.prototypes.get("eval"));
+    assert.equal(object.objectPrototype(errObj), realm.prototypes.get("eval"));
     assert.equal(
       object.getProperty(errObj, "message", errObj, hooks),
       "Code generation from strings disallowed for this context",
