@@ -12981,11 +12981,27 @@ function lowerScriptEntry(
   }
   /** Already evaluated primitive pairs can bypass ToPrimitive and overload
    * dispatch. String concatenation still uses the backend's string storage. */
+  function directFixedCell(
+    target: AssignmentReference,
+  ): Expression | undefined {
+    const fixedBinding = target.fixedBinding;
+    if (fixedBinding === undefined) return undefined;
+    const binding = boundBindings[fixedBinding];
+    if (
+      binding === undefined ||
+      binding.kind === "import" ||
+      !binding.mutable ||
+      hasBindingContract(target)
+    )
+      return undefined;
+    return target.base;
+  }
   function binaryOperation(
     operator: string,
     left: Expression,
     right: Expression,
     span: Span,
+    directCell?: Expression,
   ): Expression {
     const args = [text(operator, span), left, right];
     if (compactResults)
@@ -13053,11 +13069,31 @@ function lowerScriptEntry(
       );
     }
     const result = temporary(id("undefined", span), true, true);
-    function assigned(value: Expression): Statement {
+    function assigned(value: Expression, isNumber: boolean = false): Statement {
+      if (directCell === undefined)
+        return {
+          ...at(span),
+          kind: "expression",
+          expression: {
+            ...at(span),
+            kind: "assignment",
+            target: result,
+            value,
+          },
+        };
       return {
         ...at(span),
-        kind: "expression",
-        expression: { ...at(span), kind: "assignment", target: result, value },
+        kind: "block",
+        statements: nestedStatements(() => {
+          const v = temporary(
+            value,
+            !isNumber,
+            false,
+            isNumber ? named("number") : undefined,
+          );
+          storeSlot(member(directCell, "value", span), v, span);
+          storeSlot(result, v, span);
+        }),
       };
     }
     const start = statements.length;
@@ -13075,7 +13111,18 @@ function lowerScriptEntry(
         span,
       ),
     );
-    statements.push(assigned(general));
+    if (directCell !== undefined)
+      storeSlot(member(directCell, "value", span), general, span);
+    statements.push({
+      ...at(span),
+      kind: "expression",
+      expression: {
+        ...at(span),
+        kind: "assignment",
+        target: result,
+        value: general,
+      },
+    });
     const slow: BlockStatement = {
       ...at(span),
       kind: "block",
@@ -13097,6 +13144,7 @@ function lowerScriptEntry(
           primitiveNumber(right, span),
           span,
         ),
+        true,
       ),
       alternate: slow,
     };
@@ -13124,7 +13172,7 @@ function lowerScriptEntry(
         numberOperand(right, span),
         span,
       ),
-      consequent: assigned(scalarBinary(operator, left, right, span)),
+      consequent: assigned(scalarBinary(operator, left, right, span), true),
       alternate: nonNumeric,
     });
     return result;
@@ -13209,13 +13257,17 @@ function lowerScriptEntry(
       writeAssignment(target, assigned, true);
       return node.prefix ? assigned : member(result, "previous", node);
     }
+    const directCell = directFixedCell(target);
     const assigned = temporary(id("undefined", node), true, true);
     const old = node.prefix
       ? undefined
       : temporary(id("undefined", node), true, true);
     const start = statements.length;
     const generic = genericUpdate();
-    storeSlot(assigned, member(generic, "value", node), node);
+    const slowValue = temporary(member(generic, "value", node), true);
+    if (directCell !== undefined)
+      storeSlot(member(directCell, "value", node), slowValue, node);
+    storeSlot(assigned, slowValue, node);
     if (old !== undefined)
       storeSlot(old, member(generic, "previous", node), node);
     const slow: BlockStatement = {
@@ -13225,16 +13277,20 @@ function lowerScriptEntry(
     };
     function updateNumber(numeric: Expression): BlockStatement {
       const value = temporary(numeric, false, false, named("number"));
-      storeSlot(
-        assigned,
+      const next = temporary(
         scalarBinary(
           "+",
           value,
           scalarNumber(node.operator === "++" ? 1 : -1, node),
           node,
         ),
-        node,
+        false,
+        false,
+        named("number"),
       );
+      if (directCell !== undefined)
+        storeSlot(member(directCell, "value", node), next, node);
+      storeSlot(assigned, next, node);
       if (old !== undefined) storeSlot(old, value, node);
       return {
         ...at(node),
@@ -13257,7 +13313,7 @@ function lowerScriptEntry(
         alternate: slow,
       },
     });
-    writeAssignment(target, assigned, true);
+    if (directCell === undefined) writeAssignment(target, assigned, true);
     return old ?? assigned;
   }
   function logicalTest(
@@ -20703,6 +20759,12 @@ function lowerScriptEntry(
           return result;
         }
         const right = temporary(value(node.value), true);
+        const directCell =
+          !compactResults && operator !== "**"
+            ? directFixedCell(target)
+            : undefined;
+        if (directCell !== undefined)
+          return binaryOperation(operator, previous, right, node, directCell);
         const assigned = temporary(
           binaryOperation(operator, previous, right, node),
           true,
