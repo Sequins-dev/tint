@@ -370,6 +370,7 @@ export function createScriptPromiseHooks(
     let fastSource: PromiseRecord<unknown> = initial.source;
     let fastHandler: unknown = undefined;
     let fastDerivedTarget: PromiseRecord<unknown> | undefined = undefined;
+    let fastValue: unknown = undefined;
     let cachedHandler: unknown = undefined;
     let cachedScriptInvoke: ObjectScriptCall<unknown> | undefined = undefined;
     let cachedContext = agent.activeContext;
@@ -378,6 +379,7 @@ export function createScriptPromiseHooks(
       let promise: PromiseRecord<unknown>;
       let handler: unknown;
       let derived: PromiseRecord<unknown> | undefined;
+      let value: unknown;
       if (reaction !== undefined) {
         promise = reaction.source;
         if (
@@ -391,13 +393,15 @@ export function createScriptPromiseHooks(
         }
         handler = reaction.onFulfilled;
         derived = reaction.derived;
+        value = promise.result;
       } else {
         promise = fastSource;
         handler = fastHandler;
         derived = fastDerivedTarget;
+        value = fastValue;
         if (handler === undefined) {
           if (derived !== undefined)
-            resolveOwnedPromise<unknown>(derived, promise.result, protocol);
+            resolveOwnedPromise<unknown>(derived, value, protocol);
           return;
         }
       }
@@ -450,7 +454,7 @@ export function createScriptPromiseHooks(
       }
       let result: unknown;
       try {
-        result = runScript1(scriptInvoke, handler, undefined, promise.result);
+        result = runScript1(scriptInvoke, handler, undefined, value);
       } catch (reason) {
         const checked = rejectEngineAbort(currentRealm(), reason);
         if (derived !== undefined)
@@ -473,14 +477,14 @@ export function createScriptPromiseHooks(
           typeof result === "boolean")
       ) {
         derived.flags |= promiseFlagResolved | promiseStateFulfilled;
-        derived.result = result;
         const nextFastDerived = derived.fastDerived;
-        const nextFastFulfilled = derived.fastFulfilled;
+        const nextFastFulfilled: unknown =
+          nextFastDerived !== undefined ? derived.result : undefined;
+        derived.result = result;
         let nextReaction: PromiseReaction<unknown> | undefined =
           derived.firstReaction;
         if (nextFastDerived !== undefined) {
           derived.fastDerived = undefined;
-          derived.fastFulfilled = undefined;
           if (
             nextReaction === undefined &&
             queue.fastActive &&
@@ -524,6 +528,7 @@ export function createScriptPromiseHooks(
               fastSource = derived;
               fastHandler = nextFastFulfilled;
               fastDerivedTarget = nextFastDerived;
+              fastValue = result;
               continue;
             }
           }

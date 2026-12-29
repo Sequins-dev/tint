@@ -308,7 +308,7 @@ export function performIntrinsicPromiseThen1(
         record.fastDerived === undefined &&
         record.firstReaction === undefined
       ) {
-        record.fastFulfilled = onFulfilled;
+        record.result = onFulfilled;
         record.fastDerived = derivedRecord;
         record.flags |= promiseFlagHandled;
         return derived;
