@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as object from "../src/objects/index.ts";
@@ -9,7 +10,7 @@ test("promise state is a private capability and does not leak through inheritanc
   );
   const promise = promises.createPromiseObject(prototype);
   assert.ok(promise.internalPromiseData?.promise === promise);
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   assert.equal(promise.internalRareSlots?.properties?.size ?? 0, 0);
   assert.equal(object.createObject(promise).internalPromiseData, undefined);
 });

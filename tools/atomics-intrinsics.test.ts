@@ -1,3 +1,4 @@
+import { promiseRecordState } from "@tint/js-runtime/promises";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { after, test } from "node:test";
@@ -1210,9 +1211,9 @@ test("positive waitAsync installs an owner-local intrinsic Promise and same-agen
   assert.equal(f.get(result, "async"), true);
   const promise = f.get(result, "value") as ObjectValue;
   assert.equal(objectPrototype(promise), f.realm.promisePrototype);
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   assert.equal(f.invoke("notify", [view, 0, 1]), 1);
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   assert.equal(promise.internalPromiseData?.result, "ok");
 });
 test("an unrelated same-agent notify does not synchronously resolve an externally notified Promise", async () => {
@@ -1225,11 +1226,11 @@ test("an unrelated same-agent notify does not synchronously resolve an externall
     value: 1,
   });
   assert.equal(f.invoke("notify", [view, 2, 1]), 0);
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   const { processAtomicWaitEvents } =
     await import("../packages/js-runtime/src/objects/atomics-wait.ts");
   assert.equal(processAtomicWaitEvents(f.realm.agent, true), 1);
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
 });
 test("external waitAsync completions preserve notification order across locations and enqueue reactions on the owner", async () => {
   const f = await asynchronousWaitFixture(),
@@ -1315,7 +1316,10 @@ test("continuous Promise jobs do not starve owner waitAsync timeouts", async () 
     polls++;
     events.push("poll" + polls);
     f.setNow(polls);
-    if (promise.internalPromiseData?.state === "pending" && polls < 5)
+    if (
+      promiseRecordState(promise.internalPromiseData) === "pending" &&
+      polls < 5
+    )
       o.enqueueScriptJob(f.realm.agent, poll, undefined);
   }
   o.enqueueScriptJob(f.realm.agent, poll, undefined);

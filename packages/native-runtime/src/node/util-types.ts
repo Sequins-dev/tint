@@ -409,8 +409,7 @@ const getPromiseDetailsFn = builtinFunction(
     if (object === undefined) return undefined;
     const data = promiseData(object);
     if (data === undefined) return undefined;
-    const state =
-      data.state === "pending" ? 0 : data.state === "fulfilled" ? 1 : 2;
+    const state = data.flags & 3;
     return createArray2(
       state,
       state === 0 ? undefined : data.result,

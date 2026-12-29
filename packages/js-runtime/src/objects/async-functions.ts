@@ -1,6 +1,9 @@
 import {
   createFulfilledPromiseRecord,
   initializePromise,
+  promiseFlagHandled,
+  promiseStateFulfilled,
+  promiseStateMask,
   rejectOwnedPromise,
   resolveOwnedPromise,
   type PromiseRecord,
@@ -688,11 +691,11 @@ function driveAsyncContinuation(
               const pRecord = promiseData(object);
               if (
                 pRecord !== undefined &&
-                pRecord.asyncId === 0 &&
-                pRecord.state === "fulfilled" &&
+                pRecord.asyncInfo === undefined &&
+                (pRecord.flags & promiseStateMask) === promiseStateFulfilled &&
                 hasDefaultPromiseSpecies(object, realm)
               ) {
-                pRecord.handled = true;
+                pRecord.flags |= promiseFlagHandled;
                 if (
                   !queue.fastHasJob &&
                   queue.head === undefined &&
@@ -821,11 +824,11 @@ function driveAsyncContinuation(
           const pRecord = promiseData(object);
           if (
             pRecord !== undefined &&
-            pRecord.asyncId === 0 &&
-            pRecord.state === "fulfilled" &&
+            pRecord.asyncInfo === undefined &&
+            (pRecord.flags & promiseStateMask) === promiseStateFulfilled &&
             hasDefaultPromiseSpecies(object, realm)
           ) {
-            pRecord.handled = true;
+            pRecord.flags |= promiseFlagHandled;
             if (
               canFastInline &&
               !queue.fastHasJob &&

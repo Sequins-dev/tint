@@ -7,6 +7,11 @@ import {
   initializePromise,
   performDerivedPromiseThen,
   performPromiseThen,
+  promiseFlagHandled,
+  promiseFlagResolved,
+  promiseStateFulfilled,
+  promiseStateMask,
+  promiseStatePending,
   rejectOwnedPromise,
   rejectPromiseDirect,
   resolvePromiseDirect,
@@ -113,13 +118,16 @@ export function installPromiseIntrinsics(
       invoke: (callee, _receiver, _newTarget, count, first): unknown => {
         const fn = viewObjectValue(callee, realm.objectPrototype);
         const target = fn?.internalPromiseData;
-        if (target !== undefined && !target.resolved) {
-          target.resolved = true;
+        if (
+          target !== undefined &&
+          (target.flags & promiseFlagResolved) === 0
+        ) {
+          target.flags |= promiseFlagResolved;
           const val = count > 0 ? first : undefined;
           if (
             target.firstReaction === undefined &&
             target.fastDerived === undefined &&
-            target.asyncId === 0 &&
+            target.asyncInfo === undefined &&
             (val === undefined ||
               val === null ||
               typeof val === "number" ||
@@ -127,7 +135,8 @@ export function installPromiseIntrinsics(
               typeof val === "boolean")
           ) {
             target.result = val;
-            target.state = "fulfilled";
+            target.flags =
+              (target.flags & ~promiseStateMask) | promiseStateFulfilled;
             return undefined;
           }
           resolvePromiseDirect<unknown>(target, val, protocol, undefined);
@@ -137,8 +146,11 @@ export function installPromiseIntrinsics(
       listInvoke: (_receiver, args, callee, _newTarget): unknown => {
         const fn = viewObjectValue(callee, realm.objectPrototype);
         const target = fn?.internalPromiseData;
-        if (target !== undefined && !target.resolved) {
-          target.resolved = true;
+        if (
+          target !== undefined &&
+          (target.flags & promiseFlagResolved) === 0
+        ) {
+          target.flags |= promiseFlagResolved;
           resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
         }
         return undefined;
@@ -160,8 +172,11 @@ export function installPromiseIntrinsics(
       invoke: (callee, _receiver, _newTarget, count, first): unknown => {
         const fn = viewObjectValue(callee, realm.objectPrototype);
         const target = fn?.internalPromiseData;
-        if (target !== undefined && !target.resolved) {
-          target.resolved = true;
+        if (
+          target !== undefined &&
+          (target.flags & promiseFlagResolved) === 0
+        ) {
+          target.flags |= promiseFlagResolved;
           rejectPromiseDirect<unknown>(
             target,
             count > 0 ? first : undefined,
@@ -173,8 +188,11 @@ export function installPromiseIntrinsics(
       listInvoke: (_receiver, args, callee, _newTarget): unknown => {
         const fn = viewObjectValue(callee, realm.objectPrototype);
         const target = fn?.internalPromiseData;
-        if (target !== undefined && !target.resolved) {
-          target.resolved = true;
+        if (
+          target !== undefined &&
+          (target.flags & promiseFlagResolved) === 0
+        ) {
+          target.flags |= promiseFlagResolved;
           rejectPromiseDirect<unknown>(target, args[0], protocol);
         }
         return undefined;
@@ -299,8 +317,8 @@ export function installPromiseIntrinsics(
         );
       }
     } catch (error) {
-      if (!record.resolved) {
-        record.resolved = true;
+      if ((record.flags & promiseFlagResolved) === 0) {
+        record.flags |= promiseFlagResolved;
         rejectPromiseDirect<unknown>(
           record,
           rejectEngineAbort(realm, error),
@@ -403,7 +421,10 @@ export function installPromiseIntrinsics(
       const fastShape = !realm.agent.asyncHooksActive
         ? realm.promiseObjectShape
         : undefined;
-      if (fastShape !== undefined && record.state === "pending") {
+      if (
+        fastShape !== undefined &&
+        (record.flags & promiseStateMask) === promiseStatePending
+      ) {
         const derivedRecord = createPromiseRecord<unknown>(
           undefined,
           undefined,
@@ -436,7 +457,7 @@ export function installPromiseIntrinsics(
         ) {
           record.fastFulfilled = fulfilled;
           record.fastDerived = derivedRecord;
-          record.handled = true;
+          record.flags |= promiseFlagHandled;
           return derived;
         }
         const reaction: PromiseReaction<unknown> = {
@@ -459,7 +480,7 @@ export function installPromiseIntrinsics(
         if (last === undefined) record.firstReaction = reaction;
         else last.next = reaction;
         record.lastReaction = reaction;
-        record.handled = true;
+        record.flags |= promiseFlagHandled;
         return derived;
       }
       const derived = createPromiseObject(realm.promisePrototype, realm);

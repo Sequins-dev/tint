@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type * as objectTypes from "../src/objects/index.ts";
@@ -69,7 +70,7 @@ test("source import of JavaScript rejects with SyntaxError without linking or ev
     "source",
   );
   objects.drainScriptJobs(realm.agent, () => assert.fail("job failed"));
-  assert.equal(promise.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
   assert.equal(
     ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
       objects.viewObjectValue(
@@ -103,7 +104,7 @@ test("source phase reaches the loader after coercion and preserves its host sour
     realm,
     "source",
   );
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   assert.equal(promise.internalPromiseData?.result, source);
   assert.deepEqual(log, []);
 });
@@ -139,7 +140,7 @@ test("static source edges load only their target and initialize an immutable sou
     });
   };
   const loading = modules.loadRequestedModules(importer, hooks, undefined);
-  assert.equal(loading.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(loading.internalPromiseData), "fulfilled");
   assert.deepEqual(loads, ["target"]);
   assert.equal(target.status, "new");
   assert.deepEqual(modules.linkModule(importer), { ok: true });

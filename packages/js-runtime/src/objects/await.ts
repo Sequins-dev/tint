@@ -1,5 +1,9 @@
 import {
   performInternalPromiseThen,
+  promiseFlagHandled,
+  promiseStateFulfilled,
+  promiseStateMask,
+  promiseStatePending,
   type PromiseHooks,
   type PromiseRecord,
 } from "../promises/index.ts";
@@ -71,12 +75,15 @@ export function awaitScriptValue(
     record = awaited === undefined ? undefined : promiseData(awaited);
   }
   if (record === undefined) throw "AWAIT_PROMISE_RECORD_INVARIANT";
-  if (record.asyncId === 0 && record.state !== "pending") {
+  if (
+    record.asyncInfo === undefined &&
+    (record.flags & promiseStateMask) !== promiseStatePending
+  ) {
     const active = agent.activeContext;
     const jobRealm = active === undefined ? realm : active.realm;
     const settled = record.result;
-    if (record.state === "fulfilled") {
-      record.handled = true;
+    if ((record.flags & promiseStateMask) === promiseStateFulfilled) {
+      record.flags |= promiseFlagHandled;
       enqueueScriptJobDirectArg(
         agent,
         fulfilled,
@@ -86,8 +93,9 @@ export function awaitScriptValue(
       );
       return;
     }
-    if (!record.handled) protocol.rejectionTracker(record, "handle");
-    record.handled = true;
+    if ((record.flags & promiseFlagHandled) === 0)
+      protocol.rejectionTracker(record, "handle");
+    record.flags |= promiseFlagHandled;
     enqueueScriptJobDirectArg(
       agent,
       rejected,
