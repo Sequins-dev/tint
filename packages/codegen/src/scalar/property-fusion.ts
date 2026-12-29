@@ -1,9 +1,14 @@
 import {
   blockSuccessors,
+  instructionResult,
+  stableDescriptors,
+  stableRecordLayouts,
   visitInstructionOperands,
   type Block,
+  type FunctionBodySource,
   type FunctionIR,
   type Instruction,
+  type ModuleIR,
   type ScalarType,
 } from "@tint/ir/scalar";
 
@@ -376,24 +381,360 @@ export function fusedPropertyAccesses(
   return fused;
 }
 
-/** Value IDs within `fn` proven to hold the closure returned by a
- * `script-entry` instruction (always a `functionRecord` with the script-entry
- * ABI signature). Undefined when `fn` contains no `script-entry`. */
+function recordBearingType(type: ScalarType | "void"): boolean {
+  return (
+    type === "reference" ||
+    type === "optional-reference" ||
+    type === "general" ||
+    type === "primitive"
+  );
+}
+
+/** Whole-module flow-insensitive analysis of closed-world IR: returns packed
+ * `record * 65536 + field` keys for record fields whose every written value
+ * across the module is either `none` or a `scriptEntry` closure (always a
+ * `functionRecord` with the script-entry ABI signature). */
+export function provenScriptEntryFields(
+  module: ModuleIR,
+  maxWork: number = 10000000,
+  closedEntry: boolean = false,
+  closedRoots: readonly number[] | undefined = undefined,
+  bodies?: FunctionBodySource,
+): ReadonlySet<number> | undefined {
+  if (!Number.isSafeInteger(maxWork) || maxWork < 0) return undefined;
+  if (module.functions.some((fn) => fn !== undefined && fn.import === true))
+    return undefined;
+  const closedWorld = stableRecordLayouts(module, bodies);
+  if (!closedWorld && !stableDescriptors(module, bodies)) return undefined;
+  const records = module.records ?? [],
+    functions = module.functions;
+  if (records.length === 0) return undefined;
+  if (closedRoots !== undefined)
+    for (const root of closedRoots)
+      if (
+        root === undefined ||
+        !Number.isInteger(root) ||
+        root < 0 ||
+        root >= functions.length
+      )
+        return undefined;
+
+  const slotBases = new Uint32Array(functions.length),
+    denseBases = new Uint32Array(functions.length),
+    denseExtents = new Uint32Array(functions.length),
+    fieldBases = new Uint32Array(records.length);
+  let work = 0,
+    nodes = functions.length,
+    valueCount = 0,
+    denseSize = 0,
+    edgeCapacity = 0,
+    externalReturns = false;
+
+  for (const header of functions) {
+    if (header === undefined) throw "script entry fields function invariant";
+    const fn = bodies?.get(header.id) ?? header;
+    try {
+      if (++work > maxWork) return undefined;
+      if (fn.environment !== undefined) return undefined;
+      if (
+        closedRoots === undefined ? fn.exported : closedRoots.includes(fn.id)
+      ) {
+        if (fn.receiverSlot !== undefined) return undefined;
+        if (!closedEntry && recordBearingType(fn.returnType))
+          externalReturns = true;
+        for (const s of fn.parameters) {
+          if (s === undefined) throw "script entry fields param invariant";
+          const t = fn.slots[s];
+          if (t !== undefined && recordBearingType(t)) return undefined;
+        }
+      }
+      slotBases[fn.id] = nodes;
+      nodes += fn.slots.length;
+      let functionValues = 0,
+        maximumValue = -1;
+      for (const block of fn.blocks) {
+        if (block === undefined) throw "script entry fields block invariant";
+        for (const op of block.instructions) {
+          if (op === undefined)
+            throw "script entry fields instruction invariant";
+          if (++work > maxWork) return undefined;
+          const id = instructionResult(op);
+          if (id !== undefined) {
+            if (id > maximumValue) maximumValue = id;
+            functionValues++;
+            valueCount++;
+          }
+          edgeCapacity +=
+            op.kind === "call"
+              ? op.arguments.length + 2
+              : op.kind === "record-new"
+                ? op.arguments.length
+                : 1;
+        }
+        edgeCapacity++;
+      }
+      const extent = maximumValue + 1;
+      if (extent <= functionValues * 4 + 16 && extent <= maxWork - denseSize) {
+        denseBases[fn.id] = denseSize + 1;
+        denseExtents[fn.id] = extent;
+        denseSize += extent;
+      }
+    } finally {
+      bodies?.release(header.id);
+    }
+  }
+  const firstField = nodes;
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (record === undefined) throw "script entry fields record invariant";
+    if (++work > maxWork) return undefined;
+    fieldBases[i] = nodes;
+    nodes += record.fields.length;
+  }
+  const firstValue = nodes;
+  nodes += valueCount;
+  if (nodes > maxWork || edgeCapacity > maxWork || nodes > 0x0fffffff)
+    return undefined;
+
+  // 4-element total order lattice: 0 = untouched, 1 = none-only,
+  // 2 = scriptEntry-or-none, 3 = non-scriptEntry / unknown.
+  const states = new Uint8Array(nodes),
+    denseValues = new Uint32Array(denseSize),
+    sparseValues = new Map<number, number>(),
+    heads = new Int32Array(nodes),
+    edgeTo = new Uint32Array(edgeCapacity),
+    edgeNext = new Int32Array(edgeCapacity),
+    queued = new Uint8Array(nodes),
+    queue = new Uint32Array(nodes);
+  for (let i = 0; i < nodes; i++) heads[i] = -1;
+  let edgeCount = 0,
+    queueHead = 0,
+    queueTail = 0;
+
+  function merge(node: number, state: number): void {
+    const cur = states[node] ?? 0;
+    if (state <= cur) return;
+    states[node] = state;
+    if (queued[node] === 0) {
+      queued[node] = 1;
+      queue[queueTail] = node;
+      queueTail = (queueTail + 1) % nodes;
+    }
+  }
+  function edge(from: number, to: number): void {
+    if (from === to) return;
+    const idx = edgeCount++;
+    edgeTo[idx] = to;
+    edgeNext[idx] = heads[from] ?? -1;
+    heads[from] = idx;
+  }
+  function slotNode(fnId: number, s: number): number {
+    return (slotBases[fnId] ?? 0) + s;
+  }
+  function fieldNode(r: number, f: number): number {
+    return (fieldBases[r] ?? 0) + f;
+  }
+  function valueNode(fnId: number, id: number): number {
+    const base = denseBases[fnId] ?? 0;
+    if (base > 0) return denseValues[base - 1 + id] ?? 0;
+    return sparseValues.get(fnId * 4294967296 + id) ?? 0;
+  }
+
+  let nextValue = firstValue;
+  for (const header of functions) {
+    if (header === undefined) continue;
+    const fn = bodies?.get(header.id) ?? header;
+    try {
+      const base = denseBases[fn.id] ?? 0;
+      for (const block of fn.blocks) {
+        if (block === undefined) continue;
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          const id = instructionResult(op);
+          if (id === undefined) continue;
+          const node = nextValue++;
+          if (base > 0) denseValues[base - 1 + id] = node;
+          else sparseValues.set(fn.id * 4294967296 + id, node);
+        }
+      }
+    } finally {
+      bodies?.release(header.id);
+    }
+  }
+
+  for (const header of functions) {
+    if (header === undefined) continue;
+    const fn = bodies?.get(header.id) ?? header;
+    try {
+      if (fn.receiverSlot !== undefined)
+        merge(slotNode(fn.id, fn.receiverSlot), 3);
+      if (
+        closedRoots === undefined ? fn.exported : closedRoots.includes(fn.id)
+      ) {
+        for (const param of fn.parameters)
+          if (param !== undefined) merge(slotNode(fn.id, param), 3);
+      }
+      for (const block of fn.blocks) {
+        if (block === undefined) continue;
+        if (block.exception !== undefined)
+          merge(slotNode(fn.id, block.exception.slot), 3);
+        for (const op of block.instructions) {
+          if (op === undefined) continue;
+          if (++work > maxWork) return undefined;
+          if (op.kind === "function-new" || op.kind === "function-address") {
+            const escapedTarget = functions[op.target];
+            if (escapedTarget !== undefined)
+              for (const param of escapedTarget.parameters)
+                if (param !== undefined)
+                  merge(slotNode(escapedTarget.id, param), 3);
+          }
+          const id = instructionResult(op);
+          const res = id === undefined ? 0 : valueNode(fn.id, id);
+          switch (op.kind) {
+            case "function-new":
+              merge(res, functions[op.target]?.scriptEntry === true ? 2 : 3);
+              break;
+            case "script-entry":
+              merge(res, 2);
+              break;
+            case "reference-none":
+              merge(res, 1);
+              break;
+            case "reference-wrap":
+            case "reference-value":
+              edge(valueNode(fn.id, op.value), res);
+              break;
+            case "store":
+              edge(valueNode(fn.id, op.value), slotNode(fn.id, op.slot));
+              break;
+            case "load":
+              edge(slotNode(fn.id, op.slot), res);
+              break;
+            case "record-new":
+              merge(res, 3);
+              for (let i = 0; i < op.arguments.length; i++) {
+                const arg = op.arguments[i];
+                if (arg !== undefined)
+                  edge(valueNode(fn.id, arg), fieldNode(op.record, i));
+              }
+              break;
+            case "record-read":
+              edge(fieldNode(op.record, op.field), res);
+              break;
+            case "record-slot-write":
+              for (let i = 0; i < op.count; i++)
+                merge(fieldNode(op.record, op.field + i), 3);
+              break;
+            case "property-store":
+              merge(fieldNode(op.record, 0), 3);
+              for (let i = 0; i < op.count; i++)
+                merge(fieldNode(op.record, op.field + i), 3);
+              break;
+            case "call": {
+              const target = functions[op.target];
+              if (target !== undefined) {
+                for (let i = 0; i < op.arguments.length; i++) {
+                  const arg = op.arguments[i],
+                    param = target.parameters[i];
+                  if (arg !== undefined && param !== undefined)
+                    edge(valueNode(fn.id, arg), slotNode(target.id, param));
+                }
+                if (id !== undefined) edge(target.id, res);
+              } else if (id !== undefined) merge(res, 3);
+              break;
+            }
+            case "call-indirect": {
+              const target = functions[op.target];
+              if (target !== undefined)
+                for (const param of target.parameters)
+                  if (param !== undefined) merge(slotNode(target.id, param), 3);
+              if (id !== undefined) merge(res, 3);
+              break;
+            }
+            default:
+              if (id !== undefined) merge(res, 3);
+          }
+        }
+        const term = block.terminator;
+        if (term.kind === "return" && term.value !== undefined)
+          edge(valueNode(fn.id, term.value), fn.id);
+        else if (term.kind === "record" || term.kind === "record-cell") {
+          if (term.operation === "read")
+            edge(
+              fieldNode(term.record, term.field),
+              slotNode(fn.id, term.slot),
+            );
+          else
+            edge(
+              slotNode(fn.id, term.slot),
+              fieldNode(term.record, term.field),
+            );
+        } else if (term.kind === "cell" && term.operation === "read")
+          merge(slotNode(fn.id, term.slot), 3);
+      }
+    } finally {
+      bodies?.release(header.id);
+    }
+  }
+
+  while (queueHead !== queueTail) {
+    const node = queue[queueHead] ?? 0;
+    queueHead = (queueHead + 1) % nodes;
+    queued[node] = 0;
+    const st = states[node] ?? 0;
+    for (let e = heads[node] ?? -1; e !== -1; e = edgeNext[e] ?? -1) {
+      if (++work > maxWork) return undefined;
+      merge(edgeTo[e] ?? 0, st);
+    }
+  }
+
+  const proven = new Set<number>();
+  for (let r = 0; r < records.length; r++) {
+    const record = records[r];
+    if (record === undefined) continue;
+    const base = fieldBases[r] ?? firstField;
+    const limit = Math.min(record.fields.length, 65536);
+    for (let f = 0; f < limit; f++) {
+      if (states[base + f] !== 2) continue;
+      if (
+        (!closedWorld || externalReturns) &&
+        record.fields[f]?.mutable === true
+      )
+        continue;
+      proven.add(r * 65536 + f);
+    }
+  }
+  return proven.size > 0 ? proven : undefined;
+}
+
+/** Value IDs within `fn` proven to hold a `scriptEntry` closure (always a
+ * `functionRecord` with the script-entry ABI signature):
+ * - `2`: proven non-null (from `script-entry` or `function-new` of a scriptEntry).
+ * - `1`: proven nullable (either null or a `scriptEntry` closure, e.g. loaded
+ *   from a closed-world field in `provenFields`; callers still emit a null check).
+ * Undefined when `fn` contains no `call-indirect` with `scriptArguments` or no
+ * proven callees. */
 export function scriptEntryCalleeValues(
   fn: FunctionIR,
-): ReadonlySet<number> | undefined {
-  let hasScriptEntry = false;
+  provenFields?: ReadonlySet<number>,
+  module?: ModuleIR,
+): ReadonlyMap<number, number> | undefined {
+  let hasScriptCall = false;
   for (const block of fn.blocks) {
     if (block === undefined) throw "script entry analysis block invariant";
     for (const op of block.instructions) {
-      if (op !== undefined && op.kind === "script-entry") {
-        hasScriptEntry = true;
+      if (
+        op !== undefined &&
+        op.kind === "call-indirect" &&
+        op.scriptArguments !== undefined
+      ) {
+        hasScriptCall = true;
         break;
       }
     }
-    if (hasScriptEntry) break;
+    if (hasScriptCall) break;
   }
-  if (!hasScriptEntry) return undefined;
+  if (!hasScriptCall) return undefined;
   const ineligible = new Set<number>();
   for (const param of fn.parameters)
     if (param !== undefined) ineligible.add(param);
@@ -402,20 +743,44 @@ export function scriptEntryCalleeValues(
   const closureEnvironment = fn.closureEnvironment;
   if (closureEnvironment !== undefined) ineligible.add(closureEnvironment);
   const slotStores = new Map<number, number[]>();
-  const proven = new Set<number>();
+  // Value state: 1 = none-only, 2 = nullable scriptEntry, 3 = non-null scriptEntry.
+  const state = new Map<number, number>();
+  // Track slots written by proven `record`/`record-cell` read terminators.
+  const slotHasProvenRecordRead = new Set<number>();
   for (const block of fn.blocks) {
     if (block === undefined) throw "script entry analysis block invariant";
     const exception = block.exception;
     if (exception !== undefined) ineligible.add(exception.slot);
     const t = block.terminator;
     if (
-      (t.kind === "record" || t.kind === "record-cell" || t.kind === "cell") &&
+      (t.kind === "record" || t.kind === "record-cell") &&
       t.operation === "read"
-    )
+    ) {
+      if (
+        provenFields !== undefined &&
+        t.field < 65536 &&
+        provenFields.has(t.record * 65536 + t.field)
+      )
+        slotHasProvenRecordRead.add(t.slot);
+      else ineligible.add(t.slot);
+    } else if (t.kind === "cell" && t.operation === "read")
       ineligible.add(t.slot);
     for (const op of block.instructions) {
       if (op === undefined) throw "script entry analysis instruction invariant";
-      if (op.kind === "script-entry") proven.add(op.id);
+      if (op.kind === "script-entry") state.set(op.id, 3);
+      else if (
+        op.kind === "function-new" &&
+        module?.functions[op.target]?.scriptEntry === true
+      )
+        state.set(op.id, 3);
+      else if (
+        op.kind === "record-read" &&
+        provenFields !== undefined &&
+        op.field < 65536 &&
+        provenFields.has(op.record * 65536 + op.field)
+      )
+        state.set(op.id, 2);
+      else if (op.kind === "reference-none") state.set(op.id, 1);
       else if (op.kind === "store") {
         let list = slotStores.get(op.slot);
         if (list === undefined) {
@@ -434,36 +799,50 @@ export function scriptEntryCalleeValues(
       for (const op of block.instructions) {
         if (op === undefined)
           throw "script entry analysis instruction invariant";
-        if (
-          op.kind === "reference-value" &&
-          proven.has(op.value) &&
-          !proven.has(op.id)
-        ) {
-          proven.add(op.id);
-          changed = true;
-        } else if (
-          op.kind === "load" &&
-          !ineligible.has(op.slot) &&
-          !proven.has(op.id)
-        ) {
+        if (op.kind === "reference-value" || op.kind === "reference-wrap") {
+          const st = state.get(op.value) ?? 0;
+          if (st >= 2 && (state.get(op.id) ?? 0) !== st) {
+            state.set(op.id, st);
+            changed = true;
+          }
+        } else if (op.kind === "load" && !ineligible.has(op.slot)) {
           const stores = slotStores.get(op.slot);
-          if (stores !== undefined && stores.length > 0) {
-            let allProven = true;
-            for (const stored of stores)
-              if (stored === undefined || !proven.has(stored)) {
-                allProven = false;
-                break;
+          const hasRecRead = slotHasProvenRecordRead.has(op.slot);
+          if ((stores !== undefined && stores.length > 0) || hasRecRead) {
+            let hasNonNull = false,
+              hasNullable = hasRecRead,
+              hasNone = false,
+              ok = true;
+            if (stores !== undefined) {
+              for (const stored of stores) {
+                const st = stored === undefined ? 0 : (state.get(stored) ?? 0);
+                if (st === 0) {
+                  ok = false;
+                  break;
+                }
+                if (st === 3) hasNonNull = true;
+                else if (st === 2) hasNullable = true;
+                else hasNone = true;
               }
-            if (allProven) {
-              proven.add(op.id);
-              changed = true;
+            }
+            if (ok && (hasNonNull || hasNullable)) {
+              const joined = hasNullable || hasNone ? 2 : 3;
+              if ((state.get(op.id) ?? 0) !== joined) {
+                state.set(op.id, joined);
+                changed = true;
+              }
             }
           }
         }
       }
     }
   }
-  return proven;
+  const result = new Map<number, number>();
+  for (const [id, st] of state) {
+    if (st === 3) result.set(id, 2);
+    else if (st === 2) result.set(id, 1);
+  }
+  return result.size > 0 ? result : undefined;
 }
 
 /** Forward dataflow facts for general object receivers:

@@ -1550,6 +1550,134 @@ test("call-indirect skips descriptor and signature checks for script-entry calle
   assert.equal(countSigLoads(2), 1);
 });
 
+test("call-indirect skips descriptor and signature checks for closed-world scriptEntry record fields", () => {
+  const module: ModuleIR = {
+    records: [
+      {
+        byteLength: 24,
+        fields: [
+          { offset: 8, type: "reference", mutable: false },
+          { offset: 16, type: "reference", mutable: false },
+        ],
+      },
+    ],
+    functions: [
+      {
+        id: 0,
+        name: "scriptTarget",
+        exported: false,
+        scriptEntry: true,
+        parameters: [0, 1, 2, 3],
+        slots: ["general", "general", "general", "optional-reference"],
+        returnType: "general",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [{ kind: "general-none", id: 0, ...span }],
+            terminator: { kind: "return", value: 0, ...span },
+          },
+        ],
+      },
+      {
+        id: 1,
+        name: "nonScriptTarget",
+        exported: false,
+        parameters: [],
+        slots: [],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [],
+            terminator: { kind: "return", value: undefined, ...span },
+          },
+        ],
+      },
+      {
+        id: 2,
+        name: "main",
+        exported: true,
+        parameters: [],
+        slots: ["optional-reference"],
+        returnType: "void",
+        entry: 0,
+        blocks: [
+          {
+            id: 0,
+            instructions: [
+              { kind: "function-new", id: 0, target: 0, ...span },
+              { kind: "function-new", id: 1, target: 1, ...span },
+              {
+                kind: "record-new",
+                id: 2,
+                record: 0,
+                arguments: [0, 1],
+                ...span,
+              },
+              {
+                kind: "record-read",
+                id: 3,
+                record: 0,
+                field: 0,
+                object: 2,
+                ...span,
+              },
+              { kind: "general-none", id: 4, ...span },
+              { kind: "reference-none", id: 5, ...span },
+              {
+                kind: "call-indirect",
+                id: 6,
+                target: 0,
+                callee: 3,
+                arguments: [4, 4, 4, 5],
+                scriptArguments: [],
+                ...span,
+              },
+              {
+                kind: "record-read",
+                id: 7,
+                record: 0,
+                field: 1,
+                object: 2,
+                ...span,
+              },
+              {
+                kind: "call-indirect",
+                id: 8,
+                target: 0,
+                callee: 7,
+                arguments: [4, 4, 4, 5],
+                scriptArguments: [],
+                ...span,
+              },
+            ],
+            terminator: { kind: "return", value: undefined, ...span },
+          },
+        ],
+      },
+    ],
+  };
+  const result = emitModule(module, { closedRoots: [2] });
+  assert.ok(result.ok, JSON.stringify(result));
+  const sigLoad = encode({
+    op: "ldr",
+    width: 64,
+    rt: 10,
+    rn: 12,
+    offset: 24,
+  });
+  assert.ok(sigLoad.ok);
+  const view = new DataView(result.value.code.buffer);
+  const fn = result.value.functions[2]!;
+  let hits = 0;
+  for (let offset = fn.offset; offset < fn.offset + fn.byteLength; offset += 4)
+    if (view.getUint32(offset, true) === sigLoad.value) hits++;
+  // Field 0 (proven scriptEntry) skips signature load; field 1 (mixed) keeps it.
+  assert.equal(hits, 1);
+});
+
 test("reference vector copies are one indexed loop with at most one barrier", () => {
   function words(rebase: boolean, generationalBarriers: boolean): number[] {
     const module: ModuleIR = {

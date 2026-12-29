@@ -75,6 +75,7 @@ export interface Preparation {
   readonly wordReturns: Uint8Array;
   readonly wordArguments: readonly Uint8Array[] | undefined;
   readonly recordValues: RecordFlowFacts | undefined;
+  readonly scriptEntryFields: ReadonlySet<number> | undefined;
   readonly noSafepoints: Uint8Array | undefined;
   readonly directReturns: Uint8Array | undefined;
   readonly pureLeafNoActivation: Uint8Array;
@@ -821,6 +822,13 @@ export function packPreparationWithIndex(
   writeFlags(metadata, prepared.noSafepoints);
   writeFlags(metadata, prepared.directReturns);
   writeRaw(metadata, prepared.pureLeafNoActivation);
+  const scriptEntryFields = prepared.scriptEntryFields;
+  writeByte(metadata, scriptEntryFields === undefined ? 0 : 1);
+  if (scriptEntryFields !== undefined) {
+    const entries: number[] = [];
+    for (const key of scriptEntryFields) entries.push(key);
+    writeRows<number>(metadata, entries, writeUnsigned);
+  }
   return {
     input: {
       preparation: metadata.bytes.subarray(0, metadata.length),
@@ -974,6 +982,9 @@ export function openPreparation(input: PreparedFragments): PreparedBackend {
   const noSafepoints = readFlags(reader);
   const directReturns = readFlags(reader);
   const pureLeafNoActivation = readRaw(reader);
+  const scriptEntryFields = readBool(reader)
+    ? new Set<number>(readRows<number>(reader, readUnsigned))
+    : undefined;
   if (reader.offset !== reader.end) throw "trailing preparation bytes";
   let active = -1;
   let values: Map<number, number> | undefined;
@@ -1049,6 +1060,7 @@ export function openPreparation(input: PreparedFragments): PreparedBackend {
     wordReturns,
     wordArguments,
     recordValues,
+    scriptEntryFields,
     noSafepoints,
     directReturns,
     pureLeafNoActivation,
