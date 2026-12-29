@@ -17477,6 +17477,8 @@ function emitModuleForms(
               {
                 readonly fltReg: number;
                 readonly intReg: number;
+                readonly addSrcReg: number;
+                readonly addDstReg: number;
                 readonly hotIntBlk: number;
                 readonly coldNonIntBlk: number;
                 readonly slowNotNumId: number;
@@ -18482,6 +18484,55 @@ function emitModuleForms(
               extraKnownTag.add(matchedNullPropId);
             }
             if (fNull.size > 0) fusedNullGuard = fNull;
+            // Bounded forward DFS checking whether `slot` is dead on entry to
+            // `startId` (never loaded before being overwritten). Used so
+            // cloned loops (e.g. BCE + fallback copies) still bypass temporary
+            // slots in fusedNumIntCheck and fusedPropCopyBridge.
+            const isSlotDeadAt = (startId: number, slot: number): boolean => {
+              const seen = new Uint8Array(nBlocks);
+              const stack: number[] = [startId];
+              seen[startId] = 1;
+              let steps = 0;
+              while (stack.length > 0) {
+                const bid = stack.pop();
+                if (bid === undefined) continue;
+                if (++steps > 1024) return false;
+                const blk = fn.blocks[bid];
+                if (blk === undefined) return false;
+                let overwritten = false;
+                for (const inst of blk.instructions) {
+                  if (inst === undefined) continue;
+                  if (inst.kind === "load" && inst.slot === slot) return false;
+                  if (inst.kind === "store" && inst.slot === slot) {
+                    overwritten = true;
+                    break;
+                  }
+                }
+                if (overwritten) continue;
+                const term = blk.terminator;
+                const pushSucc = (s: number): void => {
+                  if (seen[s] === 0) {
+                    seen[s] = 1;
+                    stack.push(s);
+                  }
+                };
+                if (term.kind === "jump") pushSucc(term.target);
+                else if (term.kind === "branch") {
+                  pushSucc(term.consequent);
+                  pushSucc(term.alternate);
+                } else if (
+                  term.kind === "record" ||
+                  term.kind === "record-cell" ||
+                  term.kind === "cell"
+                ) {
+                  if (term.slot === slot) return false;
+                  pushSucc(term.consequent);
+                  if (term.alternate !== undefined) pushSucc(term.alternate);
+                }
+                if (blk.exception !== undefined) pushSucc(blk.exception.target);
+              }
+              return true;
+            };
             // Fuse `general-is(number) + general-value(number, unchecked)` ->
             // `fjcvtzs` int32 check using a single `ccmp-imm` + `b.ne` cold stub.
             const fNumInt = new Map<
@@ -18489,6 +18540,8 @@ function emitModuleForms(
               {
                 readonly fltReg: number;
                 readonly intReg: number;
+                readonly addSrcReg: number;
+                readonly addDstReg: number;
                 readonly hotIntBlk: number;
                 readonly coldNonIntBlk: number;
                 readonly slowNotNumId: number;
@@ -18605,6 +18658,7 @@ function emitModuleForms(
               let srcNumId = numSlot >= 0 ? -1 : valOpId;
               let zeroConstId = -1;
               let truncId = -1;
+              let intSlot = -1;
               let intReg = -1;
               let eqOpId = -1;
               let eqNegated = false;
@@ -18649,6 +18703,7 @@ function emitModuleForms(
                     intValid = false;
                     break;
                   }
+                  intSlot = iOp.slot;
                   intReg = ih - 32;
                 } else if (
                   iOp.kind === "binary" &&
@@ -18682,15 +18737,146 @@ function emitModuleForms(
                 (valueUses[valueIds.intern(truncId)] ?? 0) !== expectedTruncUses
               )
                 continue;
-              const hotIntBlk = eqNegated
+              let hotIntBlk = eqNegated
                 ? intBlkTerm.alternate
                 : intBlkTerm.consequent;
               const coldNonIntBlk = eqNegated
                 ? intBlkTerm.consequent
                 : intBlkTerm.alternate;
+              let addSrcReg = -1;
+              let addDstReg = -1;
+              // When hotIntBlk is a single-pred 32-bit truncating add
+              // `dst = (s + intSlot) | 0; jump target` and intSlot is dead at
+              // `target`, fuse `add wDst, wS, wTmp; sxtw xDst, wDst`
+              // directly into the int check (eliminating `sxtw intReg, wTmp`).
+              if (intSlot >= 0) {
+                const hBlk = fn.blocks[hotIntBlk];
+                const hPreds = predLists[hotIntBlk];
+                const hTerm = hBlk?.terminator;
+                if (
+                  hBlk !== undefined &&
+                  hotIntBlk !== fn.entry &&
+                  hBlk.exception === undefined &&
+                  !excTargets.has(hotIntBlk) &&
+                  !sGuards.has(hotIntBlk) &&
+                  !jMap.has(hotIntBlk) &&
+                  !mMap.has(hotIntBlk) &&
+                  !loopPreheaderHoists.has(hotIntBlk) &&
+                  !selects.diamonds.has(hotIntBlk) &&
+                  dispatch?.switches.has(hotIntBlk) !== true &&
+                  (deadClears?.[hotIntBlk]?.length ?? 0) === 0 &&
+                  (deadSlots?.[hotIntBlk]?.length ?? 0) === 0 &&
+                  hPreds !== undefined &&
+                  hPreds.length === 1 &&
+                  hPreds[0] === intBlkId &&
+                  hTerm !== undefined &&
+                  hTerm.kind === "jump" &&
+                  hTerm.target !== hotIntBlk &&
+                  !excTargets.has(hTerm.target) &&
+                  isSlotDeadAt(hTerm.target, intSlot)
+                ) {
+                  let sLoadId = -1;
+                  let sRegCand = -1;
+                  let iLoadId = -1;
+                  let addOpId = -1;
+                  let zeroId = -1;
+                  let bitOpId = -1;
+                  let dstRegCand = -1;
+                  let hValid = true;
+                  for (const hOp of hBlk.instructions) {
+                    if (hOp === undefined) {
+                      hValid = false;
+                      break;
+                    }
+                    if (
+                      hOp.kind === "load" &&
+                      hOp.slot === intSlot &&
+                      iLoadId < 0
+                    ) {
+                      iLoadId = hOp.id;
+                    } else if (
+                      hOp.kind === "load" &&
+                      hOp.slot !== intSlot &&
+                      integerSlots[hOp.slot] === 1 &&
+                      sLoadId < 0
+                    ) {
+                      const sh =
+                        scalarRegisters?.[slotOffset(hOp.slot) / 8] ?? 0;
+                      if (sh < 32) {
+                        hValid = false;
+                        break;
+                      }
+                      sLoadId = hOp.id;
+                      sRegCand = sh - 32;
+                    } else if (
+                      hOp.kind === "binary" &&
+                      hOp.operator === "+" &&
+                      addOpId < 0 &&
+                      sLoadId >= 0 &&
+                      iLoadId >= 0 &&
+                      ((hOp.left === sLoadId && hOp.right === iLoadId) ||
+                        (hOp.right === sLoadId && hOp.left === iLoadId))
+                    ) {
+                      addOpId = hOp.id;
+                    } else if (
+                      hOp.kind === "constant" &&
+                      hOp.value === 0 &&
+                      zeroId < 0
+                    ) {
+                      zeroId = hOp.id;
+                    } else if (
+                      hOp.kind === "binary" &&
+                      (hOp.operator === "|" || hOp.operator === "^") &&
+                      bitOpId < 0 &&
+                      addOpId >= 0 &&
+                      zeroId >= 0 &&
+                      ((hOp.left === addOpId && hOp.right === zeroId) ||
+                        (hOp.right === addOpId && hOp.left === zeroId))
+                    ) {
+                      bitOpId = hOp.id;
+                    } else if (
+                      hOp.kind === "store" &&
+                      bitOpId >= 0 &&
+                      hOp.value === bitOpId &&
+                      integerSlots[hOp.slot] === 1 &&
+                      dstRegCand < 0
+                    ) {
+                      const dh =
+                        scalarRegisters?.[slotOffset(hOp.slot) / 8] ?? 0;
+                      if (dh < 32) {
+                        hValid = false;
+                        break;
+                      }
+                      dstRegCand = dh - 32;
+                    } else {
+                      hValid = false;
+                      break;
+                    }
+                  }
+                  if (
+                    hValid &&
+                    sRegCand >= 0 &&
+                    iLoadId >= 0 &&
+                    addOpId >= 0 &&
+                    bitOpId >= 0 &&
+                    dstRegCand >= 0 &&
+                    (valueUses[valueIds.intern(sLoadId)] ?? 0) === 1 &&
+                    (valueUses[valueIds.intern(iLoadId)] ?? 0) === 1 &&
+                    (valueUses[valueIds.intern(addOpId)] ?? 0) === 1 &&
+                    (valueUses[valueIds.intern(bitOpId)] ?? 0) === 1
+                  ) {
+                    addSrcReg = sRegCand;
+                    addDstReg = dstRegCand;
+                    sGuards.add(hotIntBlk);
+                    hotIntBlk = hTerm.target;
+                  }
+                }
+              }
               fNumInt.set(jBlk.id, {
                 fltReg: fltHome,
                 intReg,
+                addSrcReg,
+                addDstReg,
                 hotIntBlk,
                 coldNonIntBlk,
                 slowNotNumId,
