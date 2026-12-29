@@ -8,6 +8,7 @@ import {
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
+  allocShapedPromiseShell,
   createShapedPromiseObject,
   createSizedObject,
   promiseData,
@@ -290,18 +291,19 @@ export function performIntrinsicPromiseThen1(
     const record = fastMatched
       ? promise.internalPromiseData
       : promiseData(promise);
+    const flags = record !== undefined ? record.flags : -1;
+    const isPendingUnhandled = flags === promiseStatePending;
     if (
       record !== undefined &&
       fastShape !== undefined &&
-      (record.flags & promiseStateMask) === promiseStatePending &&
+      (isPendingUnhandled ||
+        flags === promiseFlagHandled ||
+        (flags & promiseStateMask) === promiseStatePending) &&
       (fastMatched || hasDefaultPromiseSpecies(promise, realm))
     ) {
-      const derivedRecord = createPromiseRecord<unknown>(undefined, undefined);
-      const derived = createShapedPromiseObject(
-        realm.promisePrototype,
-        fastShape,
-        derivedRecord,
-      );
+      const derived = allocShapedPromiseShell(fastShape);
+      const derivedRecord = createPromiseRecord<unknown>(derived, undefined);
+      derived.internalPromiseData = derivedRecord;
       const asyncContext = realm.agent.asyncContext;
       if (
         asyncContext === undefined &&
@@ -310,7 +312,9 @@ export function performIntrinsicPromiseThen1(
       ) {
         record.result = onFulfilled;
         record.fastDerived = derivedRecord;
-        record.flags |= promiseFlagHandled;
+        record.flags = isPendingUnhandled
+          ? promiseFlagHandled
+          : flags | promiseFlagHandled;
         return derived;
       }
       const reaction: PromiseReaction<unknown> = {

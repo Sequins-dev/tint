@@ -1557,6 +1557,12 @@ export function createSizedCallableObject(
 }
 const promiseObjectFlags =
   objectFlagExtensible | objectInlineCapacityFlags(0) | objectFlagPromise;
+/** Allocate a capacity-0 Promise object shell before its `PromiseRecord` so
+ * `createPromiseRecord(promise, ...)` can initialize `record.promise` directly
+ * in the record literal without a post-allocation general write barrier. */
+export function allocShapedPromiseShell(shape: ScriptShape): ScriptObject {
+  return allocOrdinaryObject0(shape, promiseObjectFlags, undefined, undefined);
+}
 /** Fast-path allocation for a Promise inheriting from a prototype whose
  * capacity-0 root shape is already cached. */
 export function createShapedPromiseObject(
