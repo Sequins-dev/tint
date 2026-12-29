@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createJobQueue, enqueueJob, drainJobs } from "@tint/js-runtime/jobs";
 import {
+  promiseRecordState,
   createPromiseRecord,
   createResolvingFunctions,
   performPromiseThen,
@@ -86,7 +87,7 @@ test("settlement is synchronous but reactions wait for FIFO jobs", () => {
   performPromiseThen(p.record, handler, undefined, first.resolving, f.hooks);
   performPromiseThen(p.record, handler, undefined, second.resolving, f.hooks);
   p.resolving.resolve(19);
-  assert.equal(p.record.state, "fulfilled");
+  assert.equal(promiseRecordState(p.record), "fulfilled");
   assert.equal(p.record.result, 19);
   assert.deepEqual(seen, []);
   assert.equal(p.record.firstReaction, undefined);
@@ -115,11 +116,11 @@ test("a fulfillment contract checks the assimilated value on the original promis
       });
     },
   });
-  assert.equal(p.record.state, "pending");
+  assert.equal(promiseRecordState(p.record), "pending");
   assert.deepEqual(seen, []);
   assert.equal(f.drain(), 2);
   assert.deepEqual(seen, ["wrong"]);
-  assert.equal(p.record.state, "rejected");
+  assert.equal(promiseRecordState(p.record), "rejected");
   assert.ok(p.record.result instanceof TypeError);
   assert.deepEqual(f.notifications, ["reject"]);
 });
@@ -142,7 +143,7 @@ test("resolve and reject share an already-resolved cell, even during a then gett
     },
   });
   assert.equal(reads, 1);
-  assert.equal(p.record.state, "fulfilled");
+  assert.equal(promiseRecordState(p.record), "fulfilled");
   assert.deepEqual(f.notifications, []);
 });
 
@@ -163,7 +164,7 @@ test("then getters run synchronously while the captured then method runs as a jo
     },
   };
   p.resolving.resolve(thenable);
-  assert.equal(p.record.state, "pending");
+  assert.equal(promiseRecordState(p.record), "pending");
   assert.deepEqual(seen, ["get"]);
   assert.equal(f.drain(), 1);
   assert.deepEqual(seen, ["get", "call"]);
@@ -183,7 +184,7 @@ test("thenable resolving functions ignore later calls and throws", () => {
     },
   });
   f.drain();
-  assert.equal(p.record.state, "fulfilled");
+  assert.equal(promiseRecordState(p.record), "fulfilled");
   assert.equal(p.record.result, 42);
 });
 
@@ -202,10 +203,10 @@ test("throwing getters and then methods reject with the original value", () => {
       throw error;
     },
   });
-  assert.equal(p.record.state, "rejected");
-  assert.equal(q.record.state, "pending");
+  assert.equal(promiseRecordState(p.record), "rejected");
+  assert.equal(promiseRecordState(q.record), "pending");
   f.drain();
-  assert.equal(q.record.state, "rejected");
+  assert.equal(promiseRecordState(q.record), "rejected");
   assert.equal(p.record.result, error);
   assert.equal(q.record.result, error);
 });
@@ -215,11 +216,11 @@ test("self resolution rejects and non-callable then properties fulfill", () => {
     p = f.promise(),
     q = f.promise();
   p.resolving.resolve(p.identity);
-  assert.equal(p.record.state, "rejected");
+  assert.equal(promiseRecordState(p.record), "rejected");
   assert.ok(p.record.result instanceof TypeError);
   const value = { then: 42 };
   q.resolving.resolve(value);
-  assert.equal(q.record.state, "fulfilled");
+  assert.equal(promiseRecordState(q.record), "fulfilled");
   assert.equal(q.record.result, value);
   assert.equal(f.queue.size, 0);
 });
@@ -243,7 +244,7 @@ test("absent handlers forward values and reasons; handler throws reject the deri
   p.resolving.resolve(42);
   f.drain();
   assert.equal(q.record.result, 42);
-  assert.equal(r.record.state, "rejected");
+  assert.equal(promiseRecordState(r.record), "rejected");
   assert.equal(r.record.result, error);
   const forwarded = f.promise();
   performPromiseThen(
@@ -254,7 +255,7 @@ test("absent handlers forward values and reasons; handler throws reject the deri
     f.hooks,
   );
   f.drain();
-  assert.equal(forwarded.record.state, "rejected");
+  assert.equal(promiseRecordState(forwarded.record), "rejected");
   assert.equal(forwarded.record.result, error);
 });
 
@@ -292,7 +293,7 @@ test("nested thenables use fresh resolving cells and never recurse on the native
   }
   p.resolving.resolve(thenable(9999));
   p.resolving.reject(19);
-  assert.equal(p.record.state, "pending");
+  assert.equal(promiseRecordState(p.record), "pending");
   assert.equal(f.drain(), 10000);
   assert.equal(calls, 10000);
   assert.equal(p.record.result, 42);
@@ -313,7 +314,7 @@ test("the then method is captured before mutation and its return value is ignore
     throw new Error("replacement must not run");
   };
   f.drain();
-  assert.equal(p.record.state, "pending");
+  assert.equal(promiseRecordState(p.record), "pending");
   assert.ok(resolveLater);
   resolveLater(42);
   assert.equal(p.record.result, 42);
@@ -332,7 +333,7 @@ test("a handler returning its derived promise rejects the cycle", () => {
   );
   p.resolving.resolve(42);
   f.drain();
-  assert.equal(q.record.state, "rejected");
+  assert.equal(promiseRecordState(q.record), "rejected");
   assert.ok(q.record.result instanceof TypeError);
 });
 

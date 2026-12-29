@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type * as moduleTypes from "../src/modules/index.ts";
@@ -68,11 +69,12 @@ test("synchronous graph loading follows source-order DFS and commits statuses to
   };
   const promise = modules.loadRequestedModules(root, hooks, 42);
   assert.deepEqual(log, ["root->a", "a->b", "root->c"]);
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   for (const module of [root, a, b, c]) assert.equal(module.status, "unlinked");
   assert.equal(
-    modules.loadRequestedModules(root, hooks, undefined).internalPromiseData
-      ?.state,
+    promiseRecordState(
+      modules.loadRequestedModules(root, hooks, undefined).internalPromiseData,
+    ),
     "fulfilled",
   );
   assert.equal(log.length, 3);
@@ -101,11 +103,11 @@ test("asynchronous loads stay new until every completion, including cycles", () 
   const promise = modules.loadRequestedModules(root, hooks, undefined);
   pending[1]!();
   assert.equal(c.status, "new");
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   pending[0]!();
   assert.equal(root.status, "new");
   pending[2]!();
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   assert.equal(a.status, "unlinked");
 });
 test("first failure wins, late successes persist and retries load only missing slots", () => {
@@ -128,7 +130,7 @@ test("first failure wins, late successes persist and retries load only missing s
     );
   pending[0]!({ ok: false, error });
   pending[1]!({ ok: true, module: c });
-  assert.equal(promise.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
   assert.equal(promise.internalPromiseData?.result, error);
   assert.equal(root.loaded[1], c);
   assert.deepEqual(log, ["a", "c"]);
@@ -137,7 +139,7 @@ test("first failure wins, late successes persist and retries load only missing s
   assert.deepEqual(log, ["a", "c", "a", "leaf"]);
   pending[2]!({ ok: true, module: a });
   pending[3]!({ ok: true, module: leaf });
-  assert.equal(retry.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(retry.internalPromiseData), "fulfilled");
 });
 test("synchronous failure stops requesting later siblings", () => {
   const { realm, request, make } = fixture(),
@@ -178,7 +180,7 @@ test("unsupported attributes reject in the active realm before calling the loade
     () => modules.loadRequestedModules(root, hooks, undefined),
   );
   const data = promise.internalPromiseData;
-  assert.equal(data?.state, "rejected");
+  assert.equal(promiseRecordState(data), "rejected");
   assert.equal(
     objectPrototype(
       data?.result as objectTypes.OrdinaryObject<
@@ -244,7 +246,7 @@ test("host identity and unknown-request faults propagate without settling the gr
   const promise = modules.loadRequestedModules(root, hooks, undefined);
   assert.ok(finish);
   assert.throws(finish, (e) => e === "MODULE_LOAD_IDENTITY_INVARIANT");
-  assert.equal(promise.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
 });
 test("missing loader sets sticky unsupported rather than manufacturing a rejection", () => {
   const { realm, request, make } = fixture(),
@@ -272,18 +274,18 @@ test("overlapping loads preserve a module already linked and evaluated by anothe
   };
   const first = modules.loadRequestedModules(root, hooks, undefined);
   const second = modules.loadRequestedModules(root, hooks, undefined);
-  assert.equal(first.internalPromiseData?.state, "pending");
-  assert.equal(second.internalPromiseData?.state, "pending");
+  assert.equal(promiseRecordState(first.internalPromiseData), "pending");
+  assert.equal(promiseRecordState(second.internalPromiseData), "pending");
   pending[0]!();
-  assert.equal(first.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(first.internalPromiseData), "fulfilled");
   assert.equal(modules.linkModule(root).ok, true);
   assert.equal(
-    modules.evaluateModule(root, hooks).internalPromiseData?.state,
+    promiseRecordState(modules.evaluateModule(root, hooks).internalPromiseData),
     "fulfilled",
   );
   assert.equal(root.status, "evaluated");
   pending[1]!();
-  assert.equal(second.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(second.internalPromiseData), "fulfilled");
   assert.equal(root.status, "evaluated");
   assert.equal(leaf.status, "evaluated");
 });
@@ -370,7 +372,10 @@ test("failed dynamic loads reject without recording a loaded module", async () =
   });
   assert.deepEqual(referrer.loadedRequests, []);
   assert.equal(state.finished, true);
-  assert.equal(state.capability.promise.internalPromiseData?.state, "rejected");
+  assert.equal(
+    promiseRecordState(state.capability.promise.internalPromiseData),
+    "rejected",
+  );
   assert.equal(state.capability.promise.internalPromiseData?.result, error);
 });
 
@@ -407,7 +412,10 @@ test("a completed dynamic load links and evaluates on jobs before resolving its 
     module: target,
   });
   assert.equal(executed, 0);
-  assert.equal(state.capability.promise.internalPromiseData?.state, "pending");
+  assert.equal(
+    promiseRecordState(state.capability.promise.internalPromiseData),
+    "pending",
+  );
   assert.equal(
     objects.drainScriptJobs(realm.agent, () =>
       assert.fail("unexpected job failure"),
@@ -416,7 +424,7 @@ test("a completed dynamic load links and evaluates on jobs before resolving its 
   );
   assert.equal(executed, 1);
   assert.equal(
-    state.capability.promise.internalPromiseData?.state,
+    promiseRecordState(state.capability.promise.internalPromiseData),
     "fulfilled",
   );
   assert.equal(

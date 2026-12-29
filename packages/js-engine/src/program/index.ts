@@ -3440,8 +3440,8 @@ export function $tintCallUnit(${signature}):number {
  if(typeof value==="number"){notifyExit(value);return value;}
  const promise=viewObjectValue(value,object)?.internalPromiseData;
  if(promise!==undefined){
-  if(promise.state==="rejected"){if(!handleUncaught(promise.result,"unhandledRejection")){notifyExit(fatalStatus);return fatalStatus;}}
-  else if(promise.state==="pending"){emit(2,"entry promise did not settle\\n");notifyExit(1);return 1;}
+  if((promise.flags&3)===2){if(!handleUncaught(promise.result,"unhandledRejection")){notifyExit(fatalStatus);return fatalStatus;}}
+  else if((promise.flags&3)===0){emit(2,"entry promise did not settle\\n");notifyExit(1);return 1;}
   else{const status=promise.result;if(typeof status==="number"){notifyExit(status);return status;}}
  }
  {const exitCode=${exitCodeExpr};notifyExit(exitCode);return exitCode;}
@@ -3741,7 +3741,7 @@ ${adapters}${mixedAdapter}${entryWrapper}
   pendingRejectionOrder.length=0;
   for(let i=0;i<batch.length;i++){
    const p=batch[i];
-   if(p===undefined||!pendingRejectionSet.delete(p)||p.handled)continue;
+   if(p===undefined||!pendingRejectionSet.delete(p)||(p.flags&4)!==0)continue;
    ran=true;
    reportedRejections.add(p);
    if(processListenerCount("unhandledRejection")>0){

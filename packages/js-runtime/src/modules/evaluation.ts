@@ -7,7 +7,13 @@ import {
 import { runScriptContext } from "../objects/jobs.ts";
 import { builtinFunction } from "../objects/intrinsics.ts";
 import { createScriptPromiseHooks } from "../objects/promises.ts";
-import { performPromiseThen } from "../promises/index.ts";
+import {
+  performPromiseThen,
+  promiseFlagHandled,
+  promiseStateFulfilled,
+  promiseStateMask,
+  promiseStatePending,
+} from "../promises/index.ts";
 import {
   promiseData,
   type ObjectHooks,
@@ -432,11 +438,12 @@ export function settledModulePromise(
 ): HostModuleOutcome {
   const record = promiseData(promise);
   if (record === undefined) throw "MODULE_PROMISE_INVARIANT";
-  if (record.state === "pending") return { kind: "pending" };
-  if (record.state === "fulfilled") return { kind: "fulfilled" };
-  if (!record.handled) {
+  const state = record.flags & promiseStateMask;
+  if (state === promiseStatePending) return { kind: "pending" };
+  if (state === promiseStateFulfilled) return { kind: "fulfilled" };
+  if ((record.flags & promiseFlagHandled) === 0) {
     realm.promiseRejectionTracker(record, "handle");
-    record.handled = true;
+    record.flags |= promiseFlagHandled;
   }
   return { kind: "rejected", error: record.result };
 }

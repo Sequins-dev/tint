@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type * as objectTypes from "../src/objects/index.ts";
@@ -63,11 +64,11 @@ test("dynamic import creates fresh promises, passes the Script referrer and eval
   assert.equal(loads, 2);
   assert.equal(executions(), 0);
   for (const promise of promises)
-    assert.equal(promise.internalPromiseData?.state, "pending");
+    assert.equal(promiseRecordState(promise.internalPromiseData), "pending");
   objects.drainScriptJobs(realm.agent, () => assert.fail("job failed"));
   assert.equal(executions(), 1);
   for (const promise of promises) {
-    assert.equal(promise.internalPromiseData?.state, "fulfilled");
+    assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
     assert.equal(
       promise.internalPromiseData?.result,
       modules.getModuleNamespace(target),
@@ -84,7 +85,7 @@ test("invalid options and with values reject with TypeError without calling the 
       hooks,
       realm,
     );
-    assert.equal(promise.internalPromiseData?.state, "rejected");
+    assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
     const error = objects.viewObjectValue(
       promise.internalPromiseData?.result,
       realm.objectPrototype,
@@ -106,7 +107,7 @@ test("invalid options and with values reject with TypeError without calling the 
       hooks,
       realm,
     );
-    assert.equal(promise.internalPromiseData?.state, "rejected");
+    assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
   }
 });
 test("specifier coercion failures reject before reading options", () => {
@@ -131,7 +132,7 @@ test("specifier coercion failures reject before reading options", () => {
     hooks,
   );
   const promise = modules.evaluateImportCall(specifier, 42, hooks, realm);
-  assert.equal(promise.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
   assert.equal(promise.internalPromiseData?.result, marker);
 });
 test("non-string or unsupported import attributes reject before host loading", () => {
@@ -153,7 +154,7 @@ test("non-string or unsupported import attributes reject before host loading", (
       hooks,
       realm,
     );
-    assert.equal(promise.internalPromiseData?.state, "rejected");
+    assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
     assert.equal(
       ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
         objects.viewObjectValue(
@@ -219,7 +220,7 @@ test("attribute descriptors and values are read in per-key order", () => {
     "descriptor:absent",
     "descriptor:hidden",
   ]);
-  assert.equal(promise.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "rejected");
 });
 test("options getters reject with the original value while host faults escape", () => {
   const { realm } = fixture(),
@@ -235,7 +236,7 @@ test("options getters reject with the original value while host faults escape", 
     },
   });
   const rejected = modules.evaluateImportCall("target", options, hooks, realm);
-  assert.equal(rejected.internalPromiseData?.state, "rejected");
+  assert.equal(promiseRecordState(rejected.internalPromiseData), "rejected");
   assert.equal(rejected.internalPromiseData?.result, marker);
   realm.moduleLoader = () => {
     throw marker;

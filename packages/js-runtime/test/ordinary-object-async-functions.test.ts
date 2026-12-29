@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type {
@@ -135,7 +136,7 @@ test("async dispatch rejects delegate throws and settles profile results", () =>
     assert.ok(value && typeof value === "object");
     const promise = value as OrdinaryObject<ScriptPropertyKey, unknown>;
     assert.equal(
-      promise.internalPromiseData?.state,
+      promiseRecordState(promise.internalPromiseData),
       fail ? "rejected" : "fulfilled",
     );
     assert.equal(promise.internalPromiseData?.result, fail ? marker : 42);

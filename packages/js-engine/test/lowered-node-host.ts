@@ -1,3 +1,4 @@
+import { promiseRecordState } from "@tint/js-runtime/promises";
 // Node-only semantic oracle for Script lowering. It prints the lowered module
 // as plain JavaScript and executes it against the portable runtime, so lowering
 // semantics can be tested red-first without a native image. This does not
@@ -722,7 +723,9 @@ export function createLoweredRealm(
         hooks as never,
       ).internalPromiseData;
       if (promise === undefined) throw "MODULE_PROMISE_INVARIANT";
-      return promise.state === "fulfilled" ? "none" : errorName(promise.result);
+      return promiseRecordState(promise) === "fulfilled"
+        ? "none"
+        : errorName(promise.result);
     },
     drain(): void {
       r.drainScriptJobs!(realm.agent, (error: unknown) => {
