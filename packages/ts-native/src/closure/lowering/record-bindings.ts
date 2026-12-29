@@ -185,6 +185,8 @@ export interface PropertyCacheLayout {
   readonly siteField: number;
   readonly spillRecord?: number;
   readonly spillField?: number;
+  readonly spillOwnerRecord?: number;
+  readonly spillOwnerField?: number;
 }
 /** A bound body's slots: its parameters only, so the replaced source
  * body's locals cannot keep it from inlining. */
@@ -332,7 +334,9 @@ export function bindPropertyLoad(
   span: Span,
 ): FunctionIR {
   const spillRecord = layout.spillRecord,
-    spillField = layout.spillField;
+    spillField = layout.spillField,
+    spillOwnerRecord = layout.spillOwnerRecord,
+    spillOwnerField = layout.spillOwnerField;
   return boundBody(
     fn,
     [value, site],
@@ -353,7 +357,13 @@ export function bindPropertyLoad(
       epochRecord,
       epochField,
       ...(spillRecord !== undefined && spillField !== undefined
-        ? { spillRecord, spillField }
+        ? {
+            spillRecord,
+            spillField,
+            ...(spillOwnerRecord !== undefined && spillOwnerField !== undefined
+              ? { spillOwnerRecord, spillOwnerField }
+              : {}),
+          }
         : {}),
     }),
     span,

@@ -16945,10 +16945,8 @@ function emitModuleForms(
                       const canHoistSite =
                         siteShape !== undefined &&
                         siteShape.offset <= 496 &&
-                        ((op.entries > 1 &&
-                          allowColdStubs &&
-                          op.spillField !== undefined) ||
-                          (op.entries === 1 && op.spillField === undefined));
+                        ((op.entries > 1 && allowColdStubs) ||
+                          op.entries === 1);
                       const ss = loopRefLoadSlot.get(op.site);
                       if (
                         canHoistSite &&

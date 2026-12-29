@@ -8339,12 +8339,27 @@ export function emitModule(
               spillFieldIndex !== undefined &&
               spillRecordIndex !== undefined
             ) {
-              const spillField = recordField(op.record, spillFieldIndex),
+              const spillOwnerFieldIndex = op.spillOwnerField,
+                spillOwnerRecordIndex = op.spillOwnerRecord;
+              const spillOwnerField =
+                spillOwnerFieldIndex === undefined
+                  ? undefined
+                  : recordField(op.record, spillOwnerFieldIndex);
+              const spillField = recordField(
+                  spillOwnerRecordIndex ?? op.record,
+                  spillFieldIndex,
+                ),
                 spillNext = recordField(spillRecordIndex, 0),
                 spillLoop = site + ":spillLoop",
                 spillDone = site + ":spillDone";
               emit({ op: "jmp", target: label(loadValue) });
               emit({ op: "label", name: spillLabel });
+              if (spillOwnerField !== undefined)
+                emit({
+                  op: "mov",
+                  dst: r9,
+                  src: mem(9, spillOwnerField.offset),
+                });
               emit({ op: "mov", dst: r9, src: mem(9, spillField.offset) });
               emit({ op: "mov", dst: scratch, src: rax });
               emit({ op: "shr", dst: scratch, count: 16 });

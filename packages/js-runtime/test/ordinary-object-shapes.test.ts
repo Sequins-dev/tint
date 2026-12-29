@@ -594,9 +594,8 @@ test("deep prototype chains, spilled own slots and string primitives cache inlin
   assert.equal(deepSite.inheritedShape, shape(leaf));
   assert.equal(deepSite.inheritedSlot, 0);
   assert.equal(deepSite.inheritedValue, "ok");
-  // Spilled own properties live in OrdinaryRareSlots.internalValues and do not
-  // populate inline own entries (`ownShape` / `ownShape1`), while inline own
-  // properties still populate entry 0.
+  // Spilled own property encodes negative spill slot bits and reserves entry 0
+  // exclusively for non-spilled inline slots (`ownShape1..3` hold spills).
   const wide = point(
     object(undefined),
     Array.from({ length: 12 }, (_, i) => "k" + i),
@@ -607,8 +606,9 @@ test("deep prototype chains, spilled own slots and string primitives cache inlin
     wide,
   );
   assert.notEqual(spillSite.ownShape, shape(wide));
-  assert.notEqual(spillSite.ownShape1, shape(wide));
-  // An inline own property still populates entry 0.
+  assert.equal(spillSite.ownShape1, shape(wide));
+  assert.equal(spillSite.ownSlot1, inlineSpillSlotBits(0, 6));
+  // An inline own property still populates entry 0 even after a spill filled entry 1.
   const narrow = point(object(undefined), ["k10"]);
   assert.equal(
     lookupCachedScriptProperty(narrow, "k10", spillSite, false, stubs, 10),
@@ -881,8 +881,7 @@ test("size-classed objects keep separate shapes per capacity, spill past their c
   // Spilled transition must NOT populate inline property-store IC.
   assert.equal(extraSite.storeShape, unusedPropertyShape);
 
-  // Spilled read resolves cleanly via OrdinaryRareSlots.internalValues without
-  // populating inline own entries.
+  // Spilled read encodes spill chunk 0 word 2 and avoids own entry 0.
   const stubs = createScriptPropertyStubCache();
   const readSite = createScriptPropertyCache("extra");
   assert.equal(
@@ -890,11 +889,9 @@ test("size-classed objects keep separate shapes per capacity, spill past their c
     small,
   );
   assert.equal(readSite.ownShape, unusedPropertyShape);
-  assert.equal(readSite.ownShape1, unusedPropertyShape);
-  assert.equal(
-    getProperty<ScriptPropertyKey, unknown>(small, "extra", small, hooks),
-    99,
-  );
+  assert.equal(readSite.ownShape1, shape(small));
+  assert.equal(readSite.ownSlot1, inlineSpillSlotBits(0, 2));
+  assert.equal(cachedScriptPropertyValue(small, readSite), 99);
 
   // computeShapeGroupSlots accepts in-capacity slots and rejects spilled ones.
   assert.notEqual(computeShapeGroupSlots(small, ["left", "right"], 0), -1);
