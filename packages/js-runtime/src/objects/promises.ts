@@ -1,6 +1,7 @@
 import {
   createFulfilledPromiseRecord,
   createPromiseRecord,
+  promiseFlagHandled,
   promiseFlagResolved,
   promiseStateFulfilled,
   promiseStateMask,
@@ -15,7 +16,7 @@ import {
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
-  createShapedPromiseObject,
+  allocShapedPromiseShell,
   createSizedObject,
   createSizedObjectWithRoot,
   getProperty,
@@ -55,11 +56,12 @@ export function createPromiseObject(
   if (realm !== undefined && prototype === realm.promisePrototype) {
     const shape = realm.promiseObjectShape;
     if (shape !== undefined) {
-      return createShapedPromiseObject(
-        prototype,
-        shape,
-        createPromiseRecord<unknown>(undefined, undefined),
+      const promise = allocShapedPromiseShell(shape);
+      promise.internalPromiseData = createPromiseRecord<unknown>(
+        promise,
+        undefined,
       );
+      return promise;
     }
     const promise = createSizedObject(prototype, 0);
     if (
@@ -84,11 +86,12 @@ export function createFulfilledPromiseObject(
   if (realm !== undefined && prototype === realm.promisePrototype) {
     const shape = realm.promiseObjectShape;
     if (shape !== undefined) {
-      return createShapedPromiseObject(
-        prototype,
-        shape,
-        createFulfilledPromiseRecord<unknown>(undefined, value),
+      const promise = allocShapedPromiseShell(shape);
+      promise.internalPromiseData = createFulfilledPromiseRecord<unknown>(
+        promise,
+        value,
       );
+      return promise;
     }
     const promise = createSizedObject(prototype, 0);
     if (
@@ -465,10 +468,11 @@ export function createScriptPromiseHooks(
         }
         return;
       }
+      const derivedFlags = derived !== undefined ? derived.flags : -1;
+      const derivedPendingHandled = derivedFlags === promiseFlagHandled;
       if (
         derived !== undefined &&
-        (derived.flags & (promiseFlagResolved | promiseStateMask)) ===
-          promiseStatePending &&
+        (derivedPendingHandled || derivedFlags === promiseStatePending) &&
         derived.asyncInfo === undefined &&
         (result === undefined ||
           result === null ||
@@ -476,7 +480,9 @@ export function createScriptPromiseHooks(
           typeof result === "string" ||
           typeof result === "boolean")
       ) {
-        derived.flags |= promiseFlagResolved | promiseStateFulfilled;
+        derived.flags = derivedPendingHandled
+          ? promiseFlagHandled | promiseFlagResolved | promiseStateFulfilled
+          : promiseFlagResolved | promiseStateFulfilled;
         const nextFastDerived = derived.fastDerived;
         const nextFastFulfilled: unknown =
           nextFastDerived !== undefined ? derived.result : undefined;
