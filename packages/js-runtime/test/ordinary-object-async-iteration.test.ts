@@ -23,9 +23,11 @@ test("async-from-sync objects retain a private iterator and shared methods", () 
     unknown
   >;
   assert.ok(object.exoticSlots(wrapper).internalSyncIteratorData === record);
-  assert.ok(wrapper.prototype === realm.asyncFromSyncIteratorPrototype);
   assert.ok(
-    realm.asyncFromSyncIteratorPrototype.prototype ===
+    object.objectPrototype(wrapper) === realm.asyncFromSyncIteratorPrototype,
+  );
+  assert.ok(
+    object.objectPrototype(realm.asyncFromSyncIteratorPrototype) ===
       realm.asyncIteratorPrototype,
   );
   assert.equal(wrapper.internalRareSlots?.properties?.size ?? 0, 0);

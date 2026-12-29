@@ -4,6 +4,7 @@ import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 import type { OrdinaryObject, ObjectHooks } from "../src/objects/operations.ts";
 import type { ScriptPropertyKey } from "../src/objects/symbols.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const { createObject, createCallableObject, createDataProperty } =
   await import("../src/objects/operations.ts");
 const { createErrorRealm } = await import("../src/objects/errors.ts");
@@ -104,7 +105,7 @@ test("calendar-bearing conversions coerce eraYear before calendar arithmetic", (
           "field coercion precedes unavailable calendar arithmetic",
         );
         assert.equal(
-          (error as ObjectValue).prototype,
+          objectPrototype(error as ObjectValue),
           f.realm.prototypes.get("range"),
         );
       }
@@ -138,7 +139,7 @@ test("eraYear reads valueOf once and abrupt coercion suppresses later fields", (
     const error = caught(() => convert(f, bag));
     assert.equal(f.realm.unsupported, false);
     assert.equal(
-      (error as ObjectValue).prototype,
+      objectPrototype(error as ObjectValue),
       f.realm.prototypes.get("range"),
     );
     assert.deepEqual(calls, ["get eraYear", "get valueOf", "call valueOf"]);

@@ -5,6 +5,7 @@ import type { SharedBlockService } from "@tint/js-runtime/bytes/shared";
 import type * as objects from "../packages/js-runtime/src/objects/index.ts";
 import { bindHostRecordViews } from "../packages/js-runtime/test/ordinary-object-host-record-views.ts";
 const host = bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 after(() => host.deregister());
 const o = await import("../packages/js-runtime/src/objects/index.ts");
 const { builtinProperty } =
@@ -51,7 +52,7 @@ async function fixture(pauseHint?: () => void, canSuspend = false) {
 }
 test("Atomics namespace and query methods have standard descriptors", async () => {
   const f = await fixture();
-  assert.ok(f.atomics.prototype === f.realm.objectPrototype);
+  assert.ok(objectPrototype(f.atomics) === f.realm.objectPrototype);
   assert.equal(f.atomics.internalRareSlots?.internalCall, undefined);
   assert.equal(f.atomics.internalRareSlots?.internalConstruct, undefined);
   assert.equal(
@@ -189,7 +190,8 @@ test("isLockFree rejects Symbol and BigInt through the current realm TypeError",
     assert.throws(
       () => f.invoke("isLockFree", [value]),
       (error) =>
-        (error as ObjectValue).prototype === f.realm.prototypes.get("type"),
+        objectPrototype(error as ObjectValue) ===
+        f.realm.prototypes.get("type"),
     );
 });
 
@@ -258,7 +260,7 @@ async function memoryFixture(
     assert.throws(
       run,
       (error) =>
-        (error as ObjectValue).prototype === f.realm.prototypes.get(type),
+        objectPrototype(error as ObjectValue) === f.realm.prototypes.get(type),
     );
   }
   function numeric(action: () => unknown) {
@@ -1027,7 +1029,7 @@ test("immediate waitAsync returns fresh method-realm ordinary objects without pa
     view = f.view("Int32Array");
   const a = f.invoke("waitAsync", [view, 0, 1, Infinity]) as ObjectValue;
   const b = f.invoke("waitAsync", [view, 0, 0, -0]) as ObjectValue;
-  assert.equal(a.prototype, f.realm.objectPrototype);
+  assert.equal(objectPrototype(a), f.realm.objectPrototype);
   assert.notEqual(a, b);
   assert.equal(f.get(a, "async"), false);
   assert.equal(f.get(a, "value"), "not-equal");
@@ -1207,7 +1209,7 @@ test("positive waitAsync installs an owner-local intrinsic Promise and same-agen
   const result = f.invoke("waitAsync", [view, 0, 0, Infinity]) as ObjectValue;
   assert.equal(f.get(result, "async"), true);
   const promise = f.get(result, "value") as ObjectValue;
-  assert.equal(promise.prototype, f.realm.promisePrototype);
+  assert.equal(objectPrototype(promise), f.realm.promisePrototype);
   assert.equal(promise.internalPromiseData?.state, "pending");
   assert.equal(f.invoke("notify", [view, 0, 1]), 1);
   assert.equal(promise.internalPromiseData?.state, "fulfilled");

@@ -8,6 +8,7 @@ import {
 } from "@tint/abi/host";
 import {
   allocOrdinaryObject0,
+  ensurePrototypeChildShapeForCapacity,
   bigIntToString,
   builtinFunction,
   builtinProperty,
@@ -28,6 +29,7 @@ import {
   getProperty,
   isArrayValue,
   isCallableObject,
+  objectPrototype,
   markWebEventTrusted,
   newPromiseCapability,
   numberValue,
@@ -1200,8 +1202,11 @@ export function installNodeEventLoopGlobals(
     const handle =
       slot >= timerTagMin && slot <= timerTagMax
         ? allocOrdinaryObject0(
-            undefined,
-            proto,
+            ensurePrototypeChildShapeForCapacity<ScriptPropertyKey, unknown>(
+              proto,
+              0,
+              undefined,
+            ),
             timeoutHandleFlags | (slot << timerTagShift),
             undefined,
             undefined,
@@ -1498,10 +1503,10 @@ export function installNodeEventLoopGlobals(
       global,
     );
     if (proto === undefined) return undefined;
-    let cursor = candidate.prototype;
+    let cursor = objectPrototype<ScriptPropertyKey, unknown>(candidate);
     while (cursor !== undefined) {
       if (cursor === proto) return candidate;
-      cursor = cursor.prototype;
+      cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
     }
     return undefined;
   }
@@ -2423,7 +2428,7 @@ function invokeEmitListenerFast(
   a0: unknown,
   a1: unknown,
 ): void {
-  const reg = fnObj.internalRegisterCall;
+  const reg = fnObj.internalRareSlots?.internalRegisterCall;
   if (reg !== undefined) {
     const scriptInvoke = reg.scriptInvoke;
     if (scriptInvoke !== undefined) {
@@ -2560,7 +2565,7 @@ function tryDispatchEmit(
   const runScript = realm.agent.invokeScriptEntry;
   const active = realm.agent.activeContext;
   if (isCallableObject<ScriptPropertyKey, unknown>(slotObj)) {
-    const reg = slotObj.internalRegisterCall;
+    const reg = slotObj.internalRareSlots?.internalRegisterCall;
     const scriptInvoke = reg === undefined ? undefined : reg.scriptInvoke;
     if (
       reg !== undefined &&
@@ -2624,7 +2629,7 @@ function tryDispatchEmit(
       if (entry === undefined) continue;
       const entryObj = viewObjectValue(entry, global);
       if (entryObj !== undefined) {
-        const reg = entryObj.internalRegisterCall;
+        const reg = entryObj.internalRareSlots?.internalRegisterCall;
         const scriptInvoke = reg === undefined ? undefined : reg.scriptInvoke;
         if (
           reg !== undefined &&
@@ -3056,7 +3061,7 @@ function emitWideFastSlow(
           if (entry === undefined) continue;
           const entryObj = viewObjectValue(entry, global);
           if (entryObj !== undefined) {
-            const reg = entryObj.internalRegisterCall;
+            const reg = entryObj.internalRareSlots?.internalRegisterCall;
             const scriptInvoke =
               reg === undefined ? undefined : reg.scriptInvoke;
             if (

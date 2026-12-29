@@ -22,11 +22,14 @@ test("async generator objects have private lazy state and distinct prototype cha
     realm,
     hooks,
   );
-  assert.ok(generator.prototype === realm.asyncGeneratorPrototype);
   assert.ok(
-    realm.asyncGeneratorPrototype.prototype === realm.asyncIteratorPrototype,
+    object.objectPrototype(generator) === realm.asyncGeneratorPrototype,
   );
-  assert.ok(realm.asyncIteratorPrototype.prototype === root);
+  assert.ok(
+    object.objectPrototype(realm.asyncGeneratorPrototype) ===
+      realm.asyncIteratorPrototype,
+  );
+  assert.ok(object.objectPrototype(realm.asyncIteratorPrototype) === root);
   assert.equal(generator.internalRareSlots?.properties?.size ?? 0, 0);
   assert.equal(
     generator.internalRareSlots?.internalExoticSlots?.internalAsyncGeneratorData
@@ -113,7 +116,8 @@ test("AsyncGeneratorFunction has its own constructor and prototype identity", ()
       realm.asyncGeneratorFunctionPrototype,
   );
   assert.ok(
-    constructor.prototype === object.getOwnProperty(root, "Function")?.value,
+    object.objectPrototype(constructor) ===
+      object.getOwnProperty(root, "Function")?.value,
   );
   assert.equal(
     object.getOwnProperty(root, "AsyncGeneratorFunction"),
@@ -141,7 +145,9 @@ test("source async generator functions are non-constructible with unique instanc
     realm,
     hooks,
   );
-  assert.ok(fn.prototype === realm.asyncGeneratorFunctionPrototype);
+  assert.ok(
+    object.objectPrototype(fn) === realm.asyncGeneratorFunctionPrototype,
+  );
   assert.equal(fn.internalRareSlots?.internalConstruct, undefined);
   assert.equal(object.getOwnProperty(fn, "name")?.value, "g");
   assert.equal(object.getOwnProperty(fn, "length")?.value, 2);

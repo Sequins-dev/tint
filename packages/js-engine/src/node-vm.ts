@@ -21,6 +21,7 @@ import {
   createConstructorObject,
   createDataProperty,
   createExoticObject,
+  objectPrototype,
   createObject,
   createProgramRealmCore,
   createPromiseObject,
@@ -302,7 +303,7 @@ function contextGlobal(
 ): VmObject {
   const { object: backing, hooks } = context.global;
   return createExoticObject<ScriptPropertyKey, unknown>(
-    backing.prototype,
+    objectPrototype<ScriptPropertyKey, unknown>(backing),
     {
       getOwnProperty: (_object, key) =>
         getOwnProperty<ScriptPropertyKey, unknown>(sandbox, key) ??

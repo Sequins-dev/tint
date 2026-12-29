@@ -12,6 +12,7 @@ import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 // Promise reactions and the agent job queue. Handwritten continuations follow the
 // lowering contract: source yield/return perform their implicit Await first.
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const object = await import("../src/objects/index.ts");
 const { builtinFunction } = await import("../src/objects/intrinsics.ts");
 
@@ -345,7 +346,7 @@ test("borrowed async generator methods use the method realm for promises and res
       home.root,
     );
     assert.ok(promise);
-    assert.ok(promise.prototype === other.realm.promisePrototype);
+    assert.ok(objectPrototype(promise) === other.realm.promisePrototype);
     home.invoke(promise, "then", [home.fn((args) => results.push(args[0]))]);
   }
   const foreign = home.hooks.call(next, home.root, []);
@@ -358,13 +359,16 @@ test("borrowed async generator methods use the method realm for promises and res
   assert.equal(results.length, 2);
   for (const result of results)
     assert.ok(
-      object.viewObjectValue(result, home.root)?.prototype === other.root,
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        object.viewObjectValue(result, home.root),
+      ) === other.root,
     );
   assert.equal(other.get(results[1], "value"), 2);
   assert.equal(rejection.length, 1);
   assert.ok(
-    object.viewObjectValue(rejection[0], home.root)?.prototype ===
-      other.realm.prototypes.get("type"),
+    ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+      object.viewObjectValue(rejection[0], home.root),
+    ) === other.realm.prototypes.get("type"),
   );
 });
 
@@ -400,8 +404,9 @@ test("a reentrant generator call throws without disturbing the running generator
   assert.equal(errors.length, 3);
   for (const error of errors)
     assert.ok(
-      object.viewObjectValue(error, fixture.root)?.prototype ===
-        fixture.realm.prototypes.get("type"),
+      ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+        object.viewObjectValue(error, fixture.root),
+      ) === fixture.realm.prototypes.get("type"),
     );
   const record =
     generator.internalRareSlots?.internalExoticSlots?.internalGeneratorData;

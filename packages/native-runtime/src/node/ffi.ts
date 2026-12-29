@@ -1011,7 +1011,7 @@ function createNodeFfi(core: ProgramRealmCore, suffix: string): NodeFfi {
         sixth,
       ): unknown => enter(count, first, second, third, fourth, fifth, sixth);
     }
-    call.internalRegisterCall = {
+    ensureRareSlots<ScriptPropertyKey, unknown>(call).internalRegisterCall = {
       context: active,
       scriptInvoke,
       constructible: false,

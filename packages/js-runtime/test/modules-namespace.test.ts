@@ -57,8 +57,9 @@ function record(
 const request = (specifier: string) => ({ specifier, attributes: [] });
 function referenceError(error: unknown, errorRealm = realm) {
   return (
-    (error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>)
-      ?.prototype === errorRealm.prototypes.get("reference")
+    ((_o) => (_o === undefined ? undefined : objects.objectPrototype(_o)))(
+      error as objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>,
+    ) === errorRealm.prototypes.get("reference")
   );
 }
 

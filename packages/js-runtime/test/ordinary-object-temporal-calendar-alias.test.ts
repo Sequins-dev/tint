@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const { canonicalTemporalCalendar } =
   await import("../src/objects/temporal-coercion.ts");
@@ -52,8 +53,9 @@ test("calendar alias matching preserves identifier validation boundaries", () =>
     assert.throws(
       () => canonicalTemporalCalendar(source, realm),
       (error) =>
-        viewObjectValue(error, realm.objectPrototype)?.prototype ===
-        realm.prototypes.get("range"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          viewObjectValue(error, realm.objectPrototype),
+        ) === realm.prototypes.get("range"),
     );
   for (const source of [
     null,
@@ -68,7 +70,8 @@ test("calendar alias matching preserves identifier validation boundaries", () =>
     assert.throws(
       () => canonicalTemporalCalendar(source, realm),
       (error) =>
-        viewObjectValue(error, realm.objectPrototype)?.prototype ===
-        realm.prototypes.get("type"),
+        ((_o) => (_o === undefined ? undefined : objectPrototype(_o)))(
+          viewObjectValue(error, realm.objectPrototype),
+        ) === realm.prototypes.get("type"),
     );
 });

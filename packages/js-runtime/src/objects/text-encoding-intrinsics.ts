@@ -36,6 +36,7 @@ import {
   ensureExoticSlots,
   exoticSlots,
   getProperty,
+  objectPrototype,
   type ObjectCall,
   type ObjectHooks,
   type OrdinaryObject,
@@ -136,7 +137,8 @@ export function installTextEncodingIntrinsics(
         const fnName = property(object, "name");
         return "function " + (typeof fnName === "string" ? fnName : "");
       }
-      if (object.prototype === undefined) return "[Object: null prototype] {}";
+      if (objectPrototype<ScriptPropertyKey, unknown>(object) === undefined)
+        return "[Object: null prototype] {}";
       const ctor = viewObjectValue(property(object, "constructor"), global);
       if (ctor !== undefined) {
         const ctorName = property(ctor, "name");

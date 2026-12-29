@@ -18,7 +18,7 @@ export function invokeObjectCallRaw<Key, Value>(
   arguments_: readonly Value[],
   undefinedValue: Value,
 ): Value {
-  const reg = target.internalRegisterCall;
+  const reg = target.internalRareSlots?.internalRegisterCall;
   const cold = reg?.cold;
   const listInvoke = cold?.listInvoke;
   const listScript = cold?.listScript;
@@ -103,7 +103,7 @@ export function callObjectCore<Key, Value>(
       continue;
     }
     const context = target.internalRareSlots?.internalExecutionContext;
-    const reg = target.internalRegisterCall;
+    const reg = target.internalRareSlots?.internalRegisterCall;
     const cold = reg?.cold;
     const listInvoke = cold?.listInvoke;
     const listScript = cold?.listScript;

@@ -3,6 +3,7 @@ import test from "node:test";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 import type { ObjectHooks, ScriptPropertyKey } from "../src/objects/index.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const modules = await import("../src/modules/index.ts");
 const hooks: ObjectHooks<unknown> = {
@@ -54,7 +55,10 @@ test("bytes modules copy raw bytes into immutable Uint8Array backing", () => {
   assert.ok(object !== undefined);
   const data = objects.exoticSlots(object).internalTypedArrayData;
   assert.ok(data !== undefined);
-  assert.equal(object.prototype, realm.typedArrayPrototypes.get("Uint8"));
+  assert.equal(
+    objectPrototype(object),
+    realm.typedArrayPrototypes.get("Uint8"),
+  );
   const storage = data.storage;
   assert.equal(storage.kind, "ordinary");
   if (storage.kind !== "ordinary") assert.fail("ordinary backing required");

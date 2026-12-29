@@ -641,8 +641,11 @@ export function encodeInstruction(
       if (storeEntries > 1) writeSigned(writer, storeEntries);
       return true;
     }
-    case "script-entry":
-      writePrefix(writer, 118, op, bit(op.construct, 2));
+    case "script-entry": {
+      const rareRecord = op.rareRecord,
+        rareField = op.rareField;
+      const hasRare = rareRecord !== undefined && rareField !== undefined;
+      writePrefix(writer, 118, op, bit(op.construct, 2) | bit(hasRare, 4));
       writeSigned(writer, op.id);
       writeSigned(writer, op.callee);
       writeSigned(writer, op.realm);
@@ -651,6 +654,10 @@ export function encodeInstruction(
       writeSigned(writer, op.agentRecord);
       writeSigned(writer, op.activeField);
       writeSigned(writer, op.objectRecord);
+      if (rareRecord !== undefined && rareField !== undefined) {
+        writeSigned(writer, rareRecord);
+        writeSigned(writer, rareField);
+      }
       writeSigned(writer, op.registerCallField);
       writeSigned(writer, op.entryRecord);
       writeSigned(writer, op.invokeField);
@@ -660,6 +667,7 @@ export function encodeInstruction(
       writeSigned(writer, op.realmField);
       writeSigned(writer, op.scriptOrModuleField);
       return true;
+    }
     case "global-cell": {
       const cellRecord = op.cellRecord;
       const epochBoxRecord = op.epochBoxRecord;
@@ -3109,6 +3117,7 @@ export function decodeInstruction(
       };
     }
     case 118: {
+      const hasRare = flagged(flags, 4);
       const id = readSigned(reader),
         callee = readSigned(reader),
         realm = readSigned(reader),
@@ -3117,6 +3126,8 @@ export function decodeInstruction(
         agentRecord = readSigned(reader),
         activeField = readSigned(reader),
         objectRecord = readSigned(reader),
+        rareRecord = hasRare ? readSigned(reader) : undefined,
+        rareField = hasRare ? readSigned(reader) : undefined,
         registerCallField = readSigned(reader),
         entryRecord = readSigned(reader),
         invokeField = readSigned(reader),
@@ -3136,6 +3147,9 @@ export function decodeInstruction(
         agentRecord,
         activeField,
         objectRecord,
+        ...(rareRecord !== undefined && rareField !== undefined
+          ? { rareRecord, rareField }
+          : {}),
         registerCallField,
         entryRecord,
         invokeField,

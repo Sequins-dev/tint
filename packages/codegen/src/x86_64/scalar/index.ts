@@ -8515,7 +8515,14 @@ export function emitModule(
         case "script-entry": {
           const agent = recordField(op.realmRecord, op.agentField),
             activeField = recordField(op.agentRecord, op.activeField),
-            registerCall = recordField(op.objectRecord, op.registerCallField),
+            rareField =
+              op.rareField === undefined
+                ? undefined
+                : recordField(op.objectRecord, op.rareField),
+            registerCall = recordField(
+              op.rareRecord ?? op.objectRecord,
+              op.registerCallField,
+            ),
             invoke = recordField(op.entryRecord, op.invokeField),
             context = recordField(op.entryRecord, op.contextField),
             constructible = recordField(op.entryRecord, op.constructibleField),
@@ -8548,6 +8555,11 @@ export function emitModule(
             emit({ op: "test", dst: r9, src: r9 });
             branch(emit, "e", earlyMiss);
             checkRecordDescriptor(9, op.objectRecord, earlyMiss);
+          }
+          if (rareField !== undefined) {
+            emit({ op: "mov", dst: r9, src: mem(9, rareField.offset) });
+            emit({ op: "test", dst: r9, src: r9 });
+            branch(emit, "e", earlyMiss);
           }
           emit({ op: "mov", dst: r9, src: mem(9, registerCall.offset) });
           emit({ op: "test", dst: r9, src: r9 });

@@ -14,6 +14,7 @@ import {
   noteObservedObjectMutation,
   objectFlagContractObserved,
   objectFlagUsedAsPrototype,
+  objectPrototype,
   propertyEpoch,
   readableArrayElements,
   restoreObservedPackedArray,
@@ -194,7 +195,7 @@ export function readObjectValuePropertyKey(
             ? hooks.undefinedValue
             : hooks.call(cell.get, base, []);
         }
-        object = object.prototype;
+        object = objectPrototype<ScriptPropertyKey, unknown>(object);
       }
       return hooks.undefinedValue;
     }

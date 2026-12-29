@@ -4,6 +4,7 @@ import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 import type * as objects from "../src/objects/index.ts";
 
 const views = bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 after(() => views.deregister());
 const o = await import("../src/objects/index.ts");
 const bytes = await import("../src/bytes/index.ts");
@@ -97,7 +98,7 @@ test("worker clone carries cyclic aliases across realm boundaries", () => {
     target.realm,
   ) as ObjectValue;
   const child = o.getOwnProperty(copy, "left")!.value as ObjectValue;
-  assert.equal(copy.prototype, target.root);
+  assert.equal(objectPrototype(copy), target.root);
   assert.notEqual(child, inner);
   assert.equal(o.getOwnProperty(copy, "right")!.value, child);
   assert.equal(o.getOwnProperty(child, "parent")!.value, copy);
@@ -155,7 +156,10 @@ test("worker clone preserves Error causes and shared backing among copied views"
   assert.notEqual(backing, buffer);
   assert.deepEqual(o.exoticSlots(backing).internalArrayBufferData?.data, bytes);
   const cloneError = o.getOwnProperty(copy, "error")!.value as ObjectValue;
-  assert.equal(cloneError.prototype, target.realm.prototypes.get("type"));
+  assert.equal(
+    objectPrototype(cloneError),
+    target.realm.prototypes.get("type"),
+  );
   assert.equal(o.getOwnProperty(cloneError, "message")!.value, "failure");
   assert.equal(o.getOwnProperty(cloneError, "cause")!.value, copy);
 });
@@ -1179,7 +1183,7 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
       bytes,
       target.realm,
     ) as ObjectValue;
-    assert.equal(copy.prototype, target.realm.prototypes.get(kind));
+    assert.equal(objectPrototype(copy), target.realm.prototypes.get(kind));
     assert.equal(o.getProperty(copy, "name", copy, target.hooks), ctorName);
     assert.equal(
       o.getProperty(copy, "message", copy, target.hooks),
@@ -1220,7 +1224,7 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
     subBytes,
     target.realm,
   ) as ObjectValue;
-  assert.equal(subCopy.prototype, target.realm.prototypes.get("type"));
+  assert.equal(objectPrototype(subCopy), target.realm.prototypes.get("type"));
   assert.equal(
     o.getProperty(subCopy, "name", subCopy, target.hooks),
     "MyCustomTypeError",
@@ -1232,7 +1236,10 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
     subCopy,
     target.hooks,
   ) as ObjectValue;
-  assert.equal(causeCopy.prototype, target.realm.prototypes.get("range"));
+  assert.equal(
+    objectPrototype(causeCopy),
+    target.realm.prototypes.get("range"),
+  );
   assert.equal(
     o.getProperty(causeCopy, "message", causeCopy, target.hooks),
     "inner",
@@ -1253,7 +1260,10 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
     filteredBytes,
     target.realm,
   ) as ObjectValue;
-  assert.equal(filteredCopy.prototype, target.realm.prototypes.get("type"));
+  assert.equal(
+    objectPrototype(filteredCopy),
+    target.realm.prototypes.get("type"),
+  );
   assert.equal(
     o.getProperty(filteredCopy, "message", filteredCopy, target.hooks),
     "has-fn",
@@ -1277,7 +1287,7 @@ test("serializeWorkerError preserves built-in Error classes, stack, own fields, 
     plainBytes,
     target.realm,
   ) as ObjectValue;
-  assert.equal(plainCopy.prototype, target.root);
+  assert.equal(objectPrototype(plainCopy), target.root);
   assert.equal(
     o.getProperty(plainCopy, "plain", plainCopy, target.hooks),
     true,

@@ -5,6 +5,7 @@ import {
   objectFlagDictionary,
   objectFlagUsedAsPrototype,
   objectPropertyEpoch,
+  objectPrototype,
   propertyEnumerable,
   propertyEpoch,
   type OrdinaryObject,
@@ -74,7 +75,7 @@ function prototypeChainHasNoEnumerableKeys<Key, Value>(
         }
       }
     }
-    cursor = cursor.prototype;
+    cursor = objectPrototype<Key, Value>(cursor);
   }
   if ((proto.internalFlags & objectFlagUsedAsPrototype) !== 0) {
     cachedNoEnumProto = proto;
@@ -167,7 +168,9 @@ export function nextEnumerableProperty<Key, Value>(
         object.internalArrayElements === undefined &&
         object.internalRareSlots?.internalColdSlots
           ?.internalContractedElements === undefined &&
-        prototypeChainHasNoEnumerableKeys<Key, Value>(object.prototype)
+        prototypeChainHasNoEnumerableKeys<Key, Value>(
+          objectPrototype<Key, Value>(object),
+        )
       ) {
         if ((object.internalFlags & objectFlagDictionary) === 0) {
           const shape = object.internalShape;

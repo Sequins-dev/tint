@@ -15,6 +15,7 @@ import {
   getPrototype,
   hasProperty,
   hasPrototype,
+  objectPrototype,
   isExtensible,
   observeObjectForContractCache,
   ordinaryHasOwnProperty,
@@ -749,7 +750,7 @@ function matchesBuiltinInstance(
   const expected = builtinInstancePrototype(realm, name);
   if (expected === undefined) return false;
   return (
-    target.prototype === expected ||
+    objectPrototype<ScriptPropertyKey, unknown>(target) === expected ||
     hasPrototype<ScriptPropertyKey, unknown>(target, expected)
   );
 }
@@ -773,7 +774,7 @@ function matchesInstanceTarget(
       : viewObjectValue(protoDesc.value, realm.objectPrototype);
   return (
     expected !== undefined &&
-    (target.prototype === expected ||
+    (objectPrototype<ScriptPropertyKey, unknown>(target) === expected ||
       hasPrototype<ScriptPropertyKey, unknown>(target, expected))
   );
 }
@@ -863,7 +864,7 @@ function lookupPropertyOnPrototype(
   name: string,
   pending?: PendingList,
 ): Descriptor<unknown> | undefined {
-  let cursor = object.prototype;
+  let cursor = objectPrototype<ScriptPropertyKey, unknown>(object);
   while (cursor !== undefined) {
     const desc = getOwnProperty<ScriptPropertyKey, unknown>(cursor, name);
     if (desc !== undefined) {
@@ -871,7 +872,7 @@ function lookupPropertyOnPrototype(
         pending.observedProtos.push(cursor);
       return desc;
     }
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   return undefined;
 }
@@ -3890,7 +3891,7 @@ export function findClassMethodContract(
       }
       return undefined;
     }
-    cursor = cursor.prototype;
+    cursor = objectPrototype<ScriptPropertyKey, unknown>(cursor);
   }
   return undefined;
 }

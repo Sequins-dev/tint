@@ -58,8 +58,8 @@ test("template objects are cached by site identity within one realm", () => {
   );
   const other = objects.getTemplateObject(site, second, hooks);
   assert.notEqual(other, value);
-  assert.equal(value.prototype, first.arrayPrototype);
-  assert.equal(other.prototype, second.arrayPrototype);
+  assert.equal(objects.objectPrototype(value), first.arrayPrototype);
+  assert.equal(objects.objectPrototype(other), second.arrayPrototype);
 });
 
 test("template cooked and raw arrays have frozen descriptors and preserve undefined cooked entries", () => {
@@ -82,5 +82,5 @@ test("template cooked and raw arrays have frozen descriptors and preserve undefi
   assert.equal(objects.getOwnProperty(raw, "0")?.value, "\\n");
   assert.equal(objects.getOwnProperty(value, "length")?.value, 2);
   assert.equal(objects.getOwnProperty(raw, "length")?.value, 2);
-  assert.equal(raw.prototype, owner.arrayPrototype);
+  assert.equal(objects.objectPrototype(raw), owner.arrayPrototype);
 });

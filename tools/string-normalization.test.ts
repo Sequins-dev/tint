@@ -3,6 +3,7 @@ import { after, test } from "node:test";
 import type * as objects from "../packages/js-runtime/src/objects/index.ts";
 import { bindHostRecordViews } from "../packages/js-runtime/test/ordinary-object-host-record-views.ts";
 const host = bindHostRecordViews();
+const { objectPrototype } = await import("@tint/js-runtime/objects");
 after(() => host.deregister());
 const o = await import("../packages/js-runtime/src/objects/index.ts");
 type ObjectValue = objects.OrdinaryObject<objects.ScriptPropertyKey, unknown>;
@@ -103,18 +104,20 @@ test("normalize validates coercible receivers and form strings with realm errors
     assert.throws(
       () => f.invoke(receiver),
       (error) =>
-        (error as ObjectValue).prototype === f.realm.prototypes.get("type"),
+        objectPrototype(error as ObjectValue) ===
+        f.realm.prototypes.get("type"),
     );
   assert.throws(
     () => f.invoke("x", [o.createSymbolValue("form")]),
     (error) =>
-      (error as ObjectValue).prototype === f.realm.prototypes.get("type"),
+      objectPrototype(error as ObjectValue) === f.realm.prototypes.get("type"),
   );
   for (const form of ["nfc", "", null, 42])
     assert.throws(
       () => f.invoke("x", [form]),
       (error) =>
-        (error as ObjectValue).prototype === f.realm.prototypes.get("range"),
+        objectPrototype(error as ObjectValue) ===
+        f.realm.prototypes.get("range"),
     );
   assert.equal(f.invoke(42), "42");
   assert.equal(f.invoke("\ud800"), "\ud800");
@@ -144,7 +147,7 @@ test("normalize distinguishes raw undefined from a form object returning undefin
   assert.throws(
     () => f.invoke("x", [f.primitive(() => undefined)]),
     (error) =>
-      (error as ObjectValue).prototype === f.realm.prototypes.get("range"),
+      objectPrototype(error as ObjectValue) === f.realm.prototypes.get("range"),
   );
 });
 test("borrowed normalize reports errors in the method's realm", () => {
@@ -154,7 +157,8 @@ test("borrowed normalize reports errors in the method's realm", () => {
   assert.throws(
     () => method.invoke(caller.primitive(() => symbol)),
     (error) =>
-      (error as ObjectValue).prototype === method.realm.prototypes.get("type"),
+      objectPrototype(error as ObjectValue) ===
+      method.realm.prototypes.get("type"),
   );
   assert.throws(
     () =>
@@ -163,6 +167,7 @@ test("borrowed normalize reports errors in the method's realm", () => {
         [caller.primitive(() => "bad")],
       ),
     (error) =>
-      (error as ObjectValue).prototype === method.realm.prototypes.get("range"),
+      objectPrototype(error as ObjectValue) ===
+      method.realm.prototypes.get("range"),
   );
 });

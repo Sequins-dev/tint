@@ -7,6 +7,7 @@ import type {
 } from "../src/objects/index.ts";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
 bindHostRecordViews();
+const { objectPrototype } = await import("../src/objects/index.ts");
 const objects = await import("../src/objects/index.ts");
 const { createSourceFunction } = await import("../src/objects/functions.ts");
 function fixture() {
@@ -55,7 +56,7 @@ test("strict callers stay hidden and strict functions retain the poison accessor
   assert.throws(
     () => caller(strict),
     (error: unknown) =>
-      (error as OrdinaryObject<ScriptPropertyKey, unknown>).prototype ===
+      objectPrototype(error as OrdinaryObject<ScriptPropertyKey, unknown>) ===
       realm.prototypes.get("type"),
   );
 });

@@ -586,9 +586,7 @@ function readRowWithShape(
     count > 7 ? readColumnValue(core, ffi, stmt, 7, readBigInts) : undefined;
   return {
     internalShape: shape,
-    prototype: undefined,
     internalFlags: 1,
-    internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
     internalPromiseData: undefined,
