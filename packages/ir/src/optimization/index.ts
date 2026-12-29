@@ -3979,6 +3979,7 @@ export function optimizeModuleVersion(
       const rot = rotateCountedLatchGuards(
         cse.fn,
         Math.max(1, budget - result.visited - cse.visited),
+        true,
       );
       if (rot === undefined) return undefined;
       return {
