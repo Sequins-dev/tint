@@ -1,3 +1,4 @@
+import { promiseRecordState } from "@tint/js-runtime/promises";
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 import {
@@ -1676,7 +1677,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
     ]) {
       const p = callMethod(worker, methodName) as ObjectValue;
       const pd = o.promiseData(p);
-      assert.equal(pd?.state, "rejected");
+      assert.equal(promiseRecordState(pd), "rejected");
       const errObj = pd?.result as ObjectValue;
       assert.equal(
         o.getProperty(errObj, "code", errObj, hooks),
@@ -1699,7 +1700,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
 
     const heapPromise = callMethod(worker, "getHeapStatistics") as ObjectValue;
     const heapData = o.promiseData(heapPromise);
-    assert.equal(heapData?.state, "fulfilled");
+    assert.equal(promiseRecordState(heapData), "fulfilled");
     const heapStats = heapData?.result as ObjectValue;
     assert.equal(
       o.getProperty(heapStats, "used_heap_size", heapStats, hooks),
@@ -1712,14 +1713,14 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
 
     const cpuPromise = callMethod(worker, "cpuUsage") as ObjectValue;
     const cpuData = o.promiseData(cpuPromise);
-    assert.equal(cpuData?.state, "fulfilled");
+    assert.equal(promiseRecordState(cpuData), "fulfilled");
     const cpuVal = cpuData?.result as ObjectValue;
     assert.equal(o.getProperty(cpuVal, "user", cpuVal, hooks), 300_000);
     assert.equal(o.getProperty(cpuVal, "system", cpuVal, hooks), 5_000);
 
     const snapPromise = callMethod(worker, "getHeapSnapshot") as ObjectValue;
     const snapData = o.promiseData(snapPromise);
-    assert.equal(snapData?.state, "rejected");
+    assert.equal(promiseRecordState(snapData), "rejected");
     const snapErr = snapData?.result as ObjectValue;
     assert.equal(
       o.getProperty(snapErr, "code", snapErr, hooks),
@@ -1771,7 +1772,7 @@ test("Worker constructor options, URL resolution, fallback EventEmitter surface,
     assert.equal(o.getProperty(worker, "threadId", worker, hooks), -1);
     assert.equal(o.getProperty(worker, "threadName", worker, hooks), null);
     const disposeData = o.promiseData(disposePromise);
-    assert.equal(disposeData?.state, "fulfilled");
+    assert.equal(promiseRecordState(disposeData), "fulfilled");
     assert.equal(disposeData?.result, undefined);
   } finally {
     module.close();

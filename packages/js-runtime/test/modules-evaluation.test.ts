@@ -1,3 +1,4 @@
+import { promiseRecordState } from "../src/promises/index.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { bindHostRecordViews } from "./ordinary-object-host-record-views.ts";
@@ -59,7 +60,7 @@ test("evaluation runs dependency post-order exactly once and reuses the root pro
     root = make("root", [a, b]);
   assert.equal(modules.linkModule(root).ok, true);
   const promise = modules.evaluateModule(root, hooks);
-  assert.equal(promise.internalPromiseData?.state, "fulfilled");
+  assert.equal(promiseRecordState(promise.internalPromiseData), "fulfilled");
   assert.deepEqual(log, ["c", "a", "b", "root"]);
   assert.equal(modules.evaluateModule(root, hooks), promise);
   assert.equal(log.length, 4);
