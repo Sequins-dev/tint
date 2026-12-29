@@ -966,6 +966,8 @@ interface PropertyLoadOp {
   readonly epochField: number;
   readonly spillRecord?: number;
   readonly spillField?: number;
+  readonly spillOwnerRecord?: number;
+  readonly spillOwnerField?: number;
   readonly start: number;
   readonly end: number;
 }
@@ -2808,6 +2810,8 @@ function buildRefreshChainFor(
       const prop = state.nextValue++;
       const spillRecord = t.spillRecord;
       const spillField = t.spillField;
+      const spillOwnerRecord = t.spillOwnerRecord;
+      const spillOwnerField = t.spillOwnerField;
       const loadOp: Instruction =
         spillRecord !== undefined && spillField !== undefined
           ? {
@@ -2826,6 +2830,10 @@ function buildRefreshChainFor(
               epochField: t.epochField,
               spillRecord,
               spillField,
+              ...(spillOwnerRecord !== undefined &&
+              spillOwnerField !== undefined
+                ? { spillOwnerRecord, spillOwnerField }
+                : {}),
               start: 0,
               end: 0,
             }
@@ -3055,6 +3063,12 @@ function emitStraightLineRefreshFor(
             ? {}
             : { spillRecord: t.spillRecord }),
           ...(t.spillField === undefined ? {} : { spillField: t.spillField }),
+          ...(t.spillOwnerRecord === undefined
+            ? {}
+            : { spillOwnerRecord: t.spillOwnerRecord }),
+          ...(t.spillOwnerField === undefined
+            ? {}
+            : { spillOwnerField: t.spillOwnerField }),
           start: 0,
           end: 0,
         },
@@ -3192,6 +3206,8 @@ function buildAbsentInitFor(
   const absVal = state.nextValue++;
   const spillRecord = t.spillRecord;
   const spillField = t.spillField;
+  const spillOwnerRecord = t.spillOwnerRecord;
+  const spillOwnerField = t.spillOwnerField;
   curOps.push(
     { kind: "general-none", id: noneObj, start: 0, end: 0 },
     spillRecord !== undefined && spillField !== undefined
@@ -3211,6 +3227,9 @@ function buildAbsentInitFor(
           epochField: t.epochField,
           spillRecord,
           spillField,
+          ...(spillOwnerRecord !== undefined && spillOwnerField !== undefined
+            ? { spillOwnerRecord, spillOwnerField }
+            : {}),
           start: 0,
           end: 0,
         }
@@ -3517,6 +3536,8 @@ export function cacheLoopProperties(
         watchedRecords.add(op.siteRecord);
         watchedRecords.add(op.epochRecord);
         if (op.spillRecord !== undefined) watchedRecords.add(op.spillRecord);
+        if (op.spillOwnerRecord !== undefined)
+          watchedRecords.add(op.spillOwnerRecord);
       } else if (op.kind === "global-chain") {
         candidates++;
         watchedRecords.add(op.siteRecord);
@@ -7314,6 +7335,8 @@ function forwardDominatingPropertiesPass(
         watchedRecords.add(op.siteRecord);
         watchedRecords.add(op.epochRecord);
         if (op.spillRecord !== undefined) watchedRecords.add(op.spillRecord);
+        if (op.spillOwnerRecord !== undefined)
+          watchedRecords.add(op.spillOwnerRecord);
       } else if (op.kind === "global-cell") {
         globalCellCount++;
         const epochBoxRecord = op.epochBoxRecord;
@@ -8488,6 +8511,12 @@ function forwardDominatingPropertiesPass(
             ...(tpl.spillField === undefined
               ? {}
               : { spillField: tpl.spillField }),
+            ...(tpl.spillOwnerRecord === undefined
+              ? {}
+              : { spillOwnerRecord: tpl.spillOwnerRecord }),
+            ...(tpl.spillOwnerField === undefined
+              ? {}
+              : { spillOwnerField: tpl.spillOwnerField }),
             start: blk.terminator.start,
             end: blk.terminator.end,
           });

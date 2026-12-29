@@ -1276,12 +1276,31 @@ export function verify(
               }
               if (
                 op.kind === "property-load" &&
-                (op.spillRecord !== undefined || op.spillField !== undefined)
+                (op.spillRecord !== undefined ||
+                  op.spillField !== undefined ||
+                  op.spillOwnerRecord !== undefined ||
+                  op.spillOwnerField !== undefined)
               ) {
                 const spillRecordId = op.spillRecord,
-                  spillFieldId = op.spillField;
+                  spillFieldId = op.spillField,
+                  spillOwnerRecordId = op.spillOwnerRecord,
+                  spillOwnerFieldId = op.spillOwnerField;
+                const hasOwner =
+                  spillOwnerRecordId !== undefined ||
+                  spillOwnerFieldId !== undefined;
+                const ownerRef =
+                  spillOwnerFieldId === undefined
+                    ? undefined
+                    : fields[spillOwnerFieldId];
+                const ownerFields =
+                  spillOwnerRecordId === undefined
+                    ? undefined
+                    : module.records?.[spillOwnerRecordId]?.fields;
+                const spillHostFields = hasOwner ? ownerFields : fields;
                 const spillRef =
-                  spillFieldId === undefined ? undefined : fields[spillFieldId];
+                  spillFieldId === undefined
+                    ? undefined
+                    : spillHostFields?.[spillFieldId];
                 const spillFields =
                   spillRecordId === undefined
                     ? undefined
@@ -1292,6 +1311,13 @@ export function verify(
                   spillFieldId !== undefined &&
                   natural(spillRecordId) &&
                   natural(spillFieldId) &&
+                  (!hasOwner ||
+                    (spillOwnerRecordId !== undefined &&
+                      spillOwnerFieldId !== undefined &&
+                      natural(spillOwnerRecordId) &&
+                      natural(spillOwnerFieldId) &&
+                      plainRecordField(ownerRef, "optional-reference") &&
+                      ownerFields !== undefined)) &&
                   plainRecordField(spillRef, "optional-reference") &&
                   spillFields !== undefined &&
                   plainRecordField(spillNext, "optional-reference") &&

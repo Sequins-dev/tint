@@ -589,13 +589,19 @@ export function encodeInstruction(
     }
     case "property-load": {
       const spillRecord = op.spillRecord,
-        spillField = op.spillField;
+        spillField = op.spillField,
+        spillOwnerRecord = op.spillOwnerRecord,
+        spillOwnerField = op.spillOwnerField;
+      const hasSpill = spillRecord !== undefined && spillField !== undefined;
+      const hasSpillOwner =
+        hasSpill &&
+        spillOwnerRecord !== undefined &&
+        spillOwnerField !== undefined;
       writePrefix(
         writer,
         115,
         op,
-        bit(op.inherited, 2) |
-          bit(spillRecord !== undefined && spillField !== undefined, 4),
+        bit(op.inherited, 2) | bit(hasSpill, 4) | bit(hasSpillOwner, 8),
       );
       writeSigned(writer, op.id);
       writeSigned(writer, op.object);
@@ -611,6 +617,10 @@ export function encodeInstruction(
       if (spillRecord !== undefined && spillField !== undefined) {
         writeSigned(writer, spillRecord);
         writeSigned(writer, spillField);
+        if (spillOwnerRecord !== undefined && spillOwnerField !== undefined) {
+          writeSigned(writer, spillOwnerRecord);
+          writeSigned(writer, spillOwnerField);
+        }
       }
       return true;
     }
@@ -3032,8 +3042,11 @@ export function decodeInstruction(
         epochRecord = readSigned(reader),
         epochField = readSigned(reader),
         hasSpill = flagged(flags, 4),
+        hasSpillOwner = hasSpill && flagged(flags, 8),
         spillRecord = hasSpill ? readSigned(reader) : undefined,
-        spillField = hasSpill ? readSigned(reader) : undefined;
+        spillField = hasSpill ? readSigned(reader) : undefined,
+        spillOwnerRecord = hasSpillOwner ? readSigned(reader) : undefined,
+        spillOwnerField = hasSpillOwner ? readSigned(reader) : undefined;
       return {
         kind: "property-load",
         id,
@@ -3049,7 +3062,14 @@ export function decodeInstruction(
         epochRecord,
         epochField,
         ...(spillRecord !== undefined && spillField !== undefined
-          ? { spillRecord, spillField }
+          ? {
+              spillRecord,
+              spillField,
+              ...(spillOwnerRecord !== undefined &&
+              spillOwnerField !== undefined
+                ? { spillOwnerRecord, spillOwnerField }
+                : {}),
+            }
           : {}),
         start,
         end,
