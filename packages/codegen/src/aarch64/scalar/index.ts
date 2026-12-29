@@ -9478,7 +9478,9 @@ function emitModuleForms(
             fn,
             candidates,
             work(1000000),
-            10 - (homes === undefined ? 0 : homes.saved.length),
+            homes !== undefined && homes.hasLoops === false
+              ? 0
+              : 10 - (homes === undefined ? 0 : homes.saved.length),
             closedRoots === undefined
               ? undefined
               : (op: IRInstruction): boolean =>
