@@ -6443,46 +6443,90 @@ function lowerEntries(
               : recordContracts.fieldIndex(epochRecord, "propertyEpochTick");
         }
         let spillRecord: number | undefined = undefined,
-          spillField: number | undefined = undefined;
+          spillField: number | undefined = undefined,
+          spillOwnerRecord: number | undefined = undefined,
+          spillOwnerField: number | undefined = undefined;
         if (!store && record !== undefined && objectTypeId !== undefined) {
-          const candidateSpillField = recordContracts.fieldIndex(
-            record,
-            "internalValues",
-          );
           const objectType = checked.types[objectTypeId];
-          if (
-            candidateSpillField !== undefined &&
-            objectType?.kind === "object"
-          ) {
-            const valuesProp = objectType.properties.find(
-              (property) =>
-                property !== undefined && property.name === "internalValues",
-            );
-            const valuesType =
-              valuesProp === undefined
-                ? undefined
-                : checked.types[valuesProp.type];
-            let spillTypeId: number | undefined = undefined;
-            if (valuesProp !== undefined && valuesType?.kind === "object")
-              spillTypeId = valuesProp.type;
-            else if (valuesType?.kind === "union") {
-              for (const member of valuesType.members) {
+          const firstObjectTypeMember = (
+            typeId: number,
+          ): number | undefined => {
+            const target = checked.types[typeId];
+            if (target?.kind === "object") return typeId;
+            if (target?.kind === "union") {
+              for (const member of target.members) {
                 if (
                   member !== undefined &&
                   checked.types[member]?.kind === "object"
-                ) {
-                  spillTypeId = member;
-                  break;
-                }
+                )
+                  return member;
               }
             }
+            return undefined;
+          };
+          const resolveSpillOn = (
+            hostRecord: number,
+            hostTypeId: number,
+          ): { record: number; field: number } | undefined => {
+            const candidateSpillField = recordContracts.fieldIndex(
+              hostRecord,
+              "internalValues",
+            );
+            const hostType = checked.types[hostTypeId];
+            if (
+              candidateSpillField === undefined ||
+              hostType?.kind !== "object"
+            )
+              return undefined;
+            const valuesProp = hostType.properties.find(
+              (property) =>
+                property !== undefined && property.name === "internalValues",
+            );
+            const spillTypeId =
+              valuesProp === undefined
+                ? undefined
+                : firstObjectTypeMember(valuesProp.type);
             const candidateSpillRecord =
               spillTypeId === undefined
                 ? undefined
                 : recordContracts.forType(spillTypeId);
-            if (candidateSpillRecord !== undefined) {
-              spillRecord = candidateSpillRecord;
-              spillField = candidateSpillField;
+            return candidateSpillRecord === undefined
+              ? undefined
+              : { record: candidateSpillRecord, field: candidateSpillField };
+          };
+          const directSpill = resolveSpillOn(record, objectTypeId);
+          if (directSpill !== undefined) {
+            spillRecord = directSpill.record;
+            spillField = directSpill.field;
+          } else if (objectType?.kind === "object") {
+            const rareField = recordContracts.fieldIndex(
+              record,
+              "internalRareSlots",
+            );
+            const rareProp = objectType.properties.find(
+              (property) =>
+                property !== undefined && property.name === "internalRareSlots",
+            );
+            const rareTypeId =
+              rareProp === undefined
+                ? undefined
+                : firstObjectTypeMember(rareProp.type);
+            const rareRecord =
+              rareTypeId === undefined
+                ? undefined
+                : recordContracts.forType(rareTypeId);
+            if (
+              rareField !== undefined &&
+              rareRecord !== undefined &&
+              rareTypeId !== undefined
+            ) {
+              const rareSpill = resolveSpillOn(rareRecord, rareTypeId);
+              if (rareSpill !== undefined) {
+                spillOwnerRecord = rareRecord;
+                spillOwnerField = rareField;
+                spillRecord = rareSpill.record;
+                spillField = rareSpill.field;
+              }
             }
           }
         }
@@ -6531,7 +6575,14 @@ function lowerEntries(
           siteRecord,
           siteField,
           ...(spillRecord !== undefined && spillField !== undefined
-            ? { spillRecord, spillField }
+            ? {
+                spillRecord,
+                spillField,
+                ...(spillOwnerRecord !== undefined &&
+                spillOwnerField !== undefined
+                  ? { spillOwnerRecord, spillOwnerField }
+                  : {}),
+              }
             : {}),
         };
         functions[fn.id] = store

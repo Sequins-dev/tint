@@ -242,9 +242,13 @@ export type Instruction = Span &
         readonly epochRecord: number;
         readonly epochField: number;
         /** Optional linked 16-slot PropertySpill layout for reading spilled own
-         * properties past the in-place slots (negative raw-bit slot index). */
+         * properties past the in-place slots (negative raw-bit slot index).
+         * When `spillOwnerRecord`/`spillOwnerField` are present, `spillField`
+         * lives on `spillOwnerRecord` reached through `record.spillOwnerField`. */
         readonly spillRecord?: number;
         readonly spillField?: number;
+        readonly spillOwnerRecord?: number;
+        readonly spillOwnerField?: number;
       }
     | {
         /** Store general `value` through a cached property store (js-runtime

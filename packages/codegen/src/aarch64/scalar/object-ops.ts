@@ -787,16 +787,31 @@ export function emitPropertyAccess(
       }
       if (op.kind === "property-load") {
         const spillFieldIndex = op.spillField,
-          spillRecordIndex = op.spillRecord;
+          spillRecordIndex = op.spillRecord,
+          spillOwnerFieldIndex = op.spillOwnerField,
+          spillOwnerRecordIndex = op.spillOwnerRecord;
+        const spillOwnerField =
+          spillOwnerFieldIndex === undefined
+            ? undefined
+            : fields?.[spillOwnerFieldIndex];
+        const spillHostFields =
+          spillOwnerRecordIndex === undefined
+            ? fields
+            : module.records?.[spillOwnerRecordIndex]?.fields;
         const spillField =
-          spillFieldIndex === undefined ? undefined : fields?.[spillFieldIndex];
+          spillFieldIndex === undefined
+            ? undefined
+            : spillHostFields?.[spillFieldIndex];
         const spillNext =
           spillRecordIndex === undefined
             ? undefined
             : module.records?.[spillRecordIndex]?.fields[0];
         if (
-          spillFieldIndex !== undefined &&
-          (spillField === undefined || spillNext === undefined)
+          (spillOwnerFieldIndex !== undefined &&
+            (spillOwnerField === undefined ||
+              spillOwnerRecordIndex === undefined)) ||
+          (spillFieldIndex !== undefined &&
+            (spillField === undefined || spillNext === undefined))
         )
           throw "property cache layout invariant";
         if (op.inherited) {
@@ -879,13 +894,12 @@ export function emitPropertyAccess(
           op.inherited &&
           useColdStubs &&
           siteShape.offset + (op.entries - 1) * stride + 16 <= 496;
-        const directOwnCold = !op.inherited && cold && spillField !== undefined;
+        const directOwnCold = !op.inherited && cold;
         const hoistedSite = !op.inherited
           ? hoistedSiteEntries?.get(op.id)
           : undefined;
         const useHoistedSite =
-          hoistedSite !== undefined &&
-          (directOwnCold || (op.entries === 1 && spillField === undefined));
+          hoistedSite !== undefined && (directOwnCold || op.entries === 1);
         const directOffset = directGeneralTarget?.get(op.id);
         const offset = directOffset ?? value(op.id).offset,
           tagHome = scalarRegisters?.[offset / 8] ?? 0,
@@ -913,13 +927,30 @@ export function emitPropertyAccess(
         function emitSpillWalk(): void {
           if (spillField === undefined || spillNext === undefined)
             throw "property cache layout invariant";
-          emit({
-            op: "ldr",
-            width: 64,
-            rt: 9,
-            rn: objReg,
-            offset: spillField.offset,
-          });
+          if (spillOwnerField !== undefined) {
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: 9,
+              rn: objReg,
+              offset: spillOwnerField.offset,
+            });
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: 9,
+              rn: 9,
+              offset: spillField.offset,
+            });
+          } else {
+            emit({
+              op: "ldr",
+              width: 64,
+              rt: 9,
+              rn: objReg,
+              offset: spillField.offset,
+            });
+          }
           emit({
             op: "ubfm",
             width: 64,
@@ -1331,21 +1362,23 @@ export function emitPropertyAccess(
                   op: "b",
                   displacement: (instructions.length - h) * 4,
                 });
-              const notSpill = instructions.length;
-              emit({ op: "tbz", rt: 13, bit: 63, displacement: 0 });
-              emitSpillWalk();
-              const spillBack = instructions.length;
-              emit({ op: "b", displacement: 0 });
-              farBranch(spillBack, {
-                op: "b",
-                displacement: (loadValueAt - spillBack) * 4,
-              });
-              patchInstruction(notSpill, {
-                op: "tbz",
-                rt: 13,
-                bit: 63,
-                displacement: (instructions.length - notSpill) * 4,
-              });
+              if (spillField !== undefined) {
+                const notSpill = instructions.length;
+                emit({ op: "tbz", rt: 13, bit: 63, displacement: 0 });
+                emitSpillWalk();
+                const spillBack = instructions.length;
+                emit({ op: "b", displacement: 0 });
+                farBranch(spillBack, {
+                  op: "b",
+                  displacement: (loadValueAt - spillBack) * 4,
+                });
+                patchInstruction(notSpill, {
+                  op: "tbz",
+                  rt: 13,
+                  bit: 63,
+                  displacement: (instructions.length - notSpill) * 4,
+                });
+              }
               const inlineBack = instructions.length;
               if (useHoistedSite) {
                 emit({

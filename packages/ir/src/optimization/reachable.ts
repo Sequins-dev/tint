@@ -147,16 +147,33 @@ function pruneTracedModule(
             originalSpill =
               op.kind === "property-load" ? op.spillRecord : undefined,
             spillRecord =
-              originalSpill === undefined ? undefined : recordId(originalSpill);
+              originalSpill === undefined ? undefined : recordId(originalSpill),
+            originalSpillOwner =
+              op.kind === "property-load" ? op.spillOwnerRecord : undefined,
+            spillOwnerRecord =
+              originalSpillOwner === undefined
+                ? undefined
+                : recordId(originalSpillOwner);
           if (
             record !== op.record ||
             siteRecord !== op.siteRecord ||
             epochRecord !== op.epochRecord ||
-            (op.kind === "property-load" && spillRecord !== originalSpill)
+            (op.kind === "property-load" &&
+              (spillRecord !== originalSpill ||
+                spillOwnerRecord !== originalSpillOwner))
           )
             rewritten =
               op.kind === "property-load" && spillRecord !== undefined
-                ? { ...op, record, siteRecord, epochRecord, spillRecord }
+                ? {
+                    ...op,
+                    record,
+                    siteRecord,
+                    epochRecord,
+                    spillRecord,
+                    ...(spillOwnerRecord !== undefined
+                      ? { spillOwnerRecord }
+                      : {}),
+                  }
                 : { ...op, record, siteRecord, epochRecord };
         } else if (op.kind === "script-entry") {
           const realmRecord = recordId(op.realmRecord),

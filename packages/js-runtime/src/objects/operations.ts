@@ -4739,7 +4739,6 @@ function sampleEvictInlineEntry(
   if ((tick & 63) !== 0) return;
   if (holder === object) {
     const inlineCapacity = shape.inlineCapacity;
-    if (offset >= inlineCapacity) return;
     const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
       // Entry 0 only caches non-spilled inline slots (`offset < inlineCapacity`).
@@ -4782,7 +4781,6 @@ function addInlineEntry(
 ): void {
   if (holder === object) {
     const inlineCapacity = shape.inlineCapacity;
-    if (offset >= inlineCapacity) return;
     const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
       const start = offset >= inlineCapacity ? 1 : 0;

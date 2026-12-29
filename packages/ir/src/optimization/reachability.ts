@@ -107,6 +107,8 @@ export function traceModuleReferences(
           if (op.kind === "property-load") {
             const spillRecord = op.spillRecord;
             if (spillRecord !== undefined) includeRecord(spillRecord);
+            const spillOwnerRecord = op.spillOwnerRecord;
+            if (spillOwnerRecord !== undefined) includeRecord(spillOwnerRecord);
           }
         } else if (op.kind === "script-entry") {
           includeRecord(op.realmRecord);

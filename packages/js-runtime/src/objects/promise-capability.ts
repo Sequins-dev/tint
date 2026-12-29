@@ -7,7 +7,6 @@ import {
 import {
   createShapedPromiseObject,
   createSizedObject,
-  objectPropertyEpoch,
   promiseData,
   propertyEpoch,
   setPromiseData,
@@ -110,9 +109,9 @@ export function hasDefaultPromiseSpecies(
   if (constructor === undefined) return false;
   const promiseShape = realm.promiseObjectShape;
   const epoch = propertyEpoch.propertyEpochTick;
-  const constructorEpoch = objectPropertyEpoch<ScriptPropertyKey, unknown>(
-    constructor,
-  );
+  const ctorRare = constructor.internalRareSlots;
+  const constructorEpoch =
+    ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch;
   if (
     promiseShape !== undefined &&
     promise.internalShape === promiseShape &&
@@ -174,10 +173,9 @@ function verifyCleanPromiseIntrinsicSlow(
   if (species === undefined || species.get !== realm.promiseSpeciesGetter)
     return false;
   realm.cleanPromiseSpeciesEpoch = propertyEpoch.propertyEpochTick;
-  realm.cleanPromiseSpeciesCtorEpoch = objectPropertyEpoch<
-    ScriptPropertyKey,
-    unknown
-  >(constructor);
+  const ctorRare = constructor.internalRareSlots;
+  realm.cleanPromiseSpeciesCtorEpoch =
+    ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch;
   return true;
 }
 
@@ -198,10 +196,11 @@ export function isCleanPromiseIntrinsic(
     (method !== undefined && method !== realm.promiseResolve)
   )
     return false;
+  const ctorRare = constructor.internalRareSlots;
   if (
     realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
     realm.cleanPromiseSpeciesCtorEpoch ===
-      objectPropertyEpoch<ScriptPropertyKey, unknown>(constructor)
+      (ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch)
   )
     return true;
   return verifyCleanPromiseIntrinsicSlow(realm, constructor);
@@ -276,13 +275,14 @@ export function performIntrinsicPromiseThen1(
       ? realm.promiseObjectShape
       : undefined;
     const ctor = realm.promiseConstructor;
+    const ctorRare = ctor === undefined ? undefined : ctor.internalRareSlots;
     const defaultSpecies =
       fastShape !== undefined &&
       ctor !== undefined &&
       promise.internalShape === fastShape &&
       realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
       realm.cleanPromiseSpeciesCtorEpoch ===
-        objectPropertyEpoch<ScriptPropertyKey, unknown>(ctor)
+        (ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch)
         ? true
         : hasDefaultPromiseSpecies(promise, realm);
     if (
