@@ -868,7 +868,6 @@ export function installWebEventIntrinsics(
         cachedShape,
         eventPrototype,
         eventIsTrustedFlags,
-        0,
         eventIsTrustedSlot0,
       );
     }

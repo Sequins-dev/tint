@@ -412,7 +412,6 @@ export function installWebHeadersIntrinsics(
       undefined,
       realm.arrayPrototype,
       objectFlagsPackedArray0,
-      0,
       elements,
       realm.arrayRareSlots,
     );

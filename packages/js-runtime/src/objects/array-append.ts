@@ -74,7 +74,8 @@ function hasCleanArraySpecies(realm: ErrorRealm): boolean {
   const speciesGetter = realm.arraySpeciesGetter;
   if (ctor === undefined || speciesGetter === undefined) return false;
   const epoch = propertyEpoch.propertyEpochTick;
-  const ctorEpoch = ctor.internalPropertyEpoch;
+  const ctorRare = ctor.internalRareSlots;
+  const ctorEpoch = ctorRare === undefined ? 0 : ctorRare.internalPropertyEpoch;
   if (
     realm.cleanArraySpeciesEpoch === epoch &&
     realm.cleanArraySpeciesCtorEpoch === ctorEpoch
@@ -111,7 +112,6 @@ function createPackedArrayObject(
     realm.arrayChildShape,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     elements,
     realm.arrayRareSlots,
   );

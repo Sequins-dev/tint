@@ -1311,12 +1311,18 @@ function serializeObject(
         emitByte(s, 125);
         return;
       }
-      const objEpoch = object.internalPropertyEpoch;
+      const objShape = object.internalShape;
+      const objRare0 = object.internalRareSlots;
+      const objEpoch =
+        objRare0 === undefined ? 0 : objRare0.internalPropertyEpoch;
       for (let i = 0; i < snapKeys.length; i++) {
         const prop = snapKeys[i];
         if (prop === undefined) throw "JSON_KEY_INVARIANT";
+        const curRare = object.internalRareSlots;
         const propValue =
-          object.internalPropertyEpoch === objEpoch
+          object.internalShape === objShape &&
+          (curRare === undefined ? 0 : curRare.internalPropertyEpoch) ===
+            objEpoch
             ? snapVals[i]
             : getPropertyChecked(object, prop, realm, hooks);
         if (isSimplePrimitive(propValue)) {

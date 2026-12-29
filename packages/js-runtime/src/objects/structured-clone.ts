@@ -135,7 +135,6 @@ function createMarkedPackedArrayObject(
     shape,
     prototype,
     objectFlagsPackedArray0,
-    0,
     elements,
     sharedRareSlotsForMethods<ScriptPropertyKey, unknown>(methods),
   );
@@ -151,8 +150,6 @@ function createMarkedOrdinaryObject(
     internalShape: shape,
     prototype,
     internalFlags: objectFlagExtensible,
-    internalPropertyEpoch: epoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -1163,48 +1160,53 @@ function serializeWorkerGraph(
       return throwWorkerCloneError(realm, "The value could not be cloned");
     }
     if (useFastMark) {
-      const epoch = object.internalPropertyEpoch;
-      if (epoch <= -fastMarkBase) {
-        const slot = -epoch - fastMarkBase;
-        let seenIndex =
-          markedObjects[slot] === object ? markedIndices[slot] : undefined;
-        if (seenIndex === undefined) {
-          for (let index = 0; index < markedObjects.length; index++) {
-            if (markedObjects[index] === object) {
-              seenIndex = markedIndices[index];
-              break;
+      const rareFast = object.internalRareSlots;
+      if (rareFast !== undefined && !rareFast.internalShared) {
+        const epoch = rareFast.internalPropertyEpoch;
+        if (epoch <= -fastMarkBase) {
+          const slot = -epoch - fastMarkBase;
+          let seenIndex =
+            markedObjects[slot] === object ? markedIndices[slot] : undefined;
+          if (seenIndex === undefined) {
+            for (let index = 0; index < markedObjects.length; index++) {
+              if (markedObjects[index] === object) {
+                seenIndex = markedIndices[index];
+                break;
+              }
             }
           }
+          if (seenIndex !== undefined) {
+            tag(tagReference);
+            return varint(seenIndex);
+          }
         }
-        if (seenIndex !== undefined) {
-          tag(tagReference);
-          return varint(seenIndex);
-        }
-      }
-      const rareFast = object.internalRareSlots;
-      const exoticFast = rareFast?.internalExoticSlots;
-      if (
-        exoticFast === undefined &&
-        rareFast?.internalColdSlots?.internalPrivateElements === undefined &&
-        (object.internalFlags & objectFlagDictionary) === 0 &&
-        (object.internalFlags & objectFlagUsedAsPrototype) === 0 &&
-        epoch >= 0
-      ) {
-        const slot = markedObjects.length;
-        const index = objectCount++;
-        markedObjects.push(object);
-        markedEpochs.push(epoch);
-        markedIndices.push(index);
-        object.internalPropertyEpoch = -(fastMarkBase + slot);
+        const exoticFast = rareFast.internalExoticSlots;
         if (
-          rareFast?.internalCall !== undefined ||
-          rareFast?.internalConstruct !== undefined ||
-          (rareFast?.internalColdSlots?.internalArgumentsData ?? false)
-        )
-          return throwWorkerCloneError(realm, unsupportedObjectMessage(object));
-        if ((object.internalFlags & objectFlagArrayData) !== 0)
-          return encodeArray(object);
-        return encodeOrdinaryObject(object);
+          exoticFast === undefined &&
+          rareFast.internalColdSlots?.internalPrivateElements === undefined &&
+          (object.internalFlags & objectFlagDictionary) === 0 &&
+          (object.internalFlags & objectFlagUsedAsPrototype) === 0 &&
+          epoch >= 0
+        ) {
+          const slot = markedObjects.length;
+          const index = objectCount++;
+          markedObjects.push(object);
+          markedEpochs.push(epoch);
+          markedIndices.push(index);
+          rareFast.internalPropertyEpoch = -(fastMarkBase + slot);
+          if (
+            rareFast.internalCall !== undefined ||
+            rareFast.internalConstruct !== undefined ||
+            (rareFast.internalColdSlots?.internalArgumentsData ?? false)
+          )
+            return throwWorkerCloneError(
+              realm,
+              unsupportedObjectMessage(object),
+            );
+          if ((object.internalFlags & objectFlagArrayData) !== 0)
+            return encodeArray(object);
+          return encodeOrdinaryObject(object);
+        }
       }
     }
     const existingExotic = object.internalRareSlots?.internalExoticSlots;
@@ -1640,8 +1642,10 @@ function serializeWorkerGraph(
         const object = markedObjects[index];
         const saved = markedEpochs[index];
         if (object === undefined || saved === undefined) continue;
-        object.internalPropertyEpoch =
-          object.internalPropertyEpoch === -(fastMarkBase + index)
+        const rareMarked = object.internalRareSlots;
+        if (rareMarked === undefined) continue;
+        rareMarked.internalPropertyEpoch =
+          rareMarked.internalPropertyEpoch === -(fastMarkBase + index)
             ? saved
             : saved + 1;
       }
@@ -1927,7 +1931,6 @@ function deserializeWorkerGraph(
           object.internalValue3 = decode();
         }
         object.internalShape = targetShape;
-        object.internalPropertyEpoch = count;
         return object;
       }
       for (let index = 0; index < count; index++) {
@@ -1967,7 +1970,6 @@ function deserializeWorkerGraph(
         }
       }
       object.internalShape = targetShape;
-      object.internalPropertyEpoch = count;
       return object;
     }
     const object = remember(
@@ -2018,7 +2020,9 @@ function deserializeWorkerGraph(
     object.internalValue5 = undefined;
     object.internalValue6 = undefined;
     object.internalValue7 = undefined;
-    object.internalValues = undefined;
+    const omitRare = object.internalRareSlots;
+    if (omitRare !== undefined && omitRare.internalValues !== undefined)
+      omitRare.internalValues = undefined;
     for (let prev = 0; prev < omittedIndex; prev++) {
       const name = shapeKeys[prev];
       if (name === undefined) return invalid();

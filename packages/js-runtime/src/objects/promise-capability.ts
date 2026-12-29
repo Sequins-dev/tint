@@ -7,6 +7,7 @@ import {
 import {
   createShapedPromiseObject,
   createSizedObject,
+  objectPropertyEpoch,
   promiseData,
   propertyEpoch,
   setPromiseData,
@@ -109,7 +110,9 @@ export function hasDefaultPromiseSpecies(
   if (constructor === undefined) return false;
   const promiseShape = realm.promiseObjectShape;
   const epoch = propertyEpoch.propertyEpochTick;
-  const constructorEpoch = constructor.internalPropertyEpoch;
+  const constructorEpoch = objectPropertyEpoch<ScriptPropertyKey, unknown>(
+    constructor,
+  );
   if (
     promiseShape !== undefined &&
     promise.internalShape === promiseShape &&
@@ -171,7 +174,10 @@ function verifyCleanPromiseIntrinsicSlow(
   if (species === undefined || species.get !== realm.promiseSpeciesGetter)
     return false;
   realm.cleanPromiseSpeciesEpoch = propertyEpoch.propertyEpochTick;
-  realm.cleanPromiseSpeciesCtorEpoch = constructor.internalPropertyEpoch;
+  realm.cleanPromiseSpeciesCtorEpoch = objectPropertyEpoch<
+    ScriptPropertyKey,
+    unknown
+  >(constructor);
   return true;
 }
 
@@ -194,7 +200,8 @@ export function isCleanPromiseIntrinsic(
     return false;
   if (
     realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
-    realm.cleanPromiseSpeciesCtorEpoch === constructor.internalPropertyEpoch
+    realm.cleanPromiseSpeciesCtorEpoch ===
+      objectPropertyEpoch<ScriptPropertyKey, unknown>(constructor)
   )
     return true;
   return verifyCleanPromiseIntrinsicSlow(realm, constructor);
@@ -274,7 +281,8 @@ export function performIntrinsicPromiseThen1(
       ctor !== undefined &&
       promise.internalShape === fastShape &&
       realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
-      realm.cleanPromiseSpeciesCtorEpoch === ctor.internalPropertyEpoch
+      realm.cleanPromiseSpeciesCtorEpoch ===
+        objectPropertyEpoch<ScriptPropertyKey, unknown>(ctor)
         ? true
         : hasDefaultPromiseSpecies(promise, realm);
     if (

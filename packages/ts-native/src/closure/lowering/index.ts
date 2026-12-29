@@ -6289,9 +6289,9 @@ function lowerEntries(
         const globalObjectField =
           globalRecord === undefined
             ? undefined
-            : recordContracts.fieldIndex(globalRecord, "object");
+            : recordContracts.fieldIndex(globalRecord, "objectRareSlots");
         const globalObjectType = unwrapObjectType(
-          propertyType(globalType, "object"),
+          propertyType(globalType, "objectRareSlots"),
         );
         const globalObjectRecord =
           globalObjectType === undefined

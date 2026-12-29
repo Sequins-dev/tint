@@ -319,7 +319,6 @@ function matchArrayFromScratch(
     undefined,
     realm.arrayPrototype,
     objectFlagsPackedArray0,
-    0,
     elements,
     realm.arrayRareSlots,
   );

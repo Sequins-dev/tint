@@ -21,7 +21,9 @@ import {
   defineOwnProperty,
   deleteProperty,
   bumpPropertyEpoch,
+  ensureRareSlots,
   type OrdinaryObject,
+  type OrdinaryRareSlots,
   type ObjectHooks,
 } from "../../objects/index.ts";
 import {
@@ -36,6 +38,7 @@ import {
 export interface GlobalEnvironment<Key, Value> {
   readonly lexical: DeclarativeEnvironment<Value>;
   readonly object: OrdinaryObject<Key, Value>;
+  readonly objectRareSlots: OrdinaryRareSlots<Key, Value>;
   readonly objectValue: Value;
   readonly thisValue: Value;
   readonly keyForName: (name: string) => Key;
@@ -56,6 +59,7 @@ export function createGlobalEnvironment<Key, Value>(
   return {
     lexical: createDeclarativeEnvironment<Value>(hooks.undefinedValue),
     object,
+    objectRareSlots: ensureRareSlots<Key, Value>(object),
     objectValue,
     thisValue,
     keyForName,
