@@ -446,7 +446,7 @@ export function createScriptPromiseHooks(
         cachedHandler = handler;
         cachedScriptInvoke = scriptInvoke;
         cachedContext = active;
-        cachedRealm = obj === undefined ? undefined : jobRealm(obj);
+        cachedRealm = entry.context.realm;
       }
       let result: unknown;
       try {
@@ -502,7 +502,11 @@ export function createScriptPromiseHooks(
               const nextEntry = nextRare?.internalRegisterCall;
               const nextInvoke = nextEntry?.scriptInvoke;
               targetRealm =
-                nextObj === undefined ? undefined : jobRealm(nextObj);
+                nextEntry !== undefined
+                  ? nextEntry.context.realm
+                  : nextObj === undefined
+                    ? undefined
+                    : jobRealm(nextObj);
               if (
                 nextEntry !== undefined &&
                 nextInvoke !== undefined &&
