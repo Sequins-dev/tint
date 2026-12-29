@@ -5122,24 +5122,70 @@ function lowerScriptEntry(
     );
   }
   function fixedCellTable(): Statement[] {
+    if (fixedCellNames.length === 0) return [];
     const type: TypeNode = {
       ...generated,
-      kind: "union",
-      members: [
+      kind: "named",
+      name: "Binding",
+      arguments: instantiation("Binding"),
+    };
+    const placeholder: Statement = {
+      ...generated,
+      kind: "variable",
+      mode: "const",
+      exported: false,
+      declarations: [
         {
           ...generated,
-          kind: "named",
-          name: "Binding",
-          arguments: instantiation("Binding"),
+          name: "$fixedCellPlaceholder",
+          type,
+          initializer: {
+            ...generated,
+            kind: "object",
+            properties: [
+              {
+                ...generated,
+                name: "value",
+                value: id("undefined"),
+                shorthand: false,
+              },
+              {
+                ...generated,
+                name: "initialized",
+                value: { ...generated, kind: "boolean", value: false },
+                shorthand: false,
+              },
+              {
+                ...generated,
+                name: "mutable",
+                value: { ...generated, kind: "boolean", value: false },
+                shorthand: false,
+              },
+              {
+                ...generated,
+                name: "strict",
+                value: { ...generated, kind: "boolean", value: true },
+                shorthand: false,
+              },
+              {
+                ...generated,
+                name: "deletable",
+                value: { ...generated, kind: "boolean", value: false },
+                shorthand: false,
+              },
+            ],
+          },
         },
-        named("undefined"),
       ],
     };
-    return slotTable(
-      "$fixedCells",
-      fixedCellNames.map(() => id("undefined")),
-      type,
-    );
+    const initializers: Expression[] = [];
+    for (let i = 0; i < fixedCellNames.length; i++)
+      initializers.push(id("$fixedCellPlaceholder"));
+    const statements: Statement[] = [placeholder];
+    for (const stmt of slotTable("$fixedCells", initializers, type)) {
+      if (stmt !== undefined) statements.push(stmt);
+    }
+    return statements;
   }
   // Copy cell identities after declaration instantiation, including aliases
   // established by module linking. The values and TDZ remain live.
@@ -5185,9 +5231,7 @@ function lowerScriptEntry(
   function fixedCell(binding: number, span: Span): Expression {
     const index = fixedCellIndices.get(binding);
     if (index === undefined) throw "FIXED_BINDING_CELL_INVARIANT";
-    const cell = temporary(slotField("$fixedCells", index, span));
-    statements.push(requireFixedCell(cell, span));
-    return cell;
+    return temporary(slotField("$fixedCells", index, span));
   }
   function requireFixedCell(cell: Expression, span: Span): Statement {
     return {

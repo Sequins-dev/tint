@@ -2456,6 +2456,17 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
     let fusedRecordIsNotId = -1;
     const wrappedNumberValues = new Set<number>();
     const elidedGeneralWrap = new Map<number, number>();
+    let elidedReturnGeneral:
+      | {
+          readonly id: number;
+          readonly kind: "none" | "null" | "wrap";
+          readonly payload?: number;
+        }
+      | undefined = undefined;
+    let liveGeneralPairSlotOffset = -1;
+    const directReturnActive =
+      fn.scriptEntry === true ||
+      (directReturns !== undefined && directReturns[fn.id] === 1);
     for (
       let operationIndex = 0;
       operationIndex < b.instructions.length;
@@ -2473,6 +2484,15 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
       }
       const op: IRInstruction | undefined = b.instructions[operationIndex];
       if (op === undefined) throw "instruction invariant";
+      if (
+        liveGeneralPairSlotOffset >= 0 &&
+        !(
+          op.kind === "store" &&
+          emittedDirectStore[valueIds.intern(op.value)] === 1
+        )
+      ) {
+        liveGeneralPairSlotOffset = -1;
+      }
       siteIndex = operationIndex;
       setSiteIndex(operationIndex);
       if (
@@ -3402,6 +3422,20 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           // Folded into the record-new fields that are its only uses.
           if (foldedConstants[valueIds.intern(op.id)] === 1) break;
           const directOffset = directGeneralTarget?.get(op.id);
+          const blockTerm = b.terminator;
+          if (
+            directOffset === undefined &&
+            directReturnActive &&
+            blockTerm.kind === "return" &&
+            blockTerm.value === op.id &&
+            (useCounts[valueIds.intern(op.id)] ?? 0) === 1
+          ) {
+            elidedReturnGeneral = {
+              id: op.id,
+              kind: op.kind === "general-none" ? "none" : "null",
+            };
+            break;
+          }
           if (directOffset !== undefined) {
             emittedDirectStore[valueIds.intern(op.id)] = 1;
             const pairSafe =
@@ -3865,16 +3899,33 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               break;
             }
           }
+          const wrapTerm = b.terminator;
+          if (
+            directOffset === undefined &&
+            directReturnActive &&
+            wrapTerm.kind === "return" &&
+            wrapTerm.value === op.id &&
+            operationIndex === b.instructions.length - 1 &&
+            (useCounts[valueIds.intern(op.id)] ?? 0) === 1
+          ) {
+            elidedReturnGeneral = {
+              id: op.id,
+              kind: "wrap",
+              payload: op.value,
+            };
+            break;
+          }
           if (directOffset !== undefined) {
             emittedDirectStore[valueIds.intern(op.id)] = 1;
             if (t === "number" && storedAsInteger(op.value)) {
               floatLoad(0, op.value);
-              emit({ op: "fmov-x-d", rd: 10, rn: 0 });
+              emit({ op: "fmov-x-d", rd: 11, rn: 0 });
             } else {
-              rawValue(10, op.value);
+              rawValue(11, op.value);
             }
-            imm(9, tag);
-            generalPair(9, directOffset, false);
+            imm(10, tag);
+            generalPair(10, directOffset, false);
+            liveGeneralPairSlotOffset = directOffset;
             break;
           }
           if (t === "number" && storedAsInteger(op.value)) {
@@ -7341,6 +7392,66 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
             else if (home1 < 32) rawStore(11, slotBase + 8);
             return;
           }
+          if (t.operation === "write" && byteLength === 16) {
+            const slotBase = slotOffset(t.slot),
+              home0 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[slotBase / 8] ?? 0),
+              home1 =
+                scalarRegisters === undefined
+                  ? 0
+                  : (scalarRegisters[slotBase / 8 + 1] ?? 0);
+            const reuseLivePair =
+              liveGeneralPairSlotOffset === slotBase &&
+              home0 < 32 &&
+              home1 < 32 &&
+              (covering !== undefined || (chain === undefined && guardProven));
+            if (!reuseLivePair) {
+              if (home0 < 32 && home1 < 32) generalPair(10, slotBase, true);
+              else {
+                if (home0 >= 32)
+                  emit({
+                    op: "orr-reg",
+                    width: 64,
+                    rd: 10,
+                    rn: "zr",
+                    rm: home0 - 32,
+                  });
+                else rawLoad(10, slotBase);
+                if (home1 >= 32)
+                  emit({
+                    op: "orr-reg",
+                    width: 64,
+                    rd: 11,
+                    rn: "zr",
+                    rm: home1 - 32,
+                  });
+                else rawLoad(11, slotBase + 8);
+              }
+            }
+            if (offset <= 504)
+              emit({
+                op: "stp",
+                width: 64,
+                rt: 10,
+                rt2: 11,
+                rn: object,
+                offset,
+                mode: "offset",
+              });
+            else {
+              emit({ op: "str", width: 64, rt: 10, rn: object, offset });
+              emit({
+                op: "str",
+                width: 64,
+                rt: 11,
+                rn: object,
+                offset: offset + 8,
+              });
+            }
+            return;
+          }
           for (let word = 0; word < byteLength; word += 8) {
             const slotWord = slotOffset(t.slot) + word,
               home =
@@ -7403,10 +7514,11 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
           }
         }
         if (covering !== undefined) {
-          const placed = module.records?.[covering.record];
+          const covered = covering;
+          const placed = module.records?.[covered.record];
           if (placed === undefined) throw "dispatch group invariant";
           rawValue(9, t.object);
-          transfer(placed, covering.field, 9);
+          transfer(placed, covered.field, 9);
         } else if (chain !== undefined && chain.groups.length > 1) {
           // One membership test and read per placement group; a group's
           // misses fall through to the next group's test.
@@ -7785,7 +7897,46 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         (directReturns !== undefined && directReturns[fn.id] === 1)
       ) {
         const returned = t.value;
-        if (returned !== undefined) {
+        if (
+          returned !== undefined &&
+          elidedReturnGeneral !== undefined &&
+          elidedReturnGeneral.id === returned
+        ) {
+          if (elidedReturnGeneral.kind === "none") {
+            imm(1, 0);
+            emit({ op: "orr-reg", width: 64, rd: 2, rn: "zr", rm: "zr" });
+          } else if (elidedReturnGeneral.kind === "null") {
+            imm(1, 4);
+            emit({ op: "orr-reg", width: 64, rd: 2, rn: "zr", rm: "zr" });
+          } else {
+            const payload = elidedReturnGeneral.payload;
+            if (payload === undefined) throw "elided return general invariant";
+            const pt = value(payload).type;
+            const tag =
+              pt === "number"
+                ? 1
+                : pt === "boolean"
+                  ? 2
+                  : pt === "string"
+                    ? 3
+                    : 5;
+            if (pt === "number" && storedAsInteger(payload)) {
+              floatLoad(0, payload);
+              emit({ op: "fmov-x-d", rd: 2, rn: 0 });
+            } else {
+              rawValue(2, payload);
+            }
+            imm(1, tag);
+          }
+        } else if (
+          returned !== undefined &&
+          liveGeneralPairSlotOffset >= 0 &&
+          liveGeneralPairSlotOffset ===
+            (directGeneralTarget?.get(returned) ?? -1)
+        ) {
+          emit({ op: "orr-reg", width: 64, rd: 1, rn: "zr", rm: 10 });
+          emit({ op: "orr-reg", width: 64, rd: 2, rn: "zr", rm: 11 });
+        } else if (returned !== undefined) {
           rawValue(1, returned);
           if (scalarByteLength(value(returned).type) > 8)
             rawLoad(2, value(returned).offset + 8);
