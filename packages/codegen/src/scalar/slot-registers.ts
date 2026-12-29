@@ -49,6 +49,8 @@ export interface SlotHomes {
    * the entry block; undefined unless that liveness covered every homed
    * slot. Homes need zeroing only where it is 1. */
   readonly entryLive: Uint8Array | undefined;
+  /** Whether the function contains at least one natural loop. */
+  readonly hasLoops?: boolean;
 }
 /** Groups per register class whose interference is tracked; lower-ranked
  * groups keep their frame words. Bounds the interference matrices. */
@@ -218,10 +220,19 @@ export function planSlotHomes(
   // Mark cold blocks inside loops: blocks with calls/throws/traps, plus
   // non-header blocks whose every in-loop non-header successor is cold
   // (e.g. inlined slow growth paths in hoisted push loops).
+  // For loopless functions, apply the same cold classification to non-entry
+  // blocks so dead/slow fallback branches (e.g. boxed `+` or error throws)
+  // do not claim callee-saved registers paid on every hot call.
+  const hasLoops = forest !== undefined && forest.loops.length > 0;
   const coldInLoop = new Uint8Array(blockCount);
+  const coldNoLoop = hasLoops ? undefined : new Uint8Array(blockCount);
   for (const block of fn.blocks) {
     if (block === undefined) throw "slot home block invariant";
-    if ((depth[block.id] ?? 0) === 0) continue;
+    if (hasLoops) {
+      if ((depth[block.id] ?? 0) === 0) continue;
+    } else if (block.id === fn.entry) {
+      continue;
+    }
     const termKind = block.terminator.kind;
     let cold =
       termKind === "throw" ||
@@ -241,25 +252,42 @@ export function planSlotHomes(
           break;
         }
     }
-    if (cold) coldInLoop[block.id] = 1;
+    if (cold) {
+      if (hasLoops) coldInLoop[block.id] = 1;
+      else if (coldNoLoop !== undefined) coldNoLoop[block.id] = 1;
+    }
   }
   for (let pass = 0; pass < 3; pass++) {
     let changed = false;
     for (const block of fn.blocks) {
       if (block === undefined) throw "slot home block invariant";
-      if (
-        (depth[block.id] ?? 0) === 0 ||
-        headers[block.id] === 1 ||
-        coldInLoop[block.id] === 1
-      )
-        continue;
+      if (hasLoops) {
+        if (
+          (depth[block.id] ?? 0) === 0 ||
+          headers[block.id] === 1 ||
+          coldInLoop[block.id] === 1
+        )
+          continue;
+      } else {
+        if (
+          block.id === fn.entry ||
+          coldNoLoop === undefined ||
+          coldNoLoop[block.id] === 1
+        )
+          continue;
+      }
       const t = block.terminator;
       let anySucc = false,
         allCold = true;
       const checkSucc = (s: number): void => {
-        if (s < blockCount && (depth[s] ?? 0) > 0 && headers[s] !== 1) {
+        if (hasLoops) {
+          if (s < blockCount && (depth[s] ?? 0) > 0 && headers[s] !== 1) {
+            anySucc = true;
+            if (coldInLoop[s] !== 1) allCold = false;
+          }
+        } else if (s < blockCount && s !== fn.entry) {
           anySucc = true;
-          if (coldInLoop[s] !== 1) allCold = false;
+          if (coldNoLoop === undefined || coldNoLoop[s] !== 1) allCold = false;
         }
       };
       if (t.kind === "jump") checkSucc(t.target);
@@ -273,7 +301,8 @@ export function planSlotHomes(
         checkSucc(t.alternate);
       }
       if (anySucc && allCold) {
-        coldInLoop[block.id] = 1;
+        if (hasLoops) coldInLoop[block.id] = 1;
+        else if (coldNoLoop !== undefined) coldNoLoop[block.id] = 1;
         changed = true;
       }
     }
@@ -293,6 +322,8 @@ export function planSlotHomes(
     if (block === undefined) throw "slot home block invariant";
     let weight = blockWeight(block.id);
     if (coldInLoop[block.id] === 1) weight = Math.max(1, weight / 4);
+    else if (coldNoLoop !== undefined && coldNoLoop[block.id] === 1)
+      weight = 0.25;
     if (block.exception !== undefined) handlerSlot[block.exception.slot] = 1;
     for (const op of block.instructions) {
       if (op === undefined) throw "slot home instruction invariant";
@@ -1211,6 +1242,7 @@ export function planSlotHomes(
     registerRoots,
     shared,
     entryLive,
+    hasLoops,
   };
 }
 /** Registers for groups in rank order: per rank, a register index plus one,
