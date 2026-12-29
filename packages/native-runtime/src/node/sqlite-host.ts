@@ -588,8 +588,6 @@ function readRowWithShape(
     internalShape: shape,
     prototype: undefined,
     internalFlags: 1,
-    internalPropertyEpoch: count,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,

@@ -186,15 +186,6 @@ export interface OrdinaryObject<Key, Value> {
   /** Packed boolean flags: bit 1 = extensible, bit 2 = internalDictionary,
    * bit 4 = internalUsedAsPrototype, bit 8 = internalArrayData. */
   internalFlags: number;
-  /** Bumped whenever a key is added or deleted or a stored descriptor is
-   * replaced. Only an in-place [[Value]] write to a writable data descriptor
-   * leaves it unchanged, so a cached descriptor of a dictionary-mode object
-   * stays the live cell. Generated transitions of fast-mode objects, which
-   * hold no descriptors to cache, do not bump it. */
-  internalPropertyEpoch: number;
-  /** Fast-mode values of the shape's keys from propertySlots on, in linked
-   * 16-slot chunks so generated caches can read spilled own slots inline. */
-  internalValues: PropertySpill<Value> | undefined;
   internalRegisterCall: ObjectRegisterEntry<Value> | undefined;
   /** Packed own elements; present only on array exotic objects until a
    * property operation requires ordinary descriptors for their indices. */
@@ -300,6 +291,13 @@ export interface OrdinaryRareSlots<Key, Value> {
   /** Lazily allocated cold generic slots (slack tracking, private elements,
    * bound target, home object, timers, contracts, data aliases, etc.). */
   internalColdSlots: OrdinaryColdSlots<Key, Value> | undefined;
+  /** Bumped whenever a key is added or deleted or a stored descriptor is
+   * replaced on an object with rare slots (dictionary objects, prototypes,
+   * functions, globals). */
+  internalPropertyEpoch: number;
+  /** Fast-mode values of the shape's keys past inline capacity, in linked
+   * 16-slot chunks. */
+  internalValues: PropertySpill<Value> | undefined;
   /** True when this record is shared read-only across multiple objects;
    * `ensureRareSlots` clones it on the first mutation. */
   readonly internalShared: boolean;
@@ -1037,6 +1035,8 @@ export function ensureRareSlots<Key, Value>(
       internalIndexedProperties: existing.internalIndexedProperties,
       internalExecutionContext: existing.internalExecutionContext,
       internalColdSlots: existing.internalColdSlots,
+      internalPropertyEpoch: existing.internalPropertyEpoch,
+      internalValues: existing.internalValues,
       internalShared: false,
     };
     object.internalRareSlots = cloned;
@@ -1054,10 +1054,18 @@ export function ensureRareSlots<Key, Value>(
     internalIndexedProperties: undefined,
     internalExecutionContext: undefined,
     internalColdSlots: undefined,
+    internalPropertyEpoch: 0,
+    internalValues: undefined,
     internalShared: false,
   };
   object.internalRareSlots = created;
   return created;
+}
+export function objectPropertyEpoch<Key, Value>(
+  object: OrdinaryObject<Key, Value>,
+): number {
+  const rare = object.internalRareSlots;
+  return rare === undefined ? 0 : rare.internalPropertyEpoch;
 }
 export function sharedRareSlotsForMethods<Key, Value>(
   internalMethods: ObjectInternalMethods<Key, Value>,
@@ -1074,6 +1082,8 @@ export function sharedRareSlotsForMethods<Key, Value>(
     internalIndexedProperties: undefined,
     internalExecutionContext: undefined,
     internalColdSlots: undefined,
+    internalPropertyEpoch: 0,
+    internalValues: undefined,
     internalShared: true,
   };
 }
@@ -1130,8 +1140,6 @@ export function createObject<Key, Value>(
         : prototype.internalRareSlots?.internalChildShape,
     prototype,
     internalFlags: objectFlagExtensible,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -1166,8 +1174,6 @@ export function createPackedArrayObject<Key, Value>(
             ?.internalArrayChildShape,
     prototype,
     internalFlags: objectFlagsPackedArray,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: elements,
     internalRareSlots: sharedRareSlotsForMethods<Key, Value>(methods),
@@ -1455,6 +1461,8 @@ function attachCallableSlots(
     internalIndexedProperties: undefined,
     internalExecutionContext,
     internalColdSlots: undefined,
+    internalPropertyEpoch: 0,
+    internalValues: undefined,
     internalShared: false,
   };
   fn.internalRareSlots = rare;
@@ -1490,7 +1498,6 @@ export function createShapedPromiseObject(
     shape,
     prototype,
     promiseObjectFlags,
-    0,
     undefined,
     undefined,
   );
@@ -1510,7 +1517,7 @@ export function createShapedBuiltinFunction(
   internalRegisterCall: ObjectRegisterEntry<unknown> | undefined,
 ): ScriptObject {
   return attachCallableSlots(
-    allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
+    allocOrdinaryObject2(shape, prototype, flags, length, name),
     name,
     internalCall,
     internalRegisterCall,
@@ -1545,7 +1552,7 @@ export function createShapedSourceFunction(
   internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
 ): ScriptObject {
   return attachCallableSlots(
-    allocOrdinaryObject2(shape, prototype, flags, 0, length, name),
+    allocOrdinaryObject2(shape, prototype, flags, length, name),
     undefined,
     internalCall,
     undefined,
@@ -1576,6 +1583,8 @@ export function createSharedCallableRareSlots(
     internalIndexedProperties: undefined,
     internalExecutionContext,
     internalColdSlots: undefined,
+    internalPropertyEpoch: 0,
+    internalValues: undefined,
     internalShared: true,
   };
 }
@@ -1590,7 +1599,7 @@ export function createShapedSharedSourceFunction(
   internalRegisterCall: ObjectRegisterEntry<unknown>,
   internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown>,
 ): ScriptObject {
-  const fn = allocOrdinaryObject2(shape, prototype, flags, 0, length, name);
+  const fn = allocOrdinaryObject2(shape, prototype, flags, length, name);
   fn.internalRegisterCall = internalRegisterCall;
   fn.internalRareSlots = internalRareSlots;
   return fn;
@@ -1625,8 +1634,6 @@ export function createContractViewObject<Key, Value>(
     prototype: target.prototype,
     internalFlags:
       objectFlagExtensible | objectFlagDictionary | objectFlagContractView,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: {
@@ -1663,6 +1670,8 @@ export function createContractViewObject<Key, Value>(
         internalValidatedSchema1: 0,
         internalDataAliases: undefined,
       },
+      internalPropertyEpoch: 0,
+      internalValues: undefined,
       internalShared: false,
     },
     internalPromiseData: undefined,
@@ -1753,6 +1762,8 @@ function allocateObject<Key, Value>(
                   internalValidatedSchema1: 0,
                   internalDataAliases,
                 },
+          internalPropertyEpoch: 0,
+          internalValues: undefined,
           internalShared: false,
         };
   return {
@@ -1765,8 +1776,6 @@ function allocateObject<Key, Value>(
     internalFlags: dictionary
       ? objectFlagExtensible | objectFlagDictionary
       : objectFlagExtensible,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots,
@@ -2486,7 +2495,6 @@ export function allocOrdinaryObject0(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalArrayElements: ArrayElements<ScriptPropertyKey, unknown> | undefined,
   internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined,
 ): ScriptObject {
@@ -2494,8 +2502,6 @@ export function allocOrdinaryObject0(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements,
     internalRareSlots,
@@ -2514,15 +2520,12 @@ export function allocOrdinaryObject1(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
 ): ScriptObject {
   return {
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2541,7 +2544,6 @@ export function allocOrdinaryObject2(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
 ): ScriptObject {
@@ -2549,8 +2551,6 @@ export function allocOrdinaryObject2(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2569,7 +2569,6 @@ export function allocOrdinaryObject3(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2578,8 +2577,6 @@ export function allocOrdinaryObject3(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2607,8 +2604,6 @@ export function createFastPackedArray3(
     internalShape,
     prototype,
     internalFlags: objectFlagsPackedArrayFast,
-    internalPropertyEpoch: 0,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements,
     internalRareSlots,
@@ -2627,7 +2622,6 @@ export function allocOrdinaryObject4(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2637,8 +2631,6 @@ export function allocOrdinaryObject4(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2657,7 +2649,6 @@ export function allocOrdinaryObject5(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2668,8 +2659,6 @@ export function allocOrdinaryObject5(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2688,7 +2677,6 @@ export function allocOrdinaryObject6(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2700,8 +2688,6 @@ export function allocOrdinaryObject6(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2720,7 +2706,6 @@ export function allocOrdinaryObject7(
   internalShape: ScriptShape | undefined,
   prototype: ScriptObject | undefined,
   internalFlags: number,
-  internalPropertyEpoch: number,
   internalValue0: unknown,
   internalValue1: unknown,
   internalValue2: unknown,
@@ -2733,8 +2718,6 @@ export function allocOrdinaryObject7(
     internalShape,
     prototype,
     internalFlags,
-    internalPropertyEpoch,
-    internalValues: undefined,
     internalRegisterCall: undefined,
     internalArrayElements: undefined,
     internalRareSlots: undefined,
@@ -2796,31 +2779,16 @@ export function createSizedObjectWithRoot(
   const flags = objectFlagExtensible | objectInlineCapacityFlags(capacity);
   switch (capacity) {
     case 0:
-      return allocOrdinaryObject0(
-        root,
-        prototype,
-        flags,
-        0,
-        undefined,
-        undefined,
-      );
+      return allocOrdinaryObject0(root, prototype, flags, undefined, undefined);
     case 1:
-      return allocOrdinaryObject1(root, prototype, flags, 0, undefined);
+      return allocOrdinaryObject1(root, prototype, flags, undefined);
     case 2:
-      return allocOrdinaryObject2(
-        root,
-        prototype,
-        flags,
-        0,
-        undefined,
-        undefined,
-      );
+      return allocOrdinaryObject2(root, prototype, flags, undefined, undefined);
     case 3:
       return allocOrdinaryObject3(
         root,
         prototype,
         flags,
-        0,
         undefined,
         undefined,
         undefined,
@@ -2830,7 +2798,6 @@ export function createSizedObjectWithRoot(
         root,
         prototype,
         flags,
-        0,
         undefined,
         undefined,
         undefined,
@@ -2841,7 +2808,6 @@ export function createSizedObjectWithRoot(
         root,
         prototype,
         flags,
-        0,
         undefined,
         undefined,
         undefined,
@@ -2853,7 +2819,6 @@ export function createSizedObjectWithRoot(
         root,
         prototype,
         flags,
-        0,
         undefined,
         undefined,
         undefined,
@@ -2866,7 +2831,6 @@ export function createSizedObjectWithRoot(
         root,
         prototype,
         flags,
-        0,
         undefined,
         undefined,
         undefined,
@@ -2880,8 +2844,6 @@ export function createSizedObjectWithRoot(
         internalShape: root,
         prototype,
         internalFlags: objectFlagExtensible,
-        internalPropertyEpoch: 0,
-        internalValues: undefined,
         internalRegisterCall: undefined,
         internalArrayElements: undefined,
         internalRareSlots: undefined,
@@ -2967,7 +2929,6 @@ export function createLiteralObject0(
         root,
         prototype,
         objectFlagExtensible | ((8 - 0) << objectInlineCapacityShift),
-        0,
         undefined,
         undefined,
       );
@@ -3003,8 +2964,6 @@ export function createLiteralObject(
     for (let index = 0; index < keys.length; index++)
       setFastValue<ScriptPropertyKey, unknown>(object, index, values[index]);
     object.internalShape = shape;
-    // One structural change per definition, as defining them notes.
-    object.internalPropertyEpoch += keys.length;
     return object;
   }
   for (let index = 0; index < keys.length; index++) {
@@ -3277,7 +3236,6 @@ export function createLiteralObject1(
       shape,
       prototype,
       objectFlagExtensible | ((8 - 1) << objectInlineCapacityShift),
-      1,
       v0,
     );
   return createLiteralObject1Slow(prototype, site, v0, hooks);
@@ -3295,7 +3253,6 @@ export function createLiteralObject2(
       shape,
       prototype,
       objectFlagExtensible | ((8 - 2) << objectInlineCapacityShift),
-      2,
       v0,
       v1,
     );
@@ -3315,7 +3272,6 @@ export function createLiteralObject3(
       shape,
       prototype,
       objectFlagExtensible | ((8 - 3) << objectInlineCapacityShift),
-      3,
       v0,
       v1,
       v2,
@@ -3337,7 +3293,6 @@ export function createLiteralObject4(
       shape,
       prototype,
       objectFlagExtensible | ((8 - 4) << objectInlineCapacityShift),
-      4,
       v0,
       v1,
       v2,
@@ -3636,7 +3591,8 @@ export function cachedPropertyCell<Key, Value>(
   object: OrdinaryObject<Key, Value>,
   cache: PropertyCellCache<Key, Value>,
 ): Descriptor<Value> | undefined {
-  return cache.object === object && cache.epoch === object.internalPropertyEpoch
+  return cache.object === object &&
+    cache.epoch === objectPropertyEpoch<Key, Value>(object)
     ? cache.cell
     : undefined;
 }
@@ -3661,7 +3617,7 @@ export function refreshPropertyCell<Key, Value>(
   const descriptor = properties === undefined ? undefined : properties.get(key);
   if (descriptor === undefined || descriptor.accessor) return undefined;
   cache.object = object;
-  cache.epoch = object.internalPropertyEpoch;
+  cache.epoch = objectPropertyEpoch<Key, Value>(object);
   cache.cell = descriptor;
   return descriptor;
 }
@@ -3759,10 +3715,15 @@ function indexShapeKeys<Key, Value>(
 function noteStructureChange<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): void {
-  object.internalPropertyEpoch++;
   const rare = object.internalRareSlots;
-  if (rare !== undefined && rare.internalIndexedProperties !== undefined)
-    ensureRareSlots<Key, Value>(object).internalIndexedProperties = undefined;
+  if (rare !== undefined) {
+    const writable = rare.internalShared
+      ? ensureRareSlots<Key, Value>(object)
+      : rare;
+    writable.internalPropertyEpoch++;
+    if (writable.internalIndexedProperties !== undefined)
+      writable.internalIndexedProperties = undefined;
+  }
   if (
     (object.internalFlags &
       (objectFlagUsedAsPrototype | objectFlagGlobalStructure)) !==
@@ -3922,7 +3883,9 @@ export function storedValue<Key, Value>(
   }
   const spillIndex = index - capacity;
   let chunkIndex = spillIndex >>> 4;
-  let chunk: PropertySpill<Value> | undefined = object.internalValues;
+  const rare = object.internalRareSlots;
+  let chunk: PropertySpill<Value> | undefined =
+    rare === undefined ? undefined : rare.internalValues;
   while (chunkIndex > 0 && chunk !== undefined) {
     chunk = chunk.next;
     chunkIndex--;
@@ -3981,11 +3944,12 @@ export function setFastValue<Key, Value>(
   const spillIndex = index - capacity;
   let chunkIndex = spillIndex >>> 4;
   let chunk: PropertySpill<Value>;
-  const existing = object.internalValues;
+  const rare = ensureRareSlots<Key, Value>(object);
+  const existing = rare.internalValues;
   if (existing === undefined) {
     if (spillIndex !== 0) throw "PROPERTY_VALUE_INDEX_INVARIANT";
     const created = createPropertySpill<Value>();
-    object.internalValues = created;
+    rare.internalValues = created;
     chunk = created;
   } else chunk = existing;
   while (chunkIndex > 0) {
@@ -4146,7 +4110,9 @@ export function useDictionaryProperties<Key, Value>(
   }
   object.internalFlags |= objectFlagDictionary;
   object.internalShape = undefined;
-  object.internalValues = undefined;
+  const dictRare = object.internalRareSlots;
+  if (dictRare !== undefined && dictRare.internalValues !== undefined)
+    ensureRareSlots<Key, Value>(object).internalValues = undefined;
   const capacity = objectInlineCapacity<Key, Value>(object);
   if (capacity > 0) object.internalValue0 = undefined;
   if (capacity > 1) object.internalValue1 = undefined;
@@ -4773,6 +4739,7 @@ function sampleEvictInlineEntry(
   if ((tick & 63) !== 0) return;
   if (holder === object) {
     const inlineCapacity = shape.inlineCapacity;
+    if (offset >= inlineCapacity) return;
     const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
       // Entry 0 only caches non-spilled inline slots (`offset < inlineCapacity`).
@@ -4815,6 +4782,7 @@ function addInlineEntry(
 ): void {
   if (holder === object) {
     const inlineCapacity = shape.inlineCapacity;
+    if (offset >= inlineCapacity) return;
     const bits = ownSlotBits(offset, slotWord, inlineCapacity);
     if (!cache.method) {
       const start = offset >= inlineCapacity ? 1 : 0;

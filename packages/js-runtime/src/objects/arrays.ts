@@ -6,6 +6,7 @@ import {
 } from "../descriptors/index.ts";
 import {
   createPackedArrayObject,
+  ensureRareSlots,
   ordinaryDefineOwnProperty,
   getOwnProperty,
   deleteProperty,
@@ -168,7 +169,7 @@ function clearConfigurableIndices<Key, Value>(
   if (length === undefined) throw "ARRAY_LENGTH_INVARIANT";
   properties.clear();
   properties.set(array.lengthKey, length);
-  object.internalPropertyEpoch++;
+  ensureRareSlots<Key, Value>(object).internalPropertyEpoch++;
   return true;
 }
 function setArrayLength<Key, Value>(

@@ -110,7 +110,7 @@ function cachedGlobalCell<Key, Value>(
   if (
     cache.global === global &&
     cache.lexicalEpoch === global.lexicalEpoch &&
-    cache.objectEpoch === global.object.internalPropertyEpoch
+    cache.objectEpoch === global.objectRareSlots.internalPropertyEpoch
   ) {
     const cell = cache.cell;
     // Re-sync the direct-mode epoch when an unrelated prototype mutation
@@ -194,7 +194,7 @@ function recordGlobalCell<Key, Value>(
     object.internalFlags |= objectFlagGlobalStructure;
   cache.global = global;
   cache.lexicalEpoch = global.lexicalEpoch;
-  cache.objectEpoch = object.internalPropertyEpoch;
+  cache.objectEpoch = global.objectRareSlots.internalPropertyEpoch;
   cache.epoch = propertyEpoch.propertyEpochTick;
   cache.cell = descriptor;
 }
@@ -378,7 +378,7 @@ export function cachedGlobalIdentifierCell(
   const global = start.global;
   return cache.global === global &&
     cache.lexicalEpoch === global.lexicalEpoch &&
-    cache.objectEpoch === global.object.internalPropertyEpoch
+    cache.objectEpoch === global.objectRareSlots.internalPropertyEpoch
     ? cache.cell
     : undefined;
 }

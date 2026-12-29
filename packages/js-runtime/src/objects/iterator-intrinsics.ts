@@ -43,7 +43,6 @@ export function createIteratorResult(
       shape,
       realm.objectPrototype,
       realm.iteratorResultFlags,
-      0,
       value,
       done,
     );
