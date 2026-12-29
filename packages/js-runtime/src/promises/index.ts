@@ -60,13 +60,16 @@ export interface PromiseRecord<Value> {
   /** Bitfield: bits 0..1 = state (0 pending, 1 fulfilled, 2 rejected),
    * bit 2 (4) = handled, bit 3 (8) = resolved. */
   flags: number;
+  /** Settled value/reason once settled; while pending with `fastDerived` set,
+   * holds the inline fast-path fulfillment handler (`onFulfilled`) so we avoid
+   * a separate 16-byte `fastFulfilled` field and extra clear store. */
   result: Value;
   /** Reactions of a pending promise, in registration order. */
   firstReaction: PromiseReaction<Value> | undefined;
   lastReaction: PromiseReaction<Value> | undefined;
-  /** Inline fast-path first reaction for `pending.then(onFulfilled)` with no
-   * rejection handler or async context, avoiding a PromiseReaction allocation. */
-  fastFulfilled: Value | undefined;
+  /** Inline fast-path first reaction target for `pending.then(onFulfilled)`
+   * with no rejection handler or async context, avoiding a PromiseReaction
+   * allocation. When defined, `result` stores `onFulfilled`. */
   fastDerived: PromiseRecord<Value> | undefined;
   asyncInfo: PromiseAsyncInfo | undefined;
 }
@@ -134,7 +137,6 @@ export function createPromiseRecord<Value>(
     result: undefinedValue,
     firstReaction: undefined,
     lastReaction: undefined,
-    fastFulfilled: undefined,
     fastDerived: undefined,
     asyncInfo: undefined,
   };
@@ -149,7 +151,6 @@ export function createFulfilledPromiseRecord<Value>(
     result: value,
     firstReaction: undefined,
     lastReaction: undefined,
-    fastFulfilled: undefined,
     fastDerived: undefined,
     asyncInfo: undefined,
   };
@@ -417,11 +418,11 @@ function settle<Value>(
       ? checkRejection(settled)
       : settled;
   const fastDerived = promise.fastDerived;
-  const fastFulfilled = promise.fastFulfilled;
+  const fastFulfilled: Value | undefined =
+    fastDerived !== undefined ? promise.result : undefined;
   let reaction = promise.firstReaction;
   promise.result = value;
   promise.fastDerived = undefined;
-  promise.fastFulfilled = undefined;
   promise.firstReaction = undefined;
   promise.lastReaction = undefined;
   const nextState =
@@ -559,14 +560,14 @@ function runReaction<Value>(
           typeof result === "boolean")
       ) {
         derived.flags |= promiseFlagResolved | promiseStateFulfilled;
-        derived.result = result;
         const nextFastDerived = derived.fastDerived;
-        const nextFastFulfilled = derived.fastFulfilled;
+        const nextFastFulfilled: Value | undefined =
+          nextFastDerived !== undefined ? derived.result : undefined;
+        derived.result = result;
         let nextReaction: PromiseReaction<Value> | undefined =
           derived.firstReaction;
         if (nextFastDerived !== undefined) {
           derived.fastDerived = undefined;
-          derived.fastFulfilled = undefined;
           if (
             nextReaction === undefined &&
             canContinue !== undefined &&
@@ -652,12 +653,12 @@ function completeReaction<Value>(
           typeof value === "boolean")
       ) {
         derived.flags |= promiseFlagResolved | promiseStateFulfilled;
-        derived.result = value;
         const nextFastDerived = derived.fastDerived;
-        const nextFastFulfilled = derived.fastFulfilled;
+        const nextFastFulfilled: Value | undefined =
+          nextFastDerived !== undefined ? derived.result : undefined;
+        derived.result = value;
         if (nextFastDerived !== undefined) {
           derived.fastDerived = undefined;
-          derived.fastFulfilled = undefined;
           enqueueReaction<Value>(
             {
               source: derived,

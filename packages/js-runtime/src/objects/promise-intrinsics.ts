@@ -455,7 +455,7 @@ export function installPromiseIntrinsics(
           record.fastDerived === undefined &&
           record.firstReaction === undefined
         ) {
-          record.fastFulfilled = fulfilled;
+          record.result = fulfilled;
           record.fastDerived = derivedRecord;
           record.flags |= promiseFlagHandled;
           return derived;
