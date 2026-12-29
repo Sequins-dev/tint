@@ -9478,7 +9478,9 @@ function emitModuleForms(
             fn,
             candidates,
             work(1000000),
-            homes !== undefined && homes.hasLoops === false
+            homes !== undefined &&
+              homes.hasLoops === false &&
+              fn.scriptEntry === true
               ? 0
               : 10 - (homes === undefined ? 0 : homes.saved.length),
             closedRoots === undefined
