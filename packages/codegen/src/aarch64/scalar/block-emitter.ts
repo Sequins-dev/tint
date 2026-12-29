@@ -333,6 +333,8 @@ export interface BlockEmitContext {
         {
           readonly fltReg: number;
           readonly intReg: number;
+          readonly addSrcReg: number;
+          readonly addDstReg: number;
           readonly hotIntBlk: number;
           readonly coldNonIntBlk: number;
           readonly slowNotNumId: number;
@@ -5627,6 +5629,14 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               : undefined;
           if (directOffset !== undefined)
             emittedDirectStore[valueIds.intern(op.id)] = 1;
+          const directTagHome =
+            directOffset !== undefined && scalarRegisters !== undefined
+              ? (scalarRegisters[directOffset / 8] ?? 0)
+              : 0;
+          const directPayHome =
+            directOffset !== undefined && scalarRegisters !== undefined
+              ? (scalarRegisters[directOffset / 8 + 1] ?? 0)
+              : 0;
           const owner = fn.id;
           const genObj = objectOpsCtx();
           emitGeneralElementAccess(
@@ -5638,6 +5648,12 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
               ...(directOffset === undefined
                 ? {}
                 : { directTargetOffset: directOffset }),
+              ...(directTagHome >= 32 && directPayHome >= 32
+                ? {
+                    directTargetTagReg: directTagHome - 32,
+                    directTargetPayloadReg: directPayHome - 32,
+                  }
+                : {}),
               ...(op.kind === "general-slot-load" &&
               hoistedArrayDataValues.has(op.tags)
                 ? { hoistedTagsReg: hoistedArrayDataValues.get(op.tags) }
@@ -7106,7 +7122,26 @@ export function emitFunctionBlocks(ctx: BlockEmitContext): void {
         const coldBr = instructions.length;
         emit({ op: "b.cond", condition: "ne", displacement: 0 });
         const afterCheck = instructions.length;
-        if (numInt.intReg >= 0) {
+        if (numInt.addSrcReg >= 0 && numInt.addDstReg >= 0) {
+          emit({
+            op: "add-reg",
+            width: 32,
+            rd: numInt.addDstReg,
+            rn: numInt.addSrcReg,
+            rm: tmpReg,
+            shift: "lsl",
+            amount: 0,
+            setFlags: false,
+          });
+          emit({
+            op: "sbfm",
+            width: 64,
+            rd: numInt.addDstReg,
+            rn: numInt.addDstReg,
+            immr: 0,
+            imms: 31,
+          });
+        } else if (numInt.intReg >= 0) {
           emit({
             op: "sbfm",
             width: 64,
