@@ -17,6 +17,7 @@ import {
   promiseData,
   getProperty,
   defineOwnProperty,
+  type ObjectCall,
   type ObjectHooks,
   type ObjectRegisterEntry,
   type OrdinaryObject,
@@ -88,6 +89,9 @@ export function installPromiseIntrinsics(
     if (result.error !== "none") return typeError();
     return result.value;
   }
+  const delegatedResolveCall: ObjectCall<unknown> = (): unknown => {
+    throw "DELEGATED_LIST_CALL_INVARIANT";
+  };
   const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
     traceName: "",
@@ -120,6 +124,15 @@ export function installPromiseIntrinsics(
       }
       return undefined;
     },
+    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
+      if (target !== undefined && !target.resolved) {
+        target.resolved = true;
+        resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
+      }
+      return undefined;
+    },
   };
   const rejectRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
@@ -140,6 +153,15 @@ export function installPromiseIntrinsics(
           count > 0 ? first : undefined,
           protocol,
         );
+      }
+      return undefined;
+    },
+    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+      const fn = viewObjectValue(callee, realm.objectPrototype);
+      const target = fn?.internalRareSlots?.internalResolveTarget;
+      if (target !== undefined && !target.resolved) {
+        target.resolved = true;
+        rejectPromiseDirect<unknown>(target, args[0], protocol);
       }
       return undefined;
     },
@@ -168,18 +190,7 @@ export function installPromiseIntrinsics(
           realm,
           "",
           1,
-          (_receiver, args): unknown => {
-            if (!record.resolved) {
-              record.resolved = true;
-              resolvePromiseDirect<unknown>(
-                record,
-                args[0],
-                protocol,
-                undefined,
-              );
-            }
-            return undefined;
-          },
+          delegatedResolveCall,
           resolveRegisterEntry,
           hooks,
         );
@@ -190,13 +201,7 @@ export function installPromiseIntrinsics(
           realm,
           "",
           1,
-          (_receiver, args): unknown => {
-            if (!record.resolved) {
-              record.resolved = true;
-              rejectPromiseDirect<unknown>(record, args[0], protocol);
-            }
-            return undefined;
-          },
+          delegatedResolveCall,
           rejectRegisterEntry,
           hooks,
         );

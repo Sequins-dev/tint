@@ -327,7 +327,12 @@ export {
   type ObjectScriptCall,
   type Receiver,
 } from "./operations.ts";
-export { isCallableObject, callObject, constructObject } from "./call.ts";
+export {
+  isCallableObject,
+  callObject,
+  constructObject,
+  invokeObjectCallRaw,
+} from "./call.ts";
 export {
   createNativeViewCache,
   cachedNativeView,
