@@ -48,7 +48,10 @@ import {
   type ErrorRealm,
   type ObjectHooks,
   type ObjectRegisterCall,
+  type ObjectScriptCall,
   type OrdinaryObject,
+  type ScriptExecutionContext,
+  type ScriptMap,
   type ScriptPropertyKey,
 } from "@tint/js-runtime/objects";
 import type {
@@ -2458,6 +2461,21 @@ function invokeEmitListenerFast(
   callRegisterObjectValue(realm, payloadCount, fnObj, receiver, a0, a1);
 }
 
+let emitCacheReceiver: ScriptObject | undefined = undefined;
+let emitCacheState: ScriptObject | undefined = undefined;
+let emitCacheName: string | undefined = undefined;
+let emitCacheSlot: ScriptObject | undefined = undefined;
+let emitCacheScriptInvoke: ObjectScriptCall<unknown> | undefined = undefined;
+let emitCacheContext: ScriptExecutionContext | undefined = undefined;
+let emitArrCacheReceiver: ScriptObject | undefined = undefined;
+let emitArrCacheState: ScriptObject | undefined = undefined;
+let emitArrCacheName: string | undefined = undefined;
+let emitArrCacheSlot: ScriptObject | undefined = undefined;
+let onOffCacheReceiver: ScriptObject | undefined = undefined;
+let onOffCacheState: ScriptObject | undefined = undefined;
+let onOffCacheListeners: ScriptObject | undefined = undefined;
+let onOffCacheMap: ScriptMap | undefined = undefined;
+
 /** Fast register-call dispatch for EventEmitter.prototype.emit (0..2 payload args).
  * Returns 1 if listeners were invoked, 0 if no listeners, -1 to use JS fallback. */
 function tryDispatchEmit(
@@ -2475,6 +2493,8 @@ function tryDispatchEmit(
   const receiverObj = viewObjectValue(receiver, global);
   if (receiverObj === undefined) return -1;
   let slot: unknown = emitFallbackSentinel;
+  let directState: ScriptObject | undefined = undefined;
+  let isHotMatch = false;
   const rShape = receiverObj.internalShape;
   if (
     rShape !== undefined &&
@@ -2493,8 +2513,10 @@ function tryDispatchEmit(
         stateObj.internalValue0 === receiverObj &&
         stateObj.internalValue7 !== true
       ) {
+        directState = stateObj;
         if (stateObj.internalValue2 === name) {
           slot = stateObj.internalValue3;
+          isHotMatch = true;
         } else {
           const listenersObj = viewObjectValue(stateObj.internalValue1, global);
           const mapData =
@@ -2530,6 +2552,14 @@ function tryDispatchEmit(
           active.realm === reg.context.realm &&
           active.scriptOrModule === reg.context.scriptOrModule))
     ) {
+      if (isHotMatch && directState !== undefined && active !== undefined) {
+        emitCacheReceiver = receiverObj;
+        emitCacheState = directState;
+        emitCacheName = name;
+        emitCacheSlot = slotObj;
+        emitCacheScriptInvoke = scriptInvoke;
+        emitCacheContext = active;
+      }
       runScript(scriptInvoke, slotObj, receiver, payloadCount, a0, a1);
       return 1;
     }
@@ -2543,6 +2573,12 @@ function tryDispatchEmit(
     elements.generalCount > 0 &&
     elements.generalCount === elements.length
   ) {
+    if (isHotMatch && directState !== undefined) {
+      emitArrCacheReceiver = receiverObj;
+      emitArrCacheState = directState;
+      emitArrCacheName = name;
+      emitArrCacheSlot = slotObj;
+    }
     const len = elements.generalCount;
     const tags = elements.generalTags;
     const refs = elements.generalRefs;
@@ -2595,21 +2631,45 @@ function tryFastAddListener(
     !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
   )
     return false;
-  const receiverObj = viewObjectValue(receiver, global);
-  if (receiverObj === undefined) return false;
-  const stateObj = lookupDirectEmitterState(global, receiverObj);
-  if (stateObj === undefined) return false;
+  let stateObj: ScriptObject | undefined;
+  let mapData: ScriptMap | undefined;
+  const cachedRecv = onOffCacheReceiver;
   if (
-    stateObj.internalValue0 !== receiverObj ||
-    stateObj.internalValue4 === true ||
-    stateObj.internalValue6 !== undefined
-  )
+    cachedRecv !== undefined &&
+    receiver === cachedRecv &&
+    onOffCacheState !== undefined &&
+    cachedRecv.internalValue0 === onOffCacheState &&
+    onOffCacheState.internalValue0 === cachedRecv &&
+    onOffCacheListeners !== undefined &&
+    onOffCacheState.internalValue1 === onOffCacheListeners &&
+    onOffCacheMap !== undefined
+  ) {
+    stateObj = onOffCacheState;
+    mapData = onOffCacheMap;
+  } else {
+    const receiverObj = viewObjectValue(receiver, global);
+    if (receiverObj === undefined) return false;
+    stateObj = lookupDirectEmitterState(global, receiverObj);
+    if (stateObj === undefined || stateObj.internalValue0 !== receiverObj)
+      return false;
+    const listenersObj = viewObjectValue(stateObj.internalValue1, global);
+    if (listenersObj === undefined) return false;
+    mapData = exoticSlots(listenersObj).internalMapData;
+    if (mapData === undefined) return false;
+    if (
+      receiverObj.internalShape === lastEmitterShape &&
+      lastEmitterSlot === 0 &&
+      ((receiverObj.internalFlags >>> 9) & 15) < 8
+    ) {
+      onOffCacheReceiver = receiverObj;
+      onOffCacheState = stateObj;
+      onOffCacheListeners = listenersObj;
+      onOffCacheMap = mapData;
+    }
+  }
+  if (stateObj.internalValue4 === true || stateObj.internalValue6 !== undefined)
     return false;
   if (stateObj.internalValue2 === name) return false;
-  const listenersObj = viewObjectValue(stateObj.internalValue1, global);
-  if (listenersObj === undefined) return false;
-  const mapData = exoticSlots(listenersObj).internalMapData;
-  if (mapData === undefined) return false;
   if (!scriptMapSetStringIfAbsent(mapData, name, listener)) return false;
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
@@ -2634,19 +2694,43 @@ function tryFastRemoveListener(
     !isCallableObject<ScriptPropertyKey, unknown>(listenerObj)
   )
     return false;
-  const receiverObj = viewObjectValue(receiver, global);
-  if (receiverObj === undefined) return false;
-  const stateObj = lookupDirectEmitterState(global, receiverObj);
-  if (stateObj === undefined) return false;
+  let stateObj: ScriptObject | undefined;
+  let mapData: ScriptMap | undefined;
+  const cachedRecv = onOffCacheReceiver;
   if (
-    stateObj.internalValue0 !== receiverObj ||
-    stateObj.internalValue5 === true
-  )
-    return false;
-  const listenersObj = viewObjectValue(stateObj.internalValue1, global);
-  if (listenersObj === undefined) return false;
-  const mapData = exoticSlots(listenersObj).internalMapData;
-  if (mapData === undefined) return false;
+    cachedRecv !== undefined &&
+    receiver === cachedRecv &&
+    onOffCacheState !== undefined &&
+    cachedRecv.internalValue0 === onOffCacheState &&
+    onOffCacheState.internalValue0 === cachedRecv &&
+    onOffCacheListeners !== undefined &&
+    onOffCacheState.internalValue1 === onOffCacheListeners &&
+    onOffCacheMap !== undefined
+  ) {
+    stateObj = onOffCacheState;
+    mapData = onOffCacheMap;
+  } else {
+    const receiverObj = viewObjectValue(receiver, global);
+    if (receiverObj === undefined) return false;
+    stateObj = lookupDirectEmitterState(global, receiverObj);
+    if (stateObj === undefined || stateObj.internalValue0 !== receiverObj)
+      return false;
+    const listenersObj = viewObjectValue(stateObj.internalValue1, global);
+    if (listenersObj === undefined) return false;
+    mapData = exoticSlots(listenersObj).internalMapData;
+    if (mapData === undefined) return false;
+    if (
+      receiverObj.internalShape === lastEmitterShape &&
+      lastEmitterSlot === 0 &&
+      ((receiverObj.internalFlags >>> 9) & 15) < 8
+    ) {
+      onOffCacheReceiver = receiverObj;
+      onOffCacheState = stateObj;
+      onOffCacheListeners = listenersObj;
+      onOffCacheMap = mapData;
+    }
+  }
+  if (stateObj.internalValue5 === true) return false;
   const isHot = stateObj.internalValue2 === name;
   const slot = isHot ? stateObj.internalValue3 : scriptMapGet(mapData, name);
   if (slot === undefined) return true;
@@ -2761,6 +2845,36 @@ function createFastEventEmitterEmit(
     },
     (_callee, receiver, _newTarget, count, first, second): unknown => {
       if (count >= 1) {
+        const cachedRecv = emitCacheReceiver;
+        const cachedState = emitCacheState;
+        const cachedScript = emitCacheScriptInvoke;
+        const cachedSlot = emitCacheSlot;
+        const runScript = realm.agent.invokeScriptEntry;
+        if (
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedState !== undefined &&
+          cachedRecv.internalValue0 === cachedState &&
+          cachedState.internalValue0 === cachedRecv &&
+          cachedState.internalValue7 !== true &&
+          cachedState.internalValue2 === emitCacheName &&
+          first === emitCacheName &&
+          cachedState.internalValue3 === cachedSlot &&
+          cachedScript !== undefined &&
+          cachedSlot !== undefined &&
+          runScript !== undefined &&
+          realm.agent.activeContext === emitCacheContext
+        ) {
+          runScript(
+            cachedScript,
+            cachedSlot,
+            receiver,
+            count - 1,
+            count > 1 ? second : undefined,
+            undefined,
+          );
+          return true;
+        }
         const res = tryDispatchEmit(
           global,
           realm,
@@ -2796,6 +2910,68 @@ function createFastEventEmitterEmit(
       sixth,
     ): unknown => {
       if (count === 3) {
+        const cachedRecv = emitArrCacheReceiver;
+        const cachedState = emitArrCacheState;
+        const cachedSlot = emitArrCacheSlot;
+        const elements =
+          cachedSlot === undefined
+            ? undefined
+            : cachedSlot.internalArrayElements;
+        if (
+          cachedRecv !== undefined &&
+          receiver === cachedRecv &&
+          cachedState !== undefined &&
+          cachedRecv.internalValue0 === cachedState &&
+          cachedState.internalValue0 === cachedRecv &&
+          cachedState.internalValue7 !== true &&
+          cachedState.internalValue2 === emitArrCacheName &&
+          first === emitArrCacheName &&
+          cachedState.internalValue3 === cachedSlot &&
+          elements !== undefined &&
+          elements.generalCount > 0 &&
+          elements.generalCount === elements.length
+        ) {
+          const runScript = realm.agent.invokeScriptEntry;
+          const active = realm.agent.activeContext;
+          const len = elements.generalCount;
+          const tags = elements.generalTags;
+          const refs = elements.generalRefs;
+          const numbers = elements.numbers;
+          for (let i = 0; i < len; i++) {
+            const entry = readGeneralSlot(tags, refs, numbers, i);
+            if (entry === undefined) continue;
+            const entryObj = viewObjectValue(entry, global);
+            if (entryObj !== undefined) {
+              const reg = entryObj.internalRegisterCall;
+              const scriptInvoke =
+                reg === undefined ? undefined : reg.scriptInvoke;
+              if (
+                reg !== undefined &&
+                scriptInvoke !== undefined &&
+                runScript !== undefined &&
+                (entryObj.internalRareSlots?.internalExecutionContext ===
+                  undefined ||
+                  (active !== undefined &&
+                    active.realm === reg.context.realm &&
+                    active.scriptOrModule === reg.context.scriptOrModule))
+              ) {
+                runScript(scriptInvoke, entryObj, receiver, 2, second, third);
+                continue;
+              }
+              invokeEmitListenerFast(
+                realm,
+                2,
+                entryObj,
+                receiver,
+                second,
+                third,
+              );
+            } else {
+              callRegisterObjectValue(realm, 2, entry, receiver, second, third);
+            }
+          }
+          return true;
+        }
         const res = tryDispatchEmit(
           global,
           realm,
