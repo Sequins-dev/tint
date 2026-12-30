@@ -1098,10 +1098,19 @@ export function deleteScriptMapString(map: ScriptMap, key: string): boolean {
       entry = entry.chain;
     }
   } else {
-    entry = map.head;
-    while (entry !== undefined) {
-      if (typeof entry.key === "string" && entry.key === key) break;
-      entry = entry.next;
+    const tail = map.tail;
+    if (
+      tail !== undefined &&
+      typeof tail.key === "string" &&
+      tail.key === key
+    ) {
+      entry = tail;
+    } else {
+      entry = map.head;
+      while (entry !== undefined) {
+        if (typeof entry.key === "string" && entry.key === key) break;
+        entry = entry.next;
+      }
     }
   }
   if (entry === undefined) return false;
