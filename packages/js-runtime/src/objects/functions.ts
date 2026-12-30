@@ -336,6 +336,7 @@ export function createNativeSourceFunction(
       invokeWide: undefined,
       scriptInvoke,
       listInvoke: implementation,
+      constructInvoke: undefined,
       ignoresSecondArg,
     };
     if (name === "" && callerPolicy === "opaque") {
@@ -367,6 +368,9 @@ export function createNativeSourceFunction(
     invoke: undefined,
     invokeWide: undefined,
     scriptInvoke,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   return fn;
 }
@@ -479,6 +483,9 @@ export function createRegisterSourceFunction(
     keepsCallerScript: false,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
     invoke: (callee, receiver, newTarget, count, first, second): unknown => {
       const trace = enterExecutionName(
         agent,
@@ -600,6 +607,9 @@ export function createWideRegisterSourceFunction(
       ),
     invokeWide: invoke,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   return fn;
 }
@@ -629,6 +639,9 @@ export function createTypedExportFunction(
     invoke: body,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   return fn;
 }
@@ -678,6 +691,9 @@ export function createWideTypedExportFunction(
       ),
     invokeWide: body,
     scriptInvoke: undefined,
+    listInvoke: undefined,
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   return fn;
 }

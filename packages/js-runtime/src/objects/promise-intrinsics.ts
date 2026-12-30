@@ -133,6 +133,8 @@ export function installPromiseIntrinsics(
       }
       return undefined;
     },
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   const rejectRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
@@ -165,6 +167,8 @@ export function installPromiseIntrinsics(
       }
       return undefined;
     },
+    constructInvoke: undefined,
+    ignoresSecondArg: false,
   };
   function constructPromise(
     executor: unknown,
@@ -250,8 +254,10 @@ export function installPromiseIntrinsics(
     invoke: undefined,
     invokeWide: undefined,
     scriptInvoke: undefined,
+    listInvoke: undefined,
     constructInvoke: (_callee, newTarget, count, first): unknown =>
       constructPromise(count > 0 ? first : undefined, newTarget),
+    ignoresSecondArg: false,
   };
   realm.promiseConstructor = constructor;
   builtinFunctionMetadata(constructor, "Promise", 1, hooks);
