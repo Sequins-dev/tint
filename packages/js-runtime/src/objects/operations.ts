@@ -589,6 +589,18 @@ export interface ObjectRegisterEntry<Value> {
     callee: unknown,
     newTarget: Value,
   ) => Value;
+  /** Optional register-call `[[Construct]]` entry for builtin constructors
+   * (e.g. `Promise`) called with 0–2 positional arguments. */
+  readonly constructInvoke?: (
+    callee: Value,
+    newTarget: Value,
+    count: number,
+    first: Value,
+    second: Value,
+  ) => Value;
+  /** True for arrow functions with <= 1 parameter and no rest parameter,
+   * which can never observe a 2nd argument. */
+  readonly ignoresSecondArg?: boolean;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |
