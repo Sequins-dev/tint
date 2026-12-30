@@ -293,6 +293,9 @@ export interface OrdinaryRareSlots<Key, Value> {
   /** Lazily allocated cold generic slots (slack tracking, private elements,
    * bound target, home object, timers, contracts, data aliases, etc.). */
   internalColdSlots: OrdinaryColdSlots<Key, Value> | undefined;
+  /** True when this record is shared read-only across multiple objects;
+   * `ensureRareSlots` clones it on the first mutation. */
+  readonly internalShared: boolean;
 }
 export interface FiredTimerData<Key, Value> {
   fn: OrdinaryObject<Key, Value> | undefined;
@@ -988,7 +991,25 @@ export function ensureRareSlots<Key, Value>(
   object: OrdinaryObject<Key, Value>,
 ): OrdinaryRareSlots<Key, Value> {
   const existing = object.internalRareSlots;
-  if (existing !== undefined) return existing;
+  if (existing !== undefined) {
+    if (!existing.internalShared) return existing;
+    const cloned: OrdinaryRareSlots<Key, Value> = {
+      properties: existing.properties,
+      internalChildShape: existing.internalChildShape,
+      internalCall: existing.internalCall,
+      internalConstruct: existing.internalConstruct,
+      internalExoticSlots: existing.internalExoticSlots,
+      internalPromiseData: existing.internalPromiseData,
+      internalResolveTarget: existing.internalResolveTarget,
+      internalInitialName: existing.internalInitialName,
+      internalIndexedProperties: existing.internalIndexedProperties,
+      internalExecutionContext: existing.internalExecutionContext,
+      internalColdSlots: existing.internalColdSlots,
+      internalShared: false,
+    };
+    object.internalRareSlots = cloned;
+    return cloned;
+  }
   const created: OrdinaryRareSlots<Key, Value> = {
     properties: undefined,
     internalChildShape: undefined,
@@ -1001,6 +1022,7 @@ export function ensureRareSlots<Key, Value>(
     internalIndexedProperties: undefined,
     internalExecutionContext: undefined,
     internalColdSlots: undefined,
+    internalShared: false,
   };
   object.internalRareSlots = created;
   return created;
@@ -1382,6 +1404,7 @@ function attachCallableSlots(
     internalIndexedProperties: undefined,
     internalExecutionContext,
     internalColdSlots: undefined,
+    internalShared: false,
   };
   fn.internalRareSlots = rare;
   return fn;
@@ -1423,6 +1446,7 @@ export function createShapedPromiseObject(
     internalIndexedProperties: undefined,
     internalExecutionContext: undefined,
     internalColdSlots: undefined,
+    internalShared: false,
   };
   const promise = allocOrdinaryObject0(
     shape,
@@ -1489,6 +1513,43 @@ export function createShapedSourceFunction(
     undefined,
     internalExecutionContext,
   );
+}
+/** Create a read-only shared `OrdinaryRareSlots` for non-constructible source
+ * functions sharing the same `internalCall` and `internalExecutionContext`. */
+export function createSharedCallableRareSlots(
+  internalCall: ObjectCall<unknown>,
+  internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
+): OrdinaryRareSlots<ScriptPropertyKey, unknown> {
+  return {
+    properties: undefined,
+    internalChildShape: undefined,
+    internalCall,
+    internalConstruct: undefined,
+    internalExoticSlots: undefined,
+    internalPromiseData: undefined,
+    internalResolveTarget: undefined,
+    internalInitialName: undefined,
+    internalIndexedProperties: undefined,
+    internalExecutionContext,
+    internalColdSlots: undefined,
+    internalShared: true,
+  };
+}
+/** Single-allocation fast path for a non-constructible source function with a
+ * cached `(length, name)` shape, register entry, and shared rare slots. */
+export function createShapedSharedSourceFunction(
+  shape: ScriptShape,
+  prototype: ScriptObject,
+  flags: number,
+  length: number,
+  name: string,
+  internalRegisterCall: ObjectRegisterEntry<unknown>,
+  internalRareSlots: OrdinaryRareSlots<ScriptPropertyKey, unknown>,
+): ScriptObject {
+  const fn = allocOrdinaryObject2(shape, prototype, flags, 0, length, name);
+  fn.internalRegisterCall = internalRegisterCall;
+  fn.internalRareSlots = internalRareSlots;
+  return fn;
 }
 /** Call and construct capabilities are independent; neither is inferred from properties. */
 export function createConstructorObject<Key, Value>(
@@ -1559,6 +1620,7 @@ export function createContractViewObject<Key, Value>(
         internalValidatedSchema1: 0,
         internalDataAliases: undefined,
       },
+      internalShared: false,
     },
     internalValue0: undefined,
     internalValue1: undefined,
@@ -1647,6 +1709,7 @@ function allocateObject<Key, Value>(
                   internalValidatedSchema1: 0,
                   internalDataAliases,
                 },
+          internalShared: false,
         };
   return {
     // A fast object starts at its prototype's root shape once one exists.
@@ -3657,7 +3720,8 @@ function noteStructureChange<Key, Value>(
 ): void {
   object.internalPropertyEpoch++;
   const rare = object.internalRareSlots;
-  if (rare !== undefined) rare.internalIndexedProperties = undefined;
+  if (rare !== undefined && rare.internalIndexedProperties !== undefined)
+    ensureRareSlots<Key, Value>(object).internalIndexedProperties = undefined;
   if (
     (object.internalFlags &
       (objectFlagUsedAsPrototype | objectFlagGlobalStructure)) !==

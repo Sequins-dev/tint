@@ -391,6 +391,7 @@ function driveAsyncContinuation(
           return;
         }
         const awaited = outcome.result;
+        const queue = agent.jobs;
         if (
           !agent.asyncHooksActive &&
           (awaited === undefined ||
@@ -399,6 +400,20 @@ function driveAsyncContinuation(
             typeof awaited === "string" ||
             typeof awaited === "boolean")
         ) {
+          if (
+            queue.fastActive &&
+            !queue.fastHasJob &&
+            queue.head === undefined &&
+            queue.fastRealm === realm &&
+            queue.fastAsyncContext === agent.asyncContext &&
+            queue.fastScriptOrModule === scriptOrModule &&
+            agent.keptAlive.length === 0 &&
+            agent.registries.length === 0
+          ) {
+            kind = "next";
+            value = awaited;
+            continue;
+          }
           enqueueScriptJobDirectArg(
             agent,
             onFulfilled,
@@ -418,6 +433,20 @@ function driveAsyncContinuation(
             hasDefaultPromiseSpecies(object, realm)
           ) {
             pRecord.handled = true;
+            if (
+              queue.fastActive &&
+              !queue.fastHasJob &&
+              queue.head === undefined &&
+              queue.fastRealm === realm &&
+              queue.fastAsyncContext === agent.asyncContext &&
+              queue.fastScriptOrModule === scriptOrModule &&
+              agent.keptAlive.length === 0 &&
+              agent.registries.length === 0
+            ) {
+              kind = "next";
+              value = pRecord.result;
+              continue;
+            }
             enqueueScriptJobDirectArg(
               agent,
               onFulfilled,
