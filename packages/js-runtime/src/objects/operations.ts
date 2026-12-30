@@ -1403,6 +1403,39 @@ export function createSizedCallableObject(
     prototype.internalRareSlots?.internalExecutionContext,
   );
 }
+const promiseObjectFlags = objectFlagExtensible | objectInlineCapacityFlags(0);
+/** Fast-path allocation for a Promise inheriting from a prototype whose
+ * capacity-0 root shape is already cached. */
+export function createShapedPromiseObject(
+  prototype: ScriptObject,
+  shape: ScriptShape,
+  internalPromiseData: PromiseRecord<unknown>,
+): ScriptObject {
+  const rare: OrdinaryRareSlots<ScriptPropertyKey, unknown> = {
+    properties: undefined,
+    internalChildShape: undefined,
+    internalCall: undefined,
+    internalConstruct: undefined,
+    internalExoticSlots: undefined,
+    internalPromiseData,
+    internalResolveTarget: undefined,
+    internalInitialName: undefined,
+    internalIndexedProperties: undefined,
+    internalExecutionContext: undefined,
+    internalColdSlots: undefined,
+  };
+  const promise = allocOrdinaryObject0(
+    shape,
+    prototype,
+    promiseObjectFlags,
+    0,
+    undefined,
+    undefined,
+    rare,
+  );
+  internalPromiseData.promise = promise;
+  return promise;
+}
 /** Fast-path allocation for a built-in function inheriting from a prototype
  * whose capacity-2 `(length, name)` shape is already cached. */
 export function createShapedBuiltinFunction(

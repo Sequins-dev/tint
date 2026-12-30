@@ -26,7 +26,7 @@ export interface PromiseReaction<Value> {
   next: PromiseReaction<Value> | undefined;
 }
 export interface PromiseRecord<Value> {
-  readonly promise: Value;
+  promise: Value;
   state: "pending" | "fulfilled" | "rejected";
   result: Value;
   /** Reactions of a pending promise, in registration order. */
@@ -458,8 +458,35 @@ function completeReaction<Value>(
 ): void {
   const derived = reaction.derived;
   if (derived !== undefined) {
-    if (normal) resolveOwnedPromise<Value>(derived, value, hooks);
-    else rejectOwnedPromise<Value>(derived, value, hooks);
+    if (normal) {
+      if (
+        !derived.resolved &&
+        derived.asyncId === 0 &&
+        derived.state === "pending" &&
+        (value === undefined ||
+          value === null ||
+          typeof value === "number" ||
+          typeof value === "string" ||
+          typeof value === "boolean")
+      ) {
+        derived.resolved = true;
+        derived.result = value;
+        derived.state = "fulfilled";
+        let nextReaction = derived.firstReaction;
+        if (nextReaction !== undefined) {
+          derived.firstReaction = undefined;
+          derived.lastReaction = undefined;
+          while (nextReaction !== undefined) {
+            const after: PromiseReaction<Value> | undefined = nextReaction.next;
+            nextReaction.next = undefined;
+            enqueueReaction<Value>(nextReaction, hooks);
+            nextReaction = after;
+          }
+        }
+        return;
+      }
+      resolveOwnedPromise<Value>(derived, value, hooks);
+    } else rejectOwnedPromise<Value>(derived, value, hooks);
     return;
   }
   const capability = reaction.capability;

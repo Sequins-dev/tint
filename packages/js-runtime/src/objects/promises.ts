@@ -9,6 +9,7 @@ import {
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
+  createShapedPromiseObject,
   createSizedObject,
   createSizedObjectWithRoot,
   ensureRareSlots,
@@ -44,22 +45,26 @@ export function createPromiseObject(
   prototype: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm?: ErrorRealm,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
   if (realm !== undefined && prototype === realm.promisePrototype) {
     const shape = realm.promiseObjectShape;
     if (shape !== undefined) {
-      promise = createSizedObjectWithRoot(prototype, shape, 0);
-    } else {
-      promise = createSizedObject(prototype, 0);
-      if (
-        (promise.internalFlags & objectFlagDictionary) === 0 &&
-        promise.internalShape !== undefined
-      )
-        realm.promiseObjectShape = promise.internalShape;
+      return createShapedPromiseObject(
+        prototype,
+        shape,
+        createPromiseRecord<unknown>(undefined, undefined),
+      );
     }
-  } else {
-    promise = createSizedObject(prototype, 0);
+    const promise = createSizedObject(prototype, 0);
+    if (
+      (promise.internalFlags & objectFlagDictionary) === 0 &&
+      promise.internalShape !== undefined
+    )
+      realm.promiseObjectShape = promise.internalShape;
+    ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
+      createPromiseRecord<unknown>(promise, undefined);
+    return promise;
   }
+  const promise = createSizedObject(prototype, 0);
   ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
     createPromiseRecord<unknown>(promise, undefined);
   return promise;
@@ -71,22 +76,26 @@ export function createFulfilledPromiseObject(
   value: unknown,
   realm?: ErrorRealm,
 ): OrdinaryObject<ScriptPropertyKey, unknown> {
-  let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
   if (realm !== undefined && prototype === realm.promisePrototype) {
     const shape = realm.promiseObjectShape;
     if (shape !== undefined) {
-      promise = createSizedObjectWithRoot(prototype, shape, 0);
-    } else {
-      promise = createSizedObject(prototype, 0);
-      if (
-        (promise.internalFlags & objectFlagDictionary) === 0 &&
-        promise.internalShape !== undefined
-      )
-        realm.promiseObjectShape = promise.internalShape;
+      return createShapedPromiseObject(
+        prototype,
+        shape,
+        createFulfilledPromiseRecord<unknown>(undefined, value),
+      );
     }
-  } else {
-    promise = createSizedObject(prototype, 0);
+    const promise = createSizedObject(prototype, 0);
+    if (
+      (promise.internalFlags & objectFlagDictionary) === 0 &&
+      promise.internalShape !== undefined
+    )
+      realm.promiseObjectShape = promise.internalShape;
+    ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
+      createFulfilledPromiseRecord<unknown>(promise, value);
+    return promise;
   }
+  const promise = createSizedObject(prototype, 0);
   ensureRareSlots<ScriptPropertyKey, unknown>(promise).internalPromiseData =
     createFulfilledPromiseRecord<unknown>(promise, value);
   return promise;
@@ -225,15 +234,30 @@ export function createScriptPromiseHooks(
     },
     callHandler: (handler, value): PromiseCompletion<unknown> =>
       invokeRegister(handler, undefined, 1, value, undefined),
-    callHandlerRaw: (handler, value): unknown =>
-      callRegisterObjectValue(
-        currentRealm(),
+    callHandlerRaw: (handler, value): unknown => {
+      const obj = viewObjectValue(handler, realm.objectPrototype);
+      const entry = obj?.internalRegisterCall;
+      const scriptInvoke = entry?.scriptInvoke;
+      const runScript = realm.agent.invokeScriptEntry;
+      const active = realm.agent.activeContext;
+      if (
+        entry !== undefined &&
+        scriptInvoke !== undefined &&
+        runScript !== undefined &&
+        active !== undefined &&
+        active.realm === entry.context.realm &&
+        active.scriptOrModule === entry.context.scriptOrModule
+      )
+        return runScript(scriptInvoke, handler, undefined, 1, value, undefined);
+      return callRegisterObjectValue(
+        active === undefined ? realm : active.realm,
         1,
         handler,
         undefined,
         value,
         undefined,
-      ),
+      );
+    },
     typeError,
     captureAsyncContext: () => realm.agent.asyncContext,
     enqueue: (job, callback, asyncContext): void => {
