@@ -2831,31 +2831,31 @@ function createFastEventEmitterAddListener(
     (_callee, receiver, _newTarget, count, first, second): unknown => {
       if (count >= 2) {
         const cachedRecv = onOffCacheReceiver;
-        const cachedState = onOffCacheState;
-        const cachedMap = onOffCacheMap;
         const cachedName = onOffCacheName;
         if (
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
-          cachedState !== undefined &&
-          cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          onOffCacheListeners !== undefined &&
-          cachedState.internalValue1 === onOffCacheListeners &&
-          cachedMap !== undefined &&
           cachedName !== undefined &&
           first === cachedName &&
-          onOffCacheListener !== undefined &&
-          second === onOffCacheListener &&
-          cachedState.internalValue4 !== true &&
-          cachedState.internalValue6 === undefined &&
-          cachedState.internalValue2 !== cachedName &&
-          !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1) &&
-          scriptMapSetStringIfAbsent(cachedMap, cachedName, second)
+          second === onOffCacheListener
         ) {
-          cachedState.internalValue2 = cachedName;
-          cachedState.internalValue3 = second;
-          return receiver;
+          const cachedState = onOffCacheState;
+          const cachedMap = onOffCacheMap;
+          if (
+            cachedState !== undefined &&
+            cachedRecv.internalValue0 === cachedState &&
+            cachedState.internalValue1 === onOffCacheListeners &&
+            cachedMap !== undefined &&
+            cachedState.internalValue4 !== true &&
+            cachedState.internalValue6 === undefined &&
+            cachedState.internalValue2 !== cachedName &&
+            !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1) &&
+            scriptMapSetStringIfAbsent(cachedMap, cachedName, second)
+          ) {
+            cachedState.internalValue2 = cachedName;
+            cachedState.internalValue3 = second;
+            return receiver;
+          }
         }
         if (tryFastAddListener(global, receiver, first, second))
           return receiver;
@@ -2895,30 +2895,30 @@ function createFastEventEmitterRemoveListener(
     (_callee, receiver, _newTarget, count, first, second): unknown => {
       if (count >= 2) {
         const cachedRecv = onOffCacheReceiver;
-        const cachedState = onOffCacheState;
-        const cachedMap = onOffCacheMap;
         const cachedName = onOffCacheName;
         if (
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
-          cachedState !== undefined &&
-          cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          onOffCacheListeners !== undefined &&
-          cachedState.internalValue1 === onOffCacheListeners &&
-          cachedMap !== undefined &&
           cachedName !== undefined &&
           first === cachedName &&
-          onOffCacheListener !== undefined &&
-          second === onOffCacheListener &&
-          cachedState.internalValue5 !== true &&
-          cachedState.internalValue2 === cachedName &&
-          cachedState.internalValue3 === second
+          second === onOffCacheListener
         ) {
-          deleteScriptMapString(cachedMap, cachedName);
-          cachedState.internalValue2 = undefined;
-          cachedState.internalValue3 = undefined;
-          return receiver;
+          const cachedState = onOffCacheState;
+          const cachedMap = onOffCacheMap;
+          if (
+            cachedState !== undefined &&
+            cachedRecv.internalValue0 === cachedState &&
+            cachedState.internalValue1 === onOffCacheListeners &&
+            cachedMap !== undefined &&
+            cachedState.internalValue5 !== true &&
+            cachedState.internalValue2 === cachedName &&
+            cachedState.internalValue3 === second
+          ) {
+            deleteScriptMapString(cachedMap, cachedName);
+            cachedState.internalValue2 = undefined;
+            cachedState.internalValue3 = undefined;
+            return receiver;
+          }
         }
         if (tryFastRemoveListener(global, receiver, first, second))
           return receiver;
