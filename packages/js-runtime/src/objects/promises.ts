@@ -279,6 +279,24 @@ export function createScriptPromiseHooks(
         asyncContext ?? realm.agent.asyncContext,
       );
     },
+    canContinueReaction: (reaction, callback): boolean => {
+      const agent = realm.agent;
+      const queue = agent.jobs;
+      if (
+        !queue.fastActive ||
+        queue.fastHasJob ||
+        queue.head !== undefined ||
+        agent.keptAlive.length !== 0 ||
+        agent.registries.length !== 0 ||
+        agent.activeContext !== queue.fastContext
+      )
+        return false;
+      const targetAsync = reaction.asyncContext ?? agent.asyncContext;
+      if (targetAsync !== queue.fastAsyncContext) return false;
+      const object = viewObjectValue(callback, realm.objectPrototype);
+      const targetRealm = object === undefined ? undefined : jobRealm(object);
+      return targetRealm !== undefined && targetRealm === queue.fastRealm;
+    },
     rejectionTracker,
     checkRejection: (reason): unknown =>
       rejectEngineAbort(currentRealm(), reason),

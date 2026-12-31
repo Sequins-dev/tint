@@ -2,18 +2,21 @@ import { speciesConstructor } from "./species.ts";
 import { constructorPrototype } from "./functions.ts";
 import { combinePromises } from "./promise-combinators.ts";
 import {
+  createPromiseRecord,
   initializePromise,
   performDerivedPromiseThen,
   performPromiseThen,
   rejectOwnedPromise,
   rejectPromiseDirect,
   resolvePromiseDirect,
+  type PromiseReaction,
   type PromiseRecord,
 } from "../promises/index.ts";
 import {
   createConstructorObject,
   createObject,
   createDataProperty,
+  createShapedPromiseObject,
   promiseData,
   getProperty,
   defineOwnProperty,
@@ -324,6 +327,49 @@ export function installPromiseIntrinsics(
       ? constructor
       : speciesConstructor(promise, constructor, realm, hooks);
     if (selected === constructor) {
+      const fastShape = !realm.agent.asyncHooksActive
+        ? realm.promiseObjectShape
+        : undefined;
+      if (fastShape !== undefined && record.state === "pending") {
+        const derivedRecord = createPromiseRecord<unknown>(
+          undefined,
+          undefined,
+        );
+        const derived = createShapedPromiseObject(
+          realm.promisePrototype,
+          fastShape,
+          derivedRecord,
+        );
+        const reaction: PromiseReaction<unknown> = {
+          source: record,
+          asyncContext: realm.agent.asyncContext,
+          onFulfilled:
+            onFulfilled !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(
+              viewObjectValue(onFulfilled, realm.objectPrototype),
+            )
+              ? onFulfilled
+              : undefined,
+          onRejected:
+            onRejected !== undefined &&
+            isCallableObject<ScriptPropertyKey, unknown>(
+              viewObjectValue(onRejected, realm.objectPrototype),
+            )
+              ? onRejected
+              : undefined,
+          internalFulfilled: undefined,
+          internalRejected: undefined,
+          derived: derivedRecord,
+          capability: undefined,
+          next: undefined,
+        };
+        const last = record.lastReaction;
+        if (last === undefined) record.firstReaction = reaction;
+        else last.next = reaction;
+        record.lastReaction = reaction;
+        record.handled = true;
+        return derived;
+      }
       const derived = createPromiseObject(realm.promisePrototype, realm);
       const derivedRecord = promiseData(derived);
       if (derivedRecord === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
