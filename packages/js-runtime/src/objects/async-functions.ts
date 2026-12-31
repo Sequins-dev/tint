@@ -1,4 +1,5 @@
 import {
+  createFulfilledPromiseRecord,
   initializePromise,
   rejectOwnedPromise,
   resolveOwnedPromise,
@@ -21,6 +22,7 @@ import {
 } from "./promises.ts";
 import {
   createCallableObject,
+  createShapedPromiseObject,
   promiseData,
   type OrdinaryObject,
   type ObjectHooks,

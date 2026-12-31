@@ -2,6 +2,7 @@ import { speciesConstructor } from "./species.ts";
 import { constructorPrototype } from "./functions.ts";
 import { combinePromises } from "./promise-combinators.ts";
 import {
+  createFulfilledPromiseRecord,
   createPromiseRecord,
   initializePromise,
   performDerivedPromiseThen,
