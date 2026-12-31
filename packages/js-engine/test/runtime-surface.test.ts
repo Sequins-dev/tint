@@ -28,7 +28,7 @@ const corpus = [
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "891bb6f2793e93de96533a7c941aacf2410878104cb748a3cf2a44191e0c861b",
+    sha256: "9e445bb0e90329810d1d4ac755c3d5facb3f7b27176f2f149d0f27d1962701f7",
   },
   {
     source:
@@ -43,7 +43,7 @@ const corpus = [
   {
     source:
       "{using resource=null;}async function f(){await using resource=null;}",
-    sha256: "26a0f83cb197bca9d00b1af24e6e018e28495fdf133423d0d882bf472a9089b2",
+    sha256: "70b8900fdbe0519935ff4aa829e1d21e356ca891558033c89b40792ae6d8f452",
   },
   {
     source:
@@ -57,9 +57,9 @@ const corpus = [
 ];
 test("managed Script surface declares fixed instantiations and preserves lowered output", () => {
   const surface = lowering.scriptRuntimeSurface();
-  assert.equal(surface.length, 272);
+  assert.equal(surface.length, 276);
   const names = new Map(surface.map((entry) => [entry.name, entry]));
-  assert.equal(names.size, 272);
+  assert.equal(names.size, 276);
   assert.equal(
     surface.filter((entry) => entry.typeArguments.length > 0).length,
     46,
