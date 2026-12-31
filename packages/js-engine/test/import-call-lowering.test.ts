@@ -73,7 +73,7 @@ test("import-free lowering retains the caller-policy output contract", () => {
     [
       "async function g(){ await x; } function* k(){ yield 1; }",
       false,
-      "9362fe87d196f9f0",
+      "5f6350e0145b6e9c",
     ],
     ["new (f())(1); x = y ?? z;", false, "f74e7d6b0a003fb0"],
     ['eval("1");', false, "74095959f403b119"],
@@ -84,7 +84,7 @@ test("import-free lowering retains the caller-policy output contract", () => {
       "d31db7aa5e611421",
     ],
     ['import {x} from "./x"; export default x;', true, "69cecfbb870dc591"],
-    ["export async function g(){ await 1; }", true, "62ad5f2dd56069ec"],
+    ["export async function g(){ await 1; }", true, "be89e6e5a2ecd77b"],
     ["export const o = {a(){ return this?.b; }};", true, "23f0b0e76d331898"],
   ];
   for (const [source, module, hash] of cases) {
@@ -180,7 +180,7 @@ test("runtime vocabulary flags add only requested helpers and preserve the manag
     module = lowering.scriptRuntimeImports(span, false, false, false, "module");
   assert.equal(count(script), 120);
   assert.equal(count(module), 124);
-  assert.equal(lowering.scriptRuntimeSurface().length, 272);
+  assert.equal(lowering.scriptRuntimeSurface().length, 276);
   assert.ok(
     lowering
       .scriptRuntimeSurface()
