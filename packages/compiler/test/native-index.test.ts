@@ -460,6 +460,7 @@ test("basic optimization reports passes and shrinks constant arithmetic with sou
       "remove-dead-stores",
       "fold-constants",
       "function-local-cleanup",
+      "hoist-counted-loop-bounds",
       "simplify-control-flow",
       "sink-environment-loads",
       "compact-slots",
