@@ -622,7 +622,11 @@ function foldFunctionConstants(
           right = values.get(op.right);
         if (left !== undefined && right !== undefined)
           folded = binary(op.operator, left, right);
-        else if (op.operator === "*" && (left === 2 || right === 2)) {
+        else if (
+          fn.debug === undefined &&
+          op.operator === "*" &&
+          (left === 2 || right === 2)
+        ) {
           // IEEE 754: 2 * x === x + x for every double (finite, +-0, +-Inf, NaN).
           const operand = left === 2 ? op.right : op.left;
           if (instructions === undefined)
