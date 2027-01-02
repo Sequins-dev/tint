@@ -126,7 +126,7 @@ tint_native_tests() {
   tint_cache_key="${TINT_CI_STAGE1_SHA256:-local}:${TINT_CI_JS_LOWER_SHA256:-local}"
   mkdir -p "$tint_rt_cache" "$tint_bundle_cache"
   tint_workers=0
-  case "$(uname -m)" in aarch64|arm64) tint_workers=4 ;; esac
+  case "$(uname -m)" in aarch64|arm64) tint_workers=2 ;; esac
   tint_compile_only=
   if [ "${TINT_CI_COMPILE_ONLY:-0}" = 1 ]; then tint_compile_only=--compile-only; fi
   run_step "tint-standard-$(echo "$tint_shard" | tr / -)" unlocked env TZ=UTC \
