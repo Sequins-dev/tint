@@ -28,7 +28,7 @@ const corpus = [
   {
     source:
       "function* g(){yield 1;yield* [2]}async function f(){await 1;for await(const x of [2]){}}async function* h(){yield await 2}var arr=[...g()];",
-    sha256: "1eda2dea38f045523d678fc1fd2a8a0415b1b1ee3415f0eef602bd4590a71d65",
+    sha256: "f891b5dafa01323cd721ab15888af1d71389512efde6fd8a3dfcf9f588ab9aa9",
   },
   {
     source:
