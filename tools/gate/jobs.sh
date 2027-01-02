@@ -141,7 +141,7 @@ tint_native_tests() {
     --suite tintStandard \
     --shard "$tint_shard" \
     --bundle-mode per-package \
-    --max-bundle-files 128 \
+    --max-bundle-files 48 \
     --compile-concurrency 1 \
     --workers "$tint_workers" \
     --concurrency 4 \
