@@ -68,6 +68,7 @@ import {
   type ObjectHooks,
   type ObjectInternalMethods,
   type ObjectExecutionContext,
+  type ObjectRegisterCold,
   type ObjectRegisterEntry,
   type ObjectScriptCall,
 } from "./operations.ts";
@@ -265,6 +266,7 @@ export interface ErrorRealm {
   arrayConstructor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   readonly promisePrototype: OrdinaryObject<ScriptPropertyKey, unknown>;
   promiseConstructor: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
+  promiseResolve: OrdinaryObject<ScriptPropertyKey, unknown> | undefined;
   readonly agent: ScriptAgent;
   readonly executionContext: ObjectExecutionContext<unknown>;
   cachedAnonymousContextKey: ScriptExecutionContext | undefined;
@@ -272,8 +274,12 @@ export interface ErrorRealm {
   cachedNativeEntryScript: ObjectScriptCall<unknown> | undefined;
   cachedNativeEntryContext: ScriptExecutionContext | undefined;
   cachedNativeEntry: ObjectRegisterEntry<unknown> | undefined;
+  cachedAnonymousCold: ObjectRegisterCold<unknown> | undefined;
   cachedAnonymousRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
   cachedAnonymousRareSlots:
+    OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
+  cachedTailRareSlotsKey: ObjectExecutionContext<unknown> | undefined;
+  cachedTailRareSlots:
     OrdinaryRareSlots<ScriptPropertyKey, unknown> | undefined;
   readonly generatorFunctionPrototype: OrdinaryObject<
     ScriptPropertyKey,
@@ -725,6 +731,7 @@ export function createErrorRealm(
     arrayConstructor: undefined,
     promisePrototype: createObject<ScriptPropertyKey, unknown>(objectPrototype),
     promiseConstructor: undefined,
+    promiseResolve: undefined,
     agent,
     executionContext,
     cachedAnonymousContextKey: undefined,
@@ -732,8 +739,11 @@ export function createErrorRealm(
     cachedNativeEntryScript: undefined,
     cachedNativeEntryContext: undefined,
     cachedNativeEntry: undefined,
+    cachedAnonymousCold: undefined,
     cachedAnonymousRareSlotsKey: undefined,
     cachedAnonymousRareSlots: undefined,
+    cachedTailRareSlotsKey: undefined,
+    cachedTailRareSlots: undefined,
     generatorFunctionPrototype: createObject<ScriptPropertyKey, unknown>(
       functionPrototype,
     ),

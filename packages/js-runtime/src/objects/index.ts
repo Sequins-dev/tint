@@ -609,6 +609,7 @@ export { awaitScriptValue } from "./await.ts";
 export type { PromiseRecord } from "../promises/index.ts";
 export {
   newPromiseCapability,
+  isCleanPromiseIntrinsic,
   type ScriptPromiseCapability,
 } from "./promise-capability.ts";
 export { installPromiseIntrinsics } from "./promise-intrinsics.ts";
@@ -616,8 +617,12 @@ export { installPromiseIntrinsics } from "./promise-intrinsics.ts";
 export {
   createSourceAsyncFunction,
   createRegisterSourceAsyncFunction,
+  resolveDirectAsyncResult,
+  rejectDirectAsyncError,
   createSourceAsyncDispatchFunction,
   createSourceAsyncContinuationFunction,
+  createSourceAsyncCellFunction,
+  type AsyncStepCell,
 } from "./async-functions.ts";
 
 export {

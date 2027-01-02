@@ -145,10 +145,7 @@ test("async dynamic bodies lower through a packed continuation carrier", () => {
   assert.ok(parsed.ok);
   const result = lowering.lowerDynamicFunctionImplementation(parsed.value);
   assert.ok(result.ok, JSON.stringify(result));
-  const carrier = calls(
-    result.value,
-    "createSourceAsyncContinuationFunction",
-  ).at(-1);
+  const carrier = calls(result.value, "createSourceAsyncCellFunction").at(-1);
   assert.ok(carrier);
   assert.equal(carrier.arguments[0]?.kind, "arrow");
   if (carrier.arguments[0]?.kind === "arrow")

@@ -406,9 +406,18 @@ function hostCreateNativeSourceFunction(
       nativeSourceArgStack.pop();
     }
   };
+  const effectiveImplementation =
+    implementation !== undefined
+      ? implementation
+      : (
+          receiver: unknown,
+          args: readonly unknown[],
+          callee: unknown,
+          newTarget: unknown,
+        ): unknown => wrappedInvoke(callee, receiver, newTarget, args);
   return (
     runtime.createNativeSourceFunction as (...args: unknown[]) => unknown
-  )(implementation, wrappedInvoke, ...rest);
+  )(effectiveImplementation, wrappedInvoke, ...rest);
 }
 
 function hostCreateBaseClass(
@@ -708,8 +717,10 @@ export function createLoweredRealm(
       ) as Parameters<typeof modules.linkModule>[0];
       record.status = "unlinked";
       if (!modules.linkModule(record).ok) throw new Error("link failed");
-      const promise = modules.evaluateModule(record, hooks as never)
-        .internalRareSlots?.internalPromiseData;
+      const promise = modules.evaluateModule(
+        record,
+        hooks as never,
+      ).internalPromiseData;
       if (promise === undefined) throw "MODULE_PROMISE_INVARIANT";
       return promise.state === "fulfilled" ? "none" : errorName(promise.result);
     },

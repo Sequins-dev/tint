@@ -2,6 +2,7 @@ import { speciesConstructor } from "./species.ts";
 import { constructorPrototype } from "./functions.ts";
 import { combinePromises } from "./promise-combinators.ts";
 import {
+  createFulfilledPromiseRecord,
   createPromiseRecord,
   initializePromise,
   performDerivedPromiseThen,
@@ -17,6 +18,8 @@ import {
   createObject,
   createDataProperty,
   createShapedPromiseObject,
+  createShapedSharedSourceFunction,
+  createSharedCallableRareSlots,
   promiseData,
   getProperty,
   defineOwnProperty,
@@ -95,83 +98,92 @@ export function installPromiseIntrinsics(
   const delegatedResolveCall: ObjectCall<unknown> = (): unknown => {
     throw "DELEGATED_LIST_CALL_INVARIANT";
   };
+  const sharedResolveRare = createSharedCallableRareSlots(
+    delegatedResolveCall,
+    realm.functionPrototype.internalRareSlots?.internalExecutionContext,
+    "",
+  );
   const resolveRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
-    traceName: "",
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        const val = count > 0 ? first : undefined;
-        if (
-          target.firstReaction === undefined &&
-          target.asyncId === 0 &&
-          (val === undefined ||
-            val === null ||
-            typeof val === "number" ||
-            typeof val === "string" ||
-            typeof val === "boolean")
-        ) {
-          target.result = val;
-          target.state = "fulfilled";
-          return undefined;
-        }
-        resolvePromiseDirect<unknown>(target, val, protocol, undefined);
-      }
-      return undefined;
-    },
-    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
-      }
-      return undefined;
-    },
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invokeWide: undefined,
+      invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          const val = count > 0 ? first : undefined;
+          if (
+            target.firstReaction === undefined &&
+            target.asyncId === 0 &&
+            (val === undefined ||
+              val === null ||
+              typeof val === "number" ||
+              typeof val === "string" ||
+              typeof val === "boolean")
+          ) {
+            target.result = val;
+            target.state = "fulfilled";
+            return undefined;
+          }
+          resolvePromiseDirect<unknown>(target, val, protocol, undefined);
+        }
+        return undefined;
+      },
+      listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          resolvePromiseDirect<unknown>(target, args[0], protocol, undefined);
+        }
+        return undefined;
+      },
+      constructInvoke: undefined,
+    },
   };
   const rejectRegisterEntry: ObjectRegisterEntry<unknown> = {
     context: builtinExecutionContext(realm),
-    traceName: "",
-    callerPolicy: "opaque",
-    constructible: false,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    invoke: (callee, _receiver, _newTarget, count, first): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        rejectPromiseDirect<unknown>(
-          target,
-          count > 0 ? first : undefined,
-          protocol,
-        );
-      }
-      return undefined;
-    },
-    listInvoke: (_receiver, args, callee, _newTarget): unknown => {
-      const fn = viewObjectValue(callee, realm.objectPrototype);
-      const target = fn?.internalRareSlots?.internalResolveTarget;
-      if (target !== undefined && !target.resolved) {
-        target.resolved = true;
-        rejectPromiseDirect<unknown>(target, args[0], protocol);
-      }
-      return undefined;
-    },
-    constructInvoke: undefined,
+    constructible: false,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invokeWide: undefined,
+      invoke: (callee, _receiver, _newTarget, count, first): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          rejectPromiseDirect<unknown>(
+            target,
+            count > 0 ? first : undefined,
+            protocol,
+          );
+        }
+        return undefined;
+      },
+      listInvoke: (_receiver, args, callee, _newTarget): unknown => {
+        const fn = viewObjectValue(callee, realm.objectPrototype);
+        const target = fn?.internalPromiseData;
+        if (target !== undefined && !target.resolved) {
+          target.resolved = true;
+          rejectPromiseDirect<unknown>(target, args[0], protocol);
+        }
+        return undefined;
+      },
+      constructInvoke: undefined,
+    },
   };
   function constructPromise(
     executor: unknown,
@@ -180,37 +192,74 @@ export function installPromiseIntrinsics(
     const executorObj = viewObjectValue(executor, realm.objectPrototype);
     if (!isCallableObject<ScriptPropertyKey, unknown>(executorObj))
       return typeError();
-    const prototype =
-      newTarget === constructor
-        ? realm.promisePrototype
-        : constructorPrototype(newTarget, "promise", realm, hooks);
-    const promise = createPromiseObject(prototype, realm);
-    const record = promiseData(promise);
-    if (record === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
-    initializePromise<unknown>(record, protocol);
-    const resolve = createBuiltinWithRegisterEntry(
-      realm,
-      "",
-      1,
-      delegatedResolveCall,
-      resolveRegisterEntry,
-      hooks,
-    );
-    const resolveRare = resolve.internalRareSlots;
-    if (resolveRare !== undefined) resolveRare.internalResolveTarget = record;
+    let promise: OrdinaryObject<ScriptPropertyKey, unknown>;
+    let record: PromiseRecord<unknown>;
+    const fastShape =
+      newTarget === constructor && !realm.agent.asyncHooksActive
+        ? realm.promiseObjectShape
+        : undefined;
+    if (fastShape !== undefined) {
+      record = createPromiseRecord<unknown>(undefined, undefined);
+      promise = createShapedPromiseObject(
+        realm.promisePrototype,
+        fastShape,
+        record,
+      );
+    } else {
+      const prototype =
+        newTarget === constructor
+          ? realm.promisePrototype
+          : constructorPrototype(newTarget, "promise", realm, hooks);
+      promise = createPromiseObject(prototype, realm);
+      const found = promiseData(promise);
+      if (found === undefined) throw "PROMISE_ALLOCATION_INVARIANT";
+      record = found;
+      initializePromise<unknown>(record, protocol);
+    }
+    const fnShape = realm.builtinFunctionShape;
+    const resolve =
+      fnShape !== undefined
+        ? createShapedSharedSourceFunction(
+            fnShape,
+            realm.functionPrototype,
+            realm.builtinFunctionFlags,
+            1,
+            "",
+            resolveRegisterEntry,
+            sharedResolveRare,
+          )
+        : createBuiltinWithRegisterEntry(
+            realm,
+            "",
+            1,
+            delegatedResolveCall,
+            resolveRegisterEntry,
+            hooks,
+          );
+    resolve.internalPromiseData = record;
     const execReg = executorObj?.internalRegisterCall;
     let reject: unknown = undefined;
     if (execReg === undefined || execReg.ignoresSecondArg !== true) {
-      const rejectFn = createBuiltinWithRegisterEntry(
-        realm,
-        "",
-        1,
-        delegatedResolveCall,
-        rejectRegisterEntry,
-        hooks,
-      );
-      const rejectRare = rejectFn.internalRareSlots;
-      if (rejectRare !== undefined) rejectRare.internalResolveTarget = record;
+      const rejectFn =
+        fnShape !== undefined
+          ? createShapedSharedSourceFunction(
+              fnShape,
+              realm.functionPrototype,
+              realm.builtinFunctionFlags,
+              1,
+              "",
+              rejectRegisterEntry,
+              sharedResolveRare,
+            )
+          : createBuiltinWithRegisterEntry(
+              realm,
+              "",
+              1,
+              delegatedResolveCall,
+              rejectRegisterEntry,
+              hooks,
+            );
+      rejectFn.internalPromiseData = record;
       reject = rejectFn;
     }
     try {
@@ -249,18 +298,20 @@ export function installPromiseIntrinsics(
     );
   constructor.internalRegisterCall = {
     context: builtinExecutionContext(realm),
-    traceName: "Promise",
-    callerPolicy: "opaque",
-    constructible: true,
-    forwardingTag: 0,
-    keepsCallerScript: true,
-    invoke: undefined,
-    invokeWide: undefined,
     scriptInvoke: undefined,
-    listInvoke: undefined,
-    constructInvoke: (_callee, newTarget, count, first): unknown =>
-      constructPromise(count > 0 ? first : undefined, newTarget),
+    constructible: true,
     ignoresSecondArg: false,
+    cold: {
+      traceName: "Promise",
+      callerPolicy: "opaque",
+      forwardingTag: 0,
+      keepsCallerScript: true,
+      invoke: undefined,
+      invokeWide: undefined,
+      listInvoke: undefined,
+      constructInvoke: (_callee, newTarget, count, first): unknown =>
+        constructPromise(count > 0 ? first : undefined, newTarget),
+    },
   };
   realm.promiseConstructor = constructor;
   builtinFunctionMetadata(constructor, "Promise", 1, hooks);
@@ -340,9 +391,9 @@ export function installPromiseIntrinsics(
           fastShape,
           derivedRecord,
         );
+        const asyncContext = realm.agent.asyncContext;
         const reaction: PromiseReaction<unknown> = {
           source: record,
-          asyncContext: realm.agent.asyncContext,
           onFulfilled:
             onFulfilled !== undefined &&
             isCallableObject<ScriptPropertyKey, unknown>(
@@ -357,10 +408,16 @@ export function installPromiseIntrinsics(
             )
               ? onRejected
               : undefined,
-          internalFulfilled: undefined,
-          internalRejected: undefined,
           derived: derivedRecord,
-          capability: undefined,
+          cold:
+            asyncContext === undefined
+              ? undefined
+              : {
+                  asyncContext,
+                  internalFulfilled: undefined,
+                  internalRejected: undefined,
+                  capability: undefined,
+                },
           next: undefined,
         };
         const last = record.lastReaction;
@@ -508,24 +565,39 @@ export function installPromiseIntrinsics(
     capability.reject(reason);
     return capability.promise;
   }
-  builtinProperty(
-    constructor,
+  const resolveMethod = builtinRegisterFunction(
+    realm.functionPrototype,
+    realm,
     "resolve",
-    builtinRegisterFunction(
-      realm.functionPrototype,
-      realm,
-      "resolve",
-      1,
-      (receiver, args): unknown =>
-        promiseResolve(receiver, args[0], realm, hooks),
-      (callee, receiver, newTarget, count, first, second): unknown =>
-        promiseResolve(receiver, count > 0 ? first : undefined, realm, hooks),
-      hooks,
-    ),
-    true,
-    true,
+    1,
+    (receiver, args): unknown =>
+      promiseResolve(receiver, args[0], realm, hooks),
+    (callee, receiver, newTarget, count, first, second): unknown => {
+      const val = count > 0 ? first : undefined;
+      if (
+        receiver === constructor &&
+        !realm.agent.asyncHooksActive &&
+        (val === undefined ||
+          val === null ||
+          typeof val === "number" ||
+          typeof val === "string" ||
+          typeof val === "boolean")
+      ) {
+        const shape = realm.promiseObjectShape;
+        if (shape !== undefined) {
+          return createShapedPromiseObject(
+            realm.promisePrototype,
+            shape,
+            createFulfilledPromiseRecord<unknown>(undefined, val),
+          );
+        }
+      }
+      return promiseResolve(receiver, val, realm, hooks);
+    },
     hooks,
   );
+  realm.promiseResolve = resolveMethod;
+  builtinProperty(constructor, "resolve", resolveMethod, true, true, hooks);
   builtinProperty(
     constructor,
     "reject",

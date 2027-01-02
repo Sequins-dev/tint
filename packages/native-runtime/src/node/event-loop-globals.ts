@@ -38,7 +38,6 @@ import {
   rejectUnsupportedExecution,
   deleteScriptMapString,
   scriptMapGet,
-  scriptMapSetStringIfAbsent,
   symbolDescriptiveString,
   viewBigIntValue,
   viewObjectValue,
@@ -2440,7 +2439,8 @@ function invokeEmitListenerFast(
         }
       }
     }
-    const invoke = reg.invoke;
+    const cold = reg.cold;
+    const invoke = cold.invoke;
     if (invoke !== undefined) {
       if (fnObj.internalRareSlots?.internalExecutionContext === undefined) {
         invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
@@ -2450,7 +2450,7 @@ function invokeEmitListenerFast(
       if (
         active !== undefined &&
         active.realm === reg.context.realm &&
-        (reg.keepsCallerScript ||
+        (cold.keepsCallerScript ||
           active.scriptOrModule === reg.context.scriptOrModule)
       ) {
         invoke(fnObj, receiver, undefined, payloadCount, a0, a1);
@@ -2729,8 +2729,15 @@ function tryFastAddListener(
   }
   if (stateObj.internalValue4 === true || stateObj.internalValue6 !== undefined)
     return false;
-  if (stateObj.internalValue2 === name) return false;
-  if (!scriptMapSetStringIfAbsent(mapData, name, listener)) return false;
+  if (stateObj.internalValue2 !== undefined) return false;
+  if (mapData.size > 0) {
+    const head = mapData.head;
+    if (
+      !(mapData.size === 1 && head !== undefined && head.key !== name) &&
+      scriptMapGet(mapData, name) !== undefined
+    )
+      return false;
+  }
   stateObj.internalValue2 = name;
   stateObj.internalValue3 = listener;
   return true;
@@ -2799,10 +2806,11 @@ function tryFastRemoveListener(
   const slot = isHot ? stateObj.internalValue3 : scriptMapGet(mapData, name);
   if (slot === undefined) return true;
   if (slot === listener) {
-    deleteScriptMapString(mapData, name);
     if (isHot) {
       stateObj.internalValue2 = undefined;
       stateObj.internalValue3 = undefined;
+    } else {
+      deleteScriptMapString(mapData, name);
     }
     return true;
   }
@@ -2848,13 +2856,20 @@ function createFastEventEmitterAddListener(
             cachedMap !== undefined &&
             cachedState.internalValue4 !== true &&
             cachedState.internalValue6 === undefined &&
-            cachedState.internalValue2 !== cachedName &&
-            !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1) &&
-            scriptMapSetStringIfAbsent(cachedMap, cachedName, second)
+            cachedState.internalValue2 === undefined &&
+            !(eventEmitterDefaultLimit > 0 && eventEmitterDefaultLimit < 1)
           ) {
-            cachedState.internalValue2 = cachedName;
-            cachedState.internalValue3 = second;
-            return receiver;
+            const head = cachedMap.head;
+            if (
+              cachedMap.size === 0 ||
+              (cachedMap.size === 1 &&
+                head !== undefined &&
+                head.key !== cachedName)
+            ) {
+              cachedState.internalValue2 = cachedName;
+              cachedState.internalValue3 = second;
+              return receiver;
+            }
           }
         }
         if (tryFastAddListener(global, receiver, first, second))
@@ -2914,7 +2929,6 @@ function createFastEventEmitterRemoveListener(
             cachedState.internalValue2 === cachedName &&
             cachedState.internalValue3 === second
           ) {
-            deleteScriptMapString(cachedMap, cachedName);
             cachedState.internalValue2 = undefined;
             cachedState.internalValue3 = undefined;
             return receiver;
@@ -2942,6 +2956,7 @@ function createFastEventEmitterEmit(
   hooks: ObjectHooks<unknown>,
   fallback: unknown,
 ): ScriptObject {
+  const agent = realm.agent;
   return builtinRegisterFunction(
     realm.functionPrototype,
     realm,
@@ -2968,23 +2983,23 @@ function createFastEventEmitterEmit(
       if (count >= 1) {
         const cachedRecv = emitCacheReceiver;
         const cachedState = emitCacheState;
+        const cachedName = emitCacheName;
         const cachedScript = emitCacheScriptInvoke;
         const cachedSlot = emitCacheSlot;
-        const runScript = realm.agent.invokeScriptEntry;
+        const runScript = agent.invokeScriptEntry;
         if (
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
           cachedState !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
           cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          cachedState.internalValue7 !== true &&
-          cachedState.internalValue2 === emitCacheName &&
-          first === emitCacheName &&
+          cachedState.internalValue2 === cachedName &&
           cachedState.internalValue3 === cachedSlot &&
           cachedScript !== undefined &&
           cachedSlot !== undefined &&
           runScript !== undefined &&
-          realm.agent.activeContext === emitCacheContext
+          agent.activeContext === emitCacheContext
         ) {
           runScript(
             cachedScript,
@@ -3033,6 +3048,7 @@ function createFastEventEmitterEmit(
       if (count === 3) {
         const cachedRecv = emitArrCacheReceiver;
         const cachedState = emitArrCacheState;
+        const cachedName = emitArrCacheName;
         const cachedSlot = emitArrCacheSlot;
         const elements =
           cachedSlot === undefined
@@ -3042,18 +3058,17 @@ function createFastEventEmitterEmit(
           cachedRecv !== undefined &&
           receiver === cachedRecv &&
           cachedState !== undefined &&
+          cachedName !== undefined &&
+          first === cachedName &&
           cachedRecv.internalValue0 === cachedState &&
-          cachedState.internalValue0 === cachedRecv &&
-          cachedState.internalValue7 !== true &&
-          cachedState.internalValue2 === emitArrCacheName &&
-          first === emitArrCacheName &&
+          cachedState.internalValue2 === cachedName &&
           cachedState.internalValue3 === cachedSlot &&
           elements !== undefined &&
           elements.generalCount > 0 &&
           elements.generalCount === elements.length
         ) {
-          const runScript = realm.agent.invokeScriptEntry;
-          const active = realm.agent.activeContext;
+          const runScript = agent.invokeScriptEntry;
+          const active = agent.activeContext;
           const len = elements.generalCount;
           const tags = elements.generalTags;
           const refs = elements.generalRefs;

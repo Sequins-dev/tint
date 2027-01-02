@@ -129,6 +129,9 @@ export const objectFlagContractObserved = 64;
 export const objectFlagContractObservedChild = 128;
 /** Set on transparent per-reference contract views (Option 3 provenance). */
 export const objectFlagContractView = 256;
+/** Set on Promise instances so `internalPromiseData` distinguishes Promises from
+ * resolving functions that reuse the same direct slot for their target record. */
+export const objectFlagPromise = 8192;
 /** Inline general-slot capacity encoding in bits 9..12 of `internalFlags`.
  * Stores `deficit = 8 - capacity` (0..8), so 0 is the canonical 8-slot layout
  * and existing `internalFlags` literals stay valid with capacity 8. */
@@ -201,6 +204,9 @@ export interface OrdinaryObject<Key, Value> {
    * dictionary, prototype, callable, and exotic internal slots. Undefined on
    * plain fast-mode instances and packed arrays. */
   internalRareSlots: OrdinaryRareSlots<Key, Value> | undefined;
+  /** Direct Promise state (when `objectFlagPromise` is set) or Promise
+   * resolving-function target record (when `objectFlagPromise` is clear). */
+  internalPromiseData: PromiseRecord<unknown> | undefined;
   /** Fast-mode values of the shape's first propertySlots keys, in place so
    * generated caches load and store them at a computed offset. Undefined
    * (no value) past the shape's keys; a present JavaScript undefined is
@@ -274,17 +280,18 @@ export interface OrdinaryRareSlots<Key, Value> {
   internalChildShape: OrdinaryPropertyShape<Key, Value> | undefined;
   /** Internal [[Call]], never a named/inherited JavaScript property. */
   readonly internalCall: ObjectCall<Value> | undefined;
+  readonly internalTailInvoke:
+    | ((
+        target: OrdinaryObject<Key, Value>,
+        receiver: Value,
+        arguments_: readonly Value[],
+      ) => ObjectCallDispatch<Key, Value>)
+    | undefined;
   readonly internalConstruct: ObjectConstruct<Value> | undefined;
   /** Lazily allocated side record for rarely-present builtin and exotic
    * internal slots. Undefined on ordinary objects; read via exoticSlots and
    * initialized via ensureExoticSlots. */
   internalExoticSlots: ExoticObjectSlots | undefined;
-  /** [[PromiseState]] and the other promise slots. Kept out of the exotic
-   * slots because promises are allocated far more often than other builtins. */
-  internalPromiseData: PromiseRecord<unknown> | undefined;
-  /** Target PromiseRecord for builtin resolve/reject functions; never makes
-   * the function itself pass `promiseData()` brand checks. */
-  internalResolveTarget: PromiseRecord<unknown> | undefined;
   /** Built-in [[InitialName]], independent of the mutable public name property. */
   internalInitialName: string | undefined;
   /** Lazy numeric-key view of own descriptor storage. Null is an empty view. */
@@ -563,14 +570,7 @@ export type ObjectWideRegisterCall<Value> = (
   fifth: Value,
   sixth: Value,
 ) => Value;
-export interface ObjectRegisterEntry<Value> {
-  /** Hot dispatch fields first (offsets 8, 16, 24 — cache line 0) so native
-   * `script-entry` loads `context` and `scriptInvoke` with one `ldp`. */
-  readonly context: ScriptExecutionContext;
-  readonly scriptInvoke: ObjectScriptCall<Value> | undefined;
-  /** Whether its [[Construct]] is the ordinary one of a base source
-   * function (OrdinaryCreateFromConstructor, then the body). */
-  readonly constructible: boolean;
+export interface ObjectRegisterCold<Value> {
   /** Stack-trace name and caller policy (SourceCallerPolicy) of the source
    * function, for native activation records naming it as their callee. */
   readonly traceName: string;
@@ -594,6 +594,17 @@ export interface ObjectRegisterEntry<Value> {
         newTarget: Value,
       ) => Value)
     | undefined;
+  /** Optional agent-level list dispatcher for `scriptInvoke`, avoiding a
+   * per-function bridge closure when `listInvoke` is omitted. */
+  readonly listScript?:
+    | ((
+        entry: ObjectScriptCall<Value>,
+        callee: unknown,
+        receiver: Value,
+        newTarget: Value,
+        args: readonly Value[],
+      ) => Value)
+    | undefined;
   /** Optional register-call `[[Construct]]` entry for builtin constructors
    * (e.g. `Promise`) called with 0–2 positional arguments. */
   readonly constructInvoke:
@@ -605,9 +616,21 @@ export interface ObjectRegisterEntry<Value> {
         second: Value,
       ) => Value)
     | undefined;
+}
+export interface ObjectRegisterEntry<Value> {
+  /** Hot dispatch fields first (offsets 8, 16, 24 — cache line 0) so native
+   * `script-entry` loads `context` and `scriptInvoke` with one `ldp`. */
+  readonly context: ScriptExecutionContext;
+  readonly scriptInvoke: ObjectScriptCall<Value> | undefined;
+  /** Whether its [[Construct]] is the ordinary one of a base source
+   * function (OrdinaryCreateFromConstructor, then the body). */
+  readonly constructible: boolean;
   /** True for arrow functions with <= 1 parameter and no rest parameter,
    * which can never observe a 2nd argument. */
   readonly ignoresSecondArg: boolean;
+  /** Shared cold/builtin metadata so capturing source functions only allocate
+   * the 5-field hot entry (48 B instead of 112 B). */
+  readonly cold: ObjectRegisterCold<Value>;
 }
 /** The ordered keys of a fast-mode object's own data properties and the
  * attributes of each (propertyWritable | propertyEnumerable |
@@ -965,8 +988,17 @@ export function exoticSlots(
 export function promiseData(
   object: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): PromiseRecord<unknown> | undefined {
-  const rare = object.internalRareSlots;
-  return rare === undefined ? undefined : rare.internalPromiseData;
+  return (object.internalFlags & objectFlagPromise) !== 0
+    ? object.internalPromiseData
+    : undefined;
+}
+/** Attach Promise state directly to `object` and set its Promise brand flag. */
+export function setPromiseData(
+  object: OrdinaryObject<ScriptPropertyKey, unknown>,
+  record: PromiseRecord<unknown>,
+): void {
+  object.internalFlags |= objectFlagPromise;
+  object.internalPromiseData = record;
 }
 /** The [[InitialName]] of a built-in function, undefined for any other object. */
 export function initialName(
@@ -997,10 +1029,9 @@ export function ensureRareSlots<Key, Value>(
       properties: existing.properties,
       internalChildShape: existing.internalChildShape,
       internalCall: existing.internalCall,
+      internalTailInvoke: existing.internalTailInvoke,
       internalConstruct: existing.internalConstruct,
       internalExoticSlots: existing.internalExoticSlots,
-      internalPromiseData: existing.internalPromiseData,
-      internalResolveTarget: existing.internalResolveTarget,
       internalInitialName: existing.internalInitialName,
       internalIndexedProperties: existing.internalIndexedProperties,
       internalExecutionContext: existing.internalExecutionContext,
@@ -1014,10 +1045,9 @@ export function ensureRareSlots<Key, Value>(
     properties: undefined,
     internalChildShape: undefined,
     internalCall: undefined,
+    internalTailInvoke: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
-    internalPromiseData: undefined,
-    internalResolveTarget: undefined,
     internalInitialName: undefined,
     internalIndexedProperties: undefined,
     internalExecutionContext: undefined,
@@ -1086,6 +1116,7 @@ export function createObject<Key, Value>(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -1122,6 +1153,7 @@ export function createPackedArrayObject<Key, Value>(
     internalArrayElements: elements,
     internalMethods: methods,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -1396,10 +1428,9 @@ function attachCallableSlots(
     properties: undefined,
     internalChildShape: undefined,
     internalCall,
+    internalTailInvoke: undefined,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
-    internalPromiseData: undefined,
-    internalResolveTarget: undefined,
     internalInitialName,
     internalIndexedProperties: undefined,
     internalExecutionContext,
@@ -1426,7 +1457,8 @@ export function createSizedCallableObject(
     prototype.internalRareSlots?.internalExecutionContext,
   );
 }
-const promiseObjectFlags = objectFlagExtensible | objectInlineCapacityFlags(0);
+const promiseObjectFlags =
+  objectFlagExtensible | objectInlineCapacityFlags(0) | objectFlagPromise;
 /** Fast-path allocation for a Promise inheriting from a prototype whose
  * capacity-0 root shape is already cached. */
 export function createShapedPromiseObject(
@@ -1434,20 +1466,6 @@ export function createShapedPromiseObject(
   shape: ScriptShape,
   internalPromiseData: PromiseRecord<unknown>,
 ): ScriptObject {
-  const rare: OrdinaryRareSlots<ScriptPropertyKey, unknown> = {
-    properties: undefined,
-    internalChildShape: undefined,
-    internalCall: undefined,
-    internalConstruct: undefined,
-    internalExoticSlots: undefined,
-    internalPromiseData,
-    internalResolveTarget: undefined,
-    internalInitialName: undefined,
-    internalIndexedProperties: undefined,
-    internalExecutionContext: undefined,
-    internalColdSlots: undefined,
-    internalShared: false,
-  };
   const promise = allocOrdinaryObject0(
     shape,
     prototype,
@@ -1455,8 +1473,9 @@ export function createShapedPromiseObject(
     0,
     undefined,
     undefined,
-    rare,
+    undefined,
   );
+  promise.internalPromiseData = internalPromiseData;
   internalPromiseData.promise = promise;
   return promise;
 }
@@ -1519,16 +1538,21 @@ export function createShapedSourceFunction(
 export function createSharedCallableRareSlots(
   internalCall: ObjectCall<unknown>,
   internalExecutionContext: ObjectExecutionContext<unknown> | undefined,
+  internalInitialName: string | undefined = undefined,
+  internalTailInvoke?: (
+    target: OrdinaryObject<ScriptPropertyKey, unknown>,
+    receiver: unknown,
+    arguments_: readonly unknown[],
+  ) => ObjectCallDispatch<ScriptPropertyKey, unknown>,
 ): OrdinaryRareSlots<ScriptPropertyKey, unknown> {
   return {
     properties: undefined,
     internalChildShape: undefined,
     internalCall,
+    internalTailInvoke,
     internalConstruct: undefined,
     internalExoticSlots: undefined,
-    internalPromiseData: undefined,
-    internalResolveTarget: undefined,
-    internalInitialName: undefined,
+    internalInitialName,
     internalIndexedProperties: undefined,
     internalExecutionContext,
     internalColdSlots: undefined,
@@ -1590,10 +1614,9 @@ export function createContractViewObject<Key, Value>(
       properties: undefined,
       internalChildShape: undefined,
       internalCall,
+      internalTailInvoke: undefined,
       internalConstruct,
       internalExoticSlots: undefined,
-      internalPromiseData: undefined,
-      internalResolveTarget: undefined,
       internalInitialName: undefined,
       internalIndexedProperties: undefined,
       internalExecutionContext: undefined,
@@ -1622,6 +1645,7 @@ export function createContractViewObject<Key, Value>(
       },
       internalShared: false,
     },
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -1676,10 +1700,9 @@ function allocateObject<Key, Value>(
             : undefined,
           internalChildShape: undefined,
           internalCall,
+          internalTailInvoke: undefined,
           internalConstruct,
           internalExoticSlots: undefined,
-          internalPromiseData: undefined,
-          internalResolveTarget: undefined,
           internalInitialName: undefined,
           internalIndexedProperties: undefined,
           internalExecutionContext,
@@ -1727,6 +1750,7 @@ function allocateObject<Key, Value>(
     internalArrayElements: undefined,
     internalMethods,
     internalRareSlots,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -2458,6 +2482,7 @@ export function allocOrdinaryObject0(
     internalArrayElements,
     internalMethods,
     internalRareSlots,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -2485,6 +2510,7 @@ export function allocOrdinaryObject1(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -2513,6 +2539,7 @@ export function allocOrdinaryObject2(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2: undefined,
@@ -2542,6 +2569,7 @@ export function allocOrdinaryObject3(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2571,6 +2599,7 @@ export function createFastPackedArray3(
     internalArrayElements,
     internalMethods,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2601,6 +2630,7 @@ export function allocOrdinaryObject4(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2632,6 +2662,7 @@ export function allocOrdinaryObject5(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2664,6 +2695,7 @@ export function allocOrdinaryObject6(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2697,6 +2729,7 @@ export function allocOrdinaryObject7(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0,
     internalValue1,
     internalValue2,
@@ -2845,6 +2878,7 @@ export function createSizedObjectWithRoot(
         internalArrayElements: undefined,
         internalMethods: undefined,
         internalRareSlots: undefined,
+        internalPromiseData: undefined,
         internalValue0: undefined,
         internalValue1: undefined,
         internalValue2: undefined,

@@ -5,6 +5,7 @@ import {
   type FunctionIR,
   type Instruction,
   type ModuleIR,
+  type RecordLayout,
 } from "@tint/ir/scalar";
 import {
   devirtualizeClosureCalls,
@@ -4906,4 +4907,164 @@ test("pruneDeadRecordReads scans non-exported worker functions so polymorphic wr
     pruned.module.functions[0]!.blocks[1]!.terminator.kind,
     "record",
   );
+});
+
+test("devirtualizeClosures tracks optional-reference record fields initialized to reference-none", () => {
+  const span = { start: 0, end: 1 };
+  const records: RecordLayout[] = [
+    {
+      byteLength: 16,
+      fields: [{ offset: 8, type: "optional-reference", mutable: true }],
+    },
+  ];
+  const hookFn: FunctionIR = {
+    id: 0,
+    name: "hookImpl",
+    exported: false,
+    parameters: [0],
+    slots: ["number"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "load", id: 0, slot: 0, ...span },
+          { kind: "constant", id: 1, value: 1, ...span },
+          { kind: "binary", id: 2, operator: "+", left: 0, right: 1, ...span },
+        ],
+        terminator: { kind: "return", value: 2, ...span },
+      },
+    ],
+  };
+  const makeAgent: FunctionIR = {
+    id: 1,
+    name: "makeAgent",
+    exported: false,
+    parameters: [],
+    slots: [],
+    returnType: "reference",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "reference-none", id: 0, ...span },
+          { kind: "record-new", id: 1, record: 0, arguments: [0], ...span },
+        ],
+        terminator: { kind: "return", value: 1, ...span },
+      },
+    ],
+  };
+  const mainFn: FunctionIR = {
+    id: 2,
+    name: "main",
+    exported: true,
+    parameters: [0],
+    slots: ["number", "reference", "optional-reference", "reference"],
+    returnType: "number",
+    entry: 0,
+    blocks: [
+      {
+        id: 0,
+        instructions: [
+          { kind: "call", id: 0, target: 1, arguments: [], ...span },
+          { kind: "store", slot: 1, value: 0, ...span },
+          { kind: "function-new", id: 1, target: 0, ...span },
+          { kind: "reference-wrap", id: 2, value: 1, ...span },
+          { kind: "store", slot: 2, value: 2, ...span },
+        ],
+        terminator: {
+          kind: "record",
+          operation: "write",
+          object: 0,
+          record: 0,
+          field: 0,
+          slot: 2,
+          consequent: 1,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 1,
+        instructions: [{ kind: "load", id: 3, slot: 1, ...span }],
+        terminator: {
+          kind: "record",
+          operation: "read",
+          object: 3,
+          record: 0,
+          field: 0,
+          slot: 2,
+          consequent: 2,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 2,
+        instructions: [
+          { kind: "load", id: 4, slot: 2, ...span },
+          { kind: "reference-none", id: 5, ...span },
+          {
+            kind: "binary",
+            id: 6,
+            operator: "!==",
+            left: 4,
+            right: 5,
+            ...span,
+          },
+        ],
+        terminator: {
+          kind: "branch",
+          condition: 6,
+          consequent: 3,
+          alternate: 4,
+          ...span,
+        },
+      },
+      {
+        id: 3,
+        instructions: [
+          { kind: "load", id: 7, slot: 2, ...span },
+          { kind: "reference-value", id: 8, value: 7, ...span },
+          { kind: "load", id: 9, slot: 0, ...span },
+          {
+            kind: "call-indirect",
+            id: 10,
+            callee: 8,
+            target: 0,
+            arguments: [9],
+            ...span,
+          },
+        ],
+        terminator: { kind: "return", value: 10, ...span },
+      },
+      {
+        id: 4,
+        instructions: [],
+        terminator: { kind: "trap", ...span },
+      },
+    ],
+  };
+  const mod: ModuleIR = { records, functions: [hookFn, makeAgent, mainFn] };
+  assert.ok(verify(mod).ok, JSON.stringify(verify(mod)));
+  const optimized = optimizeModule(mod, 20000000, {
+    devirtualizeClosures: true,
+    closedRecords: true,
+  });
+  assert.ok(
+    verify(optimized.module).ok,
+    JSON.stringify(verify(optimized.module)),
+  );
+  const optMain = optimized.module.functions[2]!;
+  for (const b of optMain.blocks) {
+    for (const op of b.instructions) {
+      assert.notEqual(
+        op.kind,
+        "call-indirect",
+        "optional-reference field hook should devirtualize",
+      );
+    }
+  }
 });

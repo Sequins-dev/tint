@@ -5,9 +5,9 @@ import {
 import {
   createShapedPromiseObject,
   createSizedObject,
-  ensureRareSlots,
   promiseData,
   propertyEpoch,
+  setPromiseData,
   getOwnProperty,
   objectFlagDictionary,
   type OrdinaryObject,
@@ -103,6 +103,18 @@ export function hasDefaultPromiseSpecies(
   promise: OrdinaryObject<ScriptPropertyKey, unknown>,
   realm: ErrorRealm,
 ): boolean {
+  const constructor = realm.promiseConstructor;
+  if (constructor === undefined) return false;
+  const promiseShape = realm.promiseObjectShape;
+  const epoch = propertyEpoch.propertyEpochTick;
+  const constructorEpoch = constructor.internalPropertyEpoch;
+  if (
+    promiseShape !== undefined &&
+    promise.internalShape === promiseShape &&
+    realm.cleanPromiseSpeciesEpoch === epoch &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
+  )
+    return true;
   if (
     promise.prototype !== realm.promisePrototype ||
     (promise.internalFlags & objectFlagDictionary) !== 0
@@ -110,8 +122,49 @@ export function hasDefaultPromiseSpecies(
     return false;
   const shape = promise.internalShape;
   if (shape !== undefined && shape.keys.length !== 0) return false;
+  if (
+    realm.cleanPromiseSpeciesEpoch === epoch &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
+  )
+    return true;
+  const inherited = getOwnProperty<ScriptPropertyKey, unknown>(
+    realm.promisePrototype,
+    "constructor",
+  );
+  if (
+    inherited === undefined ||
+    inherited.accessor ||
+    inherited.value !== constructor
+  )
+    return false;
+  const species = getOwnProperty<ScriptPropertyKey, unknown>(
+    constructor,
+    wellKnownSymbol(realm.symbolRegistry, "species"),
+  );
+  if (species === undefined || species.get !== realm.promiseSpeciesGetter)
+    return false;
+  realm.cleanPromiseSpeciesEpoch = epoch;
+  realm.cleanPromiseSpeciesCtorEpoch = constructorEpoch;
+  return true;
+}
+
+/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
+ * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
+ * unmodified, and (when `method !== undefined`) `method` is the intrinsic
+ * `%Promise.resolve%`. */
+export function isCleanPromiseIntrinsic(
+  realm: ErrorRealm,
+  ctor: unknown,
+  method: unknown,
+): boolean {
   const constructor = realm.promiseConstructor;
-  if (constructor === undefined) return false;
+  if (
+    constructor === undefined ||
+    ctor !== constructor ||
+    realm.agent.asyncHooksActive
+  )
+    return false;
+  if (method !== undefined && method !== realm.promiseResolve) return false;
   const epoch = propertyEpoch.propertyEpochTick;
   const constructorEpoch = constructor.internalPropertyEpoch;
   if (
@@ -183,8 +236,10 @@ export function promiseResolve(
       resolved.internalShape !== undefined
     )
       realm.promiseObjectShape = resolved.internalShape;
-    ensureRareSlots<ScriptPropertyKey, unknown>(resolved).internalPromiseData =
-      createFulfilledPromiseRecord<unknown>(resolved, value);
+    setPromiseData(
+      resolved,
+      createFulfilledPromiseRecord<unknown>(resolved, value),
+    );
     return resolved;
   }
   const capability = newPromiseCapability(constructor, realm, hooks);

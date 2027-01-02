@@ -831,6 +831,7 @@ test("async declarations and expressions lower through the Promise call boundary
           node.kind === "call" &&
           node.callee.kind === "identifier" &&
           (node.callee.name === "createSourceAsyncContinuationFunction" ||
+            node.callee.name === "createSourceAsyncCellFunction" ||
             node.callee.name === "createSourceAsyncFunction" ||
             node.callee.name === "createRegisterSourceAsyncFunction")
         )
@@ -1091,7 +1092,6 @@ test("labelled sloppy block functions are instantiated before block statements",
 test("suspending callbacks enter their driver through a transfer record", () => {
   for (const source of [
     "function*g(){yield 1}",
-    "async function h(){await 1}",
     "async function*g(){yield 1}",
   ]) {
     const result = lower(source);

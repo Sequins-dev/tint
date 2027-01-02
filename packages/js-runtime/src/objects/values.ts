@@ -333,6 +333,7 @@ export function createPrototypeInstance(
     internalArrayElements: undefined,
     internalMethods: undefined,
     internalRareSlots: undefined,
+    internalPromiseData: undefined,
     internalValue0: undefined,
     internalValue1: undefined,
     internalValue2: undefined,
@@ -431,7 +432,7 @@ export function warmConstructSite(
     return false;
   if (isForwarding) {
     const reg = target.internalRegisterCall;
-    if (reg === undefined || reg.forwardingTag !== 1) return false;
+    if (reg === undefined || reg.cold.forwardingTag !== 1) return false;
   } else if (target !== expectedInit) {
     return false;
   }
@@ -687,6 +688,7 @@ export function createConstructedObject0(
       internalArrayElements: undefined,
       internalMethods: undefined,
       internalRareSlots: undefined,
+      internalPromiseData: undefined,
       internalValue0: undefined,
       internalValue1: undefined,
       internalValue2: undefined,
@@ -924,6 +926,7 @@ export function createConstructedObject8(
       internalArrayElements: undefined,
       internalMethods: undefined,
       internalRareSlots: undefined,
+      internalPromiseData: undefined,
       internalValue0: v0,
       internalValue1: v1,
       internalValue2: v2,
@@ -1351,16 +1354,16 @@ export function warmCallDispatch(
   const rawReg =
     entry === undefined ? calleeObj.internalRegisterCall : undefined;
   const active = realm.agent.activeContext;
-  const reg =
+  const cold =
     rawReg !== undefined &&
     (calleeObj.internalRareSlots?.internalExecutionContext === undefined ||
       (active !== undefined &&
         active.realm === rawReg.context.realm &&
-        rawReg.keepsCallerScript))
-      ? rawReg
+        rawReg.cold.keepsCallerScript))
+      ? rawReg.cold
       : undefined;
-  const regInvoke = reg === undefined ? undefined : reg.invoke;
-  const regWide = reg === undefined ? undefined : reg.invokeWide;
+  const regInvoke = cold === undefined ? undefined : cold.invoke;
+  const regWide = cold === undefined ? undefined : cold.invokeWide;
   if (entry === undefined && regInvoke === undefined && regWide === undefined) {
     site.dispatchMisses++;
     return undefined;
@@ -2018,18 +2021,19 @@ export function callRegisterObjectValue(
       describeRuntimeValue(value) + " is not a function",
     );
   const entry = object.internalRegisterCall;
-  const invoke = entry?.invoke;
+  const cold = entry?.cold;
+  const invoke = cold?.invoke;
   const active = realm.agent.activeContext;
-  if (entry !== undefined && invoke !== undefined) {
+  if (entry !== undefined && cold !== undefined && invoke !== undefined) {
     if (
       (active !== undefined &&
         active.realm === entry.context.realm &&
-        (entry.keepsCallerScript ||
+        (cold.keepsCallerScript ||
           active.scriptOrModule === entry.context.scriptOrModule)) ||
       object.internalRareSlots?.internalExecutionContext === undefined
     )
       return invoke(value, receiver, undefined, count, first, second);
-    if (!entry.keepsCallerScript) {
+    if (!cold.keepsCallerScript) {
       const agent = entry.context.realm.agent;
       const previous = agent.activeContext;
       const depth = agent.executionContextDepth;
@@ -2096,7 +2100,7 @@ export function constructRegisterObjectValue(
 ): unknown {
   const object = viewObjectValue(value, realm.objectPrototype);
   const entry = object?.internalRegisterCall;
-  const constructInvoke = entry?.constructInvoke;
+  const constructInvoke = entry?.cold.constructInvoke;
   if (
     object !== undefined &&
     entry !== undefined &&
@@ -2142,13 +2146,14 @@ export function callWideRegisterObjectValue(
       describeRuntimeValue(value) + " is not a function",
     );
   const entry = object.internalRegisterCall;
-  const invoke = entry?.invokeWide;
+  const cold = entry?.cold;
+  const invoke = cold?.invokeWide;
   const active = realm.agent.activeContext;
-  if (entry !== undefined && invoke !== undefined) {
+  if (entry !== undefined && cold !== undefined && invoke !== undefined) {
     if (
       (active !== undefined &&
         active.realm === entry.context.realm &&
-        (entry.keepsCallerScript ||
+        (cold.keepsCallerScript ||
           active.scriptOrModule === entry.context.scriptOrModule)) ||
       object.internalRareSlots?.internalExecutionContext === undefined
     ) {
@@ -2165,7 +2170,7 @@ export function callWideRegisterObjectValue(
         sixth,
       );
     }
-    if (!entry.keepsCallerScript) {
+    if (!cold.keepsCallerScript) {
       const agent = entry.context.realm.agent;
       const previous = agent.activeContext;
       const depth = agent.executionContextDepth;

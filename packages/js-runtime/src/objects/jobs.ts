@@ -229,6 +229,15 @@ export interface ScriptAgent {
         sixth: unknown,
       ) => unknown)
     | undefined;
+  invokeListScriptEntry:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        newTarget: unknown,
+        args: readonly unknown[],
+      ) => unknown)
+    | undefined;
   readonly jobs: ScriptJobQueue;
 }
 /** Reusable caller-reflection frame. Frames form a chain from the agent's
@@ -315,6 +324,7 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     scriptOrigins: new Map<unknown, ScriptOrigin>(),
     invokeScriptEntry: undefined,
     invokeWideScriptEntry: undefined,
+    invokeListScriptEntry: undefined,
     jobs: {
       head: undefined,
       tail: undefined,
@@ -483,7 +493,7 @@ function visibleEntryCallee(
   if (heap !== undefined) return heap.callee;
   const record = cursor.native;
   const entry = activationEntry(record, witness);
-  return entry === undefined || entry.callerPolicy === "opaque"
+  return entry === undefined || entry.cold.callerPolicy === "opaque"
     ? undefined
     : activationCallee(record);
 }
@@ -554,7 +564,7 @@ export function activeExecutionFrames(
       const entry = activationEntry(record, witness);
       if (entry !== undefined)
         frames.push({
-          name: entry.traceName,
+          name: entry.cold.traceName,
           scriptOrModule: entry.context.scriptOrModule,
         });
       record = activationPrevious(record);
@@ -926,9 +936,7 @@ export function drainScriptJobs(
               };
         agent.activeContext = activeDrainContext;
         const canFastArg =
-          checkpoint === undefined &&
-          agent.keptAlive.length === 0 &&
-          agent.registries.length === 0;
+          checkpoint === undefined && agent.keptAlive.length === 0;
         if (canFastArg) {
           queue.fastRealm = directRealm;
           queue.fastContext = activeDrainContext;
@@ -942,11 +950,7 @@ export function drainScriptJobs(
           else if (jobArg !== undefined) jobArg(arg);
           else if (job !== undefined) job();
           count++;
-          while (
-            checkpoint === undefined &&
-            agent.keptAlive.length === 0 &&
-            agent.registries.length === 0
-          ) {
+          while (checkpoint === undefined && agent.keptAlive.length === 0) {
             if (queue.fastHasJob) {
               queue.fastHasJob = false;
               queue.size--;

@@ -23,7 +23,8 @@ export type GeneratorStepOutcome<Value> =
 export function runGeneratorSteps<Value>(
   outcome: GeneratorStepOutcome<Value>,
 ): GeneratorOutcome<Value> {
-  let current = outcome;
+  if (outcome.kind === "yield" || outcome.kind === "return") return outcome;
+  let current: GeneratorStepOutcome<Value> = outcome;
   while (current.kind === "transfer") {
     current = current.next(current.inputKind, current.value);
   }
