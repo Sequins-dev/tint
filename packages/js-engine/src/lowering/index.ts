@@ -1818,6 +1818,7 @@ export function lowerSourceTextModule(
   importedClasses?: readonly string[],
   contractPool?: SharedContractRulePool,
   moduleId?: string,
+  hostScriptDispatch: boolean = false,
 ): ScriptLoweringResult {
   return lowerScriptEntry(
     module,
@@ -1837,6 +1838,7 @@ export function lowerSourceTextModule(
     importedClasses,
     contractPool,
     moduleId,
+    hostScriptDispatch,
   );
 }
 /** Indirect eval uses fresh lexical storage and eval declaration admission. */
@@ -2789,6 +2791,7 @@ function lowerScriptEntry(
   importedClasses?: readonly string[],
   contractPool?: SharedContractRulePool,
   moduleId?: string,
+  hostScriptDispatch: boolean = false,
 ): ScriptLoweringResult {
   const inlined =
     nativeScriptCalls &&
@@ -16952,7 +16955,7 @@ function lowerScriptEntry(
           },
           body: asyncCatchBody,
         };
-        if (!hasFinallyClause(callbackBody)) {
+        if (hostScriptDispatch && !hasFinallyClause(callbackBody)) {
           const entryStatements: Statement[] = [];
           for (let i = 0; i < parameters.length; i++) {
             const regName = registerArguments[i];
@@ -17337,6 +17340,7 @@ function lowerScriptEntry(
       }
       if (nativeName === undefined) throw "SCRIPT_NATIVE_NAME_INVARIANT";
       const omitBridge =
+        hostScriptDispatch &&
         !canConstruct &&
         callerPolicyName !== "legacy" &&
         (!tailEnabled || homeObject === undefined);
@@ -20453,6 +20457,7 @@ function lowerScriptEntry(
                 (firstArg === undefined || firstArg.kind !== "spread")
               ) {
                 usesDirectAsync = true;
+                usesRegisterCalls = true;
                 const recv = temporary(value(calleeObj), true);
                 const method = temporary(
                   readProperty(recv, text("resolve", callee), callee, true),
@@ -20785,6 +20790,7 @@ function lowerScriptEntry(
                 (arg1Node === undefined || arg1Node.kind !== "spread")
               ) {
                 usesDirectAsync = true;
+                usesRegisterCalls = true;
                 const calleeVal = temporary(value(callCallee), true);
                 const arg0Val =
                   arg0Node !== undefined

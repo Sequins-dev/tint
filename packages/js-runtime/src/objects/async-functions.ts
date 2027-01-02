@@ -258,10 +258,14 @@ export function createRegisterSourceAsyncFunction(
   if (implementation === undefined) {
     if (scriptInvoke === undefined) throw "ASYNC_SCRIPT_INVOKE_INVARIANT";
     const invokeScript = scriptInvoke;
+    const listScript = agent.invokeListScriptEntry;
     const fn = createCallableObject<ScriptPropertyKey, unknown>(
       realm.asyncFunctionPrototype,
-      (receiver, args): unknown =>
-        invokeScript(self, receiver, undefined, args),
+      (receiver, args): unknown => {
+        const runList = agent.invokeListScriptEntry;
+        if (runList === undefined) throw "ASYNC_SCRIPT_INVOKE_INVARIANT";
+        return runList(invokeScript, self, receiver, undefined, args);
+      },
       createSourceExecutionContext(realm),
     );
     fn.internalRegisterCall = {
@@ -276,6 +280,7 @@ export function createRegisterSourceAsyncFunction(
         keepsCallerScript: false,
         invokeWide: undefined,
         listInvoke: undefined,
+        listScript,
         constructInvoke: undefined,
         invoke: (
           _callee,
@@ -291,13 +296,25 @@ export function createRegisterSourceAsyncFunction(
             entryContext.scriptOrModule,
           );
           try {
+            const runScript = agent.invokeScriptEntry;
+            if (runScript !== undefined)
+              return runScript(
+                invokeScript,
+                self,
+                receiver,
+                count,
+                first,
+                second,
+              );
+            const runList = agent.invokeListScriptEntry;
+            if (runList === undefined) throw "ASYNC_SCRIPT_INVOKE_INVARIANT";
             const args: readonly unknown[] =
               count === 0
                 ? emptyAsyncArgs
                 : count === 1
                   ? [first]
                   : [first, second];
-            return invokeScript(self, receiver, undefined, args);
+            return runList(invokeScript, self, receiver, undefined, args);
           } finally {
             leaveExecutionName(agent, trace);
           }

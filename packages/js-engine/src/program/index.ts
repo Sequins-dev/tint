@@ -960,6 +960,7 @@ function lowerGeneralProgram(
       importedClasses.length === 0 ? undefined : importedClasses,
       contractPool,
       source.id,
+      options.nativeScriptCalls === true,
     );
     if (!lowered.ok)
       return {
