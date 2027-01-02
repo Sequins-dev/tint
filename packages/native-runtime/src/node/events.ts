@@ -186,7 +186,10 @@ function getSlot(state: EmitterState, name: Name): ListenerSlot | undefined {
   return state.listeners.get(name);
 }
 
+let invalidateFastEmitCache: (() => void) | undefined = undefined;
+
 function setSlot(state: EmitterState, name: Name, slot: ListenerSlot): void {
+  if (invalidateFastEmitCache !== undefined) invalidateFastEmitCache();
   if (state.hotName === name) {
     state.hotSlot = slot;
   } else if (state.listeners.has(name)) {
@@ -205,6 +208,7 @@ function setSlot(state: EmitterState, name: Name, slot: ListenerSlot): void {
 }
 
 function deleteSlot(state: EmitterState, name: Name): void {
+  if (invalidateFastEmitCache !== undefined) invalidateFastEmitCache();
   if (state.hotName === name) {
     state.hotName = undefined;
     state.hotSlot = undefined;
@@ -216,6 +220,7 @@ function deleteSlot(state: EmitterState, name: Name): void {
 }
 
 function attachState(target: object, state: EmitterState): EmitterState {
+  if (invalidateFastEmitCache !== undefined) invalidateFastEmitCache();
   Object.defineProperty(target, "_tintEvents", {
     value: state,
     writable: true,
@@ -884,6 +889,9 @@ EventEmitterBase.EventEmitter = EventEmitter;
 {
   const createFastEmit = schedulingFunction("createEventEmitterEmit");
   if (typeof createFastEmit === "function") {
+    invalidateFastEmitCache = (): void => {
+      createFastEmit(undefined, 4);
+    };
     const fastEmit: unknown = createFastEmit(EventEmitterBase.prototype.emit);
     if (typeof fastEmit === "function") {
       Object.defineProperty(EventEmitterBase.prototype, "emit", {

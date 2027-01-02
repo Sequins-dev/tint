@@ -9,22 +9,23 @@ export interface AsyncContextSnapshot {
   readonly value: unknown;
 }
 /** Cold fields of a `PromiseReaction` only allocated when an async context,
- * internal await callbacks, or non-derived capability are attached. */
+ * rejection handler, internal await callbacks, or non-derived capability are
+ * attached. */
 export interface PromiseReactionCold<Value> {
   readonly asyncContext: AsyncContextSnapshot | undefined;
+  readonly onRejected: Value | undefined;
   readonly internalFulfilled: ((value: Value) => void) | undefined;
   readonly internalRejected: ((reason: Value) => void) | undefined;
   /** Resolving functions of any other result capability. */
   readonly capability: PromiseResolvingFunctions<Value> | undefined;
 }
-/** One `then` or `await` registration: both handlers and the promise it
+/** One `then` or `await` registration: fulfillment handler and the promise it
  * settles, in the FIFO list of the promise it observes. */
 export interface PromiseReaction<Value> {
   /** The observed promise, whose settled state and result the job reads. */
   readonly source: PromiseRecord<Value>;
-  /** Callable handlers only; undefined passes the settlement on. */
+  /** Callable fulfillment handler only; undefined passes settlement on. */
   readonly onFulfilled: Value | undefined;
-  readonly onRejected: Value | undefined;
   /** The promise `then` returned, when only this reaction can resolve it. */
   readonly derived: PromiseRecord<Value> | undefined;
   readonly cold: PromiseReactionCold<Value> | undefined;
@@ -263,6 +264,10 @@ export function performPromiseThen<Value>(
   hooks: PromiseHooks<Value>,
 ): void {
   const asyncContext = hooks.captureAsyncContext?.();
+  const rejected =
+    onRejected !== undefined && hooks.isCallable(onRejected)
+      ? onRejected
+      : undefined;
   addReaction<Value>(
     {
       source: promise,
@@ -270,16 +275,15 @@ export function performPromiseThen<Value>(
         onFulfilled !== undefined && hooks.isCallable(onFulfilled)
           ? onFulfilled
           : undefined,
-      onRejected:
-        onRejected !== undefined && hooks.isCallable(onRejected)
-          ? onRejected
-          : undefined,
       derived: undefined,
       cold:
-        asyncContext === undefined && capability === undefined
+        asyncContext === undefined &&
+        rejected === undefined &&
+        capability === undefined
           ? undefined
           : {
               asyncContext,
+              onRejected: rejected,
               internalFulfilled: undefined,
               internalRejected: undefined,
               capability,
@@ -300,6 +304,10 @@ export function performDerivedPromiseThen<Value>(
 ): void {
   initializePromise<Value>(derived, hooks);
   const asyncContext = hooks.captureAsyncContext?.();
+  const rejected =
+    onRejected !== undefined && hooks.isCallable(onRejected)
+      ? onRejected
+      : undefined;
   addReaction<Value>(
     {
       source: promise,
@@ -307,16 +315,13 @@ export function performDerivedPromiseThen<Value>(
         onFulfilled !== undefined && hooks.isCallable(onFulfilled)
           ? onFulfilled
           : undefined,
-      onRejected:
-        onRejected !== undefined && hooks.isCallable(onRejected)
-          ? onRejected
-          : undefined,
       derived,
       cold:
-        asyncContext === undefined
+        asyncContext === undefined && rejected === undefined
           ? undefined
           : {
               asyncContext,
+              onRejected: rejected,
               internalFulfilled: undefined,
               internalRejected: undefined,
               capability: undefined,
@@ -339,10 +344,10 @@ export function performInternalPromiseThen<Value>(
     {
       source: promise,
       onFulfilled: undefined,
-      onRejected: undefined,
       derived: undefined,
       cold: {
         asyncContext: hooks.captureAsyncContext?.(),
+        onRejected: undefined,
         internalFulfilled: onFulfilled,
         internalRejected: onRejected,
         capability: undefined,
@@ -407,11 +412,12 @@ function enqueueReaction<Value>(
   reaction: PromiseReaction<Value>,
   hooks: PromiseHooks<Value>,
 ): void {
+  const cold = reaction.cold;
   const handler =
     reaction.source.state === "fulfilled"
       ? reaction.onFulfilled
-      : reaction.onRejected;
-  const asyncContext = reaction.cold?.asyncContext;
+      : cold?.onRejected;
+  const asyncContext = cold?.asyncContext;
   const enqueueDirect = hooks.enqueueReaction;
   if (enqueueDirect !== undefined) {
     enqueueDirect(reaction, handler, asyncContext);
@@ -459,7 +465,7 @@ function runReaction<Value>(
         return;
       }
     }
-    const handler = fulfilled ? reaction.onFulfilled : reaction.onRejected;
+    const handler = fulfilled ? reaction.onFulfilled : cold?.onRejected;
     if (handler === undefined) {
       completeReaction<Value>(reaction, fulfilled, value, hooks);
       return;

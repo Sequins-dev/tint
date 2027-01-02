@@ -132,6 +132,10 @@ export interface ScriptJobQueue {
   /** Single-slot zero-allocation fast path active only inside drainScriptJobs's
    * same-context inner loop when `head === undefined`. */
   fastActive: boolean;
+  /** True only while a resumed async continuation is running on the active
+   * microtask drain turn (never during an async function's initial synchronous
+   * call), allowing primitive awaits to stay inline when the queue is empty. */
+  fastInlineAwait: boolean;
   fastHasJob: boolean;
   fastRealm: ErrorRealm | undefined;
   fastContext: ScriptExecutionContext | undefined;
@@ -211,6 +215,23 @@ export interface ScriptAgent {
         callee: unknown,
         receiver: unknown,
         count: number,
+        first: unknown,
+        second: unknown,
+      ) => unknown)
+    | undefined;
+  invokeScriptEntry1:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
+        first: unknown,
+      ) => unknown)
+    | undefined;
+  invokeScriptEntry2:
+    | ((
+        entry: ObjectScriptCall<unknown>,
+        callee: unknown,
+        receiver: unknown,
         first: unknown,
         second: unknown,
       ) => unknown)
@@ -323,6 +344,8 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
     nextObjectIdentity: 1,
     scriptOrigins: new Map<unknown, ScriptOrigin>(),
     invokeScriptEntry: undefined,
+    invokeScriptEntry1: undefined,
+    invokeScriptEntry2: undefined,
     invokeWideScriptEntry: undefined,
     invokeListScriptEntry: undefined,
     jobs: {
@@ -331,6 +354,7 @@ export function createScriptAgent(canSuspend: boolean = false): ScriptAgent {
       size: 0,
       draining: false,
       fastActive: false,
+      fastInlineAwait: false,
       fastHasJob: false,
       fastRealm: undefined,
       fastContext: undefined,

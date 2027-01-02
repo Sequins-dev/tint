@@ -4060,6 +4060,20 @@ function lowerScriptEntry(
   }
   /** A site's property cache; a method site (`o.m()`) caches the
    * receiver's own properties among its inherited entries. */
+  let functionHoistedCaches: Map<number, string> | undefined = undefined;
+  function propertyCacheRef(index: number, span: Span): Expression {
+    const caches = functionHoistedCaches;
+    if (caches !== undefined && enclosingLoopAssigned !== undefined) {
+      let local = caches.get(index);
+      if (local === undefined) {
+        if (caches.size >= 12) return slotField("$pc", index, span);
+        local = "$pcs" + String(index);
+        caches.set(index, local);
+      }
+      return id(local, span);
+    }
+    return slotField("$pc", index, span);
+  }
   function propertyCache(
     name: string,
     span: Span,
@@ -4080,7 +4094,7 @@ function lowerScriptEntry(
         : undefined;
     if (sharedKey !== undefined) {
       const existing = sharedPropertyCaches.get(sharedKey);
-      if (existing !== undefined) return slotField("$pc", existing, span);
+      if (existing !== undefined) return propertyCacheRef(existing, span);
     }
     const index = propertyCacheInitializers.length;
     propertyCacheInitializers.push(
@@ -4091,7 +4105,7 @@ function lowerScriptEntry(
       ),
     );
     if (sharedKey !== undefined) sharedPropertyCaches.set(sharedKey, index);
-    return slotField("$pc", index, span);
+    return propertyCacheRef(index, span);
   }
   function withGlobalIdentifierCache(
     args: readonly Expression[],
@@ -14667,11 +14681,14 @@ function lowerScriptEntry(
       outerActiveShapeGroups = activeShapeGroups,
       outerThisShapeGroup = thisShapeGroup,
       outerBindingShapeGroups = bindingShapeGroups,
-      outerEnclosingLoopAssigned = enclosingLoopAssigned;
+      outerEnclosingLoopAssigned = enclosingLoopAssigned,
+      outerFunctionHoistedCaches = functionHoistedCaches;
     activeShapeGroups = [];
     thisShapeGroup = undefined;
     bindingShapeGroups = new Map<number, ActiveShapeGroup>();
     enclosingLoopAssigned = undefined;
+    functionHoistedCaches =
+      !suspending && !compactResults ? new Map<number, string>() : undefined;
     const outerVariableScope = variableScope,
       outerCatchRecords = catchRecords,
       outerInheritedCatches = inheritedCatches;
@@ -16541,10 +16558,36 @@ function lowerScriptEntry(
         });
       }
     }
+    const splicedStmts = statements.splice(start);
+    let bodyStmts: Statement[] = splicedStmts;
+    const hoistedCaches = functionHoistedCaches;
+    if (hoistedCaches !== undefined && hoistedCaches.size > 0) {
+      const cacheDecls: Statement[] = [];
+      for (const [cacheIndex, localName] of hoistedCaches) {
+        cacheDecls.push({
+          ...at(span),
+          kind: "variable",
+          mode: "const",
+          exported: false,
+          declarations: [
+            {
+              ...at(span),
+              name: localName,
+              type: undefined,
+              initializer: slotField("$pc", cacheIndex, span),
+            },
+          ],
+        });
+      }
+      for (const stmt of splicedStmts) {
+        if (stmt !== undefined) cacheDecls.push(stmt);
+      }
+      bodyStmts = cacheDecls;
+    }
     const callbackBody: BlockStatement = {
       ...at(span),
       kind: "block",
-      statements: statements.splice(start),
+      statements: bodyStmts,
     };
     scope = outerScope;
     lexical = outerLexical;
@@ -16554,6 +16597,7 @@ function lowerScriptEntry(
     thisShapeGroup = outerThisShapeGroup;
     bindingShapeGroups = outerBindingShapeGroups;
     enclosingLoopAssigned = outerEnclosingLoopAssigned;
+    functionHoistedCaches = outerFunctionHoistedCaches;
     variableScope = outerVariableScope;
     catchRecords = outerCatchRecords;
     inheritedCatches = outerInheritedCatches;
@@ -19524,6 +19568,158 @@ function lowerScriptEntry(
           );
           check(member(result, "error", node), node);
           return member(result, "value", node);
+        }
+        if (
+          !compactResults &&
+          !node.optional &&
+          !isTailCall(node) &&
+          target.kind === "member" &&
+          !target.optional &&
+          !target.private &&
+          target.property === "then" &&
+          node.arguments.length === 1
+        ) {
+          const arg0 = node.arguments[0];
+          if (
+            arg0 !== undefined &&
+            arg0.kind === "arrow" &&
+            !arg0.async &&
+            arg0.returnType === undefined &&
+            arg0.parameters.length <= 2
+          ) {
+            const argBody = arg0.body;
+            if (argBody.kind !== "block") {
+              const paramSet = new Set<string>();
+              let paramsOk = true;
+              for (const p of arg0.parameters) {
+                if (
+                  p === undefined ||
+                  p.kind === "pattern-parameter" ||
+                  p.rest ||
+                  p.initializer !== undefined ||
+                  p.type !== undefined
+                ) {
+                  paramsOk = false;
+                  break;
+                }
+                paramSet.add(p.name);
+              }
+              if (paramsOk && isPureDirectAsyncExpr(argBody, paramSet)) {
+                usesRegisterCalls = true;
+                const recv = temporary(value(target.object), true);
+                const method = temporary(
+                  readProperty(recv, text("then", target), target, true),
+                  true,
+                );
+                const cacheName = "$ht" + serial++;
+                hoistedNativeBodies.push({
+                  ...generated,
+                  kind: "variable",
+                  mode: "let",
+                  exported: false,
+                  declarations: [
+                    {
+                      ...generated,
+                      name: cacheName,
+                      type: named("unknown"),
+                      initializer: id("undefined", generated),
+                    },
+                  ],
+                });
+                const resultSlot = uninitializedGeneralTemporary(node);
+                const initStart = statements.length;
+                const createdFast = temporary(value(arg0), true);
+                statements.push({
+                  ...at(node),
+                  kind: "expression",
+                  expression: {
+                    ...at(node),
+                    kind: "assignment",
+                    target: id(cacheName, node),
+                    value: createdFast,
+                  },
+                });
+                const initBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: statements.splice(initStart),
+                };
+                const fastBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: [
+                    {
+                      ...at(node),
+                      kind: "if",
+                      test: scalarBinary(
+                        "===",
+                        id(cacheName, node),
+                        id("undefined", node),
+                        node,
+                      ),
+                      consequent: initBody,
+                      alternate: undefined,
+                    },
+                    {
+                      ...at(node),
+                      kind: "expression",
+                      expression: {
+                        ...at(node),
+                        kind: "assignment",
+                        target: resultSlot,
+                        value: runtimeCall(
+                          "performIntrinsicPromiseThen1",
+                          [id("$errors", node), recv, id(cacheName, node)],
+                          node,
+                        ),
+                      },
+                    },
+                  ],
+                };
+                const slowStart = statements.length;
+                const createdSlow = temporary(value(arg0), true);
+                statements.push({
+                  ...at(node),
+                  kind: "expression",
+                  expression: {
+                    ...at(node),
+                    kind: "assignment",
+                    target: resultSlot,
+                    value: runtimeCall(
+                      "callRegisterObjectValue",
+                      [
+                        id("$errors", node),
+                        scalarNumber(1, node),
+                        method,
+                        recv,
+                        createdSlow,
+                        id("undefined", node),
+                      ],
+                      node,
+                    ),
+                  },
+                });
+                const slowBody: BlockStatement = {
+                  ...at(node),
+                  kind: "block",
+                  statements: statements.splice(slowStart),
+                };
+                statements.push({
+                  ...at(node),
+                  kind: "if",
+                  test: scalarBinary(
+                    "===",
+                    method,
+                    member(id("$errors"), "promiseThen", node),
+                    node,
+                  ),
+                  consequent: fastBody,
+                  alternate: slowBody,
+                });
+                return resultSlot;
+              }
+            }
+          }
         }
         if (
           inlineCandidatePlan !== undefined &&

@@ -9,7 +9,10 @@ import { removeDeadStores } from "./dead-stores.ts";
 import { localizeLoopSlots } from "./loop-locals.ts";
 import { peelInvariantTests } from "./loop-peeling.ts";
 import { splitIntegerSums } from "./integer-sums.ts";
-import { versionElementLoops } from "./element-loops.ts";
+import {
+  hoistCountedLoopBounds,
+  versionElementLoops,
+} from "./element-loops.ts";
 import { hoistInvariantTypes } from "./loop-invariant-types.ts";
 import { unswitchLoops } from "./loop-unswitching.ts";
 import { threadBranches } from "./branch-threading.ts";
@@ -619,6 +622,24 @@ function foldFunctionConstants(
           right = values.get(op.right);
         if (left !== undefined && right !== undefined)
           folded = binary(op.operator, left, right);
+        else if (
+          fn.debug === undefined &&
+          op.operator === "*" &&
+          (left === 2 || right === 2)
+        ) {
+          // IEEE 754: 2 * x === x + x for every double (finite, +-0, +-Inf, NaN).
+          const operand = left === 2 ? op.right : op.left;
+          if (instructions === undefined)
+            instructions = copyInstructionsPrefix(sourceInstructions, index);
+          instructions.push({
+            ...op,
+            operator: "+",
+            left: operand,
+            right: operand,
+          });
+          rewritten++;
+          continue;
+        }
       }
       if (
         folded !== undefined &&
@@ -3696,6 +3717,35 @@ export function optimizeModuleVersion(
     if (completed("function-local-cleanup", sweep, true)) return stop();
     used += sweep.visited;
   }
+  // With peeled invariant tests threaded and swept, loop headers now expose
+  // direct `i < limit` comparisons; hoist invariant lower/upper bounds checks
+  // (e.g. `i >= 0` and `i < storage.count`) out of the fast loop copy before
+  // final control-flow cleanup folds the replaced checks away.
+  const countedBounds = rewriteFunctions(
+    version,
+    maxInstructions - used - accessVisited,
+    undefined,
+    undefined,
+    (fn: FunctionIR, budget: number): FunctionRewrite | undefined => {
+      const result = hoistCountedLoopBounds(fn, budget, remarks);
+      return result === undefined
+        ? undefined
+        : {
+            fn: result.fn,
+            visited: result.visited,
+            rewritten: result.versioned,
+            refused: false,
+          };
+    },
+  );
+  if (countedBounds.exhausted)
+    return exhausted(
+      "hoist-counted-loop-bounds",
+      maxInstructions - used - accessVisited,
+    );
+  used += countedBounds.visited;
+  if (completed("hoist-counted-loop-bounds", countedBounds, false))
+    return stop();
   const generalControlChanged = new Uint8Array(version.module.functions.length);
   let hasGeneralControlChanged = false;
   const control = rewriteFunctions(

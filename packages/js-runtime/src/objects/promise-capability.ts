@@ -1,5 +1,7 @@
 import {
   createFulfilledPromiseRecord,
+  createPromiseRecord,
+  type PromiseReaction,
   type PromiseResolvingFunctions,
 } from "../promises/index.ts";
 import {
@@ -18,7 +20,7 @@ import { wellKnownSymbol, type ScriptPropertyKey } from "./symbols.ts";
 import { createRuntimeError, type ErrorRealm } from "./errors.ts";
 import { builtinFunction } from "./intrinsics.ts";
 import { callObject, constructObject, isCallableObject } from "./call.ts";
-import { viewObjectValue } from "./values.ts";
+import { callRegisterObjectValue, viewObjectValue } from "./values.ts";
 
 export interface ScriptPromiseCapability extends PromiseResolvingFunctions<unknown> {
   readonly promise: unknown;
@@ -148,30 +150,10 @@ export function hasDefaultPromiseSpecies(
   return true;
 }
 
-/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
- * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
- * unmodified, and (when `method !== undefined`) `method` is the intrinsic
- * `%Promise.resolve%`. */
-export function isCleanPromiseIntrinsic(
+function verifyCleanPromiseIntrinsicSlow(
   realm: ErrorRealm,
-  ctor: unknown,
-  method: unknown,
+  constructor: OrdinaryObject<ScriptPropertyKey, unknown>,
 ): boolean {
-  const constructor = realm.promiseConstructor;
-  if (
-    constructor === undefined ||
-    ctor !== constructor ||
-    realm.agent.asyncHooksActive
-  )
-    return false;
-  if (method !== undefined && method !== realm.promiseResolve) return false;
-  const epoch = propertyEpoch.propertyEpochTick;
-  const constructorEpoch = constructor.internalPropertyEpoch;
-  if (
-    realm.cleanPromiseSpeciesEpoch === epoch &&
-    realm.cleanPromiseSpeciesCtorEpoch === constructorEpoch
-  )
-    return true;
   const inherited = getOwnProperty<ScriptPropertyKey, unknown>(
     realm.promisePrototype,
     "constructor",
@@ -188,9 +170,34 @@ export function isCleanPromiseIntrinsic(
   );
   if (species === undefined || species.get !== realm.promiseSpeciesGetter)
     return false;
-  realm.cleanPromiseSpeciesEpoch = epoch;
-  realm.cleanPromiseSpeciesCtorEpoch = constructorEpoch;
+  realm.cleanPromiseSpeciesEpoch = propertyEpoch.propertyEpochTick;
+  realm.cleanPromiseSpeciesCtorEpoch = constructor.internalPropertyEpoch;
   return true;
+}
+
+/** Whether `ctor` is the realm's intrinsic `%Promise%`, async hooks are
+ * inactive, `Promise.prototype.constructor` and `Promise[@@species]` are
+ * unmodified, and (when `method !== undefined`) `method` is the intrinsic
+ * `%Promise.resolve%`. */
+export function isCleanPromiseIntrinsic(
+  realm: ErrorRealm,
+  ctor: unknown,
+  method: unknown,
+): boolean {
+  const constructor = realm.promiseConstructor;
+  if (
+    constructor === undefined ||
+    ctor !== constructor ||
+    realm.agent.asyncHooksActive ||
+    (method !== undefined && method !== realm.promiseResolve)
+  )
+    return false;
+  if (
+    realm.cleanPromiseSpeciesEpoch === propertyEpoch.propertyEpochTick &&
+    realm.cleanPromiseSpeciesCtorEpoch === constructor.internalPropertyEpoch
+  )
+    return true;
+  return verifyCleanPromiseIntrinsicSlow(realm, constructor);
 }
 
 /** PromiseResolve is shared by the static method and finally's cleanup path. */
@@ -245,4 +252,65 @@ export function promiseResolve(
   const capability = newPromiseCapability(constructor, realm, hooks);
   capability.resolve(value);
   return capability.promise;
+}
+
+/** Direct fast path for a 1-argument intrinsic `Promise.prototype.then(fn)`
+ * call where the caller has already verified `method === realm.promiseThen`
+ * and `onFulfilled` is a callable function in the current realm. */
+export function performIntrinsicPromiseThen1(
+  realm: ErrorRealm,
+  receiver: unknown,
+  onFulfilled: unknown,
+): unknown {
+  const promise = viewObjectValue(receiver, realm.objectPrototype);
+  if (promise !== undefined) {
+    const record = promiseData(promise);
+    const fastShape = !realm.agent.asyncHooksActive
+      ? realm.promiseObjectShape
+      : undefined;
+    if (
+      record !== undefined &&
+      fastShape !== undefined &&
+      record.state === "pending" &&
+      hasDefaultPromiseSpecies(promise, realm)
+    ) {
+      const derivedRecord = createPromiseRecord<unknown>(undefined, undefined);
+      const derived = createShapedPromiseObject(
+        realm.promisePrototype,
+        fastShape,
+        derivedRecord,
+      );
+      const asyncContext = realm.agent.asyncContext;
+      const reaction: PromiseReaction<unknown> = {
+        source: record,
+        onFulfilled,
+        derived: derivedRecord,
+        cold:
+          asyncContext === undefined
+            ? undefined
+            : {
+                asyncContext,
+                onRejected: undefined,
+                internalFulfilled: undefined,
+                internalRejected: undefined,
+                capability: undefined,
+              },
+        next: undefined,
+      };
+      const last = record.lastReaction;
+      if (last === undefined) record.firstReaction = reaction;
+      else last.next = reaction;
+      record.lastReaction = reaction;
+      record.handled = true;
+      return derived;
+    }
+  }
+  return callRegisterObjectValue(
+    realm,
+    1,
+    realm.promiseThen,
+    receiver,
+    onFulfilled,
+    undefined,
+  );
 }
