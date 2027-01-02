@@ -4066,6 +4066,7 @@ function lowerScriptEntry(
     if (caches !== undefined && enclosingLoopAssigned !== undefined) {
       let local = caches.get(index);
       if (local === undefined) {
+        if (caches.size >= 12) return slotField("$pc", index, span);
         local = "$pcs" + String(index);
         caches.set(index, local);
       }
